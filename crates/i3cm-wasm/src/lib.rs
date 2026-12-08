@@ -11,15 +11,15 @@
 
 use i3cm_core::catalog::{HookDef, Model};
 use i3cm_core::{BaseError, Result as IResult};
+use i3cm_store::Store;
 use i3cm_store::context::Ctx;
 use i3cm_store::order::{Op, Order, OrderResult, SameRooms};
 use i3cm_store::session::{Audit, Session};
-use i3cm_store::Store;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -153,7 +153,10 @@ impl Shared {
 
     /// The failure that aborts the order, if module code went on after one.
     fn failure(&self) -> Option<BaseError> {
-        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
@@ -162,7 +165,10 @@ impl Shared {
     /// one also stands at the top level, as before).
     fn note_commit(&self, module: &str, op: &str, id: Option<Uuid>, params: Value) {
         let mut g = self.commit.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, _, p)) = g.iter_mut().find(|(m, o, i, _)| m == module && o == op && *i == id) {
+        if let Some((_, _, _, p)) = g
+            .iter_mut()
+            .find(|(m, o, i, _)| m == module && o == op && *i == id)
+        {
             // every event, in the order's sequence (the same event twice counts twice)
             if let Some(t) = p.get_mut("triggers").and_then(Value::as_array_mut) {
                 t.push(params);
@@ -188,7 +194,10 @@ struct HostState {
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
@@ -226,14 +235,29 @@ fn bound_filters(model: &Model) -> IResult<Vec<Bound>> {
         for h in &m.hooks {
             let Some(name) = &h.filter else { continue };
             let n = name.strip_prefix('@').unwrap_or(name);
-            let def = model.named_filter(n, &m.name).ok_or_else(|| BaseError::internal("hook names an unknown filter").with("filter", name.clone()))?;
+            let def = model.named_filter(n, &m.name).ok_or_else(|| {
+                BaseError::internal("hook names an unknown filter").with("filter", name.clone())
+            })?;
             if let Some(b) = out.iter_mut().find(|b| b.name == def.name) {
                 b.hooks.push((m.name.clone(), h.clone()));
                 continue;
             }
             let ns = def.name.split(':').next().unwrap_or(&m.name);
-            let filter = i3cm_core::paths::filter_in(model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &BTreeSet::new())?;
-            out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![(m.name.clone(), h.clone())], events: true });
+            let filter = i3cm_core::paths::filter_in(
+                model,
+                &def.type_name,
+                &def.filter,
+                i3cm_core::paths::Origin::Catalog,
+                ns,
+                &BTreeSet::new(),
+            )?;
+            out.push(Bound {
+                name: def.name.clone(),
+                type_name: def.type_name.clone(),
+                filter,
+                hooks: vec![(m.name.clone(), h.clone())],
+                events: true,
+            });
         }
     }
     // every other bindable named filter carries events for subscribers (drones)
@@ -243,11 +267,26 @@ fn bound_filters(model: &Model) -> IResult<Vec<Bound>> {
                 continue;
             }
             let ns = def.name.split(':').next().unwrap_or(&m.name);
-            let Ok(filter) = i3cm_core::paths::filter_in(model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &BTreeSet::new()) else { continue };
+            let Ok(filter) = i3cm_core::paths::filter_in(
+                model,
+                &def.type_name,
+                &def.filter,
+                i3cm_core::paths::Origin::Catalog,
+                ns,
+                &BTreeSet::new(),
+            ) else {
+                continue;
+            };
             if filter.not_bindable().is_some() {
                 continue;
             }
-            out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![], events: true });
+            out.push(Bound {
+                name: def.name.clone(),
+                type_name: def.type_name.clone(),
+                filter,
+                hooks: vec![],
+                events: true,
+            });
         }
     }
     Ok(out)
@@ -288,14 +327,21 @@ impl Runtime {
     pub fn new(store: Store, dir: &Path, trust: &worker::WorkerTrust) -> IResult<Runtime> {
         let mut cfg = Config::new();
         cfg.epoch_interruption(true);
-        let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
+        let engine =
+            Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
         let mut linker: Linker<HostState> = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
-        Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
-        v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
-        v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
-        v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
-        v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+            .map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
+        Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+        v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
+        v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
+        v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
+        v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
         for m in &store.model.catalog.modules {
@@ -304,7 +350,9 @@ impl Runtime {
             }
             let path = dir.join(format!("{}.wasm", m.name));
             let bytes = std::fs::read(&path).map_err(|e| {
-                BaseError::internal(format!("module code missing: {e}")).with("module", m.name.clone()).with("path", path.display().to_string())
+                BaseError::internal(format!("module code missing: {e}"))
+                    .with("module", m.name.clone())
+                    .with("path", path.display().to_string())
             })?;
             // the code checked at the start (kept package or image bundle): the bytes compiled
             // are those read here, and they must be the checked ones
@@ -317,8 +365,17 @@ impl Runtime {
                     continue;
                 }
             }
-            let comp = Component::new(&engine, &bytes).map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
-            let pre = linker.instantiate_pre(&comp).and_then(ModulePre::new).map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", m.name.clone()))?;
+            let comp = Component::new(&engine, &bytes).map_err(|e| {
+                BaseError::internal(format!("module code invalid: {e}"))
+                    .with("module", m.name.clone())
+            })?;
+            let pre = linker
+                .instantiate_pre(&comp)
+                .and_then(ModulePre::new)
+                .map_err(|e| {
+                    BaseError::internal(format!("module code does not fit the kernel: {e}"))
+                        .with("module", m.name.clone())
+                })?;
             pres.insert(m.name.clone(), pre);
         }
         let ticks = Arc::new(AtomicU64::new(0));
@@ -327,25 +384,49 @@ impl Runtime {
             let ticks = ticks.clone();
             // a weak handle: the thread ends once the runtime (and with it the engine) is gone
             let engine = engine.weak();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(TICK_MS));
-                let Some(engine) = engine.upgrade() else { return };
-                ticks.fetch_add(1, Ordering::SeqCst);
-                engine.increment_epoch();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(TICK_MS));
+                    let Some(engine) = engine.upgrade() else {
+                        return;
+                    };
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    engine.increment_epoch();
+                }
             });
         }
         let bound = bound_filters(&store.model)?;
         // workers installed next to the modules (`<dir>/workers/<name>/`)
         // precompiled workers are kept under the instance's HMAC key (`I3CM_WORKER_CACHE=off`: none)
         let mut trust = trust.clone();
-        let off = std::env::var("I3CM_WORKER_CACHE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
-        trust.cache_key = if off { None } else { Some(store.worker_cache_key()) };
+        let off =
+            std::env::var("I3CM_WORKER_CACHE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        trust.cache_key = if off {
+            None
+        } else {
+            Some(store.worker_cache_key())
+        };
         let workers = Arc::new(worker::Workers::load(&dir.join("workers"), &trust)?);
         store.set_workers_info(workers.list());
-        let inner = Arc::new(Inner { engine, pres, changed, model: store.model.clone(), ticks, bound, synced: Default::default(), workers: workers.clone() });
+        let inner = Arc::new(Inner {
+            engine,
+            pres,
+            changed,
+            model: store.model.clone(),
+            ticks,
+            bound,
+            synced: Default::default(),
+            workers: workers.clone(),
+        });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
-        store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
-        Ok(Runtime { inner, store, workers })
+        store.set_order_runner(Arc::new(HookRunner {
+            inner: inner.clone(),
+        }));
+        Ok(Runtime {
+            inner,
+            store,
+            workers,
+        })
     }
 
     pub fn store(&self) -> &Store {
@@ -358,7 +439,12 @@ impl Runtime {
     }
 
     fn declared(&self, module: &str, op: &str) -> bool {
-        self.inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
+        self.inner
+            .model
+            .catalog
+            .modules
+            .iter()
+            .any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
     }
 
     /// Modules whose code changed after the start check (not compiled, refused).
@@ -367,30 +453,63 @@ impl Runtime {
     }
 
     /// Run an operation of a module as one order in the caller's identity.
-    pub async fn run_op(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>) -> IResult<Value> {
-        self.run_op_lined(ctx, module, op, params, tool, None, None).await
+    pub async fn run_op(
+        &self,
+        ctx: &Ctx,
+        module: &str,
+        op: &str,
+        params: &Value,
+        tool: Option<&str>,
+    ) -> IResult<Value> {
+        self.run_op_lined(ctx, module, op, params, tool, None, None)
+            .await
     }
 
     /// As [`Self::run_op`], with a line of the audit trail written in the operation's own order
     /// (gone with it when the operation fails), and, for the pane routes, the pane of the agent
     /// looked up again inside that order: the same object, and `write` on it for input.
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_op_lined(&self, ctx: &Ctx, module: &str, op: &str, params: &Value, tool: Option<&str>, line: Option<AuditLine<'_>>, pane: Option<PaneCheck>) -> IResult<Value> {
+    pub async fn run_op_lined(
+        &self,
+        ctx: &Ctx,
+        module: &str,
+        op: &str,
+        params: &Value,
+        tool: Option<&str>,
+        line: Option<AuditLine<'_>>,
+        pane: Option<PaneCheck>,
+    ) -> IResult<Value> {
         if self.inner.changed.contains(module) {
             return Err(code_changed(module));
         }
         if !self.declared(module, op) || !self.inner.pres.contains_key(module) {
-            return Err(BaseError::not_found("module.unknown_operation", "no such operation").with("module", module).with("op", op));
+            return Err(
+                BaseError::not_found("module.unknown_operation", "no such operation")
+                    .with("module", module)
+                    .with("op", op),
+            );
         }
-        let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: tool.map(Into::into) };
+        let audit = Audit {
+            module: Some(module.into()),
+            function: Some(op.into()),
+            tool: tool.map(Into::into),
+        };
         let mut session = self.store.begin(ctx, &audit).await?;
         if let Some(p) = pane {
             let checked = async {
-                let t = self.store.pane_target_on(session.client(), ctx, p.agent).await?;
+                let t = self
+                    .store
+                    .pane_target_on(session.client(), ctx, p.agent)
+                    .await?;
                 if t.object != p.object || t.module != module {
                     return Err(i3cm_store::pane::no_provider(p.agent));
                 }
-                if p.write && !self.store.may_on(session.client(), ctx, p.object, i3cm_core::Art::Write, None).await? {
+                if p.write
+                    && !self
+                        .store
+                        .may_on(session.client(), ctx, p.object, i3cm_core::Art::Write, None)
+                        .await?
+                {
                     return Err(i3cm_store::pane::no_write(p.object));
                 }
                 Ok(())
@@ -403,18 +522,26 @@ impl Runtime {
         }
         if let Some(l) = line {
             session.mark_wrote();
-            if let Err(e) = session.audit(ctx, 0, Some(module), Some(op), l.action, Some(l.target)).await {
+            if let Err(e) = session
+                .audit(ctx, 0, Some(module), Some(op), l.action, Some(l.target))
+                .await
+            {
                 session.abort().await;
                 return Err(e);
             }
         }
-        let (mut v, written) = self.run_in_reporting(session, ctx, module, op, params).await?;
+        let (mut v, written) = self
+            .run_in_reporting(session, ctx, module, op, params)
+            .await?;
         // over REST the answer also says what the operation wrote (the kernel's account, not the
         // module's); an object answer gets `_written`, other answers stay as they are
         if let Value::Object(o) = &mut v {
             match (tool, written) {
                 (Some("api"), Some(w)) => {
-                    o.insert("_written".into(), serde_json::to_value(w).unwrap_or_default());
+                    o.insert(
+                        "_written".into(),
+                        serde_json::to_value(w).unwrap_or_default(),
+                    );
                 }
                 // the key is the kernel's: a module's own `_written` never reaches a caller
                 _ => {
@@ -427,16 +554,48 @@ impl Runtime {
 
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
     /// The answer is the module's own; what the order wrote stays out of it.
-    pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
-        Ok(self.run_in_reporting(session, ctx, module, op, params).await?.0)
+    pub(crate) async fn run_in(
+        &self,
+        session: Session,
+        ctx: &Ctx,
+        module: &str,
+        op: &str,
+        params: &Value,
+    ) -> IResult<Value> {
+        Ok(self
+            .run_in_reporting(session, ctx, module, op, params)
+            .await?
+            .0)
     }
 
     /// Run an operation inside an already open session; also returns what the order wrote.
-    async fn run_in_reporting(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
+    async fn run_in_reporting(
+        &self,
+        session: Session,
+        ctx: &Ctx,
+        module: &str,
+        op: &str,
+        params: &Value,
+    ) -> IResult<(Value, Option<i3cm_store::order::Written>)> {
         // an operation for hooks only: no request, schedule or user function runs it
         if hook_only(&self.inner.model, module, op) {
             session.abort().await;
             return Err(hook_only_error(module, op));
+        }
+        // an agent a person invited read only runs data sources only
+        if ctx.delegated.as_ref().is_some_and(|d| d.read_only)
+            && !op_def(&self.inner.model, module, op).is_some_and(|d| d.data_source)
+        {
+            session.abort().await;
+            return Err(
+                BaseError::not_found("rights.denied", "not allowed or not found")
+                    .with("module", module)
+                    .with("op", op)
+                    .with("reason", "readOnlyAgent")
+                    .hint(
+                        "an agent invited read only runs only operations declared as data sources",
+                    ),
+            );
         }
         // an operation only a request starts: not a schedule or generator; for `humanOnly` the
         // account is a person's
@@ -446,7 +605,11 @@ impl Runtime {
                 return Err(direct_only_error(module, op));
             }
             if d.human_only {
-                match self.store.is_person_on(session.client(), ctx.tenant, ctx.me()).await {
+                match self
+                    .store
+                    .is_person_on(session.client(), ctx.tenant, ctx.me())
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         session.abort().await;
@@ -460,17 +623,40 @@ impl Runtime {
             }
         }
         // the operations behind a module's pane: only from the pane routes, which resolved them
-        if is_pane_op(&self.inner.model, module, op) && ctx.pane_op.as_ref().is_none_or(|(m, o)| m != module || o != op) {
+        if is_pane_op(&self.inner.model, module, op)
+            && ctx
+                .pane_op
+                .as_ref()
+                .is_none_or(|(m, o)| m != module || o != op)
+        {
             session.abort().await;
             return Err(pane_only_error(module, op));
         }
         // a module whose lifecycle hooks have not run for the installed version (a failed
         // upgrade) answers nothing until they have
-        if let Err(e) = module_gate(&self.inner, &self.store, session.client(), ctx.tenant, module).await {
+        if let Err(e) = module_gate(
+            &self.inner,
+            &self.store,
+            session.client(),
+            ctx.tenant,
+            module,
+        )
+        .await
+        {
             session.abort().await;
             return Err(e.with("op", op));
         }
-        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, true).await?;
+        let (mut session, v) = run_open(
+            &self.inner,
+            &self.store,
+            session,
+            ctx,
+            module,
+            op,
+            params,
+            true,
+        )
+        .await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it
         session.set_answer(v.clone());
@@ -485,10 +671,18 @@ impl Runtime {
 
     /// A generic order with hooks inside an already open session (generators: the claim of the
     /// run is part of it).
-    pub(crate) async fn execute_in(&self, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+    pub(crate) async fn execute_in(
+        &self,
+        session: Session,
+        ctx: &mut Ctx,
+        order: &Order,
+    ) -> IResult<OrderResult> {
         if order.ops.is_empty() {
             session.abort().await;
-            return Err(BaseError::invalid("order.empty", "order without operations"));
+            return Err(BaseError::invalid(
+                "order.empty",
+                "order without operations",
+            ));
         }
         execute_session(&self.inner, &self.store, session, ctx, order).await
     }
@@ -499,7 +693,12 @@ impl Runtime {
 const GATE_MEMO: Duration = Duration::from_secs(30);
 
 fn gate_memo(inner: &Inner, tenant: Uuid, module: &str) -> bool {
-    inner.synced.lock().unwrap_or_else(|e| e.into_inner()).get(&(tenant, module.to_string())).is_some_and(|t| t.elapsed() < GATE_MEMO)
+    inner
+        .synced
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(tenant, module.to_string()))
+        .is_some_and(|t| t.elapsed() < GATE_MEMO)
 }
 
 fn gate_remember(inner: &Inner, tenant: Uuid, module: &str) {
@@ -518,7 +717,13 @@ fn upgrade_pending(module: &str) -> BaseError {
 /// not run for its installed version (failed, or waiting for module code), or the last module
 /// sync left it failed. Its operations, its hooks in orders of others and calls to it are refused
 /// alike. A module seen able to run (active, version recorded) is remembered for a short while.
-async fn module_gate<C: tokio_postgres::GenericClient>(inner: &Inner, store: &Store, c: &C, tenant: Uuid, module: &str) -> IResult<()> {
+async fn module_gate<C: tokio_postgres::GenericClient>(
+    inner: &Inner,
+    store: &Store,
+    c: &C,
+    tenant: Uuid,
+    module: &str,
+) -> IResult<()> {
     if gate_memo(inner, tenant, module) {
         return Ok(());
     }
@@ -547,9 +752,17 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
         let c = shared.store.client().await?;
         return module_gate(inner, &shared.store, &**c, tenant, module).await;
     };
-    let (blocked, memo) = shared.store.module_blocked_on(sess.client(), tenant, module).await?;
+    let (blocked, memo) = shared
+        .store
+        .module_blocked_on(sess.client(), tenant, module)
+        .await?;
     let lifecycle = sess.is_lifecycle();
-    let blocked = blocked || (!lifecycle && shared.store.rules_pending_on(sess.client(), tenant, module).await?);
+    let blocked = blocked
+        || (!lifecycle
+            && shared
+                .store
+                .rules_pending_on(sess.client(), tenant, module)
+                .await?);
     drop(g);
     if blocked {
         return Err(upgrade_pending(module));
@@ -564,9 +777,30 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
 /// commits or aborts it); on an error the session is aborted.
 /// `grant`: the frame is the operation a request started (not a hook); kept for callers, tickets
 /// need no grant.
-async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value, grant: bool) -> IResult<(Session, Value)> {
+async fn run_open(
+    inner: &Arc<Inner>,
+    store: &Store,
+    session: Session,
+    ctx: &Ctx,
+    module: &str,
+    op: &str,
+    params: &Value,
+    grant: bool,
+) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), grant).await;
+    let res = run_frame(
+        inner.clone(),
+        order.clone(),
+        ctx.clone(),
+        module.to_string(),
+        op.to_string(),
+        0,
+        true,
+        "",
+        params.to_string(),
+        grant,
+    )
+    .await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
@@ -601,7 +835,9 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
         Err(_) => {}
     }
     let session = order.session.lock().await.take();
-    let Some(session) = session else { return Err(BaseError::internal("order lost its session")) };
+    let Some(session) = session else {
+        return Err(BaseError::internal("order lost its session"));
+    };
     if let Some(e) = kernel {
         session.discard_staged(store);
         session.abort().await;
@@ -621,10 +857,17 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
             session.discard_staged(store);
             session.abort().await;
             let timeout = is_timeout(&trap);
-            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
-                .with("module", module)
-                .with("op", op)
-                .with("detail", format!("{trap:#}")))
+            Err(BaseError::invalid(
+                if timeout {
+                    "module.timeout"
+                } else {
+                    "module.trap"
+                },
+                "module code failed, order aborted",
+            )
+            .with("module", module)
+            .with("op", op)
+            .with("detail", format!("{trap:#}")))
         }
     }
 }
@@ -635,7 +878,13 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
 
 /// The shared state of an order whose module code has `budget` (the order deadline, or the
 /// shorter time of a view provider).
-fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration, memory: Option<usize>) -> Arc<Shared> {
+fn shared_within(
+    inner: &Inner,
+    store: &Store,
+    session: Session,
+    budget: Duration,
+    memory: Option<usize>,
+) -> Arc<Shared> {
     let now = inner.ticks.load(Ordering::SeqCst);
     Arc::new(Shared {
         store: store.clone(),
@@ -651,23 +900,39 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
     })
 }
 
-async fn execute_with(inner: &Arc<Inner>, store: &Store, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+async fn execute_with(
+    inner: &Arc<Inner>,
+    store: &Store,
+    ctx: &mut Ctx,
+    order: &Order,
+) -> IResult<OrderResult> {
     if order.ops.is_empty() {
-        return Err(BaseError::invalid("order.empty", "order without operations"));
+        return Err(BaseError::invalid(
+            "order.empty",
+            "order without operations",
+        ));
     }
     let session = store.begin(ctx, &Audit::default()).await?;
     execute_session(inner, store, session, ctx, order).await
 }
 
 /// A generic order with hooks inside an already open session.
-async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, order: &Order) -> IResult<OrderResult> {
+async fn execute_session(
+    inner: &Arc<Inner>,
+    store: &Store,
+    session: Session,
+    ctx: &mut Ctx,
+    order: &Order,
+) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
     let res = async {
         // the first failed order or call of a hook comes first, and nothing runs on after it: a
         // later error may only be its consequence (an aborted transaction)
         let first = |e: BaseError| shared.failure().unwrap_or(e);
         for (i, op) in order.ops.iter().enumerate() {
-            apply_with_hooks(inner, &shared, ctx, op, 0).await.map_err(|e| first(e).with("op_index", i))?;
+            apply_with_hooks(inner, &shared, ctx, op, 0)
+                .await
+                .map_err(|e| first(e).with("op_index", i))?;
             if let Some(e) = shared.failure() {
                 return Err(e.with("op_index", i));
             }
@@ -686,7 +951,12 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         }
     }
     .await;
-    let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    let session = shared
+        .session
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| BaseError::internal("order lost its session"))?;
     let out = match res {
         Ok(()) => session.finish(store, ctx, !order.dry_run).await,
         Err(e) => {
@@ -712,29 +982,75 @@ struct HookRunner {
 /// Run the view provider `op` (`ns:op`) of a default view: a data source of its module, in the
 /// caller's identity, on a transaction of its own that is rolled back (it only reads, and nothing
 /// of it is audited or committed), with `budget` as its deadline.
-async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, params: Value, budget: Duration) -> IResult<Value> {
-    let (module, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("defaultView.provider_unknown", "the view provider is no ns:op").with("provider", op))?;
+async fn provide_view(
+    inner: &Arc<Inner>,
+    store: &Store,
+    ctx: &Ctx,
+    op: &str,
+    params: Value,
+    budget: Duration,
+) -> IResult<Value> {
+    let (module, name) = op.split_once(':').ok_or_else(|| {
+        BaseError::invalid(
+            "defaultView.provider_unknown",
+            "the view provider is no ns:op",
+        )
+        .with("provider", op)
+    })?;
     if inner.changed.contains(module) {
         return Err(code_changed(module));
     }
-    let source = inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name && o.data_source && !o.hook_only));
+    let source = inner.model.catalog.modules.iter().any(|m| {
+        m.name == module
+            && m.operations
+                .iter()
+                .any(|o| o.name == name && o.data_source && !o.hook_only)
+    });
     if !source {
-        return Err(BaseError::invalid("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource").with("provider", op));
+        return Err(BaseError::invalid(
+            "defaultView.provider_not_data_source",
+            "a view provider is an operation marked dataSource",
+        )
+        .with("provider", op));
     }
     if ctx.inactive.contains(module) {
-        return Err(BaseError::not_found("module.inactive", "the module of the view provider is not active in this tenant").with("module", module));
+        return Err(BaseError::not_found(
+            "module.inactive",
+            "the module of the view provider is not active in this tenant",
+        )
+        .with("module", module));
     }
     if !inner.pres.contains_key(module) {
-        return Err(BaseError::conflict("module.no_runtime", "the module's code is not loaded on this server").with("module", module));
+        return Err(BaseError::conflict(
+            "module.no_runtime",
+            "the module's code is not loaded on this server",
+        )
+        .with("module", module));
     }
-    let audit = Audit { module: Some(module.into()), function: Some(name.into()), tool: Some("defaultView".into()) };
+    let audit = Audit {
+        module: Some(module.into()),
+        function: Some(name.into()),
+        tool: Some("defaultView".into()),
+    };
     let session = store.begin(ctx, &audit).await?;
     if let Err(e) = module_gate(inner, store, session.client(), ctx.tenant, module).await {
         session.abort().await;
         return Err(e.with("op", name));
     }
     let order = shared_within(inner, store, session, budget, Some(PROVIDER_MEMORY));
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), false).await;
+    let res = run_frame(
+        inner.clone(),
+        order.clone(),
+        ctx.clone(),
+        module.to_string(),
+        name.to_string(),
+        0,
+        false,
+        "data source",
+        params.to_string(),
+        false,
+    )
+    .await;
     if let Some(session) = order.session.lock().await.take() {
         session.discard_staged(store);
         session.abort().await;
@@ -745,39 +1061,113 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         return Err(e.with("module", module).with("op", name));
     }
     match res {
-        Ok(Ok(out)) if out.len() > i3cm_store::defaultview::MAX_PROVIDER_ANSWER => Err(BaseError::invalid("defaultView.provider_bad_answer", "the view provider's answer is too large").with("module", module).with("op", name).with("limit", i3cm_store::defaultview::MAX_PROVIDER_ANSWER as u64)),
-        Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| BaseError::invalid("defaultView.provider_bad_answer", "the view provider answered no JSON").with("module", module).with("op", name)),
+        Ok(Ok(out)) if out.len() > i3cm_store::defaultview::MAX_PROVIDER_ANSWER => {
+            Err(BaseError::invalid(
+                "defaultView.provider_bad_answer",
+                "the view provider's answer is too large",
+            )
+            .with("module", module)
+            .with("op", name)
+            .with("limit", i3cm_store::defaultview::MAX_PROVIDER_ANSWER as u64))
+        }
+        Ok(Ok(out)) => serde_json::from_str(&out).map_err(|_| {
+            BaseError::invalid(
+                "defaultView.provider_bad_answer",
+                "the view provider answered no JSON",
+            )
+            .with("module", module)
+            .with("op", name)
+        }),
         // the module's own error: under a kernel id, its id apart (it must not pose as a kernel error)
-        Ok(Err(e)) => Err(BaseError::invalid("defaultView.provider_failed", "the view provider returned an error").with("module", module).with("op", name).with("moduleError", i3cm_store::defaultview::module_error_id(&module_error(&e).error_id))),
+        Ok(Err(e)) => Err(BaseError::invalid(
+            "defaultView.provider_failed",
+            "the view provider returned an error",
+        )
+        .with("module", module)
+        .with("op", name)
+        .with(
+            "moduleError",
+            i3cm_store::defaultview::module_error_id(&module_error(&e).error_id),
+        )),
         Err(trap) => {
             let timeout = is_timeout(&trap);
-            Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed").with("module", module).with("op", name).with("detail", format!("{trap:#}")))
+            Err(BaseError::invalid(
+                if timeout {
+                    "module.timeout"
+                } else {
+                    "module.trap"
+                },
+                "the view provider failed",
+            )
+            .with("module", module)
+            .with("op", name)
+            .with("detail", format!("{trap:#}")))
         }
     }
 }
 
 impl i3cm_store::OrderRunner for HookRunner {
-    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: Value, budget: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Value>> + Send + 'a>> {
+    fn provide_view<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a Ctx,
+        op: &'a str,
+        params: Value,
+        budget: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Value>> + Send + 'a>> {
         Box::pin(provide_view(&self.inner, store, ctx, op, params, budget))
     }
 
-    fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
+    fn run<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>>
+    {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }
 
-    fn run_in<'a>(&'a self, store: &'a Store, session: Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
+    fn run_in<'a>(
+        &'a self,
+        store: &'a Store,
+        session: Session,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>>
+    {
         Box::pin(async move {
             if order.ops.is_empty() {
                 session.abort().await;
-                return Err(BaseError::invalid("order.empty", "order without operations"));
+                return Err(BaseError::invalid(
+                    "order.empty",
+                    "order without operations",
+                ));
             }
             execute_session(&self.inner, store, session, ctx, order).await
         })
     }
 
-    fn lifecycle<'a>(&'a self, store: &'a Store, session: Session, tenant: Uuid, module: &'a str, on: &'a str, params: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
+    fn lifecycle<'a>(
+        &'a self,
+        store: &'a Store,
+        session: Session,
+        tenant: Uuid,
+        module: &'a str,
+        on: &'a str,
+        params: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
+            let Some(m) = self
+                .inner
+                .model
+                .catalog
+                .modules
+                .iter()
+                .find(|m| m.name == module)
+            else {
+                return Ok(session);
+            };
             let hooks: Vec<&HookDef> = m.hooks.iter().filter(|h| h.on == on).collect();
             if hooks.is_empty() {
                 return Ok(session);
@@ -790,10 +1180,16 @@ impl i3cm_store::OrderRunner for HookRunner {
             // an activation creates is visible there before the commit
             let Some(carrier) = m.carriers.first() else {
                 session.abort().await;
-                return Err(BaseError::invalid("module.no_carrier", "a lifecycle hook runs as a carrier of its module, and the module has none").with("module", module));
+                return Err(BaseError::invalid(
+                    "module.no_carrier",
+                    "a lifecycle hook runs as a carrier of its module, and the module has none",
+                )
+                .with("module", module));
             };
             let ctx = async {
-                let account = store.module_carrier_on(session.client(), tenant, module, &carrier.name).await?;
+                let account = store
+                    .module_carrier_on(session.client(), tenant, module, &carrier.name)
+                    .await?;
                 store.ctx_on(session.client(), tenant, account).await
             }
             .await;
@@ -810,7 +1206,10 @@ impl i3cm_store::OrderRunner for HookRunner {
             // resumed after a restart: from the hook that answered `more` last, with its state;
             // the hooks after it start afresh
             let given = params;
-            let resume = given.get("resume").and_then(Value::as_str).map(str::to_string);
+            let resume = given
+                .get("resume")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let mut fresh = given.clone();
             if let Some(o) = fresh.as_object_mut() {
                 o.remove("state");
@@ -830,11 +1229,24 @@ impl i3cm_store::OrderRunner for HookRunner {
                 let mut section: u64 = params.get("section").and_then(Value::as_u64).unwrap_or(0);
                 loop {
                     // the audit names the carrier the hook runs as, beside the order's own identity
-                    if let Err(e) = session.audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on)).await {
+                    if let Err(e) = session
+                        .audit(&ctx, 0, Some(module), Some(&h.op), "lifecycle", Some(on))
+                        .await
+                    {
                         session.abort().await;
                         return Err(e);
                     }
-                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?;
+                    let (s, answer) = run_open(
+                        &self.inner,
+                        store,
+                        session,
+                        &ctx,
+                        module,
+                        &h.op,
+                        &params,
+                        false,
+                    )
+                    .await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
                         break;
@@ -844,21 +1256,27 @@ impl i3cm_store::OrderRunner for HookRunner {
                     section += 1;
                     if section >= MAX_SECTIONS {
                         session.abort().await;
-                        return Err(BaseError::invalid("module.too_many_sections", "a lifecycle hook asked for more sections than allowed")
-                            .with("module", module)
-                            .with("op", h.op.clone())
-                            .with("max", MAX_SECTIONS));
+                        return Err(BaseError::invalid(
+                            "module.too_many_sections",
+                            "a lifecycle hook asked for more sections than allowed",
+                        )
+                        .with("module", module)
+                        .with("op", h.op.clone())
+                        .with("max", MAX_SECTIONS));
                     }
                     let state = answer.get("state").cloned().unwrap_or(Value::Null);
                     let size = state.to_string().len();
                     if size > MAX_SECTION_STATE {
                         session.abort().await;
-                        return Err(BaseError::invalid("module.section_state_too_large", "a lifecycle hook handed on more state than a section may carry")
-                            .with("module", module)
-                            .with("op", h.op.clone())
-                            .with("bytes", size)
-                            .with("max", MAX_SECTION_STATE)
-                            .hint("hand on a cursor (the last id done), not the data"));
+                        return Err(BaseError::invalid(
+                            "module.section_state_too_large",
+                            "a lifecycle hook handed on more state than a section may carry",
+                        )
+                        .with("module", module)
+                        .with("op", h.op.clone())
+                        .with("bytes", size)
+                        .with("max", MAX_SECTION_STATE)
+                        .hint("hand on a cursor (the last id done), not the data"));
                     }
                     let mut base = params.clone();
                     if let Some(o) = base.as_object_mut() {
@@ -868,13 +1286,25 @@ impl i3cm_store::OrderRunner for HookRunner {
                     }
                     let marker = serde_json::json!({ "op": h.op, "on": on, "state": state, "section": section, "params": base });
                     let next = async {
-                        store.mark_sections(session.client(), tenant, module, Some(&marker)).await?;
+                        store
+                            .mark_sections(session.client(), tenant, module, Some(&marker))
+                            .await?;
                         session.mark_wrote();
                         let mut c = ctx.clone();
                         session.finish(store, &mut c, true).await?;
-                        let mut s = store.begin(&ctx, &i3cm_store::session::Audit { module: Some(module.to_string()), function: Some("lifecycle".into()), tool: None }).await?;
+                        let mut s = store
+                            .begin(
+                                &ctx,
+                                &i3cm_store::session::Audit {
+                                    module: Some(module.to_string()),
+                                    function: Some("lifecycle".into()),
+                                    tool: None,
+                                },
+                            )
+                            .await?;
                         s.mark_lifecycle();
-                        if let Err(e) = store.mark_sections(s.client(), tenant, module, None).await {
+                        if let Err(e) = store.mark_sections(s.client(), tenant, module, None).await
+                        {
                             s.abort().await;
                             return Err(e);
                         }
@@ -891,10 +1321,13 @@ impl i3cm_store::OrderRunner for HookRunner {
             if skipping {
                 // the hook that asked for more sections is gone from the module's new code
                 session.abort().await;
-                return Err(BaseError::invalid("module.section_hook_gone", "the lifecycle hook to continue in sections is no longer declared")
-                    .with("module", module)
-                    .with("op", resume.unwrap_or_default())
-                    .with("on", on));
+                return Err(BaseError::invalid(
+                    "module.section_hook_gone",
+                    "the lifecycle hook to continue in sections is no longer declared",
+                )
+                .with("module", module)
+                .with("op", resume.unwrap_or_default())
+                .with("on", on));
             }
             Ok(session)
         })
@@ -904,7 +1337,9 @@ impl i3cm_store::OrderRunner for HookRunner {
 /// An error string returned by module code: a JSON error object or plain text.
 fn module_error(e: &str) -> BaseError {
     // the status a module asks for (0.6.5): 400, 404, 409 or 422; anything else stays 400
-    let status = serde_json::from_str::<Value>(e).ok().and_then(|v| v.get("status").and_then(Value::as_u64));
+    let status = serde_json::from_str::<Value>(e)
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_u64));
     match serde_json::from_str::<BaseError>(e) {
         Ok(mut b) => {
             b.kind = match status {
@@ -912,28 +1347,58 @@ fn module_error(e: &str) -> BaseError {
                 Some(409) => i3cm_core::ErrorKind::Conflict,
                 Some(422) => i3cm_core::ErrorKind::Unprocessable,
                 // only kernel errors carry these; a module cannot claim them for its own ids
-                Some(401) if !b.error_id.contains(':') && b.error_id.starts_with("auth.") => i3cm_core::ErrorKind::Unauthenticated,
+                Some(401) if !b.error_id.contains(':') && b.error_id.starts_with("auth.") => {
+                    i3cm_core::ErrorKind::Unauthenticated
+                }
                 _ => b.kind,
             };
             // kernel errors passed through module code keep their kind (status)
             b.kind = match b.error_id.as_str() {
-                "lock.held" | "lock.expired" | "lock.too_many" | "version.changed" | "order.retry" | "tenant.busy" | "upload.consumed" | "upload.too_many_open" | "upload.staging_full" | "ticket.invalid" | "ticket.too_many"
-                | "value.not_unique" | "integrity.not_unique" | "type.already_attached" | "tenant.last_admin" | "events.too_many" | "idempotency.conflict" | "idempotency.in_progress" => {
-                    i3cm_core::ErrorKind::Conflict
-                }
-                "rights.denied" | "object.not_found" | "upload.not_found" | "content.none" | "text.none" | "reference.not_found" | "module.inactive" | "module.unknown_operation"
-                | "module.unknown_carrier" | "lock.unknown" | "filter.unknown" | "tenant.unknown" => i3cm_core::ErrorKind::NotFound,
+                "lock.held"
+                | "lock.expired"
+                | "lock.too_many"
+                | "version.changed"
+                | "order.retry"
+                | "tenant.busy"
+                | "upload.consumed"
+                | "upload.too_many_open"
+                | "upload.staging_full"
+                | "ticket.invalid"
+                | "ticket.too_many"
+                | "value.not_unique"
+                | "integrity.not_unique"
+                | "type.already_attached"
+                | "tenant.last_admin"
+                | "events.too_many"
+                | "idempotency.conflict"
+                | "idempotency.in_progress" => i3cm_core::ErrorKind::Conflict,
+                "rights.denied"
+                | "object.not_found"
+                | "upload.not_found"
+                | "content.none"
+                | "text.none"
+                | "reference.not_found"
+                | "module.inactive"
+                | "module.unknown_operation"
+                | "module.unknown_carrier"
+                | "lock.unknown"
+                | "filter.unknown"
+                | "tenant.unknown" => i3cm_core::ErrorKind::NotFound,
                 "auth.account_inactive" => i3cm_core::ErrorKind::Unauthenticated,
                 _ => b.kind,
             };
             b
         }
-        Err(_) => BaseError::invalid("module.error", "module code rejected the order").with("detail", e.to_string()),
+        Err(_) => BaseError::invalid("module.error", "module code rejected the order")
+            .with("detail", e.to_string()),
     }
 }
 
 fn is_timeout(e: &wasmtime::Error) -> bool {
-    matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::Interrupt))
+    matches!(
+        e.downcast_ref::<wasmtime::Trap>(),
+        Some(wasmtime::Trap::Interrupt)
+    )
 }
 
 /// What a hook learns about an operation: event, types of the object, object, text type.
@@ -943,29 +1408,58 @@ type HookEvent = (&'static str, Vec<String>, Option<Uuid>, Option<String>);
 async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookEvent>> {
     let types_of = |uid: Uuid| async move {
         let g = shared.session.lock().await;
-        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        let s = g
+            .as_ref()
+            .ok_or_else(|| BaseError::internal("order lost its session"))?;
         shared.store.types_in(s.client(), ctx.tenant, uid).await
     };
     // objects created earlier in the order count as well
-    let resolve = |id: String| async move { shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(&id)) };
+    let resolve = |id: String| async move {
+        shared
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.resolve_id(&id))
+    };
     Ok(match op {
         Op::Create { types, .. } => Some(("create", types.keys().cloned().collect(), None, None)),
         Op::Update { id, .. } | Op::Delete { id } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
-            Some((if matches!(op, Op::Delete { .. }) { "delete" } else { "update" }, types_of(uid).await?, Some(uid), None))
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
+            Some((
+                if matches!(op, Op::Delete { .. }) {
+                    "delete"
+                } else {
+                    "update"
+                },
+                types_of(uid).await?,
+                Some(uid),
+                None,
+            ))
         }
         Op::Content { id, .. } | Op::SetContent { id, .. } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
             Some(("content", types_of(uid).await?, Some(uid), None))
         }
         Op::Freeze { id } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
             // a before hook may write: it runs only for a caller who may freeze the object (the
             // operation refuses everyone else, without hooks)
             let may = {
                 let g = shared.session.lock().await;
-                let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
-                shared.store.may_on(s.client(), ctx, uid, i3cm_core::catalog::Art::Freeze, None).await?
+                let s = g
+                    .as_ref()
+                    .ok_or_else(|| BaseError::internal("order lost its session"))?;
+                shared
+                    .store
+                    .may_on(s.client(), ctx, uid, i3cm_core::catalog::Art::Freeze, None)
+                    .await?
             };
             if !may {
                 return Ok(None);
@@ -973,22 +1467,44 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
             Some(("freeze", types_of(uid).await?, Some(uid), None))
         }
         Op::Text { id, text_type, .. } | Op::SetText { id, text_type, .. } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
-            Some(("text", types_of(uid).await?, Some(uid), Some(text_type.clone())))
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
+            Some((
+                "text",
+                types_of(uid).await?,
+                Some(uid),
+                Some(text_type.clone()),
+            ))
         }
         // hiding and showing again: hooks of the object's types (before hooks only read)
         Op::Hide { id, .. } | Op::Unhide { id } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
-            Some((if matches!(op, Op::Hide { .. }) { "hide" } else { "unhide" }, types_of(uid).await?, Some(uid), None))
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
+            Some((
+                if matches!(op, Op::Hide { .. }) {
+                    "hide"
+                } else {
+                    "unhide"
+                },
+                types_of(uid).await?,
+                Some(uid),
+                None,
+            ))
         }
         // attaching a type is creating that type on an existing object: its create hooks run
         Op::Attach { id, type_name, .. } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
             Some(("create", vec![type_name.clone()], Some(uid), None))
         }
         // detaching a type deletes that type's part; hooks of the other types do not run
         Op::Detach { id, type_name } => {
-            let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
+            let Some(uid) = resolve(id.clone()).await else {
+                return Ok(None);
+            };
             Some(("delete", vec![type_name.clone()], Some(uid), None))
         }
         // move sets no values (checked by the rights remove and place); link and unlink have
@@ -1003,44 +1519,119 @@ type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
 
 /// The link events of an operation (both ends of every link it makes or ends), read before it
 /// runs.
-async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IResult<Vec<LinkEvent>> {
+async fn link_events(
+    shared: &Shared,
+    ctx: &Ctx,
+    model: &Model,
+    op: &Op,
+) -> IResult<Vec<LinkEvent>> {
     let g = shared.session.lock().await;
-    let Some(s) = g.as_ref() else { return Ok(vec![]) };
+    let Some(s) = g.as_ref() else {
+        return Ok(vec![]);
+    };
     let c = s.client();
     let (on, links): (&'static str, Vec<(String, Uuid, Uuid)>) = match op {
-        Op::Link { reference, from, to, .. } => {
-            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok(vec![]) };
+        Op::Link {
+            reference,
+            from,
+            to,
+            ..
+        } => {
+            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else {
+                return Ok(vec![]);
+            };
             ("link", vec![(reference.clone(), a, b)])
         }
-        Op::Unlink { reference: Some(r), id, end: None, .. } => {
-            let Ok(lid) = Uuid::parse_str(id) else { return Ok(vec![]) };
-            ("unlink", shared.store.link_ends(c, ctx.tenant, r, lid).await?.map(|(a, b)| vec![(r.clone(), a, b)]).unwrap_or_default())
+        Op::Unlink {
+            reference: Some(r),
+            id,
+            end: None,
+            ..
+        } => {
+            let Ok(lid) = Uuid::parse_str(id) else {
+                return Ok(vec![]);
+            };
+            (
+                "unlink",
+                shared
+                    .store
+                    .link_ends(c, ctx.tenant, r, lid)
+                    .await?
+                    .map(|(a, b)| vec![(r.clone(), a, b)])
+                    .unwrap_or_default(),
+            )
         }
-        Op::Unlink { reference, id, end: Some(end), target } => {
-            let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
+        Op::Unlink {
+            reference,
+            id,
+            end: Some(end),
+            target,
+        } => {
+            let Some(obj) = s.resolve_id(id) else {
+                return Ok(vec![]);
+            };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
-            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt).await?)
+            (
+                "unlink",
+                shared
+                    .store
+                    .links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt)
+                    .await?,
+            )
         }
         _ => return Ok(vec![]),
     };
     let mut out = vec![];
     for (r, a, b) in links {
-        let Some(def) = model.ref_def(&r) else { continue };
-        out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
-        out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        let Some(def) = model.ref_def(&r) else {
+            continue;
+        };
+        out.push((
+            on,
+            shared.store.types_in(c, ctx.tenant, a).await?,
+            a,
+            def.holder.end.clone(),
+            b,
+            r.clone(),
+        ));
+        out.push((
+            on,
+            shared.store.types_in(c, ctx.tenant, b).await?,
+            b,
+            def.target.end.clone(),
+            a,
+            r.clone(),
+        ));
     }
     Ok(out)
 }
 
 /// Hooks on link or unlink at end `end` of objects of these types, in this phase.
-fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase: &str, types: &[String], end: &str) -> Vec<(&'a str, &'a HookDef)> {
+fn hooks_for_link<'a>(
+    model: &'a Model,
+    inactive: &BTreeSet<String>,
+    on: &str,
+    phase: &str,
+    types: &[String],
+    end: &str,
+) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
-    for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
+    for m in model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !inactive.contains(&m.name))
+    {
         for h in &m.hooks {
-            if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
+            if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end)
+            {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
+            if types
+                .iter()
+                .any(|t| t == &h.type_name || model.is_a(t, &h.type_name))
+                && !foreign_settings(model, types, &m.name)
+            {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -1051,24 +1642,42 @@ fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, p
 /// The placement rules and assurances of the order (see `Session::settle_rules`).
 async fn settle_rules(shared: &Shared, ctx: &mut Ctx) -> IResult<()> {
     let mut g = shared.session.lock().await;
-    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    let s = g
+        .as_mut()
+        .ok_or_else(|| BaseError::internal("order lost its session"))?;
     s.settle_rules(&shared.store, ctx).await
 }
 
 /// Run the hooks in phase `commit` the order called for: read-only, on the end state of the
 /// order (all operations and filter hooks done); any of them may still refuse the order.
 async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
-    let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let todo: Vec<CommitHook> = shared
+        .commit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     for (module, op, _, params) in todo {
         hook_frame(rt, shared, ctx, &module, &op, 0, false, params).await?;
     }
     Ok(())
 }
 
-fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase: &str, types: &[String], text_type: Option<&str>) -> Vec<(&'a str, &'a HookDef)> {
+fn hooks_for<'a>(
+    model: &'a Model,
+    inactive: &BTreeSet<String>,
+    on: &str,
+    phase: &str,
+    types: &[String],
+    text_type: Option<&str>,
+) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
     // modules not active in the tenant run no hooks there
-    for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
+    for m in model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !inactive.contains(&m.name))
+    {
         for h in &m.hooks {
             if h.filter.is_some() || h.on != on || h.phase != phase {
                 continue;
@@ -1078,7 +1687,11 @@ fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase:
             {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
+            if types
+                .iter()
+                .any(|t| t == &h.type_name || model.is_a(t, &h.type_name))
+                && !foreign_settings(model, types, &m.name)
+            {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -1089,7 +1702,11 @@ fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase:
 /// Whether an object of `types` is the settings of a module other than `module`: its hooks do not
 /// run on them (a person's settings reach module code only of their own module).
 fn foreign_settings(model: &Model, types: &[String], module: &str) -> bool {
-    types.iter().any(|t| model.is_settings(t) && t != i3cm_core::catalog::PERSON_SETTINGS && Model::module_of(t) != module)
+    types.iter().any(|t| {
+        model.is_settings(t)
+            && t != i3cm_core::catalog::PERSON_SETTINGS
+            && Model::module_of(t) != module
+    })
 }
 
 /// The object an operation changes, if it already exists (for filter transitions).
@@ -1110,19 +1727,27 @@ fn target_of(op: &Op) -> Option<&str> {
 
 /// A bound filter counts in a tenant if its module is active there and so is a module hooked on it.
 fn bound_active(b: &Bound, inactive: &BTreeSet<String>) -> bool {
-    !inactive.contains(Model::module_of(&b.name)) && !inactive.contains(Model::module_of(&b.type_name)) && (b.events || b.hooks.iter().any(|(m, _)| !inactive.contains(m)))
+    !inactive.contains(Model::module_of(&b.name))
+        && !inactive.contains(Model::module_of(&b.type_name))
+        && (b.events || b.hooks.iter().any(|(m, _)| !inactive.contains(m)))
 }
 
 /// The bound filters object `id` belongs to now, as the open transaction sees it.
 async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult<BTreeSet<usize>> {
     let g = shared.session.lock().await;
-    let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    let s = g
+        .as_ref()
+        .ok_or_else(|| BaseError::internal("order lost its session"))?;
     let mut out = BTreeSet::new();
     for (i, b) in rt.bound.iter().enumerate() {
         if !bound_active(b, &ctx.inactive) {
             continue;
         }
-        if shared.store.object_matches(s.client(), ctx, &b.type_name, &b.filter, id).await? {
+        if shared
+            .store
+            .object_matches(s.client(), ctx, &b.type_name, &b.filter, id)
+            .await?
+        {
             out.insert(i);
         }
     }
@@ -1132,14 +1757,24 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
 /// Before `unhide`: the object and its parts that are hidden now (only when a bound filter
 /// carries events).
 async fn hidden_before(rt: &Inner, shared: &Shared, ctx: &Ctx, id: &str) -> IResult<Vec<Uuid>> {
-    if !ctx.hides || !rt.bound.iter().any(|b| b.events && bound_active(b, &ctx.inactive)) {
+    if !ctx.hides
+        || !rt
+            .bound
+            .iter()
+            .any(|b| b.events && bound_active(b, &ctx.inactive))
+    {
         return Ok(vec![]);
     }
     let g = shared.session.lock().await;
-    let Some(s) = g.as_ref() else { return Ok(vec![]) };
-    let Some(uid) = s.resolve_id(id) else { return Ok(vec![]) };
+    let Some(s) = g.as_ref() else {
+        return Ok(vec![]);
+    };
+    let Some(uid) = s.resolve_id(id) else {
+        return Ok(vec![]);
+    };
     let mut out = vec![];
-    for o in std::iter::once(uid).chain(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?) {
+    for o in std::iter::once(uid).chain(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?)
+    {
         if shared.store.hidden_of(s.client(), ctx, o).await?.is_some() {
             out.push(o);
         }
@@ -1152,14 +1787,39 @@ async fn hidden_before(rt: &Inner, shared: &Shared, ctx: &Ctx, id: &str) -> IRes
 /// was hidden). Hiding writes no `leave`: who may not see hidden objects would not get it.
 async fn shown_again(rt: &Inner, shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<()> {
     let mut g = shared.session.lock().await;
-    let Some(sess) = g.as_mut() else { return Ok(()) };
+    let Some(sess) = g.as_mut() else {
+        return Ok(());
+    };
     for id in ids {
-        if shared.store.hidden_of(sess.client(), ctx, *id).await?.is_some() {
+        if shared
+            .store
+            .hidden_of(sess.client(), ctx, *id)
+            .await?
+            .is_some()
+        {
             continue;
         }
-        for b in rt.bound.iter().filter(|b| b.events && bound_active(b, &ctx.inactive)) {
-            if shared.store.object_matches(sess.client(), ctx, &b.type_name, &b.filter, *id).await? {
-                let e = shared.store.pending_filter_event(sess.client(), ctx.tenant, &b.name, *id, "enter", &b.type_name).await?;
+        for b in rt
+            .bound
+            .iter()
+            .filter(|b| b.events && bound_active(b, &ctx.inactive))
+        {
+            if shared
+                .store
+                .object_matches(sess.client(), ctx, &b.type_name, &b.filter, *id)
+                .await?
+            {
+                let e = shared
+                    .store
+                    .pending_filter_event(
+                        sess.client(),
+                        ctx.tenant,
+                        &b.name,
+                        *id,
+                        "enter",
+                        &b.type_name,
+                    )
+                    .await?;
                 sess.push_event(e);
             }
         }
@@ -1173,16 +1833,34 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
     if rt.bound.is_empty() {
         return Ok(());
     }
-    let Some(id) = target_of(op) else { return Ok(()) };
-    let Some(uid) = shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(id)) else { return Ok(()) };
-    if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&uid) && !matches!(op, Op::Delete { .. }) {
+    let Some(id) = target_of(op) else {
+        return Ok(());
+    };
+    let Some(uid) = shared
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|s| s.resolve_id(id))
+    else {
+        return Ok(());
+    };
+    if shared
+        .trans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&uid)
+        && !matches!(op, Op::Delete { .. })
+    {
         return Ok(());
     }
     let mut ids = vec![uid];
     if matches!(op, Op::Delete { .. }) {
         // deleting a whole deletes its parts: they may leave filters as well
         let g = shared.session.lock().await;
-        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        let s = g
+            .as_ref()
+            .ok_or_else(|| BaseError::internal("order lost its session"))?;
         ids.extend(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?);
     }
     if matches!(op, Op::Delete { .. }) {
@@ -1195,7 +1873,13 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
                 let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
                     Ok(v) => {
                         let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-                        if let (Some(o), Ok((refs, truncated))) = (out.as_object_mut(), shared.store.references_in(s.client(), ctx, *id, REFS_PER_END).await) {
+                        if let (Some(o), Ok((refs, truncated))) = (
+                            out.as_object_mut(),
+                            shared
+                                .store
+                                .references_in(s.client(), ctx, *id, REFS_PER_END)
+                                .await,
+                        ) {
                             o.insert("references".into(), json!(refs));
                             if !truncated.is_empty() {
                                 o.insert("referencesTruncated".into(), json!(truncated));
@@ -1205,16 +1889,31 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
                     }
                     Err(_) => Value::Null,
                 };
-                shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(old);
+                shared
+                    .old
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(*id)
+                    .or_insert(old);
             }
         }
     }
     for id in ids {
-        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
+        if shared
+            .trans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+        {
             continue;
         }
         let m = membership(rt, shared, ctx, id).await?;
-        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(m);
+        shared
+            .trans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_insert(m);
     }
     Ok(())
 }
@@ -1227,14 +1926,24 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
         return Ok(());
     }
     for round in 0..MAX_DEPTH {
-        let ids: Vec<(Uuid, BTreeSet<usize>)> = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (*k, v.clone())).collect();
+        let ids: Vec<(Uuid, BTreeSet<usize>)> = shared
+            .trans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         let mut fired = false;
         for (id, before) in ids {
             let now = membership(rt, shared, ctx, id).await?;
             if now == before {
                 continue;
             }
-            let steps: Vec<(&str, usize)> = now.difference(&before).map(|i| ("enter", *i)).chain(before.difference(&now).map(|i| ("leave", *i))).collect();
+            let steps: Vec<(&str, usize)> = now
+                .difference(&before)
+                .map(|i| ("enter", *i))
+                .chain(before.difference(&now).map(|i| ("leave", *i)))
+                .collect();
             let mut ran = false;
             for (on, i) in steps {
                 // a hook run for this object may have changed it: report only what still holds
@@ -1257,7 +1966,17 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                 if b.events {
                     let mut g = shared.session.lock().await;
                     if let Some(sess) = g.as_mut() {
-                        let e = shared.store.pending_filter_event(sess.client(), ctx.tenant, &b.name, id, on, &b.type_name).await?;
+                        let e = shared
+                            .store
+                            .pending_filter_event(
+                                sess.client(),
+                                ctx.tenant,
+                                &b.name,
+                                id,
+                                on,
+                                &b.type_name,
+                            )
+                            .await?;
                         sess.push_event(e);
                     }
                 }
@@ -1268,13 +1987,25 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         None => vec![],
                     }
                 };
-                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m) && !foreign_settings(&rt.model, &types, m)).collect();
+                let run: Vec<&(String, HookDef)> = b
+                    .hooks
+                    .iter()
+                    .filter(|(m, h)| {
+                        h.on == on
+                            && !ctx.inactive.contains(m)
+                            && !foreign_settings(&rt.model, &types, m)
+                    })
+                    .collect();
                 for (module, h) in run {
                     fired = true;
                     ran = true;
                     let mut params = json!({ "phase": "after", "on": on, "filter": b.name, "type": b.type_name, "id": id });
                     if on == "leave"
-                        && let Some(old) = shared.old.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+                        && let Some(old) = shared
+                            .old
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&id)
                     {
                         params["deleted"] = json!(true);
                         if !old.is_null() {
@@ -1289,14 +2020,21 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
             return Ok(());
         }
     }
-    Err(BaseError::invalid("module.depth", "filter hooks keep changing objects (depth limit)"))
+    Err(BaseError::invalid(
+        "module.depth",
+        "filter hooks keep changing objects (depth limit)",
+    ))
 }
 
 /// The operation as hooks see it. An attach comes in the shape of a create, so a hook reading
 /// `op.types[T]` sees the values given: `{"op": "attach", "id", "types": {T: values}}`.
 fn hook_op_json(op: &Op) -> Value {
     match op {
-        Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
+        Op::Attach {
+            id,
+            type_name,
+            values,
+        } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
         _ => serde_json::to_value(op).unwrap_or(Value::Null),
     }
 }
@@ -1304,7 +2042,13 @@ fn hook_op_json(op: &Op) -> Value {
 /// Apply one operation of an order, with the hooks around it, in the identity of the order.
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
 /// same order. Any failing hook aborts the order.
-async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
+async fn apply_with_hooks(
+    rt: &Arc<Inner>,
+    shared: &Arc<Shared>,
+    ctx: &mut Ctx,
+    op: &Op,
+    depth: u32,
+) -> IResult<Option<Uuid>> {
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
@@ -1312,15 +2056,33 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
             // before freezing the hook may still write (render, complete the object)
-            hook_frame(rt, shared, ctx, module, &h.op, depth, *on == "freeze", params).await?;
+            hook_frame(
+                rt,
+                shared,
+                ctx,
+                module,
+                &h.op,
+                depth,
+                *on == "freeze",
+                params,
+            )
+            .await?;
         }
     }
-    let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| {
-        json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json })
-    };
+    let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json });
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, false, link_params("before", h, le)).await?;
+            hook_frame(
+                rt,
+                shared,
+                ctx,
+                module,
+                &h.op,
+                depth,
+                false,
+                link_params("before", h, le),
+            )
+            .await?;
         }
     }
     note_before(rt, shared, ctx, op).await?;
@@ -1331,13 +2093,20 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     };
     let created = {
         let mut g = shared.session.lock().await;
-        let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        let s = g
+            .as_mut()
+            .ok_or_else(|| BaseError::internal("order lost its session"))?;
         let r = s.apply(&shared.store, ctx, op).await;
         // also after a failed operation: what it did stays in the open transaction
         r?
     };
     if let Some(c) = created {
-        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
+        shared
+            .trans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(c)
+            .or_default();
     }
     if !was_hidden.is_empty() {
         shown_again(rt, shared, ctx, &was_hidden).await?;
@@ -1352,7 +2121,10 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, tt.as_deref()) {
             let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt });
-            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+            if noted
+                .iter()
+                .any(|(m, o, q)| *m == module && *o == h.op && *q == p)
+            {
                 continue;
             }
             noted.push((module, &h.op, p.clone()));
@@ -1361,14 +2133,19 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         // created with an `@autoFreeze` type: it is frozen at the end of the order, so the freeze
         // hooks run as for the operation `freeze`
         if *on == "create" && created.is_some() && rt.model.auto_freezes(types.iter()) {
-            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "before", types, None) {
+            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "before", types, None)
+            {
                 let params = json!({ "phase": "before", "on": "freeze", "type": h.type_name, "id": id, "textType": null, "deleted": false, "op": op_json });
                 hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
             }
             let mut noted: Vec<(&str, &str, Value)> = vec![];
-            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "commit", types, None) {
+            for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "commit", types, None)
+            {
                 let p = json!({ "phase": "commit", "on": "freeze", "type": h.type_name, "id": id, "textType": null });
-                if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                if noted
+                    .iter()
+                    .any(|(m, o, q)| *m == module && *o == h.op && *q == p)
+                {
                     continue;
                 }
                 noted.push((module, &h.op, p.clone()));
@@ -1378,13 +2155,26 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     }
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
+            hook_frame(
+                rt,
+                shared,
+                ctx,
+                module,
+                &h.op,
+                depth,
+                true,
+                link_params("after", h, le),
+            )
+            .await?;
         }
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
             let mut p = link_params("commit", h, le);
             p.as_object_mut().map(|o| o.remove("op"));
-            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+            if noted
+                .iter()
+                .any(|(m, o, q)| *m == module && *o == h.op && *q == p)
+            {
                 continue;
             }
             noted.push((module, &h.op, p.clone()));
@@ -1413,16 +2203,34 @@ pub struct PaneCheck {
 
 /// Is the operation one its module names in its `pane` declaration (`show` or `keys`)?
 fn is_pane_op(model: &Model, module: &str, op: &str) -> bool {
-    model.catalog.modules.iter().any(|m| m.name == module && m.pane.as_ref().is_some_and(|p| p.show == op || p.keys == op))
+    model.catalog.modules.iter().any(|m| {
+        m.name == module
+            && m.pane
+                .as_ref()
+                .is_some_and(|p| p.show == op || p.keys == op)
+    })
 }
 
 fn pane_only_error(module: &str, op: &str) -> BaseError {
-    BaseError::conflict("operation.pane_only", "the operation runs only from the pane routes of the kernel").with("op", format!("{module}:{op}"))
+    BaseError::conflict(
+        "operation.pane_only",
+        "the operation runs only from the pane routes of the kernel",
+    )
+    .with("op", format!("{module}:{op}"))
 }
 
 /// The declaration of an operation.
-fn op_def<'a>(model: &'a Model, module: &str, op: &str) -> Option<&'a i3cm_core::catalog::OperationDef> {
-    model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.operations.iter().find(|o| o.name == op))
+fn op_def<'a>(
+    model: &'a Model,
+    module: &str,
+    op: &str,
+) -> Option<&'a i3cm_core::catalog::OperationDef> {
+    model
+        .catalog
+        .modules
+        .iter()
+        .find(|m| m.name == module)
+        .and_then(|m| m.operations.iter().find(|o| o.name == op))
 }
 
 /// Is the operation one only a request starts (`directOnly` or `humanOnly`)?
@@ -1431,18 +2239,28 @@ fn direct_only(model: &Model, module: &str, op: &str) -> bool {
 }
 
 fn direct_only_error(module: &str, op: &str) -> BaseError {
-    BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own")
-        .with("op", format!("{module}:{op}"))
+    BaseError::conflict(
+        "operation.direct_only",
+        "the operation runs only when an account starts it with a request of its own",
+    )
+    .with("op", format!("{module}:{op}"))
 }
 
 fn human_only_error(module: &str, op: &str) -> BaseError {
-    BaseError::conflict("operation.human_only", "the operation runs only for a person who starts it with a request of their own")
-        .with("op", format!("{module}:{op}"))
+    BaseError::conflict(
+        "operation.human_only",
+        "the operation runs only for a person who starts it with a request of their own",
+    )
+    .with("op", format!("{module}:{op}"))
 }
 
 /// Is the operation declared `hookOnly`?
 fn hook_only(model: &Model, module: &str, op: &str) -> bool {
-    model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.hook_only))
+    model
+        .catalog
+        .modules
+        .iter()
+        .any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.hook_only))
 }
 
 fn hook_only_error(module: &str, op: &str) -> BaseError {
@@ -1459,36 +2277,89 @@ pub fn code_changed(module: &str) -> BaseError {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &str, op: &str, depth: u32, writable: bool, params: Value) -> IResult<()> {
+async fn hook_frame(
+    rt: &Arc<Inner>,
+    shared: &Arc<Shared>,
+    ctx: &Ctx,
+    module: &str,
+    op: &str,
+    depth: u32,
+    writable: bool,
+    params: Value,
+) -> IResult<()> {
     // a hook of a module without its checked code fails closed: the order is refused
     if rt.changed.contains(module) {
         return Err(code_changed(module).with("hook", format!("{module}:{op}")));
     }
     if depth + 1 >= MAX_DEPTH {
-        return Err(BaseError::invalid("module.depth", "call depth limit").with("hook", format!("{module}:{op}")));
+        return Err(BaseError::invalid("module.depth", "call depth limit")
+            .with("hook", format!("{module}:{op}")));
     }
     // the catalog check keeps operations only a request starts out of hooks; refused all the same
     if direct_only(&rt.model, module, op) {
         return Err(direct_only_error(module, op).with("hook", format!("{module}:{op}")));
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
-    module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), false)).await {
+    module_gate_in(rt, shared, ctx.tenant, module)
+        .await
+        .map_err(|e| e.with("hook", format!("{module}:{op}")))?;
+    match Box::pin(run_frame(
+        rt.clone(),
+        shared.clone(),
+        ctx.clone(),
+        module.into(),
+        op.into(),
+        depth + 1,
+        writable,
+        "hook",
+        params.to_string(),
+        false,
+    ))
+    .await
+    {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
-        Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
+        Err(trap) => Err(
+            BaseError::invalid("module.trap", "hook failed, order aborted")
+                .with("hook", format!("{module}:{op}"))
+                .with("detail", format!("{trap:#}")),
+        ),
     }
 }
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, grant: bool) -> wasmtime::Result<std::result::Result<String, String>> {
-    let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
+async fn run_frame(
+    rt: Arc<Inner>,
+    order: Arc<Shared>,
+    ctx: Ctx,
+    module: String,
+    op: String,
+    depth: u32,
+    writable: bool,
+    reason: &'static str,
+    params: String,
+    grant: bool,
+) -> wasmtime::Result<std::result::Result<String, String>> {
+    let pre = rt
+        .pres
+        .get(&module)
+        .ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?
+        .clone();
     let limits = match order.memory {
         Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
         None => wasmtime::StoreLimits::default(),
     };
-    let mut store = wasmtime::Store::new(&rt.engine, HostState { limits, table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() });
+    let mut store = wasmtime::Store::new(
+        &rt.engine,
+        HostState {
+            limits,
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().build(),
+            rt: rt.clone(),
+            order: order.clone(),
+        },
+    );
     if order.memory.is_some() {
         store.limiter(|s| &mut s.limits);
     }
@@ -1496,16 +2367,27 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     // ends it (a loop without host calls must not hold a thread that serves requests)
     let (ticks, end) = (rt.ticks.clone(), order.deadline_tick);
     store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(move |_| Ok(if ticks.load(Ordering::SeqCst) >= end { wasmtime::UpdateDeadline::Interrupt } else { wasmtime::UpdateDeadline::Yield(1) }));
+    store.epoch_deadline_callback(move |_| {
+        Ok(if ticks.load(Ordering::SeqCst) >= end {
+            wasmtime::UpdateDeadline::Interrupt
+        } else {
+            wasmtime::UpdateDeadline::Yield(1)
+        })
+    });
     let inst = pre.instantiate_async(&mut store).await?;
     {
         let mut g = order.session.lock().await;
         if let Some(s) = g.as_mut() {
-            let _ = s.audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None).await;
+            let _ = s
+                .audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None)
+                .await;
         }
     }
     // a data source only reads, whoever called it; what it calls inherits that
-    let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
+    let source =
+        rt.model.catalog.modules.iter().any(|m| {
+            m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source)
+        });
     let read_only = if source { "data source" } else { reason };
     let writable = writable && !source;
     // tickets need no grant: whoever holds one may attach it, the rights on the object decide
@@ -1513,7 +2395,14 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
     ctx.subject = ctx.subject.for_module(&module);
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
+    let conn = store.data_mut().table.push(ConnRep {
+        ctx,
+        module,
+        op: op.clone(),
+        depth,
+        writable,
+        read_only,
+    })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -1522,7 +2411,14 @@ impl Host for HostState {}
 impl HostState {
     /// `may` of every WIT version: `on` says what `create@ns:Type` on an object that is not a
     /// room asks (0.10.0: as a create like that object, with `fallback`; older: in its rooms).
-    async fn may_as(&mut self, s: Resource<ConnRep>, id: String, art: String, on: i3cm_store::CreateOn, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
+    async fn may_as(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+        on: i3cm_store::CreateOn,
+        fallback: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
         let c = self.conn(&s)?;
         // "write" or "write@ns:Type": the right on the whole object or on one of its types
         let (art, only): (String, Option<String>) = match art.split_once('@') {
@@ -1530,44 +2426,97 @@ impl HostState {
             None => (art, None),
         };
         use i3cm_core::catalog::Art;
-        let Some(art) = Art::parse(&art).filter(|a| matches!(a, Art::Read | Art::Write | Art::Remove | Art::Delete | Art::Create | Art::Freeze | Art::Derive | Art::History | Art::Hide)) else {
+        let Some(art) = Art::parse(&art).filter(|a| {
+            matches!(
+                a,
+                Art::Read
+                    | Art::Write
+                    | Art::Remove
+                    | Art::Delete
+                    | Art::Create
+                    | Art::Freeze
+                    | Art::Derive
+                    | Art::History
+                    | Art::Hide
+            )
+        }) else {
             return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for read, write, remove, delete, freeze, derive, history, hide or create@ns:Type").with("art", art))));
         };
         // create names the type: create@ns:Type
         if art == Art::Create && only.is_none() {
-            return Ok(Err(err(BaseError::invalid("module.bad_art", "may asks for create with a type: create@ns:Type").with("art", "create"))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.bad_art",
+                "may asks for create with a type: create@ns:Type",
+            )
+            .with("art", "create"))));
         }
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Ok(false)) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Ok(false));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
         // the fallback room: an id, or the path of a room of this module (as in `order`); it
         // counts for create only
-        let fallback = match fallback.as_deref().map(str::trim).filter(|f| !f.is_empty() && art == Art::Create) {
-            None => None,
-            Some(f) => match Uuid::parse_str(f) {
-                Ok(u) => Some(u),
-                Err(_) => match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
-                    Ok(rooms) => match rooms.get(f) {
-                        Some(u) => Some(*u),
-                        None => return Ok(Err(err(BaseError::invalid("room.unknown", "the fallback room is neither a room id nor a room of this module").with("room", f)))),
+        let fallback =
+            match fallback
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty() && art == Art::Create)
+            {
+                None => None,
+                Some(f) => match Uuid::parse_str(f) {
+                    Ok(u) => Some(u),
+                    Err(_) => match self
+                        .order
+                        .store
+                        .module_rooms_on(sess.client(), c.ctx.tenant, &c.module)
+                        .await
+                    {
+                        Ok(rooms) => match rooms.get(f) {
+                            Some(u) => Some(*u),
+                            None => return Ok(Err(err(BaseError::invalid(
+                                "room.unknown",
+                                "the fallback room is neither a room id nor a room of this module",
+                            )
+                            .with("room", f)))),
+                        },
+                        Err(e) => return Ok(Err(err(e))),
                     },
-                    Err(e) => return Ok(Err(err(e))),
                 },
-            },
-        };
+            };
         let on = match on {
             i3cm_store::CreateOn::Like(_) => i3cm_store::CreateOn::Like(fallback),
             places => places,
         };
-        Ok(self.order.store.may_on_with(sess.client(), &c.ctx, uid, art, only.as_deref(), on).await.map_err(err))
+        Ok(self
+            .order
+            .store
+            .may_on_with(sess.client(), &c.ctx, uid, art, only.as_deref(), on)
+            .await
+            .map_err(err))
     }
 
-    async fn order_inner(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order_inner(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.read_only",
+                format!("this handle may only read ({})", c.read_only),
+            )
+            .with("module", c.module.clone())
+            .with("op", c.op.clone())
+            .with("reason", c.read_only))));
         }
-        let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
+        let (mut ctx, depth, module, op_name) =
+            (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
+        // what this order creates is made by this module's code (`origin` of assignments)
+        ctx.order.module = Some(module.clone());
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
         let bad = |detail: String| {
             BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations, or an object with ops and expectVersions")
@@ -1604,14 +2553,26 @@ impl HostState {
                     ctx.order.expect.insert(id, v);
                     expected.insert(id, v);
                 }
-                _ => return Ok(Err(err(BaseError::invalid("order.bad_expect", "expectVersions maps object ids to versions").with("id", k.clone()).hint("use the id and _version of an object read earlier")))),
+                _ => {
+                    return Ok(Err(err(BaseError::invalid(
+                        "order.bad_expect",
+                        "expectVersions maps object ids to versions",
+                    )
+                    .with("id", k.clone())
+                    .hint("use the id and _version of an object read earlier"))));
+                }
             }
         }
         if !expected.is_empty() {
             // objects this order locked before are not checked again when the operations lock them
             let g = self.order.session.lock().await;
-            let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-            if let Err(e) = sess.check_expected_locked(&self.order.store, &ctx, &expected).await {
+            let Some(sess) = g.as_ref() else {
+                return Ok(Err("order lost its session".into()));
+            };
+            if let Err(e) = sess
+                .check_expected_locked(&self.order.store, &ctx, &expected)
+                .await
+            {
                 return Ok(Err(err(e)));
             }
         }
@@ -1633,25 +2594,76 @@ impl HostState {
         let ops: Vec<Op> = if named {
             let rooms = {
                 let g = self.order.session.lock().await;
-                let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-                match self.order.store.module_rooms_on(sess.client(), ctx.tenant, &module).await {
+                let Some(sess) = g.as_ref() else {
+                    return Ok(Err("order lost its session".into()));
+                };
+                match self
+                    .order
+                    .store
+                    .module_rooms_on(sess.client(), ctx.tenant, &module)
+                    .await
+                {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(err(e))),
                 }
             };
             ops.into_iter()
                 .map(|o| match o {
-                    Op::Create { local, room: Some(r), types, same_rooms_as, same_whole_as } if rooms.contains_key(&r) => Op::Create { local, room: Some(rooms[&r].to_string()), types, same_rooms_as, same_whole_as },
+                    Op::Create {
+                        local,
+                        room: Some(r),
+                        types,
+                        same_rooms_as,
+                        same_whole_as,
+                    } if rooms.contains_key(&r) => Op::Create {
+                        local,
+                        room: Some(rooms[&r].to_string()),
+                        types,
+                        same_rooms_as,
+                        same_whole_as,
+                    },
                     // the fallback room of `sameRoomsAs` may be named like `room`
-                    Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: Some(f) })), same_whole_as } if rooms.contains_key(&f) => {
-                        Op::Create { local, room, types, same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: Some(rooms[&f].to_string()) })), same_whole_as }
-                    }
-                    Op::Move { id, room, from } if rooms.contains_key(&room) || from.as_ref().is_some_and(|f| rooms.contains_key(f)) => {
+                    Op::Create {
+                        local,
+                        room,
+                        types,
+                        same_rooms_as:
+                            Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf {
+                                of,
+                                fallback: Some(f),
+                            })),
+                        same_whole_as,
+                    } if rooms.contains_key(&f) => Op::Create {
+                        local,
+                        room,
+                        types,
+                        same_rooms_as: Some(SameRooms::WithFallback(
+                            i3cm_store::order::SameRoomsOf {
+                                of,
+                                fallback: Some(rooms[&f].to_string()),
+                            },
+                        )),
+                        same_whole_as,
+                    },
+                    Op::Move { id, room, from }
+                        if rooms.contains_key(&room)
+                            || from.as_ref().is_some_and(|f| rooms.contains_key(f)) =>
+                    {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
-                        Op::Move { id, room: named(room), from: from.map(named) }
+                        Op::Move {
+                            id,
+                            room: named(room),
+                            from: from.map(named),
+                        }
                     }
-                    Op::Place { id, room } if rooms.contains_key(&room) => Op::Place { id, room: rooms[&room].to_string() },
-                    Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove { id, room: rooms[&room].to_string() },
+                    Op::Place { id, room } if rooms.contains_key(&room) => Op::Place {
+                        id,
+                        room: rooms[&room].to_string(),
+                    },
+                    Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove {
+                        id,
+                        room: rooms[&room].to_string(),
+                    },
                     o => o,
                 })
                 .collect()
@@ -1678,8 +2690,19 @@ impl HostState {
             }
             let mut g = self.order.session.lock().await;
             if let Some(sess) = g.as_mut() {
-                let target = serde_json::to_value(op).ok().and_then(|v| v.get("op").and_then(|x| x.as_str()).map(String::from));
-                let _ = sess.audit(&ctx, depth as i32, Some(&module), Some(&op_name), "order", target.as_deref()).await;
+                let target = serde_json::to_value(op)
+                    .ok()
+                    .and_then(|v| v.get("op").and_then(|x| x.as_str()).map(String::from));
+                let _ = sess
+                    .audit(
+                        &ctx,
+                        depth as i32,
+                        Some(&module),
+                        Some(&op_name),
+                        "order",
+                        target.as_deref(),
+                    )
+                    .await;
             }
         }
         // a look ahead without judgement: values unique per room (`@uniqueIn`) the objects of this
@@ -1695,14 +2718,26 @@ impl HostState {
             vec![]
         } else {
             let g = self.order.session.lock().await;
-            let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-            let mut ids: std::collections::BTreeSet<Uuid> = sess.written().difference(&written_before).copied().collect();
+            let Some(sess) = g.as_ref() else {
+                return Ok(Err("order lost its session".into()));
+            };
+            let mut ids: std::collections::BTreeSet<Uuid> = sess
+                .written()
+                .difference(&written_before)
+                .copied()
+                .collect();
             for op in &ops {
-                if let Some(id) = serde_json::to_value(op).ok().and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from)).and_then(|x| sess.resolve_id(&x)) {
+                if let Some(id) = serde_json::to_value(op)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from))
+                    .and_then(|x| sess.resolve_id(&x))
+                {
                     ids.insert(id);
                 }
             }
-            match i3cm_store::order::unique_conflicts(&self.order.store, sess.client(), &ctx, &ids).await {
+            match i3cm_store::order::unique_conflicts(&self.order.store, sess.client(), &ctx, &ids)
+                .await
+            {
                 Ok(c) => c,
                 Err(e) => return Ok(Err(err(e))),
             }
@@ -1711,17 +2746,42 @@ impl HostState {
         Ok(Ok(Value::Object(created).to_string()))
     }
 
-    async fn call_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_inner(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
-        let Some((module, name)) = op.split_once(':') else { return Ok(Err(err(BaseError::invalid("module.bad_op", "operation must be ns:op")))) };
+        let Some((module, name)) = op.split_once(':') else {
+            return Ok(Err(err(BaseError::invalid(
+                "module.bad_op",
+                "operation must be ns:op",
+            ))));
+        };
         if self.rt.changed.contains(module) {
             return Ok(Err(err(code_changed(module))));
         }
-        if !self.rt.pres.contains_key(module) || !self.rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == name)) {
-            return Ok(Err(err(BaseError::not_found("module.unknown_operation", "no such operation").with("op", op.clone()))));
+        if !self.rt.pres.contains_key(module)
+            || !self
+                .rt
+                .model
+                .catalog
+                .modules
+                .iter()
+                .any(|m| m.name == module && m.operations.iter().any(|o| o.name == name))
+        {
+            return Ok(Err(err(BaseError::not_found(
+                "module.unknown_operation",
+                "no such operation",
+            )
+            .with("op", op.clone()))));
         }
         if c.depth + 1 >= MAX_DEPTH {
-            return Ok(Err(err(BaseError::invalid("module.depth", "call depth limit"))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.depth",
+                "call depth limit",
+            ))));
         }
         if hook_only(&self.rt.model, module, name) {
             return Ok(Err(err(hook_only_error(module, name))));
@@ -1736,12 +2796,41 @@ impl HostState {
         let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params, false)).await
+        Box::pin(run_frame(
+            self.rt.clone(),
+            self.order.clone(),
+            ctx,
+            module.to_string(),
+            name.to_string(),
+            depth,
+            writable,
+            reason,
+            params,
+            false,
+        ))
+        .await
     }
 
-    async fn call_data_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let Some((module, name)) = op.split_once(':') else { return Ok(Err(err(BaseError::invalid("module.bad_op", "operation must be ns:op")))) };
-        let def = self.rt.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.operations.iter().find(|o| o.name == name));
+    async fn call_data_inner(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let Some((module, name)) = op.split_once(':') else {
+            return Ok(Err(err(BaseError::invalid(
+                "module.bad_op",
+                "operation must be ns:op",
+            ))));
+        };
+        let def = self
+            .rt
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|m| m.name == module)
+            .and_then(|m| m.operations.iter().find(|o| o.name == name));
         match def {
             None => return Ok(Err(err(BaseError::not_found("module.unknown_operation", "no such operation").with("op", op.clone())))),
             Some(d) if !d.data_source => {
@@ -1756,63 +2845,122 @@ impl HostState {
     }
 
     /// The inputs of `run-worker`, read in the open order with the handle's rights.
-    async fn worker_inputs(order: &Shared, ctx: &Ctx, roles: &[String], inputs: Vec<WorkerInput>) -> IResult<Vec<worker::Input>> {
-        use worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
+    async fn worker_inputs(
+        order: &Shared,
+        ctx: &Ctx,
+        roles: &[String],
+        inputs: Vec<WorkerInput>,
+    ) -> IResult<Vec<worker::Input>> {
+        use worker::{Input, MAX_INPUT_BYTES, MAX_INPUTS};
         if inputs.len() > MAX_INPUTS {
-            return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS));
+            return Err(BaseError::invalid("worker.too_large", "too many inputs")
+                .with("what", "inputs")
+                .with("max", MAX_INPUTS));
         }
         let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string());
         let g = order.session.lock().await;
-        let sess = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        let sess = g
+            .as_ref()
+            .ok_or_else(|| BaseError::internal("order lost its session"))?;
         let mut out = vec![];
         let mut total = 0usize;
         for i in inputs {
             if !roles.is_empty() && !roles.contains(&i.name) {
-                return Err(bad("the worker does not read an input of that name").with("input", i.name.clone()).with("inputs", roles.to_vec()));
+                return Err(bad("the worker does not read an input of that name")
+                    .with("input", i.name.clone())
+                    .with("inputs", roles.to_vec()));
             }
             let (bytes, media) = match (i.object, i.ticket) {
                 (Some(id), None) => {
-                    let uid = Uuid::parse_str(&id).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID").with("id", id.clone()))?;
+                    let uid = Uuid::parse_str(&id).map_err(|_| {
+                        BaseError::invalid("object.bad_id", "not a UUID").with("id", id.clone())
+                    })?;
                     // by role: `content` is the object's content, any other declared name a text
                     if !roles.is_empty() && i.name != "content" {
-                        let (t, media) = order.store.text_by_name_on(sess.client(), ctx, uid, &i.name).await?;
+                        let (t, media) = order
+                            .store
+                            .text_by_name_on(sess.client(), ctx, uid, &i.name)
+                            .await?;
                         (t.into_bytes(), media)
                     } else {
-                        let (b, media, _) = order.store.content_on(sess.client(), ctx, uid, sess.pending_content()).await?;
+                        let (b, media, _) = order
+                            .store
+                            .content_on(sess.client(), ctx, uid, sess.pending_content())
+                            .await?;
                         (b, media)
                     }
                 }
-                (None, Some(h)) => (order.store.upload_bytes_on(sess.client(), ctx, &h).await?, i.media_type.unwrap_or_else(|| "application/octet-stream".into())),
+                (None, Some(h)) => (
+                    order.store.upload_bytes_on(sess.client(), ctx, &h).await?,
+                    i.media_type
+                        .unwrap_or_else(|| "application/octet-stream".into()),
+                ),
                 _ => return Err(bad("an input names exactly one of `object` and `ticket`")),
             };
             total += bytes.len();
             if total > MAX_INPUT_BYTES {
-                return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES));
+                return Err(
+                    BaseError::invalid("worker.too_large", "the inputs exceed the limits")
+                        .with("what", "inputs")
+                        .with("maxBytes", MAX_INPUT_BYTES),
+                );
             }
-            out.push(Input { name: i.name, media_type: media, bytes });
+            out.push(Input {
+                name: i.name,
+                media_type: media,
+                bytes,
+            });
         }
         Ok(out)
     }
 
-    async fn run_worker_inner(rt: Arc<Inner>, order: Arc<Shared>, c: ConnRep, name: String, task: String, inputs: Vec<WorkerInput>) -> IResult<String> {
+    async fn run_worker_inner(
+        rt: Arc<Inner>,
+        order: Arc<Shared>,
+        c: ConnRep,
+        name: String,
+        task: String,
+        inputs: Vec<WorkerInput>,
+    ) -> IResult<String> {
         let (name, task) = (name.as_str(), task.as_str());
         if !c.writable {
-            return Err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only));
+            return Err(BaseError::invalid(
+                "module.read_only",
+                format!("this handle may only read ({})", c.read_only),
+            )
+            .with("module", c.module.clone())
+            .with("op", c.op.clone())
+            .with("reason", c.read_only));
         }
         // before any input is read: the worker exists and needs no tools
         let roles = rt.workers.check_previewable(name)?;
         let ins = Self::worker_inputs(&order, &c.ctx, &roles, inputs).await?;
-        let left_ms = order.deadline_tick.saturating_sub(rt.ticks.load(Ordering::SeqCst)) * TICK_MS;
-        let out = rt.workers.run_for_module(name, task, ins, Duration::from_millis(left_ms)).await?;
+        let left_ms = order
+            .deadline_tick
+            .saturating_sub(rt.ticks.load(Ordering::SeqCst))
+            * TICK_MS;
+        let out = rt
+            .workers
+            .run_for_module(name, task, ins, Duration::from_millis(left_ms))
+            .await?;
         // each file becomes a ticket, attached like one from `put-upload`
         let mut files = vec![];
         for (fname, media, bytes) in &out.files {
             if order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
-                return Err(BaseError::invalid("module.too_many_uploads", "too many uploads from module code in one order").with("limit", MAX_ORDER_PUT_UPLOADS.to_string()));
+                return Err(BaseError::invalid(
+                    "module.too_many_uploads",
+                    "too many uploads from module code in one order",
+                )
+                .with("limit", MAX_ORDER_PUT_UPLOADS.to_string()));
             }
             let mut g = order.session.lock().await;
-            let sess = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
-            let ticket = order.store.put_upload_on(sess.client(), &c.ctx, bytes).await?;
+            let sess = g
+                .as_mut()
+                .ok_or_else(|| BaseError::internal("order lost its session"))?;
+            let ticket = order
+                .store
+                .put_upload_on(sess.client(), &c.ctx, bytes)
+                .await?;
             drop(g);
             files.push(json!({"name": fname, "mediaType": media, "size": bytes.len(), "sha256": worker::sha256_hex(bytes), "ticket": ticket, "upload": ticket, "declared": out.declared.contains(fname)}));
         }
@@ -1832,16 +2980,34 @@ impl HostConnection for HostState {
         Ok(self.conn(&s)?.ctx.me().to_string())
     }
 
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx.clone();
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID"))));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        let v = match self
+            .order
+            .store
+            .view_in(sess.client(), &ctx, uid, "en")
+            .await
+        {
             Ok(v) => v,
             Err(e) => return Ok(Err(err(e))),
         };
-        let (refs, truncated) = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
+        let (refs, truncated) = match self
+            .order
+            .store
+            .references_in(sess.client(), &ctx, uid, REFS_PER_END)
+            .await
+        {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
@@ -1855,73 +3021,161 @@ impl HostConnection for HostState {
         Ok(Ok(out.to_string()))
     }
 
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx.clone();
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID"))));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
-            Ok(ids) => Ok(json!(ids).to_string()),
-            Err(e) => Err(err(e)),
-        })
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(
+            match self
+                .order
+                .store
+                .end_ids_in(
+                    sess.client(),
+                    &ctx,
+                    uid,
+                    &end,
+                    offset as i64,
+                    limit.clamp(1, 500) as i64,
+                )
+                .await
+            {
+                Ok(ids) => Ok(json!(ids).to_string()),
+                Err(e) => Err(err(e)),
+            },
+        )
     }
 
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(
+        &mut self,
+        s: Resource<ConnRep>,
+        t: String,
+        filter: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx.clone();
         let f: Map<String, Value> = match serde_json::from_str(&filter) {
             Ok(Value::Object(m)) => m,
             _ if filter.trim().is_empty() => Map::new(),
-            _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
+            _ => {
+                return Ok(Err(err(BaseError::invalid(
+                    "query.bad_filter",
+                    "filter must be a JSON object",
+                ))));
+            }
         };
         // reserved keys page through a filter expression (no `where`: all readable objects);
         // `equals` is equality over attributes (no paging, at most 200); a map of attributes
         // only is the older form of `equals`
         const PAGED: [&str; 4] = ["where", "after", "limit", "references"];
         let paged = f.keys().any(|k| PAGED.contains(&k.as_str()));
-        let unknown: Vec<String> = f.keys().filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals").cloned().collect();
+        let unknown: Vec<String> = f
+            .keys()
+            .filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals")
+            .cloned()
+            .collect();
         let equals: Option<Map<String, Value>> = match f.get("equals") {
             None => None,
             Some(Value::Object(m)) => Some(m.clone()),
-            Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals must be an object of attribute values")))),
+            Some(_) => {
+                return Ok(Err(err(BaseError::invalid(
+                    "query.bad_filter",
+                    "equals must be an object of attribute values",
+                ))));
+            }
         };
         if equals.is_some() && (paged || !unknown.is_empty()) {
-            return Ok(Err(err(BaseError::invalid("query.bad_filter", "equals takes no other keys (no limit, after, where or references)").with("keys", f.keys().cloned().collect::<Vec<_>>()))));
+            return Ok(Err(err(BaseError::invalid(
+                "query.bad_filter",
+                "equals takes no other keys (no limit, after, where or references)",
+            )
+            .with("keys", f.keys().cloned().collect::<Vec<_>>()))));
         }
         if paged && !unknown.is_empty() {
-            return Ok(Err(err(BaseError::invalid("query.bad_filter", "unknown key in a query").with("keys", unknown))));
+            return Ok(Err(err(BaseError::invalid(
+                "query.bad_filter",
+                "unknown key in a query",
+            )
+            .with("keys", unknown))));
         }
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
         if paged {
             let w = match f.get("where") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(w)) => w.as_str(),
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))),
+                Some(_) => {
+                    return Ok(Err(err(BaseError::invalid(
+                        "query.bad_filter",
+                        "where must be a string",
+                    ))));
+                }
             };
             let after = match f.get("after") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(a)) => match Uuid::parse_str(a) {
                     Ok(u) => Some(u),
-                    Err(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
+                    Err(_) => {
+                        return Ok(Err(err(BaseError::invalid(
+                            "query.bad_after",
+                            "after must be an object id",
+                        ))));
+                    }
                 },
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
+                Some(_) => {
+                    return Ok(Err(err(BaseError::invalid(
+                        "query.bad_after",
+                        "after must be an object id",
+                    ))));
+                }
             };
             let limit = match f.get("limit") {
                 None | Some(Value::Null) => 100,
                 Some(l) => match l.as_i64() {
                     Some(n) => n,
-                    None => return Ok(Err(err(BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())))),
+                    None => {
+                        return Ok(Err(err(BaseError::invalid(
+                            "query.bad_filter",
+                            "limit must be a whole number",
+                        )
+                        .with("limit", l.to_string()))));
+                    }
                 },
             };
-            let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
+            let (items, next) = match self
+                .order
+                .store
+                .query_in(sess.client(), &ctx, &t, w, after, limit, "en")
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(err(e))),
             };
             let mut out = vec![];
             for v in items {
                 let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
-                if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
-                    match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
+                if f.get("references")
+                    .and_then(|r| r.as_bool())
+                    .unwrap_or(false)
+                {
+                    match self
+                        .order
+                        .store
+                        .references_in(sess.client(), &ctx, v.id, REFS_PER_END)
+                        .await
+                    {
                         Ok((refs, truncated)) => {
                             if let Some(m) = o.as_object_mut() {
                                 m.insert("references".into(), json!(refs));
@@ -1938,13 +3192,24 @@ impl HostConnection for HostState {
             return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
         }
         let eq = equals.unwrap_or(f);
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
-            Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
-            Err(e) => Err(err(e)),
-        })
+        Ok(
+            match self
+                .order
+                .store
+                .find_in(sess.client(), &ctx, &t, &eq, 200, "en")
+                .await
+            {
+                Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
+                Err(e) => Err(err(e)),
+            },
+        )
     }
 
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         // any failure of an order, also one refused before its operations run, aborts the whole
         // order at its end (see `Shared::failed`), even if the module goes on
         let out = self.order_inner(s, ops).await;
@@ -1954,7 +3219,12 @@ impl HostConnection for HostState {
         out
     }
 
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let out = self.call_inner(s, op, params).await;
         if let Ok(Err(e)) = &out {
             self.order.fail(&module_error(e));
@@ -1962,13 +3232,21 @@ impl HostConnection for HostState {
         out
     }
 
-    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         let c = self.conn(&s)?;
         // the frame's own operation (a hook frame runs its handler operation), and the carrier,
         // both named with or without the module's namespace
         let prefix = format!("{}:", c.module);
         let own_op = c.op.strip_prefix(&prefix).unwrap_or(&c.op).to_string();
-        let carrier = if carrier.contains(':') { carrier } else { format!("{prefix}{carrier}") };
+        let carrier = if carrier.contains(':') {
+            carrier
+        } else {
+            format!("{prefix}{carrier}")
+        };
         let declared = self
             .rt
             .model
@@ -1977,18 +3255,37 @@ impl HostConnection for HostState {
             .iter()
             .find(|m| m.name == c.module)
             .and_then(|m| m.operations.iter().find(|o| o.name == own_op))
-            .map(|o| o.impersonates.iter().any(|x| *x == carrier || format!("{prefix}{x}") == carrier))
+            .map(|o| {
+                o.impersonates
+                    .iter()
+                    .any(|x| *x == carrier || format!("{prefix}{x}") == carrier)
+            })
             .unwrap_or(false);
         if !declared {
-            return Ok(Err(err(BaseError::not_found("module.impersonate_denied", "operation is not marked for this carrier").with("op", format!("{}:{}", c.module, c.op)).with("carrier", carrier))));
+            return Ok(Err(err(BaseError::not_found(
+                "module.impersonate_denied",
+                "operation is not marked for this carrier",
+            )
+            .with("op", format!("{}:{}", c.module, c.op))
+            .with("carrier", carrier))));
         }
-        let (tenant, module, op, depth, writable, from) = (c.ctx.tenant, c.module.clone(), c.op.clone(), c.depth, c.writable, c.ctx.clone());
+        let (tenant, module, op, depth, writable, from) = (
+            c.ctx.tenant,
+            c.module.clone(),
+            c.op.clone(),
+            c.depth,
+            c.writable,
+            c.ctx.clone(),
+        );
         let store = self.order.store.clone();
         // on the order's own connection: the order holds its tenant's write turn, and a second
         // connection could wait behind writers that wait for that turn
         let mut g = self.order.session.lock().await;
         let looked_up = match g.as_ref() {
-            Some(sess) => match store.module_carrier_on(sess.client(), tenant, &module, &carrier).await {
+            Some(sess) => match store
+                .module_carrier_on(sess.client(), tenant, &module, &carrier)
+                .await
+            {
                 Ok(a) => store.ctx_on(sess.client(), tenant, a).await,
                 Err(e) => Err(e),
             },
@@ -2009,94 +3306,230 @@ impl HostConnection for HostState {
         // lists of the carrier take in hidden objects as the caller's request asked, but only
         // when the caller holds `hide` and only of the types it may hide; whether the tenant
         // hides anything may have changed in this order
-        ctx.show_hidden = from.show_hidden && from.subject.holds_anywhere(i3cm_core::catalog::Art::Hide);
+        ctx.show_hidden =
+            from.show_hidden && from.subject.holds_anywhere(i3cm_core::catalog::Art::Hide);
         ctx.hide_limit = match &from.hide_limit {
             Some(l) => Some(l.clone()),
             None if from.subject.guardian => None,
             None => Some(from.subject.types_with(i3cm_core::catalog::Art::Hide)),
         };
         ctx.hides |= from.hides;
+        // an order of an agent a person invited stays one under the carrier: it creates no
+        // assignment, membership or token
+        ctx.delegated = from.delegated.clone();
         if let Some(sess) = g.as_mut() {
-            let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
+            let _ = sess
+                .audit(
+                    &from,
+                    depth as i32,
+                    Some(&module),
+                    Some(&op),
+                    "impersonate",
+                    Some(&carrier),
+                )
+                .await;
         }
         drop(g);
         let read_only = c.read_only;
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only })?))
+        Ok(Ok(self.table.push(ConnRep {
+            ctx,
+            module,
+            op,
+            depth,
+            writable,
+            read_only,
+        })?))
     }
 
-    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(match self.order.store.module_rooms_on(sess.client(), c.ctx.tenant, &c.module).await {
-            Ok(r) => Ok(json!(r).to_string()),
-            Err(e) => Err(err(e)),
-        })
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(
+            match self
+                .order
+                .store
+                .module_rooms_on(sess.client(), c.ctx.tenant, &c.module)
+                .await
+            {
+                Ok(r) => Ok(json!(r).to_string()),
+                Err(e) => Err(err(e)),
+            },
+        )
     }
 
-    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         let ctx = self.conn(&s)?.ctx;
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID"))));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.content_on(sess.client(), &ctx, uid, sess.pending_content()).await.map(|(b, _, _)| b).map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(self
+            .order
+            .store
+            .content_on(sess.client(), &ctx, uid, sess.pending_content())
+            .await
+            .map(|(b, _, _)| b)
+            .map_err(err))
     }
 
-    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        text_type: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx;
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID"))));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.text_on(sess.client(), &ctx, uid, &text_type).await.map(|(t, _)| t).map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(self
+            .order
+            .store
+            .text_on(sess.client(), &ctx, uid, &text_type)
+            .await
+            .map(|(t, _)| t)
+            .map_err(err))
     }
 
-    async fn upload(&mut self, s: Resource<ConnRep>, ticket: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        ticket: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         let ctx = self.conn(&s)?.ctx;
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.upload_bytes_on(sess.client(), &ctx, &ticket).await.map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(self
+            .order
+            .store
+            .upload_bytes_on(sess.client(), &ctx, &ticket)
+            .await
+            .map_err(err))
     }
 
-    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn content_ticket(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.read_only",
+                format!("this handle may only read ({})", c.read_only),
+            )
+            .with("module", c.module.clone())
+            .with("op", c.op.clone())
+            .with("reason", c.read_only))));
         }
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", id)))) };
+        let Ok(uid) = Uuid::parse_str(&id) else {
+            return Ok(Err(err(
+                BaseError::invalid("object.bad_id", "not a UUID").with("id", id)
+            )));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.content_ticket_on(sess.client(), &c.ctx, uid).await.map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(self
+            .order
+            .store
+            .content_ticket_on(sess.client(), &c.ctx, uid)
+            .await
+            .map_err(err))
     }
 
-    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        data: Vec<u8>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.read_only",
+                format!("this handle may only read ({})", c.read_only),
+            )
+            .with("module", c.module.clone())
+            .with("op", c.op.clone())
+            .with("reason", c.read_only))));
         }
         if self.order.puts.fetch_add(1, Ordering::SeqCst) >= MAX_ORDER_PUT_UPLOADS {
-            return Ok(Err(err(BaseError::invalid("module.too_many_uploads", "too many uploads from module code in one order")
-                .with("limit", MAX_ORDER_PUT_UPLOADS.to_string())
-                .hint("split the work into several orders or let a drone upload the files"))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.too_many_uploads",
+                "too many uploads from module code in one order",
+            )
+            .with("limit", MAX_ORDER_PUT_UPLOADS.to_string())
+            .hint(
+                "split the work into several orders or let a drone upload the files",
+            ))));
         }
         let mut g = self.order.session.lock().await;
-        let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
+        let Some(sess) = g.as_mut() else {
+            return Ok(Err("order lost its session".into()));
+        };
         // a rolled back order takes the ticket with it
-        Ok(self.order.store.put_upload_on(sess.client(), &c.ctx, &data).await.map_err(err))
+        Ok(self
+            .order
+            .store
+            .put_upload_on(sess.client(), &c.ctx, &data)
+            .await
+            .map_err(err))
     }
 
-    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let req: Value = match serde_json::from_str(&request) {
             Ok(v) => v,
-            Err(_) => return Ok(Err(err(BaseError::invalid("generator.bad_request", "the request is a JSON object")))),
+            Err(_) => {
+                return Ok(Err(err(BaseError::invalid(
+                    "generator.bad_request",
+                    "the request is a JSON object",
+                ))));
+            }
         };
         let reads = req.get("action").and_then(Value::as_str) == Some("list");
         if !c.writable && !reads {
-            return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
+            return Ok(Err(err(BaseError::invalid(
+                "module.read_only",
+                format!("this handle may only read ({})", c.read_only),
+            )
+            .with("module", c.module.clone())
+            .with("op", c.op.clone())
+            .with("reason", c.read_only))));
         }
         let mut g = self.order.session.lock().await;
-        let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
-        let res = self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await;
+        let Some(sess) = g.as_mut() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        let res = self
+            .order
+            .store
+            .module_generator(sess.client(), &c.ctx, &c.module, &req)
+            .await;
         if res.is_ok() && !reads {
             // generator rows are written by this order: it commits with a sequence number
             sess.mark_wrote();
@@ -2104,45 +3537,104 @@ impl HostConnection for HostState {
         Ok(res.map(|v| v.to_string()).map_err(err))
     }
 
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
-        self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), fallback).await
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+        fallback: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), fallback)
+            .await
     }
 
-    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx;
-        let Ok(rid) = Uuid::parse_str(&room) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room)))) };
+        let Ok(rid) = Uuid::parse_str(&room) else {
+            return Ok(Err(err(
+                BaseError::invalid("object.bad_id", "not a UUID").with("id", room)
+            )));
+        };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(self.order.store.room_children_on(sess.client(), &ctx, rid, limit, &cursor).await.map(|v| v.to_string()).map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(self
+            .order
+            .store
+            .room_children_on(sess.client(), &ctx, rid, limit, &cursor)
+            .await
+            .map(|v| v.to_string())
+            .map_err(err))
     }
 
-    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         // nothing ran or could write when it is refused; a write the data source tries is
         // refused and aborts the order like any failed `order`
         self.call_data_inner(s, op, params).await
     }
 
-    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn run_worker(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        task: String,
+        inputs: Vec<WorkerInput>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if self.order.worker_running.swap(true, Ordering::SeqCst) {
-            return Ok(Err(err(BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "a worker already runs for this order").with("worker", name))));
+            return Ok(Err(err(BaseError::new(
+                i3cm_core::ErrorKind::Unavailable,
+                "worker.busy",
+                "a worker already runs for this order",
+            )
+            .with("worker", name))));
         }
-        let res = Self::run_worker_inner(self.rt.clone(), self.order.clone(), c, name, task, inputs).await;
+        let res =
+            Self::run_worker_inner(self.rt.clone(), self.order.clone(), c, name, task, inputs)
+                .await;
         self.order.worker_running.store(false, Ordering::SeqCst);
         Ok(res.map_err(err))
     }
 
-    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn aspect_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        aspect: String,
+        node: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx;
         let order = self.order.clone();
         // on the order's connection: no second connection of the pool, and the order's own
         // writes are seen
         let g = order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(order.store.aspect_data_on(sess.client(), &ctx, &aspect, &node).await.map(|v| v.to_string()).map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
+        Ok(order
+            .store
+            .aspect_data_on(sess.client(), &ctx, &aspect, &node)
+            .await
+            .map(|v| v.to_string())
+            .map_err(err))
     }
 
-    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn search(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let ctx = self.conn(&s)?.ctx;
         let q = match i3cm_store::search::SearchQuery::from_json(&request) {
             Ok(q) => q,
@@ -2151,7 +3643,9 @@ impl HostConnection for HostState {
         let order = self.order.clone();
         // on the order's connection; the index holds committed writes only
         let g = order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err("order lost its session".into()));
+        };
         Ok(order
             .store
             .search_on(sess.client(), &ctx, &q, "en")
@@ -2164,19 +3658,36 @@ impl HostConnection for HostState {
             .map_err(err))
     }
 
-    async fn qr(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn qr(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         self.conn(&s)?;
         // no order, no rights: the code is computed from the request alone
-        Ok(i3cm_core::qr::parse_request(&request).and_then(|r| i3cm_core::qr::render(&r)).map(|q| q.svg).map_err(err))
+        Ok(i3cm_core::qr::parse_request(&request)
+            .and_then(|r| i3cm_core::qr::render(&r))
+            .map(|q| q.svg)
+            .map_err(err))
     }
 
-    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn person_settings(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         let order = self.order.clone();
         // on the order's connection: what the open order wrote is seen
         let g = order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
-        Ok(order.store.settings_for_code(sess.client(), &c.ctx, &c.module).await.map(|v| v.to_string()).map_err(err))
+        let Some(sess) = g.as_ref() else {
+            return Ok(Err(err(BaseError::internal("order lost its session"))));
+        };
+        Ok(order
+            .store
+            .settings_for_code(sess.client(), &c.ctx, &c.module)
+            .await
+            .map(|v| v.to_string())
+            .map_err(err))
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
@@ -2192,46 +3703,111 @@ impl v06::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await
     }
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::get(self, s, id).await
     }
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(
+        &mut self,
+        s: Resource<ConnRep>,
+        t: String,
+        filter: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::query(self, s, t, filter).await
     }
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::ends(self, s, id, end, offset, limit).await
     }
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::order(self, s, ops).await
     }
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call(self, s, op, params).await
     }
-    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         HostConnection::impersonate(self, s, carrier).await
     }
-    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::rooms(self, s).await
     }
-    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::content(self, s, id).await
     }
-    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        text_type: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::text(self, s, id, text_type).await
     }
-    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        handle: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::upload(self, s, handle).await
     }
-    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        data: Vec<u8>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::put_upload(self, s, data).await
     }
-    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::generator(self, s, request).await
     }
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None)
+            .await
     }
-    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
@@ -2246,56 +3822,145 @@ impl v07::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await
     }
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::get(self, s, id).await
     }
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(
+        &mut self,
+        s: Resource<ConnRep>,
+        t: String,
+        filter: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::query(self, s, t, filter).await
     }
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::ends(self, s, id, end, offset, limit).await
     }
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::order(self, s, ops).await
     }
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call(self, s, op, params).await
     }
-    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         HostConnection::impersonate(self, s, carrier).await
     }
-    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::rooms(self, s).await
     }
-    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::content(self, s, id).await
     }
-    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        text_type: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::text(self, s, id, text_type).await
     }
-    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        handle: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::upload(self, s, handle).await
     }
-    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        data: Vec<u8>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::put_upload(self, s, data).await
     }
-    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::generator(self, s, request).await
     }
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None)
+            .await
     }
-    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
     }
-    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call_data(self, s, op, params).await
     }
-    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v07::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
-        let inputs = inputs.into_iter().map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.upload, media_type: i.media_type }).collect();
+    async fn run_worker(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        task: String,
+        inputs: Vec<v07::i3cm::module::host::WorkerInput>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs
+            .into_iter()
+            .map(|i| WorkerInput {
+                name: i.name,
+                object: i.object,
+                ticket: i.upload,
+                media_type: i.media_type,
+            })
+            .collect();
         HostConnection::run_worker(self, s, name, task, inputs).await
     }
-    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn aspect_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        aspect: String,
+        node: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::aspect_data(self, s, aspect, node).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
@@ -2310,59 +3975,152 @@ impl v08::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await
     }
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::get(self, s, id).await
     }
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(
+        &mut self,
+        s: Resource<ConnRep>,
+        t: String,
+        filter: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::query(self, s, t, filter).await
     }
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::ends(self, s, id, end, offset, limit).await
     }
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::order(self, s, ops).await
     }
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call(self, s, op, params).await
     }
-    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         HostConnection::impersonate(self, s, carrier).await
     }
-    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::rooms(self, s).await
     }
-    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::content(self, s, id).await
     }
-    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        text_type: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::text(self, s, id, text_type).await
     }
-    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        handle: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::upload(self, s, handle).await
     }
-    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        data: Vec<u8>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::put_upload(self, s, data).await
     }
-    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn content_ticket(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::content_ticket(self, s, id).await
     }
-    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::generator(self, s, request).await
     }
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None)
+            .await
     }
-    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
     }
-    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call_data(self, s, op, params).await
     }
-    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v08::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
-        let inputs = inputs.into_iter().map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.ticket, media_type: i.media_type }).collect();
+    async fn run_worker(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        task: String,
+        inputs: Vec<v08::i3cm::module::host::WorkerInput>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs
+            .into_iter()
+            .map(|i| WorkerInput {
+                name: i.name,
+                object: i.object,
+                ticket: i.ticket,
+                media_type: i.media_type,
+            })
+            .collect();
         HostConnection::run_worker(self, s, name, task, inputs).await
     }
-    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn aspect_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        aspect: String,
+        node: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::aspect_data(self, s, aspect, node).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
@@ -2377,62 +4135,159 @@ impl v09::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await
     }
-    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::get(self, s, id).await
     }
-    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(
+        &mut self,
+        s: Resource<ConnRep>,
+        t: String,
+        filter: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::query(self, s, t, filter).await
     }
-    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::ends(self, s, id, end, offset, limit).await
     }
-    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(
+        &mut self,
+        s: Resource<ConnRep>,
+        ops: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::order(self, s, ops).await
     }
-    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call(self, s, op, params).await
     }
-    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         HostConnection::impersonate(self, s, carrier).await
     }
-    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(
+        &mut self,
+        s: Resource<ConnRep>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::rooms(self, s).await
     }
-    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::content(self, s, id).await
     }
-    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        text_type: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::text(self, s, id, text_type).await
     }
-    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        handle: String,
+    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::upload(self, s, handle).await
     }
-    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(
+        &mut self,
+        s: Resource<ConnRep>,
+        data: Vec<u8>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::put_upload(self, s, data).await
     }
-    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn content_ticket(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::content_ticket(self, s, id).await
     }
-    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::generator(self, s, request).await
     }
-    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
-        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None).await
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_as(s, id, art, i3cm_store::CreateOn::Places, None)
+            .await
     }
-    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
     }
-    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call_data(self, s, op, params).await
     }
-    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v09::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
-        let inputs = inputs.into_iter().map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.ticket, media_type: i.media_type }).collect();
+    async fn run_worker(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        task: String,
+        inputs: Vec<v09::i3cm::module::host::WorkerInput>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs
+            .into_iter()
+            .map(|i| WorkerInput {
+                name: i.name,
+                object: i.object,
+                ticket: i.ticket,
+                media_type: i.media_type,
+            })
+            .collect();
         HostConnection::run_worker(self, s, name, task, inputs).await
     }
-    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn aspect_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        aspect: String,
+        node: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::aspect_data(self, s, aspect, node).await
     }
-    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn search(
+        &mut self,
+        s: Resource<ConnRep>,
+        request: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::search(self, s, request).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

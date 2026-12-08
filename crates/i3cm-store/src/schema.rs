@@ -5,7 +5,15 @@ use i3cm_core::catalog::{Model, RefDef, TypeDef};
 use i3cm_core::values::Col;
 
 pub fn ident(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 pub fn type_table(t: &TypeDef) -> String {
@@ -187,6 +195,12 @@ DO $$ BEGIN
   END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
+-- an order of an agent a person invited is made on the person's behalf (the sponsor): recorded
+-- with the order and with each of its audit lines
+ALTER TABLE txn ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+ALTER TABLE txn_audit ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+-- an assignment with the mask `read`: only `read` of its profile's rights acts (blocks still act)
+ALTER TABLE room_grant ADD COLUMN IF NOT EXISTS read_only boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
 -- every package ever installed per module (module_install holds the latest): a container whose
 -- kept package is an earlier one (its own modules volume, blue/green, a volume restored apart from
@@ -381,10 +395,20 @@ fn add_column(tb: &str, name: &str, sql: &str) -> String {
 /// attribute dropped by an earlier version and declared again with another value type would
 /// silently get the old column.
 pub fn expected_columns(m: &Model) -> Vec<(String, String, &'static str)> {
-    m.catalog.types.iter().flat_map(|t| {
-        let tb = type_table(t);
-        t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
-    }).collect()
+    m.catalog
+        .types
+        .iter()
+        .flat_map(|t| {
+            let tb = type_table(t);
+            t.attributes.iter().map(move |a| {
+                (
+                    tb.clone(),
+                    a.name.replace('"', ""),
+                    Col::of(&a.vt).sql(a.list),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Prefix of the unique indexes that keep one live configuration per tenant: a violation of one of
@@ -403,7 +427,10 @@ pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
     m.catalog
         .types
         .iter()
-        .filter(|t| t.name != i3cm_core::catalog::MODULE_CONFIG && m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG))
+        .filter(|t| {
+            t.name != i3cm_core::catalog::MODULE_CONFIG
+                && m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG)
+        })
         .map(|t| {
             let tb = type_table(t);
             let ix = config_index_name(&tb);
@@ -415,7 +442,9 @@ pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
 /// The statement making the configuration index of `t` (none for other types). It does not fail
 /// where a tenant holds two live configurations: that would stop the start of every tenant.
 fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
-    if t.name == i3cm_core::catalog::MODULE_CONFIG || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
+    if t.name == i3cm_core::catalog::MODULE_CONFIG
+        || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG)
+    {
         return None;
     }
     let tb = type_table(t);
@@ -465,11 +494,23 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS {tb} (tenant_id uuid NOT NULL, id uuid NOT NULL, a_id uuid NOT NULL, b_id uuid NOT NULL, rank int, valid_from bigint NOT NULL, valid_to bigint, PRIMARY KEY (tenant_id, id, valid_from))"
         ));
         out.push(add_column(&tb, "seq", "bigserial"));
-        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_a ON {tb} (tenant_id, a_id) WHERE valid_to IS NULL"));
-        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_b ON {tb} (tenant_id, b_id) WHERE valid_to IS NULL"));
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {tb}_a ON {tb} (tenant_id, a_id) WHERE valid_to IS NULL"
+        ));
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {tb}_b ON {tb} (tenant_id, b_id) WHERE valid_to IS NULL"
+        ));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
-        out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
+        out.push(rooms_migration(
+            &ref_table(parent),
+            m.catalog
+                .references
+                .iter()
+                .filter(|r| r.part_of)
+                .map(ref_table)
+                .collect(),
+        ));
     }
     // finds the placements an earlier version made through wholes (see `whole_origin_conversion`)
     out.push("CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL".to_string());
@@ -482,7 +523,13 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
 /// of the loaded model stay and are tried again at the next start; the next change of the part's
 /// wholes closes them.
 pub fn whole_origin_conversion(m: &Model) -> String {
-    let parts: Vec<(String, String)> = m.catalog.references.iter().filter(|r| r.part_of).map(|r| (r.name.clone(), ref_table(r))).collect();
+    let parts: Vec<(String, String)> = m
+        .catalog
+        .references
+        .iter()
+        .filter(|r| r.part_of)
+        .map(|r| (r.name.clone(), ref_table(r)))
+        .collect();
     let per_ref = parts
         .iter()
         .map(|(name, tb)| {
@@ -600,8 +647,14 @@ mod tests {
         let long = format!("t_{}_{}", "n".repeat(60), "Config".repeat(20));
         for table in ["t_x_Config", long.as_str()] {
             let name = config_index_name(table);
-            assert!(name.starts_with(CONFIG_INDEX_PREFIX) && name.len() <= 63, "{name}");
+            assert!(
+                name.starts_with(CONFIG_INDEX_PREFIX) && name.len() <= 63,
+                "{name}"
+            );
         }
-        assert_ne!(config_index_name("t_a_Config"), config_index_name("t_b_Config"));
+        assert_ne!(
+            config_index_name("t_a_Config"),
+            config_index_name("t_b_Config")
+        );
     }
 }

@@ -4,11 +4,11 @@
 //! other writer is refused with `lock.held`. A lock covers the parts of its objects and expires by
 //! itself; whoever may grant rights in the room can break it (recorded).
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::read::{state_of, types_of};
 use crate::schema::ref_table;
-use crate::Store;
-use i3cm_core::catalog::{Art, ANY};
+use i3cm_core::catalog::{ANY, Art};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -81,9 +81,11 @@ pub struct ObjectLock {
 fn ttl_of(ttl: Option<u64>) -> Result<u64> {
     let t = ttl.unwrap_or(LOCK_TTL_DEFAULT);
     if !(LOCK_TTL_MIN..=LOCK_TTL_MAX).contains(&t) {
-        return Err(BaseError::invalid("lock.bad_ttl", "the lock time is out of range")
-            .with("min", LOCK_TTL_MIN.to_string())
-            .with("max", LOCK_TTL_MAX.to_string()));
+        return Err(
+            BaseError::invalid("lock.bad_ttl", "the lock time is out of range")
+                .with("min", LOCK_TTL_MIN.to_string())
+                .with("max", LOCK_TTL_MAX.to_string()),
+        );
     }
     Ok(t)
 }
@@ -93,7 +95,26 @@ const UTC: &str = "to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:M
 impl Store {
     /// May the caller lock this object in `mode`: a delete lock needs read, the others what
     /// [`Store::may_lock`] needs.
-    async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
+    async fn may_lock_as<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        mode: &str,
+    ) -> Result<bool> {
+        // an agent a person invited: read only, no lock at all; otherwise a lock needs the right
+        // it protects (a delete lock `delete`, a write lock `write`)
+        if let Some(d) = &ctx.delegated {
+            if d.read_only {
+                return Ok(false);
+            }
+            let art = if mode == "delete" {
+                Art::Delete
+            } else {
+                Art::Write
+            };
+            return self.may_on(c, ctx, id, art, None).await;
+        }
         // a delete lock keeps others from deleting: whoever reads the object may take one
         if mode == "delete" {
             return self.readable_on(c, ctx, id).await;
@@ -104,8 +125,15 @@ impl Store {
     /// May the caller lock this object for writing: write on one of its types, or read on it and
     /// `derive` on one of its types (derived texts), or read on it and create on a type that
     /// requires one of its types (an annotation such as a processing note may be attached).
-    async fn may_lock<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+    async fn may_lock<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+    ) -> Result<bool> {
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else {
+            return Ok(false);
+        };
         let types = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&types.keys().cloned().collect());
         for t in &tables {
@@ -122,13 +150,17 @@ impl Store {
         }
         for t in &tables {
             // `derive` writes derived texts (also on a frozen object): it may lock for that
-            if !ctx.inactive.contains(i3cm_core::Model::module_of(t)) && self.may_obj(c, ctx, Art::Derive, t, &path, id).await? {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(t))
+                && self.may_obj(c, ctx, Art::Derive, t, &path, id).await?
+            {
                 return Ok(true);
             }
         }
         for t in types.keys() {
             for a in self.model.attachable_types(t) {
-                if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name)) || types.contains_key(&a.name) {
+                if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name))
+                    || types.contains_key(&a.name)
+                {
                     continue;
                 }
                 if ctx.subject.may(Art::Create, &a.name, &path) {
@@ -140,10 +172,25 @@ impl Store {
     }
 
     /// Does the object still match the named filter (a catalog expression, paths allowed)?
-    async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
+    async fn matches_named(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        f: &str,
+        id: Uuid,
+    ) -> Result<bool> {
         let name = f.trim_start_matches('@');
-        let Some(def) = self.model.named_filter(name, "") else { return Ok(false) };
-        let filter = i3cm_core::paths::filter_in(&self.model, &def.type_name, &format!("@{}", def.name), i3cm_core::paths::Origin::Catalog, i3cm_core::Model::module_of(&def.type_name), &ctx.inactive)?;
+        let Some(def) = self.model.named_filter(name, "") else {
+            return Ok(false);
+        };
+        let filter = i3cm_core::paths::filter_in(
+            &self.model,
+            &def.type_name,
+            &format!("@{}", def.name),
+            i3cm_core::paths::Origin::Catalog,
+            i3cm_core::Model::module_of(&def.type_name),
+            &ctx.inactive,
+        )?;
         let mut params: Vec<crate::sql::Param> = vec![Box::new(ctx.tenant), Box::new(id)];
         let cond = self.query_filter_sql(&filter, &def.type_name, ctx, &mut params)?;
         let tb = crate::schema::type_table(self.model.require_type(&def.type_name)?);
@@ -151,11 +198,19 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {cond})"
         );
-        Ok(c.query_one(&sql, &crate::sql::refs(&params)).await.map_err(db)?.get(0))
+        Ok(c.query_one(&sql, &crate::sql::refs(&params))
+            .await
+            .map_err(db)?
+            .get(0))
     }
 
     /// An object and its parts, transitively.
-    pub(crate) async fn lock_closure<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Vec<Uuid>> {
+    pub(crate) async fn lock_closure<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<Uuid>> {
         let mut out = vec![];
         let mut todo = vec![id];
         let mut seen = BTreeSet::new();
@@ -165,7 +220,10 @@ impl Store {
             }
             out.push(x);
             for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", ref_table(r));
+                let sql = format!(
+                    "SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL",
+                    ref_table(r)
+                );
                 for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
                     todo.push(row.get(0));
                 }
@@ -175,12 +233,20 @@ impl Store {
     }
 
     /// Whether one of `ids` is locked by a lock that conflicts with `mode`; returns the first.
-    async fn held_by_other<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], mode: &str) -> Result<Option<tokio_postgres::Row>> {
+    async fn held_by_other<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        ids: &[Uuid],
+        mode: &str,
+    ) -> Result<Option<tokio_postgres::Row>> {
         let sql = format!(
             "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() \
              AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') LIMIT 1"
         );
-        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode]).await.map_err(db)
+        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode])
+            .await
+            .map_err(db)
     }
 
     /// Take a lock on objects (all or none) or on objects a named filter finds.
@@ -198,34 +264,67 @@ impl Store {
         res
     }
 
-    async fn lock_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
+    async fn lock_in(
+        &self,
+        tx: &tokio_postgres::Client,
+        ctx: &Ctx,
+        req: &LockRequest,
+    ) -> Result<LockGrant> {
         let mode = req.mode.clone().unwrap_or_else(|| "write".into());
         if mode != "write" && mode != "read" && mode != "delete" {
-            return Err(BaseError::invalid("lock.bad_mode", "a lock is `write`, `read` or `delete`"));
+            return Err(BaseError::invalid(
+                "lock.bad_mode",
+                "a lock is `write`, `read` or `delete`",
+            ));
         }
         let ttl = ttl_of(req.ttl)?;
         // one lock decision per tenant at a time (short)
-        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('lease:' || $1::text, 0))", &[&ctx.tenant.to_string()]).await.map_err(db)?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('lease:' || $1::text, 0))",
+            &[&ctx.tenant.to_string()],
+        )
+        .await
+        .map_err(db)?;
         let chosen: Vec<Uuid> = match &req.filter {
             Some(f) => {
                 if !req.objects.is_empty() {
-                    return Err(BaseError::invalid("lock.source", "give either `objects` or `filter`"));
+                    return Err(BaseError::invalid(
+                        "lock.source",
+                        "give either `objects` or `filter`",
+                    ));
                 }
                 let name = f.trim_start_matches('@');
                 let def = self
                     .model
                     .named_filter(name, "")
                     .filter(|d| !ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)))
-                    .ok_or_else(|| BaseError::invalid("filter.unknown", "no such named filter").with("filter", f.clone()).hint("name the filter with its module, e.g. `@dms:needsMd`"))?
+                    .ok_or_else(|| {
+                        BaseError::invalid("filter.unknown", "no such named filter")
+                            .with("filter", f.clone())
+                            .hint("name the filter with its module, e.g. `@dms:needsMd`")
+                    })?
                     .clone();
                 let limit = req.limit.unwrap_or(1).clamp(1, MAX_LOCK_OBJECTS);
                 let mut out = vec![];
                 let mut after = None;
                 'pages: loop {
-                    let (page, next) = self.query_origin(tx, ctx, &def.type_name, &format!("@{}", def.name), i3cm_core::paths::Origin::Catalog, after, 100, "en").await?;
+                    let (page, next) = self
+                        .query_origin(
+                            tx,
+                            ctx,
+                            &def.type_name,
+                            &format!("@{}", def.name),
+                            i3cm_core::paths::Origin::Catalog,
+                            after,
+                            100,
+                            "en",
+                        )
+                        .await?;
                     for v in page {
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
-                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock_as(tx, ctx, v.id, &mode).await? {
+                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some()
+                            || !self.may_lock_as(tx, ctx, v.id, &mode).await?
+                        {
                             continue;
                         }
                         out.push(v.id);
@@ -242,11 +341,17 @@ impl Store {
             }
             None => {
                 if req.objects.is_empty() || req.objects.len() > MAX_LOCK_OBJECTS {
-                    return Err(BaseError::invalid("lock.objects", "lock 1 to 100 objects").with("max", MAX_LOCK_OBJECTS.to_string()));
+                    return Err(BaseError::invalid("lock.objects", "lock 1 to 100 objects")
+                        .with("max", MAX_LOCK_OBJECTS.to_string()));
                 }
                 for id in &req.objects {
                     if !self.may_lock_as(tx, ctx, *id, &mode).await? {
-                        return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string()));
+                        return Err(BaseError::not_found(
+                            "rights.denied",
+                            "not allowed or not found",
+                        )
+                        .with("art", "write")
+                        .with("id", id.to_string()));
                     }
                 }
                 let mut set: Vec<Uuid> = req.objects.clone();
@@ -263,8 +368,18 @@ impl Store {
         all.dedup();
         // the objects' rows, as orders take them: an order that holds one finishes first, and an
         // order that comes later sees this lock
-        tx.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", crate::session::LOCK_WAIT_SECS)).await.map_err(db)?;
-        tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &all]).await.map_err(db)?;
+        tx.batch_execute(&format!(
+            "SET LOCAL lock_timeout = '{}s'",
+            crate::session::LOCK_WAIT_SECS
+        ))
+        .await
+        .map_err(db)?;
+        tx.query(
+            "SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+            &[&ctx.tenant, &all],
+        )
+        .await
+        .map_err(db)?;
         // with the rows held, decide again: an order that finished meanwhile may have deleted,
         // moved or changed an object, or attached new parts
         let mut chosen = chosen;
@@ -278,7 +393,11 @@ impl Store {
             if still {
                 kept.push(*id);
             } else if req.filter.is_none() {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string()));
+                return Err(
+                    BaseError::not_found("rights.denied", "not allowed or not found")
+                        .with("art", "write")
+                        .with("id", id.to_string()),
+                );
             }
         }
         chosen = kept;
@@ -290,13 +409,22 @@ impl Store {
             for id in &chosen {
                 closures.push((*id, self.lock_closure(tx, ctx.tenant, *id).await?));
             }
-            let mut new: Vec<Uuid> = closures.iter().flat_map(|(_, c)| c.iter().copied()).filter(|i| !locked.contains(i)).collect();
+            let mut new: Vec<Uuid> = closures
+                .iter()
+                .flat_map(|(_, c)| c.iter().copied())
+                .filter(|i| !locked.contains(i))
+                .collect();
             new.sort();
             new.dedup();
             if new.is_empty() {
                 break;
             }
-            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&ctx.tenant, &new]).await.map_err(db)?;
+            tx.query(
+                "SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+                &[&ctx.tenant, &new],
+            )
+            .await
+            .map_err(db)?;
             locked.extend(new);
         }
         // a filter lock leaves out candidates someone else holds (also through a part)
@@ -314,13 +442,16 @@ impl Store {
         all.sort();
         all.dedup();
         if let Some(r) = self.held_by_other(tx, ctx, &all, &mode).await? {
-            let (oid, holder, until, m): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
-            return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
-                .with("id", oid.to_string())
-                .with("holder", holder.to_string())
-                .with("expires", until)
-                .with("mode", m)
-                .hint("wait until the lock expires"));
+            let (oid, holder, until, m): (Uuid, Uuid, String, String) =
+                (r.get(1), r.get(2), r.get(3), r.get(4));
+            return Err(
+                BaseError::conflict("lock.held", "the object is locked by someone else")
+                    .with("id", oid.to_string())
+                    .with("holder", holder.to_string())
+                    .with("expires", until)
+                    .with("mode", m)
+                    .hint("wait until the lock expires"),
+            );
         }
         // the limit counts the objects asked for (and found by a filter), not the parts that come
         // with them: a document with many pages counts once
@@ -334,10 +465,21 @@ impl Store {
         // all rows, parts included, have a cap of their own, so huge parts cannot pile up
         let rows: i64 = tx.query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now()", &[&ctx.tenant, &ctx.me()]).await.map_err(db)?.get(0);
         if rows + all.len() as i64 > MAX_LOCKED_ROWS_PER_ACCOUNT {
-            return Err(BaseError::conflict("lock.too_many", "this account holds too many locked objects and parts").with("max", MAX_LOCKS_PER_ACCOUNT.to_string()).with("maxWithParts", MAX_LOCKED_ROWS_PER_ACCOUNT.to_string()).hint("release locks you no longer need"));
+            return Err(BaseError::conflict(
+                "lock.too_many",
+                "this account holds too many locked objects and parts",
+            )
+            .with("max", MAX_LOCKS_PER_ACCOUNT.to_string())
+            .with("maxWithParts", MAX_LOCKED_ROWS_PER_ACCOUNT.to_string())
+            .hint("release locks you no longer need"));
         }
         if held + wholes.len() as i64 > MAX_LOCKS_PER_ACCOUNT {
-            return Err(BaseError::conflict("lock.too_many", "this account holds too many locked objects").with("max", MAX_LOCKS_PER_ACCOUNT.to_string()).hint("release locks you no longer need"));
+            return Err(BaseError::conflict(
+                "lock.too_many",
+                "this account holds too many locked objects",
+            )
+            .with("max", MAX_LOCKS_PER_ACCOUNT.to_string())
+            .hint("release locks you no longer need"));
         }
         let id = format!("lk_{}", Uuid::new_v4().simple());
         for o in &all {
@@ -350,10 +492,27 @@ impl Store {
         }
         if chosen.is_empty() || all.is_empty() {
             // a lock by filter that found nothing: no lock exists, and the answer says so
-            return Ok(LockGrant { lock: None, mode, objects: vec![], expires: None });
+            return Ok(LockGrant {
+                lock: None,
+                mode,
+                objects: vec![],
+                expires: None,
+            });
         }
-        let expires: String = tx.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
-        Ok(LockGrant { lock: Some(id), mode, objects: chosen, expires: Some(expires) })
+        let expires: String = tx
+            .query_one(
+                &format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        Ok(LockGrant {
+            lock: Some(id),
+            mode,
+            objects: chosen,
+            expires: Some(expires),
+        })
     }
 
     /// The locks the caller holds that have not expired, oldest expiry first.
@@ -366,7 +525,16 @@ impl Store {
             )
             .await
             .map_err(db)?;
-        Ok(rows.iter().map(|r| HeldLock { lock: r.get(0), mode: r.get(1), scope: r.get(4), objects: r.get(2), expires: r.get(3) }).collect())
+        Ok(rows
+            .iter()
+            .map(|r| HeldLock {
+                lock: r.get(0),
+                mode: r.get(1),
+                scope: r.get(4),
+                objects: r.get(2),
+                expires: r.get(3),
+            })
+            .collect())
     }
 
     /// The running locks on an object (right to read it), for a reader to see that and how it
@@ -374,7 +542,10 @@ impl Store {
     pub async fn object_locks(&self, ctx: &Ctx, id: Uuid) -> Result<Vec<ObjectLock>> {
         let c = self.client().await?;
         if !self.readable_on(&**c, ctx, id).await? {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+            return Err(BaseError::not_found(
+                "rights.denied",
+                "not allowed or not found",
+            ));
         }
         let rows = c
             .query(
@@ -383,7 +554,16 @@ impl Store {
             )
             .await
             .map_err(db)?;
-        Ok(rows.iter().map(|r| ObjectLock { mode: r.get(0), scope: r.get(1), holder: r.get(2), mine: r.get::<_, Uuid>(2) == ctx.me(), expires: r.get(3) }).collect())
+        Ok(rows
+            .iter()
+            .map(|r| ObjectLock {
+                mode: r.get(0),
+                scope: r.get(1),
+                holder: r.get(2),
+                mine: r.get::<_, Uuid>(2) == ctx.me(),
+                expires: r.get(3),
+            })
+            .collect())
     }
 
     /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than
@@ -399,20 +579,37 @@ impl Store {
             .await
             .map_err(db)?;
         if n == 0 {
-            return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("take a new lock"));
+            return Err(
+                BaseError::not_found("lock.unknown", "no such lock (or it expired)")
+                    .hint("take a new lock"),
+            );
         }
-        Ok(c.query_one(&format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"), &[&ctx.tenant, &lock]).await.map_err(db)?.get(0))
+        Ok(c.query_one(
+            &format!("SELECT {UTC} FROM lease WHERE tenant_id=$1 AND id=$2 LIMIT 1"),
+            &[&ctx.tenant, &lock],
+        )
+        .await
+        .map_err(db)?
+        .get(0))
     }
 
     /// Release a lock the caller holds, or break someone else's (`force`): that needs the right to
     /// grant rights in the room of every locked object, and is recorded.
     pub async fn release_lock(&self, ctx: &Ctx, lock: &str, force: bool) -> Result<()> {
-        self.release_objects(ctx, lock, force, None).await.map(|_| ())
+        self.release_objects(ctx, lock, force, None)
+            .await
+            .map(|_| ())
     }
 
     /// Release some objects of a lock the caller holds (all with `ids = None`); the others stay
     /// locked. Returns the number of objects still locked.
-    pub async fn release_objects(&self, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
+    pub async fn release_objects(
+        &self,
+        ctx: &Ctx,
+        lock: &str,
+        force: bool,
+        ids: Option<&[Uuid]>,
+    ) -> Result<i64> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
         tx.batch_execute("BEGIN").await.map_err(db)?;
@@ -426,7 +623,14 @@ impl Store {
         res
     }
 
-    async fn release_in(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
+    async fn release_in(
+        &self,
+        tx: &tokio_postgres::Client,
+        ctx: &Ctx,
+        lock: &str,
+        force: bool,
+        ids: Option<&[Uuid]>,
+    ) -> Result<i64> {
         // the lease rows stay locked until the end: a parallel refresh or order waits; an expired
         // lock is no longer in force and counts as unknown
         let rows = tx
@@ -434,25 +638,55 @@ impl Store {
             .await
             .map_err(db)?;
         let Some(first) = rows.first() else {
-            return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)"));
+            return Err(BaseError::not_found(
+                "lock.unknown",
+                "no such lock (or it expired)",
+            ));
         };
         let holder: Uuid = first.get(1);
         let mut broke: Option<i64> = None;
         if holder != ctx.me() {
             if !force {
-                return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("only its holder releases a lock; others may break it with `?break=true`"));
+                return Err(
+                    BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint(
+                        "only its holder releases a lock; others may break it with `?break=true`",
+                    ),
+                );
+            }
+            // an agent a person invited never breaks a lock, whatever the person may do
+            if ctx.delegated.is_some() {
+                return Err(
+                    BaseError::not_found("rights.denied", "not allowed or not found")
+                        .with("art", "grant"),
+                );
             }
             for r in &rows {
                 let oid: Uuid = r.get(0);
-                let path = state_of(tx, ctx.tenant, oid, None).await?.map(|s| s.places).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![vec![ctx.root]]);
+                let path = state_of(tx, ctx.tenant, oid, None)
+                    .await?
+                    .map(|s| s.places)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| vec![vec![ctx.root]]);
                 if !ctx.subject.may(Art::Grant, ANY, &path) {
-                    return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
+                    return Err(
+                        BaseError::not_found("rights.denied", "not allowed or not found")
+                            .with("art", "grant"),
+                    );
                 }
             }
             // the break is a transaction of its own with a line in the audit trail (so it is in
             // the history like every change)
-            let txn: i64 = tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-            tx.execute("INSERT INTO txn (tenant_id, id, account, function) VALUES ($1, $2, $3, 'break')", &[&ctx.tenant, &txn, &ctx.me()]).await.map_err(db)?;
+            let txn: i64 = tx
+                .query_one("SELECT nextval('txn_seq')", &[])
+                .await
+                .map_err(db)?
+                .get(0);
+            tx.execute(
+                "INSERT INTO txn (tenant_id, id, account, function) VALUES ($1, $2, $3, 'break')",
+                &[&ctx.tenant, &txn, &ctx.me()],
+            )
+            .await
+            .map_err(db)?;
             let target = format!("{lock} {holder}");
             tx.execute(
                 "INSERT INTO txn_audit (tenant_id, txn, seq, depth, identity, action, target) VALUES ($1,$2,1,0,$3,'break',$4)",
@@ -470,23 +704,49 @@ impl Store {
         Ok(left)
     }
 
-    async fn release_rows(&self, tx: &tokio_postgres::Client, ctx: &Ctx, lock: &str, rows: &[tokio_postgres::Row], ids: Option<&[Uuid]>) -> Result<i64> {
+    async fn release_rows(
+        &self,
+        tx: &tokio_postgres::Client,
+        ctx: &Ctx,
+        lock: &str,
+        rows: &[tokio_postgres::Row],
+        ids: Option<&[Uuid]>,
+    ) -> Result<i64> {
         match ids {
             None => {
-                tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?;
+                tx.execute(
+                    "DELETE FROM lease WHERE tenant_id=$1 AND id=$2",
+                    &[&ctx.tenant, &lock],
+                )
+                .await
+                .map_err(db)?;
                 Ok(0)
             }
             Some(ids) => {
-                let held: std::collections::BTreeSet<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+                let held: std::collections::BTreeSet<Uuid> =
+                    rows.iter().map(|r| r.get(0)).collect();
                 if let Some(x) = ids.iter().find(|i| !held.contains(i)) {
-                    return Err(BaseError::invalid("lock.not_in_lock", "the object is not part of this lock").with("id", x.to_string()).with("lock", lock));
+                    return Err(BaseError::invalid(
+                        "lock.not_in_lock",
+                        "the object is not part of this lock",
+                    )
+                    .with("id", x.to_string())
+                    .with("lock", lock));
                 }
-                tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id = ANY($3)", &[&ctx.tenant, &lock, &ids]).await.map_err(db)?;
+                tx.execute(
+                    "DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id = ANY($3)",
+                    &[&ctx.tenant, &lock, &ids],
+                )
+                .await
+                .map_err(db)?;
                 // the parts that came with a released object go with it, unless another object
                 // still held in this lock has them as parts too (parts do not count against the
                 // limit, so none may stay behind)
                 let wholes: Vec<Uuid> = tx
-                    .query("SELECT object_id FROM lease WHERE tenant_id=$1 AND id=$2 AND NOT part", &[&ctx.tenant, &lock])
+                    .query(
+                        "SELECT object_id FROM lease WHERE tenant_id=$1 AND id=$2 AND NOT part",
+                        &[&ctx.tenant, &lock],
+                    )
                     .await
                     .map_err(db)?
                     .iter()
@@ -498,7 +758,14 @@ impl Store {
                 }
                 let keep: Vec<Uuid> = keep.into_iter().collect();
                 tx.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND part AND NOT (object_id = ANY($3))", &[&ctx.tenant, &lock, &keep]).await.map_err(db)?;
-                let left: i64 = tx.query_one("SELECT count(*) FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lock]).await.map_err(db)?.get(0);
+                let left: i64 = tx
+                    .query_one(
+                        "SELECT count(*) FROM lease WHERE tenant_id=$1 AND id=$2",
+                        &[&ctx.tenant, &lock],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0);
                 Ok(left)
             }
         }

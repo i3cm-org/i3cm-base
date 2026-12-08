@@ -11,15 +11,15 @@
 //! writes them (idempotent: a second sync writes nothing). Only the module sync writes these types
 //! (`base.managed` in every other order).
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::order::Op;
 use crate::schema::{col, ref_table, type_table};
 use crate::session::Session;
 use crate::tenant::{guardian_of, room_key, sign_str};
-use crate::Store;
 use i3cm_core::catalog::{Module, ProfileDef};
 use i3cm_core::{BaseError, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -60,16 +60,31 @@ fn profile_values(p: &ProfileDef) -> Map<String, Value> {
 
 /// The values of `want` that differ from the stored row `have` (a column per attribute).
 fn differing(have: &Value, want: &Map<String, Value>) -> Map<String, Value> {
-    want.iter().filter(|(k, v)| have.get(k.as_str()).unwrap_or(&Value::Null) != *v).map(|(k, v)| (k.clone(), v.clone())).collect()
+    want.iter()
+        .filter(|(k, v)| have.get(k.as_str()).unwrap_or(&Value::Null) != *v)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 impl Store {
     /// Live objects of type `t` whose attribute `attr` equals `value` (or, with `prefix`, starts
     /// with it): value → (object, stored row as JSON).
-    async fn live_by<C: GenericClient>(&self, c: &C, tenant: Uuid, t: &str, attr: &str, value: &str, prefix: bool) -> Result<BTreeMap<String, (Uuid, Value)>> {
+    async fn live_by<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        t: &str,
+        attr: &str,
+        value: &str,
+        prefix: bool,
+    ) -> Result<BTreeMap<String, (Uuid, Value)>> {
         let tb = type_table(self.model.require_type(t)?);
         let a = col(attr);
-        let cond = if prefix { format!("left(x.{a}, length($2)) = $2") } else { format!("x.{a} = $2") };
+        let cond = if prefix {
+            format!("left(x.{a}, length($2)) = $2")
+        } else {
+            format!("x.{a} = $2")
+        };
         let rows = c
             .query(
                 &format!(
@@ -81,12 +96,28 @@ impl Store {
             )
             .await
             .map_err(db)?;
-        Ok(rows.iter().map(|r| (r.get::<_, String>(1), (r.get::<_, Uuid>(0), r.get::<_, Value>(2)))).collect())
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<_, String>(1),
+                    (r.get::<_, Uuid>(0), r.get::<_, Value>(2)),
+                )
+            })
+            .collect())
     }
 
     /// The live links of `reference` held by `holders`: holder → targets.
-    async fn links_of<C: GenericClient>(&self, c: &C, tenant: Uuid, reference: &str, holders: &[Uuid]) -> Result<HashMap<Uuid, Vec<Uuid>>> {
-        let def = self.model.ref_def(reference).ok_or_else(|| BaseError::internal("catalog lacks a reference of base").with("reference", reference))?;
+    async fn links_of<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        reference: &str,
+        holders: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<Uuid>>> {
+        let def = self.model.ref_def(reference).ok_or_else(|| {
+            BaseError::internal("catalog lacks a reference of base").with("reference", reference)
+        })?;
         let rows = c
             .query(&format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND valid_to IS NULL", ref_table(def)), &[&tenant, &holders])
             .await
@@ -99,74 +130,187 @@ impl Store {
     }
 
     /// Link `holder` at `end` of `reference` to `target` alone; `true` when it changed.
-    async fn link_alone(&self, sess: &mut Session, kctx: &mut Ctx, reference: &str, end: &str, holder: Uuid, target: Uuid, now: Option<&Vec<Uuid>>) -> Result<bool> {
+    async fn link_alone(
+        &self,
+        sess: &mut Session,
+        kctx: &mut Ctx,
+        reference: &str,
+        end: &str,
+        holder: Uuid,
+        target: Uuid,
+        now: Option<&Vec<Uuid>>,
+    ) -> Result<bool> {
         if now.is_some_and(|n| n.as_slice() == [target]) {
             return Ok(false);
         }
         if now.is_some_and(|n| !n.is_empty()) {
-            sess.apply(self, kctx, &Op::Unlink { reference: Some(reference.into()), id: holder.to_string(), end: Some(end.into()), target: None }).await?;
+            sess.apply(
+                self,
+                kctx,
+                &Op::Unlink {
+                    reference: Some(reference.into()),
+                    id: holder.to_string(),
+                    end: Some(end.into()),
+                    target: None,
+                },
+            )
+            .await?;
         }
-        sess.apply(self, kctx, &Op::Link { reference: reference.into(), from: holder.to_string(), to: target.to_string(), rank: None }).await?;
+        sess.apply(
+            self,
+            kctx,
+            &Op::Link {
+                reference: reference.into(),
+                from: holder.to_string(),
+                to: target.to_string(),
+                rank: None,
+            },
+        )
+        .await?;
         Ok(true)
     }
 
     /// Bring the objects of module `m` in line with the kernel tables, inside the open order of
     /// `sess` (the kernel's context `kctx`). Returns whether anything was written, and warnings
     /// (a key taken by another object).
-    pub(crate) async fn mirror_module(&self, sess: &mut Session, kctx: &mut Ctx, m: &Module) -> Result<(bool, Vec<String>)> {
+    pub(crate) async fn mirror_module(
+        &self,
+        sess: &mut Session,
+        kctx: &mut Ctx,
+        m: &Module,
+    ) -> Result<(bool, Vec<String>)> {
         let tenant = kctx.tenant;
         let name = m.name.as_str();
         let mut warnings = vec![];
         let mut changed = false;
-        let mut rooms: HashMap<String, Uuid> =
-            sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let mut rooms: HashMap<String, Uuid> = sess
+            .client()
+            .query(
+                "SELECT name, room_id FROM module_room WHERE tenant_id=$1",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         // the records lie in the park room of base, which comes first
         if !rooms.contains_key("base:park") {
-            let base = self.model.catalog.modules.iter().find(|x| x.name == "base").cloned().ok_or_else(|| BaseError::internal("catalog lacks the module base"))?;
+            let base = self
+                .model
+                .catalog
+                .modules
+                .iter()
+                .find(|x| x.name == "base")
+                .cloned()
+                .ok_or_else(|| BaseError::internal("catalog lacks the module base"))?;
             let root = kctx.root;
-            self.ensure_module_rooms(sess, kctx, &base, root, &mut rooms).await?;
+            self.ensure_module_rooms(sess, kctx, &base, root, &mut rooms)
+                .await?;
         }
         let base_park = rooms["base:park"];
 
         // base:Module
         let (version, sha): (Option<String>, Option<String>) = {
             let c = sess.client();
-            let version = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.and_then(|r| r.get::<_, Option<String>>(0));
-            let installed: bool = c.query_one("SELECT to_regclass('module_install') IS NOT NULL", &[]).await.map_err(db)?.get(0);
-            let sha = if installed { c.query_opt("SELECT sha256 FROM module_install WHERE name=$1", &[&name]).await.map_err(db)?.map(|r| r.get::<_, String>(0)) } else { None };
+            let version = c
+                .query_opt(
+                    "SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2",
+                    &[&tenant, &name],
+                )
+                .await
+                .map_err(db)?
+                .and_then(|r| r.get::<_, Option<String>>(0));
+            let installed: bool = c
+                .query_one("SELECT to_regclass('module_install') IS NOT NULL", &[])
+                .await
+                .map_err(db)?
+                .get(0);
+            let sha = if installed {
+                c.query_opt("SELECT sha256 FROM module_install WHERE name=$1", &[&name])
+                    .await
+                    .map_err(db)?
+                    .map(|r| r.get::<_, String>(0))
+            } else {
+                None
+            };
             (version, sha)
         };
         let mut want = Map::new();
         want.insert("name".into(), json!(name));
         want.insert("version".into(), json!(version));
         want.insert("packageSha256".into(), json!(sha));
-        want.insert("mandatory".into(), json!(self.model.is_default_module(name)));
+        want.insert(
+            "mandatory".into(),
+            json!(self.model.is_default_module(name)),
+        );
         // `rulesHash` is the rules run's: it records what the tenant applied, not what the
         // package declares (see `rules_run`)
-        let have = self.live_by(sess.client(), tenant, MODULE, "name", name, false).await?;
+        let have = self
+            .live_by(sess.client(), tenant, MODULE, "name", name, false)
+            .await?;
         let module = match have.get(name) {
             Some((id, row)) => {
                 let diff = differing(row, &want);
                 if !diff.is_empty() {
-                    sess.apply(self, kctx, &Op::Update { id: id.to_string(), types: [(MODULE.to_string(), diff)].into() }).await?;
+                    sess.apply(
+                        self,
+                        kctx,
+                        &Op::Update {
+                            id: id.to_string(),
+                            types: [(MODULE.to_string(), diff)].into(),
+                        },
+                    )
+                    .await?;
                     changed = true;
                 }
                 *id
             }
             None => {
                 changed = true;
-                sess.apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(MODULE.to_string(), want)].into(), same_rooms_as: None, same_whole_as: None })
-                    .await?
-                    .ok_or_else(|| BaseError::internal("module record not created"))?
+                sess.apply(
+                    self,
+                    kctx,
+                    &Op::Create {
+                        local: None,
+                        room: Some(base_park.to_string()),
+                        types: [(MODULE.to_string(), want)].into(),
+                        same_rooms_as: None,
+                        same_whole_as: None,
+                    },
+                )
+                .await?
+                .ok_or_else(|| BaseError::internal("module record not created"))?
             }
         };
         if let Some(park) = rooms.get(&room_key(name, "park")).copied() {
-            let now = self.links_of(sess.client(), tenant, MODULE_PARK, &[module]).await?;
-            changed |= self.link_alone(sess, kctx, MODULE_PARK, "park", module, park, now.get(&module)).await?;
+            let now = self
+                .links_of(sess.client(), tenant, MODULE_PARK, &[module])
+                .await?;
+            changed |= self
+                .link_alone(
+                    sess,
+                    kctx,
+                    MODULE_PARK,
+                    "park",
+                    module,
+                    park,
+                    now.get(&module),
+                )
+                .await?;
         }
 
         // base:Profile, also of profiles the module no longer defines (kept, like the profile)
-        let have = self.live_by(sess.client(), tenant, PROFILE, "name", &format!("{name}:"), true).await?;
+        let have = self
+            .live_by(
+                sess.client(),
+                tenant,
+                PROFILE,
+                "name",
+                &format!("{name}:"),
+                true,
+            )
+            .await?;
         let mut profiles: Vec<Uuid> = have.values().map(|(id, _)| *id).collect();
         for p in &m.profiles {
             let want = profile_values(p);
@@ -174,13 +318,31 @@ impl Store {
                 Some((id, row)) => {
                     let diff = differing(row, &want);
                     if !diff.is_empty() {
-                        sess.apply(self, kctx, &Op::Update { id: id.to_string(), types: [(PROFILE.to_string(), diff)].into() }).await?;
+                        sess.apply(
+                            self,
+                            kctx,
+                            &Op::Update {
+                                id: id.to_string(),
+                                types: [(PROFILE.to_string(), diff)].into(),
+                            },
+                        )
+                        .await?;
                         changed = true;
                     }
                 }
                 None => {
                     let id = sess
-                        .apply(self, kctx, &Op::Create { local: None, room: Some(base_park.to_string()), types: [(PROFILE.to_string(), want)].into(), same_rooms_as: None, same_whole_as: None })
+                        .apply(
+                            self,
+                            kctx,
+                            &Op::Create {
+                                local: None,
+                                room: Some(base_park.to_string()),
+                                types: [(PROFILE.to_string(), want)].into(),
+                                same_rooms_as: None,
+                                same_whole_as: None,
+                            },
+                        )
                         .await?
                         .ok_or_else(|| BaseError::internal("profile record not created"))?;
                     profiles.push(id);
@@ -188,9 +350,21 @@ impl Store {
                 }
             }
         }
-        let now = self.links_of(sess.client(), tenant, PROFILE_MODULE, &profiles).await?;
+        let now = self
+            .links_of(sess.client(), tenant, PROFILE_MODULE, &profiles)
+            .await?;
         for id in profiles {
-            changed |= self.link_alone(sess, kctx, PROFILE_MODULE, "module", id, module, now.get(&id)).await?;
+            changed |= self
+                .link_alone(
+                    sess,
+                    kctx,
+                    PROFILE_MODULE,
+                    "module",
+                    id,
+                    module,
+                    now.get(&id),
+                )
+                .await?;
         }
 
         // base:Registered on the declared rooms and the carriers
@@ -204,7 +378,16 @@ impl Store {
         for r in sess.client().query("SELECT name, account FROM module_carrier WHERE tenant_id=$1 AND module=$2 ORDER BY name", &[&tenant, &name]).await.map_err(db)? {
             wanted.push((r.get(0), r.get(1)));
         }
-        let have = self.live_by(sess.client(), tenant, REGISTERED, "key", &format!("{name}:"), true).await?;
+        let have = self
+            .live_by(
+                sess.client(),
+                tenant,
+                REGISTERED,
+                "key",
+                &format!("{name}:"),
+                true,
+            )
+            .await?;
         let objects: Vec<Uuid> = wanted.iter().map(|(_, id)| *id).collect();
         let rt = type_table(self.model.require_type(REGISTERED)?);
         let carrying: HashMap<Uuid, String> = sess
@@ -229,15 +412,36 @@ impl Store {
                     }
                     let mut values = Map::new();
                     values.insert("key".into(), json!(key));
-                    sess.apply(self, kctx, &Op::Attach { id: id.to_string(), type_name: REGISTERED.into(), values }).await?;
+                    sess.apply(
+                        self,
+                        kctx,
+                        &Op::Attach {
+                            id: id.to_string(),
+                            type_name: REGISTERED.into(),
+                            values,
+                        },
+                    )
+                    .await?;
                     changed = true;
                 }
             }
             registered.push(id);
         }
-        let now = self.links_of(sess.client(), tenant, REGISTERED_MODULE, &registered).await?;
+        let now = self
+            .links_of(sess.client(), tenant, REGISTERED_MODULE, &registered)
+            .await?;
         for id in registered {
-            changed |= self.link_alone(sess, kctx, REGISTERED_MODULE, "module", id, module, now.get(&id)).await?;
+            changed |= self
+                .link_alone(
+                    sess,
+                    kctx,
+                    REGISTERED_MODULE,
+                    "module",
+                    id,
+                    module,
+                    now.get(&id),
+                )
+                .await?;
         }
         Ok((changed, warnings))
     }

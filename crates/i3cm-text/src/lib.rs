@@ -27,14 +27,17 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-mod htmltext;
 #[cfg(feature = "html")]
 mod html;
+mod htmltext;
 #[cfg(feature = "html")]
 pub use html::{html_to_md, promote_headers};
 
 fn options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
 }
 
 /// A change to the source: cut a range, put text in its place, or keep a
@@ -77,14 +80,25 @@ pub fn to_mdplain(md: &str) -> String {
             // Raw HTML loses its tags, comments and active content, not its text.
             Event::Start(Tag::HtmlBlock) => {
                 let text = html_block_text(&md[r.clone()], &mut html_budget);
-                edits.push((r, if text.is_empty() { Edit::Cut } else { Edit::Replace(text) }));
+                edits.push((
+                    r,
+                    if text.is_empty() {
+                        Edit::Cut
+                    } else {
+                        Edit::Replace(text)
+                    },
+                ));
                 skip = 1;
                 continue;
             }
             Event::Start(Tag::CodeBlock(_)) => {
                 // An indented block starts after its first indent; keep that too.
                 let line = md[..r.start].rfind('\n').map_or(0, |i| i + 1);
-                let start = if md[line..r.start].chars().all(|c| c == ' ' || c == '\t') { line } else { r.start };
+                let start = if md[line..r.start].chars().all(|c| c == ' ' || c == '\t') {
+                    line
+                } else {
+                    r.start
+                };
                 edits.push((start..r.end, Edit::Code));
                 skip = 1;
                 widen(&mut links, &r);
@@ -137,7 +151,10 @@ fn html_block_text(html: &str, budget: &mut usize) -> String {
         return String::new();
     }
     *budget -= tags;
-    htmltext::text(html).unwrap_or_default().trim_matches('\n').to_string()
+    htmltext::text(html)
+        .unwrap_or_default()
+        .trim_matches('\n')
+        .to_string()
 }
 
 /// The innermost open link spans `r` too.
@@ -181,7 +198,11 @@ fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
                 let lead = prose.rfind('\n').map_or(0, |i| i + 1);
                 let lead = prose.split_off(lead);
                 flush(&mut out, &mut prose, &mut blanks);
-                let code: String = lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
+                let code: String = lead
+                    .chars()
+                    .chain(s[r.clone()].chars())
+                    .filter(|c| !c.is_control() || *c == '\t' || *c == '\n')
+                    .collect();
                 out.push_str(&code);
                 if !code.ends_with('\n') {
                     out.push('\n');
@@ -200,7 +221,10 @@ fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
 
 fn flush(out: &mut String, prose: &mut String, blanks: &mut usize) {
     for line in prose.lines() {
-        let l: String = line.chars().filter(|c| !c.is_control() || *c == '\t').collect();
+        let l: String = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
         let l = l.trim_end();
         if l.trim().is_empty() {
             *blanks += 1;
@@ -231,12 +255,20 @@ pub struct Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds { min_chars_per_page: 100.0, max_replacement_ratio: 0.01, min_chars_total: 20 }
+        Thresholds {
+            min_chars_per_page: 100.0,
+            max_replacement_ratio: 0.01,
+            min_chars_total: 20,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(rename_all = "lowercase"))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum Grade {
     Ok,
     Poor,
@@ -264,7 +296,9 @@ fn is_replacement(c: char) -> bool {
 
 /// Counts the tables of a Markdown text.
 pub fn count_tables(md: &str) -> usize {
-    Parser::new_ext(md, options()).filter(|e| matches!(e, Event::Start(Tag::Table(_)))).count()
+    Parser::new_ext(md, options())
+        .filter(|e| matches!(e, Event::Start(Tag::Table(_))))
+        .count()
 }
 
 pub fn verdict(text: &str, pages: u32, th: &Thresholds) -> Verdict {
@@ -273,7 +307,11 @@ pub fn verdict(text: &str, pages: u32, th: &Thresholds) -> Verdict {
     let repl = visible.iter().filter(|c| is_replacement(**c)).count();
     let pages_n = pages.max(1);
     let cpp = chars as f64 / pages_n as f64;
-    let ratio = if chars == 0 { 0.0 } else { repl as f64 / chars as f64 };
+    let ratio = if chars == 0 {
+        0.0
+    } else {
+        repl as f64 / chars as f64
+    };
     let grade = if chars < th.min_chars_total {
         Grade::Empty
     } else if cpp < th.min_chars_per_page || ratio > th.max_replacement_ratio {
@@ -302,7 +340,10 @@ mod tests {
     fn cuts_images_and_comments() {
         let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         let p = to_mdplain(md);
-        assert_eq!(p, "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        assert_eq!(
+            p,
+            "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        );
     }
 
     #[test]
@@ -320,7 +361,10 @@ mod tests {
 
     #[test]
     fn drops_control_characters_but_keeps_tab() {
-        assert_eq!(to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"), "ab\tcd\ne[0m\n");
+        assert_eq!(
+            to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"),
+            "ab\tcd\ne[0m\n"
+        );
     }
 
     #[test]
@@ -332,7 +376,10 @@ mod tests {
     fn verdict_grades() {
         let th = Thresholds::default();
         assert_eq!(verdict("", 1, &th).grade, Grade::Empty);
-        assert_eq!(verdict("short text here, two pages of nothing", 2, &th).grade, Grade::Poor);
+        assert_eq!(
+            verdict("short text here, two pages of nothing", 2, &th).grade,
+            Grade::Poor
+        );
         let good = "Sehr geehrte Damen und Herren, ".repeat(10);
         assert_eq!(verdict(&good, 1, &th).grade, Grade::Ok);
         let bad = format!("{}{}", good, "\u{FFFD}".repeat(20));
@@ -343,7 +390,10 @@ mod tests {
 
     #[test]
     fn counts_tables() {
-        assert_eq!(count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"), 2);
+        assert_eq!(
+            count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"),
+            2
+        );
         assert_eq!(count_tables("--- not a table\n"), 0);
     }
 
@@ -372,7 +422,9 @@ mod tests {
         for w in ["Before", "inside & more", "After", "text", "end", "Last"] {
             assert!(p.contains(w), "{w}: {p}");
         }
-        let p = to_mdplain("Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n");
+        let p = to_mdplain(
+            "Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n",
+        );
         for w in ["Text", "Betrag: 12 €", "next line", "12,50", "EUR"] {
             assert!(p.contains(w), "{w}: {p}");
         }
@@ -393,14 +445,29 @@ mod tests {
 
     #[test]
     fn html_blocks_drop_link_targets_and_images() {
-        let p = to_mdplain("<p>Ein <a href=\"https://x.y/z\">Link</a> <img src=a.png alt=\"Bild\"> Ende</p>\n");
-        assert!(p.contains("Link") && p.contains("Ende") && !p.contains("x.y") && !p.contains("Bild") && !p.contains('['), "{p}");
+        let p = to_mdplain(
+            "<p>Ein <a href=\"https://x.y/z\">Link</a> <img src=a.png alt=\"Bild\"> Ende</p>\n",
+        );
+        assert!(
+            p.contains("Link")
+                && p.contains("Ende")
+                && !p.contains("x.y")
+                && !p.contains("Bild")
+                && !p.contains('['),
+            "{p}"
+        );
     }
 
     #[test]
     fn code_in_quotes_and_lists_keeps_its_line() {
-        assert_eq!(to_mdplain("> ```\n> <b>x</b>\n> ```\n"), "> ```\n> <b>x</b>\n> ```\n");
-        assert_eq!(to_mdplain("- item\n\n  ```\n  code\n  ```\n"), "- item\n\n  ```\n  code\n  ```\n");
+        assert_eq!(
+            to_mdplain("> ```\n> <b>x</b>\n> ```\n"),
+            "> ```\n> <b>x</b>\n> ```\n"
+        );
+        assert_eq!(
+            to_mdplain("- item\n\n  ```\n  code\n  ```\n"),
+            "- item\n\n  ```\n  code\n  ```\n"
+        );
     }
 
     #[test]
@@ -416,13 +483,25 @@ mod tests {
 
     #[test]
     fn footnotes_stay_and_escapes_in_links_keep_their_backslash() {
-        assert_eq!(to_mdplain("Siehe[^1] dort.\n\n[^1]: Ebenda\n"), "Siehe[^1] dort.\n\n[^1]: Ebenda\n");
+        assert_eq!(
+            to_mdplain("Siehe[^1] dort.\n\n[^1]: Ebenda\n"),
+            "Siehe[^1] dort.\n\n[^1]: Ebenda\n"
+        );
         assert_eq!(to_mdplain("[\\*x](u) y\n"), "\\*x y\n");
     }
 
     #[test]
     fn hostile_inputs_end_quickly() {
-        for md in ["[".repeat(50_000), "![".repeat(50_000), "<".repeat(50_000), "> ".repeat(20_000) + "x", "*".repeat(50_000), "[a](".repeat(20_000), "<!--".repeat(20_000), "`".repeat(50_000)] {
+        for md in [
+            "[".repeat(50_000),
+            "![".repeat(50_000),
+            "<".repeat(50_000),
+            "> ".repeat(20_000) + "x",
+            "*".repeat(50_000),
+            "[a](".repeat(20_000),
+            "<!--".repeat(20_000),
+            "`".repeat(50_000),
+        ] {
             let t = std::time::Instant::now();
             let p = to_mdplain(&md);
             assert!(t.elapsed().as_secs() < 5 && p.ends_with('\n'));
@@ -432,7 +511,10 @@ mod tests {
 
     #[test]
     fn links_keep_formatted_text_and_images_in_links_go() {
-        assert_eq!(to_mdplain("A [**bold** link](u) and [![logo](l.png)](home) end\n"), "A **bold** link and  end\n");
+        assert_eq!(
+            to_mdplain("A [**bold** link](u) and [![logo](l.png)](home) end\n"),
+            "A **bold** link and  end\n"
+        );
         assert_eq!(to_mdplain("[outer [inner](i)](o)\n"), "[outer inner](o)\n");
         assert_eq!(to_mdplain("Empty [](x) link\n"), "Empty  link\n");
     }
@@ -447,7 +529,10 @@ mod tests {
     fn headings_lists_and_tables_stay() {
         let md = "Title\n=====\n\n- one\n- [x] done\n  1. nested\n\n> quote with <b>tag</b>\n\na | b\n--|--\n1 | ~~2~~\n";
         let p = to_mdplain(md);
-        assert_eq!(p, "Title\n=====\n\n- one\n- [x] done\n  1. nested\n\n> quote with tag\n\na | b\n--|--\n1 | ~~2~~\n");
+        assert_eq!(
+            p,
+            "Title\n=====\n\n- one\n- [x] done\n  1. nested\n\n> quote with tag\n\na | b\n--|--\n1 | ~~2~~\n"
+        );
         assert_eq!(count_tables(md), 1);
     }
 
@@ -460,6 +545,9 @@ mod tests {
 
     #[test]
     fn multibyte_text_survives_cuts() {
-        assert_eq!(to_mdplain("Grüße <b>aus</b> Köln [Straße](ü) ✓\n"), "Grüße aus Köln Straße ✓\n");
+        assert_eq!(
+            to_mdplain("Grüße <b>aus</b> Köln [Straße](ü) ✓\n"),
+            "Grüße aus Köln Straße ✓\n"
+        );
     }
 }

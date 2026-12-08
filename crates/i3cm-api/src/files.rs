@@ -1,12 +1,12 @@
 //! Upload tokens and the upload endpoint, tickets, idempotent requests and streamed downloads
 //! with `Range`.
 
-use super::{auth, ApiError, R};
+use super::{ApiError, R, auth};
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use i3cm_core::BaseError;
 use i3cm_store::files::Chunks;
 use i3cm_store::uploads::{ContentBody, ContentInfo, IdemStart, UploadMeta};
@@ -26,16 +26,38 @@ pub(crate) enum Idem {
 }
 
 fn replay(status: u16, body: Value) -> Response {
-    let mut r = (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(body)).into_response();
-    r.headers_mut().insert("idempotent-replay", HeaderValue::from_static("true"));
+    let mut r = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        Json(body),
+    )
+        .into_response();
+    r.headers_mut()
+        .insert("idempotent-replay", HeaderValue::from_static("true"));
     r
 }
 
 /// Start an idempotent request when the header `Idempotency-Key` is present; `scope` names the
 /// endpoint, `body` the request content (compared on a repeat).
-pub(crate) async fn idem_start(s: &Store, ctx: &Ctx, h: &HeaderMap, scope: &str, body: &[u8]) -> R<Idem> {
-    let Some(key) = h.get("idempotency-key") else { return Ok(Idem::Off) };
-    let key = key.to_str().map_err(|_| BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be visible ASCII characters"))?.trim().to_string();
+pub(crate) async fn idem_start(
+    s: &Store,
+    ctx: &Ctx,
+    h: &HeaderMap,
+    scope: &str,
+    body: &[u8],
+) -> R<Idem> {
+    let Some(key) = h.get("idempotency-key") else {
+        return Ok(Idem::Off);
+    };
+    let key = key
+        .to_str()
+        .map_err(|_| {
+            BaseError::invalid(
+                "idempotency.bad_key",
+                "Idempotency-Key must be visible ASCII characters",
+            )
+        })?
+        .trim()
+        .to_string();
     let sha = hex::encode(sha2::Sha256::digest(body));
     Ok(match s.idem_begin(ctx, &key, scope, &sha).await? {
         IdemStart::New => Idem::Key(key),
@@ -56,7 +78,9 @@ where
         let res = work.await;
         match (idem, res) {
             (Idem::Key(k), Ok(v)) => {
-                s.idem_finish(&ctx, &k, 200, &v).await.map_err(ApiError::from)?;
+                s.idem_finish(&ctx, &k, 200, &v)
+                    .await
+                    .map_err(ApiError::from)?;
                 Ok(v)
             }
             (Idem::Key(k), Err(e)) => {
@@ -71,7 +95,9 @@ where
             (_, res) => res,
         }
     });
-    let v = task.await.map_err(|e| BaseError::internal(format!("request task: {e}")))??;
+    let v = task
+        .await
+        .map_err(|e| BaseError::internal(format!("request task: {e}")))??;
     Ok(Json(v).into_response())
 }
 
@@ -111,8 +137,14 @@ fn base_url(h: &HeaderMap) -> String {
             return u.to_string();
         }
     }
-    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-    let proto = h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http");
+    let host = h
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let proto = h
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
     format!("{proto}://{host}")
 }
 
@@ -126,15 +158,30 @@ pub(crate) async fn upload_token(State(s): State<Store>, h: HeaderMap) -> R<Json
 
 /// The token of an upload request, checked before anything else and without the database.
 fn upload_auth(s: &Store, h: &HeaderMap, tenant: &str) -> R<i3cm_store::blobs::UploadToken> {
-    Ok(s.check_upload_token(h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()), tenant)?)
+    Ok(s.check_upload_token(
+        h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+        tenant,
+    )?)
 }
 
 /// The filename of an upload: header `X-Filename` (percent-encoded UTF-8 allowed), never in the
 /// address, so it stays out of access logs.
 fn filename_of(h: &HeaderMap) -> R<Option<String>> {
-    let Some(v) = h.get("x-filename") else { return Ok(None) };
-    let raw = v.to_str().map_err(|_| BaseError::invalid("upload.bad_filename", "X-Filename must be visible ASCII; percent-encode other characters"))?;
-    let dec = percent_decode(raw).ok_or_else(|| BaseError::invalid("upload.bad_filename", "X-Filename is not valid percent-encoded UTF-8"))?;
+    let Some(v) = h.get("x-filename") else {
+        return Ok(None);
+    };
+    let raw = v.to_str().map_err(|_| {
+        BaseError::invalid(
+            "upload.bad_filename",
+            "X-Filename must be visible ASCII; percent-encode other characters",
+        )
+    })?;
+    let dec = percent_decode(raw).ok_or_else(|| {
+        BaseError::invalid(
+            "upload.bad_filename",
+            "X-Filename is not valid percent-encoded UTF-8",
+        )
+    })?;
     Ok(Some(dec))
 }
 
@@ -157,63 +204,120 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// `POST /upload/{tenant}?single=1&mediaType=`: a whole file as the body (`Authorization:
 /// Upload <token>`, name in `X-Filename`); `POST /upload/{tenant}/sessions` opens a session.
-pub(crate) async fn upload_single(State(s): State<Store>, h: HeaderMap, Path(tenant): Path<String>, Query(q): Query<UploadQ>, body: Body) -> R<Json<Value>> {
+pub(crate) async fn upload_single(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(tenant): Path<String>,
+    Query(q): Query<UploadQ>,
+    body: Body,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
-    if !q.single.as_deref().is_some_and(|v| v != "0" && v != "false") {
+    if !q
+        .single
+        .as_deref()
+        .is_some_and(|v| v != "0" && v != "false")
+    {
         return Err(BaseError::invalid("upload.bad_request", "send a whole file with ?single=1, or open a session with POST /upload/{tenant}/sessions").into());
     }
-    let meta = UploadMeta { media_type: q.media_type, filename: filename_of(&h)? };
-    Ok(Json(s.single_upload(&tok, chunks(body), &meta, q.sha256.as_deref()).await?))
+    let meta = UploadMeta {
+        media_type: q.media_type,
+        filename: filename_of(&h)?,
+    };
+    Ok(Json(
+        s.single_upload(&tok, chunks(body), &meta, q.sha256.as_deref())
+            .await?,
+    ))
 }
 
 /// `POST /upload/{tenant}/sessions`.
-pub(crate) async fn upload_session(State(s): State<Store>, h: HeaderMap, Path(tenant): Path<String>) -> R<Json<Value>> {
+pub(crate) async fn upload_session(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(tenant): Path<String>,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     Ok(Json(s.open_session(&tok).await?))
 }
 
 /// `PUT /upload/{tenant}/sessions/{s}/parts/{n}`.
-pub(crate) async fn upload_part(State(s): State<Store>, h: HeaderMap, Path((tenant, sid, n)): Path<(String, String, i32)>, body: Body) -> R<Json<Value>> {
+pub(crate) async fn upload_part(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid, n)): Path<(String, String, i32)>,
+    body: Body,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     Ok(Json(s.session_part(&tok, &sid, n, chunks(body)).await?))
 }
 
 /// `GET /upload/{tenant}/sessions/{s}`.
-pub(crate) async fn upload_session_info(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>) -> R<Json<Value>> {
+pub(crate) async fn upload_session_info(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid)): Path<(String, String)>,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     Ok(Json(s.session_info(&tok, &sid).await?))
 }
 
 /// `POST /upload/{tenant}/sessions/{s}/complete` (JSON `{sha256?, parts?, mediaType?}`, name in
 /// `X-Filename`).
-pub(crate) async fn upload_complete(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>, body: axum::body::Bytes) -> R<Json<Value>> {
+pub(crate) async fn upload_complete(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     let b: CompleteBody = if body.iter().all(u8::is_ascii_whitespace) {
         CompleteBody::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string()))?
+        serde_json::from_slice(&body).map_err(|e| {
+            BaseError::invalid(
+                "upload.bad_request",
+                "the body must be JSON like {\"sha256\": \"…\"}",
+            )
+            .with("detail", e.to_string())
+        })?
     };
-    let meta = UploadMeta { media_type: b.media_type, filename: b.filename.or(filename_of(&h)?) };
+    let meta = UploadMeta {
+        media_type: b.media_type,
+        filename: b.filename.or(filename_of(&h)?),
+    };
     // assembling runs to its end even when the client goes away
     let st = s.clone();
-    let task = tokio::spawn(async move { st.complete_session(&tok, &sid, b.sha256.as_deref(), b.parts, &meta).await });
-    let v = task.await.map_err(|e| BaseError::internal(format!("request task: {e}")))??;
+    let task = tokio::spawn(async move {
+        st.complete_session(&tok, &sid, b.sha256.as_deref(), b.parts, &meta)
+            .await
+    });
+    let v = task
+        .await
+        .map_err(|e| BaseError::internal(format!("request task: {e}")))??;
     Ok(Json(v))
 }
 
 /// `POST /v1/objects/{id}/content/ticket`: a ticket for the content of a readable object.
-pub(crate) async fn content_ticket(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+pub(crate) async fn content_ticket(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let id = uuid::Uuid::parse_str(&id).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID").with("id", id))?;
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| BaseError::invalid("object.bad_id", "not a UUID").with("id", id))?;
     Ok(Json(s.content_ticket(&r.ctx, id).await?))
 }
 
 /// A byte range of `size` bytes from a `Range` header: `Ok(None)` for the whole, `Err` when it
 /// cannot be satisfied.
 fn range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(v) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) else { return Ok(None) };
+    let Some(v) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
     let v = v.trim();
-    let Some((unit, spec)) = v.split_once('=') else { return Ok(None) };
+    let Some((unit, spec)) = v.split_once('=') else {
+        return Ok(None);
+    };
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         return Ok(None);
     }
@@ -224,7 +328,10 @@ fn range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
     }
     let (a, b) = spec.split_once('-').ok_or(())?;
     let (a, b) = (a.trim(), b.trim());
-    if (!a.is_empty() && !digits(a)) || (!b.is_empty() && !digits(b)) || (a.is_empty() && b.is_empty()) {
+    if (!a.is_empty() && !digits(a))
+        || (!b.is_empty() && !digits(b))
+        || (a.is_empty() && b.is_empty())
+    {
         return Ok(None);
     }
     let (start, end) = if a.is_empty() {
@@ -235,7 +342,13 @@ fn range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
         (size.saturating_sub(n), size.saturating_sub(1))
     } else {
         let start: u64 = a.parse().map_err(|_| ())?;
-        let end = if b.is_empty() { size.saturating_sub(1) } else { b.parse::<u64>().map_err(|_| ())?.min(size.saturating_sub(1)) };
+        let end = if b.is_empty() {
+            size.saturating_sub(1)
+        } else {
+            b.parse::<u64>()
+                .map_err(|_| ())?
+                .min(size.saturating_sub(1))
+        };
         (start, end)
     };
     if size == 0 || start > end || start >= size {
@@ -265,13 +378,24 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
     let body = match info.body {
         ContentBody::Bytes(b) => Body::from(b[start as usize..(start + len) as usize].to_vec()),
         ContentBody::File { path, .. } => {
-            let mut f = tokio::fs::File::open(&path).await.map_err(|e| BaseError::internal(format!("file store: open: {e}")))?;
-            f.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| BaseError::internal(format!("file store: seek: {e}")))?;
-            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f.take(len), 256 << 10))
+            let mut f = tokio::fs::File::open(&path)
+                .await
+                .map_err(|e| BaseError::internal(format!("file store: open: {e}")))?;
+            f.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|e| BaseError::internal(format!("file store: seek: {e}")))?;
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                f.take(len),
+                256 << 10,
+            ))
         }
     };
     let mut resp = Response::new(body);
-    *resp.status_mut() = if r.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    *resp.status_mut() = if r.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
     let hs = resp.headers_mut();
     if let Ok(v) = info.media_type.parse() {
         hs.insert(header::CONTENT_TYPE, v);
@@ -282,14 +406,16 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
         hs.insert(header::ETAG, v);
     }
     if let Some((a, b)) = r
-        && let Ok(v) = format!("bytes {a}-{b}/{size}").parse() {
-            hs.insert(header::CONTENT_RANGE, v);
-        }
+        && let Ok(v) = format!("bytes {a}-{b}/{size}").parse()
+    {
+        hs.insert(header::CONTENT_RANGE, v);
+    }
     if disposition
         && let Some(f) = info.filename
-        && let Ok(v) = content_disposition("attachment", &f).parse() {
-            hs.insert(header::CONTENT_DISPOSITION, v);
-        }
+        && let Ok(v) = content_disposition("attachment", &f).parse()
+    {
+        hs.insert(header::CONTENT_DISPOSITION, v);
+    }
     untrusted(hs);
     Ok(resp)
 }
@@ -297,20 +423,37 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
 /// Stored bytes come from users and modules: the browser neither guesses another type nor runs
 /// them as a page of the server's origin (HTML or SVG opens in a sandbox without scripts).
 pub(crate) fn untrusted(hs: &mut HeaderMap) {
-    hs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    hs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+    hs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hs.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
 }
 
 use i3cm_core::is_format;
-
 
 /// `Content-Disposition` for a file name: an ASCII stand-in in `filename` and, for names outside
 /// ASCII, the exact name in `filename*` (RFC 5987/6266, UTF-8, percent-encoded).
 pub(crate) fn content_disposition(kind: &str, name: &str) -> String {
     // control and format characters go (bidi overrides such as U+202E would show `exe.pdf` as
     // `fdp.exe`; zero-width characters hide parts of a name)
-    let clean: String = name.chars().filter(|c| !c.is_control() && !is_format(*c)).collect();
-    let ascii: String = clean.chars().map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' }).collect();
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .collect();
+    let ascii: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if clean.is_ascii() && !clean.contains(['"', '\\']) {
         return format!("{kind}; filename=\"{ascii}\"");
     }
@@ -331,14 +474,26 @@ mod disposition_tests {
 
     #[test]
     fn names_outside_ascii_get_filename_star() {
-        assert_eq!(content_disposition("attachment", "a.pdf"), "attachment; filename=\"a.pdf\"");
+        assert_eq!(
+            content_disposition("attachment", "a.pdf"),
+            "attachment; filename=\"a.pdf\""
+        );
         assert_eq!(
             content_disposition("attachment", "Übersicht März.pdf"),
             "attachment; filename=\"_bersicht M_rz.pdf\"; filename*=UTF-8''%C3%9Cbersicht%20M%C3%A4rz.pdf"
         );
-        assert_eq!(content_disposition("inline", "a\"b\r\n.txt"), "inline; filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt");
+        assert_eq!(
+            content_disposition("inline", "a\"b\r\n.txt"),
+            "inline; filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt"
+        );
         // a right-to-left override would turn `invoice\u{202E}fdp.exe` into `invoiceexe.pdf` on screen
-        assert_eq!(content_disposition("attachment", "invoice\u{202E}fdp.exe"), "attachment; filename=\"invoicefdp.exe\"");
-        assert_eq!(content_disposition("attachment", "a\u{200B}b\u{FEFF}.pdf"), "attachment; filename=\"ab.pdf\"");
+        assert_eq!(
+            content_disposition("attachment", "invoice\u{202E}fdp.exe"),
+            "attachment; filename=\"invoicefdp.exe\""
+        );
+        assert_eq!(
+            content_disposition("attachment", "a\u{200B}b\u{FEFF}.pdf"),
+            "attachment; filename=\"ab.pdf\""
+        );
     }
 }

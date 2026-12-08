@@ -43,7 +43,12 @@ pub(crate) async fn recorded_hashes<C: GenericClient>(
         .await
         .map_err(db)?
         .iter()
-        .map(|r| (r.get(0), r.get::<_, Option<String>>(1).filter(|h| !h.is_empty())))
+        .map(|r| {
+            (
+                r.get(0),
+                r.get::<_, Option<String>>(1).filter(|h| !h.is_empty()),
+            )
+        })
         .collect())
 }
 
@@ -170,9 +175,7 @@ impl Store {
             let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == name) else {
                 continue;
             };
-            if !inactive.contains(&name)
-                && !crate::order::recorded_is_current(m, hash.as_deref())
-            {
+            if !inactive.contains(&name) && !crate::order::recorded_is_current(m, hash.as_deref()) {
                 out.push(name);
             }
         }
@@ -557,7 +560,10 @@ impl Store {
             .get(0);
         let inactive = self.inactive_modules(&**c, tenant).await?;
         let (development, operator): (bool, bool) = c
-            .query_opt("SELECT development, operator FROM tenant WHERE id=$1", &[&tenant])
+            .query_opt(
+                "SELECT development, operator FROM tenant WHERE id=$1",
+                &[&tenant],
+            )
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1)))
@@ -586,6 +592,7 @@ impl Store {
             hide_limit: None,
             order: Default::default(),
             requested: false,
+            delegated: None,
             pane_op: None,
         })
     }

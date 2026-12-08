@@ -3,7 +3,12 @@
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
-    Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn main() {
@@ -15,6 +20,12 @@ fn main() {
             println!("cargo:rerun-if-changed={dir}/{r}");
         }
     }
-    let rev = std::env::var("I3CM_REV").ok().filter(|s| !s.is_empty()).or_else(|| git(&["rev-parse", "--short=12", "HEAD"]));
-    println!("cargo:rustc-env=I3CM_REV={}", rev.unwrap_or_else(|| "unknown".into()));
+    let rev = std::env::var("I3CM_REV")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| git(&["rev-parse", "--short=12", "HEAD"]));
+    println!(
+        "cargo:rustc-env=I3CM_REV={}",
+        rev.unwrap_or_else(|| "unknown".into())
+    );
 }

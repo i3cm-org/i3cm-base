@@ -45,7 +45,10 @@ const WIDTH: usize = 1 << 16;
 const PIECE: usize = 512;
 
 /// Elements whose content is not text a reader sees, or is active.
-const SKIP: [&str; 13] = ["script", "style", "head", "noscript", "template", "iframe", "object", "embed", "svg", "math", "form", "img", "picture"];
+const SKIP: [&str; 13] = [
+    "script", "style", "head", "noscript", "template", "iframe", "object", "embed", "svg", "math",
+    "form", "img", "picture",
+];
 
 /// Why HTML was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +62,17 @@ pub(crate) enum Refused {
 /// `<` followed by a letter or `/`: every start and end tag, and some text
 /// that only looks like one, so never fewer than the parser sees.
 pub(crate) fn tags(html: &str) -> usize {
-    html.as_bytes().windows(2).filter(|w| w[0] == b'<' && (w[1].is_ascii_alphabetic() || w[1] == b'/')).count()
+    html.as_bytes()
+        .windows(2)
+        .filter(|w| w[0] == b'<' && (w[1].is_ascii_alphabetic() || w[1] == b'/'))
+        .count()
 }
 
 fn config() -> html2text::config::Config<TrivialDecorator> {
-    html2text::config::with_decorator(TrivialDecorator::new()).raw_mode(true).no_table_borders().no_link_wrapping()
+    html2text::config::with_decorator(TrivialDecorator::new())
+        .raw_mode(true)
+        .no_table_borders()
+        .no_link_wrapping()
 }
 
 /// The parsed tree and its depth, or why it is not read.
@@ -76,9 +85,21 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
     let deepest = Rc::new(Cell::new(0usize));
     let steps = Rc::new(Cell::new(0usize));
     let elements = Rc::new(Cell::new(0usize));
-    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), steps: steps.clone(), elements: elements.clone(), templates: RefCell::new(HashMap::new()) };
+    let guard = DepthGuard {
+        dom: RcDom::default(),
+        deepest: deepest.clone(),
+        steps: steps.clone(),
+        elements: elements.clone(),
+        templates: RefCell::new(HashMap::new()),
+    };
     // As html2text parses: scripting off.
-    let opts = html5ever::ParseOpts { tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() }, ..Default::default() };
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let mut parser = html5ever::parse_document(guard, opts);
     let mut rest = html;
     while !rest.is_empty() {
@@ -135,7 +156,11 @@ impl DepthGuard {
             cur.parent.set(parent.clone());
             match parent.and_then(|w| w.upgrade()) {
                 Some(p) => cur = p,
-                None => match self.templates.borrow().get(&(Rc::as_ptr(&cur) as *const ())) {
+                None => match self
+                    .templates
+                    .borrow()
+                    .get(&(Rc::as_ptr(&cur) as *const ()))
+                {
                     Some(t) => cur = t.clone(),
                     None => break,
                 },
@@ -191,13 +216,25 @@ impl TreeSink for DepthGuard {
         self.dom.append(parent, child);
         self.measure_child(parent);
     }
-    fn append_based_on_parent_node(&self, element: &Handle, prev_element: &Handle, child: NodeOrText<Handle>) {
-        self.dom.append_based_on_parent_node(element, prev_element, child);
+    fn append_based_on_parent_node(
+        &self,
+        element: &Handle,
+        prev_element: &Handle,
+        child: NodeOrText<Handle>,
+    ) {
+        self.dom
+            .append_based_on_parent_node(element, prev_element, child);
         self.measure_child(prev_element);
         self.measure(element);
     }
-    fn append_doctype_to_document(&self, name: StrTendril, public_id: StrTendril, system_id: StrTendril) {
-        self.dom.append_doctype_to_document(name, public_id, system_id)
+    fn append_doctype_to_document(
+        &self,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
+    ) {
+        self.dom
+            .append_doctype_to_document(name, public_id, system_id)
     }
     fn mark_script_already_started(&self, node: &Handle) {
         self.dom.mark_script_already_started(node)
@@ -207,7 +244,9 @@ impl TreeSink for DepthGuard {
     }
     fn get_template_contents(&self, target: &Handle) -> Handle {
         let c = self.dom.get_template_contents(target);
-        self.templates.borrow_mut().insert(Rc::as_ptr(&c) as *const (), target.clone());
+        self.templates
+            .borrow_mut()
+            .insert(Rc::as_ptr(&c) as *const (), target.clone());
         c
     }
     fn same_node(&self, x: &Handle, y: &Handle) -> bool {
@@ -223,7 +262,12 @@ impl TreeSink for DepthGuard {
     fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<Attribute>) {
         self.dom.add_attrs_if_missing(target, attrs)
     }
-    fn associate_with_form(&self, target: &Handle, form: &Handle, nodes: (&Handle, Option<&Handle>)) {
+    fn associate_with_form(
+        &self,
+        target: &Handle,
+        form: &Handle,
+        nodes: (&Handle, Option<&Handle>),
+    ) {
         self.dom.associate_with_form(target, form, nodes)
     }
     fn remove_from_parent(&self, target: &Handle) {
@@ -242,8 +286,14 @@ impl TreeSink for DepthGuard {
     fn allow_declarative_shadow_roots(&self, intended_parent: &Handle) -> bool {
         self.dom.allow_declarative_shadow_roots(intended_parent)
     }
-    fn attach_declarative_shadow(&self, location: &Handle, template: &Handle, attrs: &[Attribute]) -> bool {
-        self.dom.attach_declarative_shadow(location, template, attrs)
+    fn attach_declarative_shadow(
+        &self,
+        location: &Handle,
+        template: &Handle,
+        attrs: &[Attribute],
+    ) -> bool {
+        self.dom
+            .attach_declarative_shadow(location, template, attrs)
     }
 }
 
@@ -277,7 +327,9 @@ fn prune(dom: &RcDom) {
 pub(crate) fn render(dom: RcDom) -> String {
     prune(&dom);
     let cfg = config();
-    cfg.dom_to_render_tree(&dom).and_then(|t| cfg.render_to_string(t, WIDTH)).unwrap_or_default()
+    cfg.dom_to_render_tree(&dom)
+        .and_then(|t| cfg.render_to_string(t, WIDTH))
+        .unwrap_or_default()
 }
 
 /// The text of `html`, or why it is not read.
@@ -297,16 +349,40 @@ mod tests {
     #[test]
     fn links_images_and_active_content_leave_no_trace() {
         let t = text("<p>Ein <a href=\"https://x.y/z\">Link</a> und <img src=a.png alt=\"Bild\"> Ende</p><noscript>ns</noscript><form>f<input value=v></form><svg><text>s</text></svg><script>x()</script>").unwrap();
-        assert_eq!(t.split_whitespace().collect::<Vec<_>>().join(" "), "Ein Link und Ende");
+        assert_eq!(
+            t.split_whitespace().collect::<Vec<_>>().join(" "),
+            "Ein Link und Ende"
+        );
     }
 
     #[test]
     fn real_depth_counts_not_the_tags() {
         // Stray end tags and `/>` on ordinary elements do not close anything.
-        for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect(), "<template>".repeat(3_000), (0..3_000).map(|i| format!("<b id={i}><p>")).collect::<String>() + "x"] {
-            assert!(matches!(parse(&h), Err(Refused::TooDeep | Refused::TooMuchWork | Refused::TooManyElements)), "{}", &h[..30]);
+        for h in [
+            "<div></x>".repeat(3_000),
+            "<div/>".repeat(3_000),
+            (0..3_000)
+                .map(|i| format!("<div><object id={i}></div>"))
+                .collect(),
+            "<template>".repeat(3_000),
+            (0..3_000)
+                .map(|i| format!("<b id={i}><p>"))
+                .collect::<String>()
+                + "x",
+        ] {
+            assert!(
+                matches!(
+                    parse(&h),
+                    Err(Refused::TooDeep | Refused::TooMuchWork | Refused::TooManyElements)
+                ),
+                "{}",
+                &h[..30]
+            );
         }
-        assert_eq!(parse(&"<p>x".repeat(MAX_TAGS + 1)).err(), Some(Refused::TooManyTags));
+        assert_eq!(
+            parse(&"<p>x".repeat(MAX_TAGS + 1)).err(),
+            Some(Refused::TooManyTags)
+        );
         let (_, d) = parse("<div><p>a<br>b</p></div>").unwrap();
         assert!(d < 10, "{d}");
         assert_eq!(tags("a < b, <1>, <b>x</b>"), 2);
@@ -316,7 +392,11 @@ mod tests {
     fn foster_parenting_stays_shallow_and_quick() {
         let t = std::time::Instant::now();
         let (_, d) = parse(&"<table><div>".repeat(3_000)).unwrap();
-        assert!(d <= MAX_DEPTH && t.elapsed().as_secs() < 10, "{d} {:?}", t.elapsed());
+        assert!(
+            d <= MAX_DEPTH && t.elapsed().as_secs() < 10,
+            "{d} {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
@@ -336,7 +416,11 @@ mod tests {
         assert!(tags(&h) > 60_000 && tags(&h) <= MAX_TAGS, "{}", tags(&h));
         let t = std::time::Instant::now();
         let (_, d) = parse(&h).unwrap();
-        assert!(d < 10 && t.elapsed().as_secs() < 20, "{d} {:?}", t.elapsed());
+        assert!(
+            d < 10 && t.elapsed().as_secs() < 20,
+            "{d} {:?}",
+            t.elapsed()
+        );
         // and what the callers do with it
         let t = std::time::Instant::now();
         let txt = text(&h).unwrap();
@@ -358,16 +442,33 @@ mod tests {
     fn reconstructed_formatting_runs_out_of_steps() {
         // Formatting elements closed by a block end tag stay active and are
         // re-created, nested, before every later text.
-        for (k, tail, n) in [(1_990, "<div>x</div>", 95_000), (1_990, "<p>x", 95_000), (10, "<p>x", 390_000), (3, "<p>x", 390_000)] {
+        for (k, tail, n) in [
+            (1_990, "<div>x</div>", 95_000),
+            (1_990, "<p>x", 95_000),
+            (10, "<p>x", 390_000),
+            (3, "<p>x", 390_000),
+        ] {
             let open: String = (0..k).map(|k| format!("<div><i id={k}>x</div>")).collect();
             let h = open + &tail.repeat(n);
             CREATED.with(|c| c.set(0));
             let t = std::time::Instant::now();
-            assert!(matches!(parse(&h), Err(Refused::TooMuchWork | Refused::TooDeep | Refused::TooManyElements)), "{k} {tail}");
+            assert!(
+                matches!(
+                    parse(&h),
+                    Err(Refused::TooMuchWork | Refused::TooDeep | Refused::TooManyElements)
+                ),
+                "{k} {tail}"
+            );
             let created = CREATED.with(|c| c.get());
-            eprintln!("reconstruction {k} {tail}: {:?}, {created} elements", t.elapsed());
+            eprintln!(
+                "reconstruction {k} {tail}: {:?}, {created} elements",
+                t.elapsed()
+            );
             // The budget, plus at most one piece's overshoot.
-            assert!(created < 2 * tags(&h) + EXTRA_ELEMENTS + 50_000, "{created}");
+            assert!(
+                created < 2 * tags(&h) + EXTRA_ELEMENTS + 50_000,
+                "{created}"
+            );
             assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
         }
     }
@@ -387,9 +488,17 @@ mod tests {
 
     #[test]
     fn rendering_at_the_depth_limit_fits_a_small_stack() {
-        for h in ["<div>".repeat(1_900) + "x", "<table><tr><td>".repeat(450) + "x"] {
+        for h in [
+            "<div>".repeat(1_900) + "x",
+            "<table><tr><td>".repeat(450) + "x",
+        ] {
             let t = std::time::Instant::now();
-            let r = std::thread::Builder::new().stack_size(512 << 10).spawn(move || text(&h)).unwrap().join().unwrap();
+            let r = std::thread::Builder::new()
+                .stack_size(512 << 10)
+                .spawn(move || text(&h))
+                .unwrap()
+                .join()
+                .unwrap();
             assert!(r.unwrap().contains('x'));
             assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
         }

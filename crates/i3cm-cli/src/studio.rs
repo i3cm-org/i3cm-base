@@ -8,7 +8,7 @@
 
 use crate::api::Api;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,10 @@ pub const SOURCE_DIR: &str = "i3cm";
 
 /// Hex SHA-256 of some bytes.
 pub fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The repository root: the first directory from `start` upwards that holds `i3cm/module.ts`.
@@ -47,7 +50,10 @@ pub fn module_name(module_ts: &str) -> Option<String> {
     let body = &rest[open..rest[open..].find('}').map(|i| open + i)?];
     let at = body.find("name")?;
     let after = body[at + 4..].trim_start().strip_prefix(':')?.trim_start();
-    let quote = after.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let quote = after
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\'' | '`'))?;
     let value = &after[1..];
     let end = value.find(quote)?;
     Some(value[..end].to_string()).filter(|s| !s.is_empty())
@@ -72,8 +78,17 @@ pub fn disk_files(repo: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
             if t.is_dir() {
                 stack.push(p);
             } else if t.is_file() {
-                let rel = p.strip_prefix(&root).map_err(|e| e.to_string())?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-                out.insert(rel, std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
+                let rel = p
+                    .strip_prefix(&root)
+                    .map_err(|e| e.to_string())?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.insert(
+                    rel,
+                    std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?,
+                );
             }
         }
     }
@@ -98,7 +113,9 @@ pub enum State {
     ChangedOnDisk,
     ChangedBoth,
     /// Only in the tenant: new there (`known` false) or deleted on disk since the last sync.
-    OnlyTenant { known: bool },
+    OnlyTenant {
+        known: bool,
+    },
     /// Only on disk: new there (or deleted in the tenant; the tenant keeps no trace of that).
     OnlyDisk,
 }
@@ -117,18 +134,32 @@ impl State {
     }
     /// `load` would throw away a change made in the tenant.
     pub fn blocks_load(self) -> bool {
-        matches!(self, State::ChangedInTenant | State::ChangedBoth | State::OnlyTenant { known: false })
+        matches!(
+            self,
+            State::ChangedInTenant | State::ChangedBoth | State::OnlyTenant { known: false }
+        )
     }
     /// `save` would throw away a change made on disk.
     pub fn blocks_save(self) -> bool {
-        matches!(self, State::ChangedOnDisk | State::ChangedBoth | State::OnlyDisk | State::OnlyTenant { known: true })
+        matches!(
+            self,
+            State::ChangedOnDisk
+                | State::ChangedBoth
+                | State::OnlyDisk
+                | State::OnlyTenant { known: true }
+        )
     }
 }
 
 /// State of every path that occurs on either side, sorted by path.
 pub fn compare(tenant: &[TenantFile], disk: &BTreeMap<String, Vec<u8>>) -> Vec<(String, State)> {
-    let by_path: BTreeMap<&str, &TenantFile> = tenant.iter().map(|f| (f.path.as_str(), f)).collect();
-    let paths: BTreeSet<&str> = by_path.keys().copied().chain(disk.keys().map(|s| s.as_str())).collect();
+    let by_path: BTreeMap<&str, &TenantFile> =
+        tenant.iter().map(|f| (f.path.as_str(), f)).collect();
+    let paths: BTreeSet<&str> = by_path
+        .keys()
+        .copied()
+        .chain(disk.keys().map(|s| s.as_str()))
+        .collect();
     paths
         .into_iter()
         .map(|p| {
@@ -148,7 +179,9 @@ pub fn compare(tenant: &[TenantFile], disk: &BTreeMap<String, Vec<u8>>) -> Vec<(
                         }
                     }
                 }
-                (Some(t), None) => State::OnlyTenant { known: t.disk_hash.is_some() },
+                (Some(t), None) => State::OnlyTenant {
+                    known: t.disk_hash.is_some(),
+                },
                 (None, Some(_)) => State::OnlyDisk,
                 (None, None) => unreachable!(),
             };
@@ -159,7 +192,17 @@ pub fn compare(tenant: &[TenantFile], disk: &BTreeMap<String, Vec<u8>>) -> Vec<(
 
 /// Paths that stop `load` or `save` (without `--force`).
 pub fn conflicts(states: &[(String, State)], for_load: bool) -> Vec<(String, State)> {
-    states.iter().filter(|(_, s)| if for_load { s.blocks_load() } else { s.blocks_save() }).cloned().collect()
+    states
+        .iter()
+        .filter(|(_, s)| {
+            if for_load {
+                s.blocks_load()
+            } else {
+                s.blocks_save()
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// What `load` changes in the tenant.
@@ -204,7 +247,12 @@ pub fn plan_save(states: &[(String, State)]) -> SavePlan {
 
 /// A path that is safe to write below `i3cm/`: relative, no `..`, no empty or hidden parts.
 pub fn safe_path(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
 }
 
 /// Refuses to write `rel` below `root` when `root` or any existing part of the way, the file itself
@@ -212,7 +260,10 @@ pub fn safe_path(path: &str) -> bool {
 pub fn no_symlinks(root: &Path, rel: &str) -> Result<(), String> {
     let mut at = root.to_path_buf();
     let check = |p: &Path| match std::fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => Err(format!("{}: is a symbolic link; not written through it", p.display())),
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{}: is a symbolic link; not written through it",
+            p.display()
+        )),
         _ => Ok(()),
     };
     check(&at)?;
@@ -237,21 +288,43 @@ pub fn rfc3339(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 fn now() -> String {
-    rfc3339(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+    rfc3339(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
 }
 
 /// `git describe --always --dirty` of the repository, if git is there.
 fn revision(repo: &Path) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(repo).args(["describe", "--always", "--dirty"]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["describe", "--always", "--dirty"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn attr<'a>(obj: &'a Value, ty: &str, name: &str) -> Option<&'a Value> {
-    obj["parts"].as_array()?.iter().find(|p| p["type"] == ty).map(|p| &p["attributes"][name])
+    obj["parts"]
+        .as_array()?
+        .iter()
+        .find(|p| p["type"] == ty)
+        .map(|p| &p["attributes"][name])
 }
 
 /// The module under development and its files, as the tenant holds them.
@@ -273,7 +346,9 @@ const MAX_PAGES: usize = 500;
 /// The server leaves out items the caller cannot read, so a short page is not the last: reading
 /// ends at an empty page, at a page that brings no new id, or after [`MAX_PAGES`] (an error).
 /// Items are kept once per id.
-pub fn read_pages(mut page: impl FnMut(usize) -> Result<Vec<Value>, String>) -> Result<Vec<Value>, String> {
+pub fn read_pages(
+    mut page: impl FnMut(usize) -> Result<Vec<Value>, String>,
+) -> Result<Vec<Value>, String> {
     let mut seen = BTreeSet::new();
     let mut out = vec![];
     for n in 0..MAX_PAGES {
@@ -289,42 +364,87 @@ pub fn read_pages(mut page: impl FnMut(usize) -> Result<Vec<Value>, String>) -> 
             return Ok(out);
         }
     }
-    Err(format!("more than {MAX_PAGES} pages of files; the server may ignore offset"))
+    Err(format!(
+        "more than {MAX_PAGES} pages of files; the server may ignore offset"
+    ))
 }
 
 fn fetch(api: &Api, name: &str) -> Result<Remote, String> {
-    let list = api.get_json(&format!("/types/{CONTAINER_TYPE}/objects"), &[("attr", "name"), ("eq", name), ("limit", "2")])?;
-    let Some(id) = list.as_array().and_then(|a| a.first()).and_then(|o| o["id"].as_str()).map(String::from) else {
-        return Ok(Remote { container: None, room: None, files: vec![] });
+    let list = api.get_json(
+        &format!("/types/{CONTAINER_TYPE}/objects"),
+        &[("attr", "name"), ("eq", name), ("limit", "2")],
+    )?;
+    let Some(id) = list
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|o| o["id"].as_str())
+        .map(String::from)
+    else {
+        return Ok(Remote {
+            container: None,
+            room: None,
+            files: vec![],
+        });
     };
     let container = api.get_json(&format!("/objects/{id}"), &[])?;
-    let room = container["rooms"].as_array().and_then(|r| r.first()).and_then(|r| r.as_str()).map(String::from);
+    let room = container["rooms"]
+        .as_array()
+        .and_then(|r| r.first())
+        .and_then(|r| r.as_str())
+        .map(String::from);
     let ends = read_pages(|offset| {
         let offset = offset.to_string();
-        let page = api.get_json(&format!("/objects/{id}/ends/{FILE_END}"), &[("limit", PAGE_STR), ("offset", &offset)])?;
+        let page = api.get_json(
+            &format!("/objects/{id}/ends/{FILE_END}"),
+            &[("limit", PAGE_STR), ("offset", &offset)],
+        )?;
         Ok(page.as_array().cloned().unwrap_or_default())
     })?;
     let mut files = vec![];
     for e in ends {
         let fid = e["id"].as_str().unwrap_or_default().to_string();
         let obj = api.get_json(&format!("/objects/{fid}"), &[])?;
-        let path = attr(&obj, FILE_TYPE, "path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        let disk_hash = attr(&obj, FILE_TYPE, "diskHash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
-        let content = if obj["content"].is_null() { vec![] } else { api.get_bytes(&format!("/objects/{fid}/content"), &[])? };
-        files.push(TenantFile { id: fid, path, content, disk_hash });
+        let path = attr(&obj, FILE_TYPE, "path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let disk_hash = attr(&obj, FILE_TYPE, "diskHash")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let content = if obj["content"].is_null() {
+            vec![]
+        } else {
+            api.get_bytes(&format!("/objects/{fid}/content"), &[])?
+        };
+        files.push(TenantFile {
+            id: fid,
+            path,
+            content,
+            disk_hash,
+        });
     }
     let mut seen = BTreeSet::new();
     for f in &files {
         if !seen.insert(f.path.as_str()) {
-            return Err(format!("the tenant holds {} twice in module {name}; delete one in the studio", f.path));
+            return Err(format!(
+                "the tenant holds {} twice in module {name}; delete one in the studio",
+                f.path
+            ));
         }
     }
-    Ok(Remote { container: Some(id), room, files })
+    Ok(Remote {
+        container: Some(id),
+        room,
+        files,
+    })
 }
 
 /// Whether a `.gitignore` already ignores `.i3cm/` (one of the four usual spellings on a line).
 pub fn ignores_repo_dir(gitignore: &str) -> bool {
-    gitignore.lines().any(|l| matches!(l.trim(), ".i3cm" | ".i3cm/" | "/.i3cm" | "/.i3cm/"))
+    gitignore
+        .lines()
+        .any(|l| matches!(l.trim(), ".i3cm" | ".i3cm/" | "/.i3cm" | "/.i3cm/"))
 }
 
 /// The `.gitignore` with `.i3cm/` added, or `None` if it already ignores it.
@@ -345,7 +465,9 @@ pub fn with_repo_dir_ignored(gitignore: &str) -> Option<String> {
 pub fn check_tenant(me: &Value, tenant: &str) -> Result<(), String> {
     let t = &me["_tenant"];
     if let Some(name) = t["name"].as_str().filter(|n| *n != tenant) {
-        return Err(format!("the token belongs to tenant {name}, not to {tenant}"));
+        return Err(format!(
+            "the token belongs to tenant {name}, not to {tenant}"
+        ));
     }
     if t["development"].as_bool() != Some(true) {
         return Err(format!("tenant {tenant} is not a development tenant"));
@@ -358,9 +480,12 @@ pub fn check_tenant(me: &Value, tenant: &str) -> Result<(), String> {
 type Local = (PathBuf, String, BTreeMap<String, Vec<u8>>);
 
 fn local(start: &Path) -> Result<Local, String> {
-    let repo = find_repo(start).ok_or_else(|| format!("no {SOURCE_DIR}/module.ts in {} or above", start.display()))?;
-    let module_ts = std::fs::read_to_string(repo.join(SOURCE_DIR).join("module.ts")).map_err(|e| e.to_string())?;
-    let name = module_name(&module_ts).ok_or("module.ts names no module (export const module = { name: \"…\" })")?;
+    let repo = find_repo(start)
+        .ok_or_else(|| format!("no {SOURCE_DIR}/module.ts in {} or above", start.display()))?;
+    let module_ts = std::fs::read_to_string(repo.join(SOURCE_DIR).join("module.ts"))
+        .map_err(|e| e.to_string())?;
+    let name = module_name(&module_ts)
+        .ok_or("module.ts names no module (export const module = { name: \"…\" })")?;
     let files = disk_files(&repo)?;
     Ok((repo, name, files))
 }
@@ -372,7 +497,9 @@ fn report(states: &[(String, State)]) {
 }
 
 fn refuse(what: &str, list: &[(String, State)]) -> Result<i32, String> {
-    eprintln!("i3cm studio {what}: stopped, it would throw away these changes (use --force to go on):");
+    eprintln!(
+        "i3cm studio {what}: stopped, it would throw away these changes (use --force to go on):"
+    );
     for (p, s) in list {
         eprintln!("  {:<22} {p}", s.label());
     }
@@ -393,12 +520,21 @@ pub fn status(api: &Api, start: &Path) -> Result<i32, String> {
 /// and changed files, deleted files, the hashes of the disk state, time and revision. One order,
 /// all or nothing. `room` is the room of the module: a missing container and every new file are
 /// created in it (without one, the server files them in the root room).
-pub fn load_ops(name: &str, room: Option<&str>, remote: &Remote, disk: &BTreeMap<String, Vec<u8>>, plan: &LoadPlan, now: &str, revision: Option<&str>) -> Vec<Value> {
+pub fn load_ops(
+    name: &str,
+    room: Option<&str>,
+    remote: &Remote,
+    disk: &BTreeMap<String, Vec<u8>>,
+    plan: &LoadPlan,
+    now: &str,
+    revision: Option<&str>,
+) -> Vec<Value> {
     let mut ops = vec![];
     let container = match &remote.container {
         Some(id) => id.clone(),
         None => {
-            let mut op = json!({"op": "create", "ref": "m", "types": {CONTAINER_TYPE: {"name": name}}});
+            let mut op =
+                json!({"op": "create", "ref": "m", "types": {CONTAINER_TYPE: {"name": name}}});
             if let Some(room) = room {
                 op["room"] = json!(room);
             }
@@ -406,7 +542,11 @@ pub fn load_ops(name: &str, room: Option<&str>, remote: &Remote, disk: &BTreeMap
             "m".to_string()
         }
     };
-    let mut ids: BTreeMap<&str, String> = remote.files.iter().map(|f| (f.path.as_str(), f.id.clone())).collect();
+    let mut ids: BTreeMap<&str, String> = remote
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.id.clone()))
+        .collect();
     for (i, p) in plan.create.iter().enumerate() {
         let r = format!("f{i}");
         let mut op = json!({"op": "create", "ref": r, "types": {FILE_TYPE: {"path": p}}});
@@ -455,12 +595,28 @@ pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     // room the caller may read) the studio room.
     let room = match &remote.room {
         Some(r) => Some(r.clone()),
-        None if remote.container.is_none() || !plan.create.is_empty() => api.get_json("/rooms", &[])?[ROOM].as_str().map(String::from),
+        None if remote.container.is_none() || !plan.create.is_empty() => api
+            .get_json("/rooms", &[])?[ROOM]
+            .as_str()
+            .map(String::from),
         None => None,
     };
-    let ops = load_ops(&name, room.as_deref(), &remote, &disk, &plan, &now(), revision(&repo).as_deref());
+    let ops = load_ops(
+        &name,
+        room.as_deref(),
+        &remote,
+        &disk,
+        &plan,
+        &now(),
+        revision(&repo).as_deref(),
+    );
     api.post_json("/orders", &json!({"ops": ops}))?;
-    println!("i3cm studio load: module {name}: {} new, {} changed, {} deleted", plan.create.len(), plan.update.len(), plan.delete.len());
+    println!(
+        "i3cm studio load: module {name}: {} new, {} changed, {} deleted",
+        plan.create.len(),
+        plan.update.len(),
+        plan.delete.len()
+    );
     Ok(0)
 }
 
@@ -469,7 +625,9 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let (repo, name, disk) = local(start)?;
     let remote = fetch(api, &name)?;
     let Some(container) = remote.container.clone() else {
-        return Err(format!("module {name} is not in the tenant (i3cm studio load first)"));
+        return Err(format!(
+            "module {name} is not in the tenant (i3cm studio load first)"
+        ));
     };
     for f in &remote.files {
         if !safe_path(&f.path) {
@@ -483,14 +641,25 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     }
     let plan = plan_save(&states);
     let root = repo.join(SOURCE_DIR);
-    let by_path: BTreeMap<&str, &TenantFile> = remote.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let by_path: BTreeMap<&str, &TenantFile> =
+        remote.files.iter().map(|f| (f.path.as_str(), f)).collect();
     // stage first: every new content goes to a hidden sibling; only when all are written are they
     // renamed into place and the deleted files removed, so a failing write changes nothing
-    let staged: Vec<(PathBuf, PathBuf)> = plan.write.iter().map(|p| {
-        let target = root.join(p);
-        let tmp = target.with_file_name(format!(".{}.i3cm-save", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-        (tmp, target)
-    }).collect();
+    let staged: Vec<(PathBuf, PathBuf)> = plan
+        .write
+        .iter()
+        .map(|p| {
+            let target = root.join(p);
+            let tmp = target.with_file_name(format!(
+                ".{}.i3cm-save",
+                target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+            (tmp, target)
+        })
+        .collect();
     for p in plan.write.iter().chain(plan.delete.iter()) {
         no_symlinks(&repo, &format!("{SOURCE_DIR}/{p}"))?;
     }
@@ -499,7 +668,8 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
             if let Some(dir) = target.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            std::fs::write(tmp, &by_path[p.as_str()].content).map_err(|e| format!("{}: {e}", target.display()))?;
+            std::fs::write(tmp, &by_path[p.as_str()].content)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
         }
         Ok(())
     })();
@@ -517,9 +687,15 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
         std::fs::remove_file(&target).map_err(|e| format!("{}: {e}", target.display()))?;
     }
     let mut ops: Vec<Value> = remote.files.iter().map(|f| json!({"op": "update", "id": f.id, "types": {FILE_TYPE: {"diskHash": hash(&f.content)}}})).collect();
-    ops.push(json!({"op": "update", "id": container, "types": {CONTAINER_TYPE: {"savedAt": now()}}}));
+    ops.push(
+        json!({"op": "update", "id": container, "types": {CONTAINER_TYPE: {"savedAt": now()}}}),
+    );
     api.post_json("/orders", &json!({"ops": ops}))?;
-    println!("i3cm studio save: module {name}: {} written, {} deleted", plan.write.len(), plan.delete.len());
+    println!(
+        "i3cm studio save: module {name}: {} written, {} deleted",
+        plan.write.len(),
+        plan.delete.len()
+    );
     Ok(0)
 }
 
@@ -528,15 +704,29 @@ mod tests {
     use super::*;
 
     fn tf(path: &str, content: &str, disk_hash: Option<&str>) -> TenantFile {
-        TenantFile { id: format!("id-{path}"), path: path.into(), content: content.as_bytes().to_vec(), disk_hash: disk_hash.map(|s| hash(s.as_bytes())) }
+        TenantFile {
+            id: format!("id-{path}"),
+            path: path.into(),
+            content: content.as_bytes().to_vec(),
+            disk_hash: disk_hash.map(|s| hash(s.as_bytes())),
+        }
     }
     fn disk(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
-        files.iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect()
+        files
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.as_bytes().to_vec()))
+            .collect()
     }
 
     #[test]
     fn module_name_is_read_without_running_the_file() {
-        assert_eq!(module_name("import x;\nexport const module = { name: \"studio\", requires: [\"base\"] };").as_deref(), Some("studio"));
+        assert_eq!(
+            module_name(
+                "import x;\nexport const module = { name: \"studio\", requires: [\"base\"] };"
+            )
+            .as_deref(),
+            Some("studio")
+        );
         assert_eq!(module_name("export const module = {\n  requires: ['base'],\n  name: 'dms', mandatory: true,\n};").as_deref(), Some("dms"));
         assert_eq!(module_name("export const rooms = [];"), None);
         assert_eq!(module_name("export const module = { name: \"\" };"), None);
@@ -553,7 +743,14 @@ mod tests {
             tf("gone.ts", "f", Some("f")),
             tf("unsynced.ts", "g", None),
         ];
-        let d = disk(&[("same.ts", "a"), ("tenant.ts", "b"), ("disk.ts", "c2"), ("both.ts", "d3"), ("newdisk.ts", "h"), ("unsynced.ts", "g2")]);
+        let d = disk(&[
+            ("same.ts", "a"),
+            ("tenant.ts", "b"),
+            ("disk.ts", "c2"),
+            ("both.ts", "d3"),
+            ("newdisk.ts", "h"),
+            ("unsynced.ts", "g2"),
+        ]);
         let s: BTreeMap<String, State> = compare(&t, &d).into_iter().collect();
         assert_eq!(s["same.ts"], State::Same);
         assert_eq!(s["tenant.ts"], State::ChangedInTenant);
@@ -562,7 +759,11 @@ mod tests {
         assert_eq!(s["newtenant.ts"], State::OnlyTenant { known: false });
         assert_eq!(s["gone.ts"], State::OnlyTenant { known: true });
         assert_eq!(s["newdisk.ts"], State::OnlyDisk);
-        assert_eq!(s["unsynced.ts"], State::ChangedBoth, "different without a known common state counts as both");
+        assert_eq!(
+            s["unsynced.ts"],
+            State::ChangedBoth,
+            "different without a known common state counts as both"
+        );
         let names: Vec<String> = compare(&t, &d).into_iter().map(|(p, _)| p).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -571,56 +772,142 @@ mod tests {
 
     #[test]
     fn load_and_save_refuse_what_they_would_throw_away() {
-        let t = vec![tf("tenant.ts", "b2", Some("b")), tf("disk.ts", "c", Some("c")), tf("gone.ts", "f", Some("f")), tf("new.ts", "n", None)];
+        let t = vec![
+            tf("tenant.ts", "b2", Some("b")),
+            tf("disk.ts", "c", Some("c")),
+            tf("gone.ts", "f", Some("f")),
+            tf("new.ts", "n", None),
+        ];
         let d = disk(&[("tenant.ts", "b"), ("disk.ts", "c2"), ("local.ts", "l")]);
         let states = compare(&t, &d);
-        let load: Vec<String> = conflicts(&states, true).into_iter().map(|(p, _)| p).collect();
-        let save: Vec<String> = conflicts(&states, false).into_iter().map(|(p, _)| p).collect();
+        let load: Vec<String> = conflicts(&states, true)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let save: Vec<String> = conflicts(&states, false)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
         assert_eq!(load, ["new.ts", "tenant.ts"]);
         assert_eq!(save, ["disk.ts", "gone.ts", "local.ts"]);
     }
 
     #[test]
     fn plans() {
-        let t = vec![tf("same.ts", "a", Some("a")), tf("changed.ts", "x", Some("y")), tf("onlytenant.ts", "o", Some("o"))];
+        let t = vec![
+            tf("same.ts", "a", Some("a")),
+            tf("changed.ts", "x", Some("y")),
+            tf("onlytenant.ts", "o", Some("o")),
+        ];
         let d = disk(&[("same.ts", "a"), ("changed.ts", "y2"), ("onlydisk.ts", "n")]);
         let states = compare(&t, &d);
-        assert_eq!(plan_load(&states), LoadPlan { create: vec!["onlydisk.ts".into()], update: vec!["changed.ts".into()], delete: vec!["onlytenant.ts".into()] });
-        assert_eq!(plan_save(&states), SavePlan { write: vec!["changed.ts".into(), "onlytenant.ts".into()], delete: vec!["onlydisk.ts".into()] });
+        assert_eq!(
+            plan_load(&states),
+            LoadPlan {
+                create: vec!["onlydisk.ts".into()],
+                update: vec!["changed.ts".into()],
+                delete: vec!["onlytenant.ts".into()]
+            }
+        );
+        assert_eq!(
+            plan_save(&states),
+            SavePlan {
+                write: vec!["changed.ts".into(), "onlytenant.ts".into()],
+                delete: vec!["onlydisk.ts".into()]
+            }
+        );
     }
 
     #[test]
     fn load_is_one_order_with_contents() {
-        let remote = Remote { container: None, room: None, files: vec![tf("old.ts", "o", Some("o")), tf("changed.ts", "x", Some("x"))] };
-        let d = disk(&[("changed.ts", "y"), ("module.ts", "export const module = { name: \"demo\" };")]);
-        let plan = plan_load(&compare(&remote.files, &d));
-        let ops = load_ops("demo", Some("room-1"), &remote, &d, &plan, "2026-11-27T00:00:00Z", Some("v1-2-gabc"));
-        let kinds: Vec<String> = ops.iter().map(|o| format!("{}:{}", o["op"].as_str().unwrap(), o["id"].as_str().or(o["ref"].as_str()).unwrap_or(""))).collect();
-        assert_eq!(kinds, [
-            "create:m", "create:f0", "link:", "content:f0", "content:id-changed.ts", "delete:id-old.ts",
-            "update:id-changed.ts", "update:f0", "update:m",
+        let remote = Remote {
+            container: None,
+            room: None,
+            files: vec![
+                tf("old.ts", "o", Some("o")),
+                tf("changed.ts", "x", Some("x")),
+            ],
+        };
+        let d = disk(&[
+            ("changed.ts", "y"),
+            ("module.ts", "export const module = { name: \"demo\" };"),
         ]);
+        let plan = plan_load(&compare(&remote.files, &d));
+        let ops = load_ops(
+            "demo",
+            Some("room-1"),
+            &remote,
+            &d,
+            &plan,
+            "2026-11-27T00:00:00Z",
+            Some("v1-2-gabc"),
+        );
+        let kinds: Vec<String> = ops
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}:{}",
+                    o["op"].as_str().unwrap(),
+                    o["id"].as_str().or(o["ref"].as_str()).unwrap_or("")
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "create:m",
+                "create:f0",
+                "link:",
+                "content:f0",
+                "content:id-changed.ts",
+                "delete:id-old.ts",
+                "update:id-changed.ts",
+                "update:f0",
+                "update:m",
+            ]
+        );
         assert_eq!(ops[0]["room"], "room-1");
         assert_eq!(ops[1]["types"][FILE_TYPE]["path"], "module.ts");
         assert_eq!(ops[1]["room"], "room-1");
         assert_eq!(ops[2]["to"], "m");
         assert_eq!(ops[3]["filename"], "module.ts");
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(ops[4]["base64"].as_str().unwrap()).unwrap(), b"y");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(ops[4]["base64"].as_str().unwrap())
+                .unwrap(),
+            b"y"
+        );
         assert_eq!(ops[6]["types"][FILE_TYPE]["diskHash"], hash(b"y"));
         assert_eq!(ops[8]["types"][CONTAINER_TYPE]["revision"], "v1-2-gabc");
     }
 
     #[test]
     fn new_files_of_an_existing_module_go_into_its_room() {
-        let remote = Remote { container: Some("c1".into()), room: Some("room-2".into()), files: vec![tf("changed.ts", "x", Some("x"))] };
+        let remote = Remote {
+            container: Some("c1".into()),
+            room: Some("room-2".into()),
+            files: vec![tf("changed.ts", "x", Some("x"))],
+        };
         let d = disk(&[("changed.ts", "y"), ("new.ts", "n")]);
         let plan = plan_load(&compare(&remote.files, &d));
-        let ops = load_ops("demo", remote.room.as_deref(), &remote, &d, &plan, "2026-11-27T00:00:00Z", None);
+        let ops = load_ops(
+            "demo",
+            remote.room.as_deref(),
+            &remote,
+            &d,
+            &plan,
+            "2026-11-27T00:00:00Z",
+            None,
+        );
         let creates: Vec<&Value> = ops.iter().filter(|o| o["op"] == "create").collect();
         assert_eq!(creates.len(), 1);
         assert_eq!(creates[0]["types"][FILE_TYPE]["path"], "new.ts");
         assert_eq!(creates[0]["room"], "room-2");
-        assert!(ops.iter().filter(|o| o["op"] != "create").all(|o| o.get("room").is_none()));
+        assert!(
+            ops.iter()
+                .filter(|o| o["op"] != "create")
+                .all(|o| o.get("room").is_none())
+        );
         assert_eq!(ops.iter().find(|o| o["op"] == "link").unwrap()["to"], "c1");
     }
 
@@ -630,16 +917,35 @@ mod tests {
         let item = |i: usize| json!({ "id": format!("f{i}") });
         // short pages (unreadable ends left out) do not end reading; the empty page does
         let mut asked = vec![];
-        let got = read_pages(|o| { asked.push(o); Ok(match o { 0 => (0..499).map(item).collect(), 500 => (500..520).map(item).collect(), _ => vec![] }) }).unwrap();
+        let got = read_pages(|o| {
+            asked.push(o);
+            Ok(match o {
+                0 => (0..499).map(item).collect(),
+                500 => (500..520).map(item).collect(),
+                _ => vec![],
+            })
+        })
+        .unwrap();
         assert_eq!((got.len(), asked), (519, vec![0, 500, 1000]));
         // a server that ignores offset: the second page brings nothing new
         let got = read_pages(|_| Ok((0..500).map(item).collect())).unwrap();
         assert_eq!(got.len(), 500);
         // overlapping pages: each id once
-        let got = read_pages(|o| Ok(match o { 0 => (0..500).map(item).collect(), 500 => (499..600).map(item).collect(), _ => vec![] })).unwrap();
+        let got = read_pages(|o| {
+            Ok(match o {
+                0 => (0..500).map(item).collect(),
+                500 => (499..600).map(item).collect(),
+                _ => vec![],
+            })
+        })
+        .unwrap();
         assert_eq!(got.len(), 600);
         // a server that answers new ids forever stops at the limit
-        assert!(read_pages(|o| Ok(vec![item(o)])).unwrap_err().contains("pages"));
+        assert!(
+            read_pages(|o| Ok(vec![item(o)]))
+                .unwrap_err()
+                .contains("pages")
+        );
     }
 
     #[test]
@@ -650,7 +956,11 @@ mod tests {
         std::fs::create_dir_all(base.join("outside")).unwrap();
         std::os::unix::fs::symlink(base.join("outside"), base.join("repo/i3cm/types")).unwrap();
         assert!(no_symlinks(&base.join("repo"), "i3cm/module.ts").is_ok());
-        assert!(no_symlinks(&base.join("repo"), "i3cm/types/a.ts").unwrap_err().contains("symbolic link"));
+        assert!(
+            no_symlinks(&base.join("repo"), "i3cm/types/a.ts")
+                .unwrap_err()
+                .contains("symbolic link")
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -658,7 +968,17 @@ mod tests {
     fn safe_paths_only() {
         assert!(safe_path("types/x.ts"));
         assert!(safe_path("module.ts"));
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", ".hidden", "a/.git/config", "a\\b", "./x"] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            ".hidden",
+            "a/.git/config",
+            "a\\b",
+            "./x",
+        ] {
             assert!(!safe_path(bad), "{bad}");
         }
     }
@@ -678,14 +998,24 @@ mod tests {
         std::fs::create_dir_all(base.join("i3cm/.cache")).unwrap();
         std::fs::create_dir_all(base.join("i3cm/node_modules/x")).unwrap();
         std::fs::create_dir_all(base.join("ops/src")).unwrap();
-        std::fs::write(base.join("i3cm/module.ts"), "export const module = { name: \"demo\" };").unwrap();
+        std::fs::write(
+            base.join("i3cm/module.ts"),
+            "export const module = { name: \"demo\" };",
+        )
+        .unwrap();
         std::fs::write(base.join("i3cm/types/a.ts"), "class A {}").unwrap();
         std::fs::write(base.join("i3cm/.cache/x"), "no").unwrap();
         std::fs::write(base.join("i3cm/node_modules/x/y.js"), "no").unwrap();
         std::fs::write(base.join("ops/src/lib.rs"), "no").unwrap();
-        assert_eq!(find_repo(&base.join("ops/src")).as_deref(), Some(base.as_path()));
+        assert_eq!(
+            find_repo(&base.join("ops/src")).as_deref(),
+            Some(base.as_path())
+        );
         let files = disk_files(&base).unwrap();
-        assert_eq!(files.keys().cloned().collect::<Vec<_>>(), ["module.ts", "types/a.ts"]);
+        assert_eq!(
+            files.keys().cloned().collect::<Vec<_>>(),
+            ["module.ts", "types/a.ts"]
+        );
         assert_eq!(find_repo(Path::new("/")), None);
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -693,25 +1023,48 @@ mod tests {
     #[test]
     fn gitignore_gets_the_repository_directory_once() {
         assert_eq!(with_repo_dir_ignored("").as_deref(), Some(".i3cm/\n"));
-        assert_eq!(with_repo_dir_ignored("target/").as_deref(), Some("target/\n.i3cm/\n"));
-        assert_eq!(with_repo_dir_ignored("target/\n").as_deref(), Some("target/\n.i3cm/\n"));
+        assert_eq!(
+            with_repo_dir_ignored("target/").as_deref(),
+            Some("target/\n.i3cm/\n")
+        );
+        assert_eq!(
+            with_repo_dir_ignored("target/\n").as_deref(),
+            Some("target/\n.i3cm/\n")
+        );
         for has in [".i3cm", ".i3cm/", "/.i3cm", "/.i3cm/", "x\n  .i3cm/  \ny"] {
             assert_eq!(with_repo_dir_ignored(has), None, "{has:?}");
         }
-        assert!(with_repo_dir_ignored("# .i3cm/\n").is_some(), "a comment does not count");
+        assert!(
+            with_repo_dir_ignored("# .i3cm/\n").is_some(),
+            "a comment does not count"
+        );
     }
 
     #[test]
     fn the_tenant_behind_the_token() {
         let me = |name: Option<&str>, dev: bool| json!({"_tenant": {"id": "x", "name": name, "development": dev}});
         assert!(check_tenant(&me(Some("dev"), true), "dev").is_ok());
-        assert!(check_tenant(&me(Some("prod"), true), "dev").unwrap_err().contains("belongs to tenant prod"));
-        assert!(check_tenant(&me(Some("dev"), false), "dev").unwrap_err().contains("not a development tenant"));
-        assert!(check_tenant(&json!({"_tenant": {"development": true}}), "dev").is_ok(), "older servers report no name");
+        assert!(
+            check_tenant(&me(Some("prod"), true), "dev")
+                .unwrap_err()
+                .contains("belongs to tenant prod")
+        );
+        assert!(
+            check_tenant(&me(Some("dev"), false), "dev")
+                .unwrap_err()
+                .contains("not a development tenant")
+        );
+        assert!(
+            check_tenant(&json!({"_tenant": {"development": true}}), "dev").is_ok(),
+            "older servers report no name"
+        );
     }
 
     #[test]
     fn hash_is_sha256_hex() {
-        assert_eq!(hash(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }

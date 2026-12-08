@@ -1,7 +1,7 @@
 //! Per-request context: who is `me` (carriers, rights) and the tenant's root room.
 
-use crate::schema::ref_table;
 use crate::Store;
+use crate::schema::ref_table;
 use i3cm_core::catalog::{Art, Sign};
 use i3cm_core::rights::{EffRight, Subject};
 use i3cm_core::{BaseError, Result};
@@ -43,10 +43,45 @@ pub struct Ctx {
     /// device), not module code acting on its own (schedules, generators, carriers): only then
     /// may module code read the person's settings.
     pub requested: bool,
+    /// The order is made by an agent a person invited (a delegated account), also where module
+    /// code acts for it as a carrier (`impersonate` carries it over): such an order never creates
+    /// assignments, memberships or tokens, and its audit names the person (`onBehalfOf`).
+    pub delegated: Option<Delegated>,
     /// Set only by the pane routes (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`): the module and
     /// operation they resolved. The operations a module names in its `pane` declaration run only
     /// with it (`operation.pane_only` otherwise).
     pub pane_op: Option<(String, String)>,
+}
+
+/// An agent account a person invited through the invitation dialog: its sponsor and its mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delegated {
+    pub agent: Uuid,
+    /// The person who invited the agent.
+    pub person: Uuid,
+    /// Invited in the mode `read`: it runs only data sources (and its assignments give only `read`).
+    pub read_only: bool,
+}
+
+/// Profiles a delegated account never acts with, whoever assigned them and however they came
+/// about (besides every guardian profile and every profile that carries `grant`): administration.
+pub const AGENT_EXCLUDED_PROFILES: [&str; 5] = [
+    "base:admin",
+    "base:operator",
+    "base:installer",
+    crate::agents::AGENT_INVITER,
+    "base:backupReader",
+];
+
+/// A right of a profile at the room an assignment lies in (`Some`), or at the right's fixed room
+/// (`None`, `profileRooms`; a right without one gives nothing then).
+fn placed(mut e: EffRight, at: Option<Uuid>) -> Option<EffRight> {
+    match at {
+        Some(room) => e.room = room,
+        None if e.room.is_nil() => return None,
+        None => {}
+    }
+    Some(e)
 }
 
 /// Per-order settings carried in the context (empty outside an order).
@@ -68,6 +103,10 @@ pub struct OrderCtx {
     /// writer, or the kernel, sets the room ends of the module's placement rules and assurances;
     /// a token of the carrier's account alone does not.
     pub as_module: bool,
+    /// The module whose code makes this order (an operation, a hook, a schedule, also inside a
+    /// plain request's order, also as itself without a carrier): an assignment it creates carries
+    /// `origin` `module:<m>`.
+    pub module: Option<String>,
     /// Uploads a module carrier may assign for the caller of the running operation: the
     /// caller's account and the handles that came in the operation's parameters unchanged.
     pub uploads_of: Option<UploadsOf>,
@@ -113,25 +152,47 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         // another writer holds an object this order needs (lock timeout) or both wait for each
         // other (deadlock): nothing was written, the order can simply be repeated
         if dbe.code().code() == "40P01" || dbe.code().code() == "55P03" {
-            return BaseError::conflict("order.retry", "another order is changing the same objects").hint("repeat the order (with the same Idempotency-Key)");
+            return BaseError::conflict(
+                "order.retry",
+                "another order is changing the same objects",
+            )
+            .hint("repeat the order (with the same Idempotency-Key)");
         }
         // a second live configuration of a module in the tenant (the index of `catalog_ddl`)
-        if dbe.code().code() == "23505" && dbe.constraint().is_some_and(|c| c.starts_with(crate::schema::CONFIG_INDEX_PREFIX)) {
-            return BaseError::conflict("config.exists", "the module's configuration exists already in this tenant").hint("update the existing configuration object (GET /v1/modules/{module}/config)");
+        if dbe.code().code() == "23505"
+            && dbe
+                .constraint()
+                .is_some_and(|c| c.starts_with(crate::schema::CONFIG_INDEX_PREFIX))
+        {
+            return BaseError::conflict(
+                "config.exists",
+                "the module's configuration exists already in this tenant",
+            )
+            .hint("update the existing configuration object (GET /v1/modules/{module}/config)");
         }
         if dbe.code().code() == "23505" {
-            return BaseError::conflict("value.not_unique", "value must be unique").with("constraint", dbe.constraint().unwrap_or("").to_string());
+            return BaseError::conflict("value.not_unique", "value must be unique")
+                .with("constraint", dbe.constraint().unwrap_or("").to_string());
         }
         // the SQLSTATE tells a fault of the database or connection from one of the statement
-        return BaseError::internal(format!("database: {}", dbe.message())).with("sqlstate", dbe.code().code());
+        return BaseError::internal(format!("database: {}", dbe.message()))
+            .with("sqlstate", dbe.code().code());
     }
     BaseError::internal(format!("database: {e}"))
 }
 
 impl Store {
-    pub(crate) async fn load_ctx<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Ctx> {
+    pub(crate) async fn load_ctx<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        account: Uuid,
+    ) -> Result<Ctx> {
         let m = &self.model;
-        let member = ref_table(m.ref_def("base:GroupMembership.member").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
+        let member = ref_table(
+            m.ref_def("base:GroupMembership.member")
+                .ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?,
+        );
         let group = ref_table(m.ref_def("base:GroupMembership.group").unwrap());
         let sql = format!(
             "WITH RECURSIVE c(id) AS (SELECT $2::uuid UNION \
@@ -140,24 +201,47 @@ impl Store {
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=mm.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL) \
              SELECT id FROM c"
         );
-        let carriers: Vec<Uuid> = c.query(&sql, &[&tenant, &account]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let delegated = self.delegation_of(c, tenant, account).await?;
+        // a delegated account is never a member of a group: only its own assignments count
+        let carriers: Vec<Uuid> = if delegated.is_some() {
+            vec![account]
+        } else {
+            c.query(&sql, &[&tenant, &account])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
 
         // profiles assigned to any carrier (with the room the assignment lies in), expanded with
         // includes: one index lookup in the rows derived from the assignment objects
         let rows = c
-            .query("SELECT holder, profile, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&tenant, &carriers])
+            .query("SELECT holder, profile, room_id, profile_rooms, read_only FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&tenant, &carriers])
             .await
             .map_err(db)?;
         let includes: Vec<(String, String)> = c
-            .query("SELECT profile, includes FROM profile_include WHERE tenant_id=$1", &[&tenant])
+            .query(
+                "SELECT profile, includes FROM profile_include WHERE tenant_id=$1",
+                &[&tenant],
+            )
             .await
             .map_err(db)?
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
         let mut profile_rights: HashMap<String, Vec<EffRight>> = HashMap::new();
+        // profiles that carry `grant` (a plus right): a delegated account never acts with them
+        let mut grants: BTreeSet<String> = BTreeSet::new();
         let mut guardians = BTreeSet::new();
-        for r in c.query("SELECT name, guardian FROM profile WHERE tenant_id=$1", &[&tenant]).await.map_err(db)? {
+        for r in c
+            .query(
+                "SELECT name, guardian FROM profile WHERE tenant_id=$1",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+        {
             if r.get::<_, bool>(1) {
                 guardians.insert(r.get::<_, String>(0));
             }
@@ -194,12 +278,27 @@ impl Store {
             if profile == i3cm_core::catalog::SELF_PROFILE {
                 types = types.iter().flat_map(|t| m.subtypes_closure(t)).collect::<BTreeSet<_>>().into_iter().collect();
             }
+            if sign == Sign::Plus && arts.contains(&Art::Grant) {
+                grants.insert(profile.clone());
+            }
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: fixed.unwrap_or_default(), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
         // (rows of an earlier version stay in the database)
-        let loaded: BTreeSet<&str> = self.model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
-        let not_loaded: BTreeSet<&str> = self.model.not_loaded.iter().map(|n| n.name.as_str()).filter(|n| !loaded.contains(n)).collect();
+        let loaded: BTreeSet<&str> = self
+            .model
+            .catalog
+            .modules
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        let not_loaded: BTreeSet<&str> = self
+            .model
+            .not_loaded
+            .iter()
+            .map(|n| n.name.as_str())
+            .filter(|n| !loaded.contains(n))
+            .collect();
         let off = |p: &str| not_loaded.contains(i3cm_core::Model::module_of(p));
         let expand = |profile: &str| -> BTreeSet<String> {
             if off(profile) {
@@ -207,7 +306,11 @@ impl Store {
             }
             let mut set: BTreeSet<String> = [profile.to_string()].into();
             loop {
-                let more: Vec<String> = includes.iter().filter(|(r, i)| set.contains(r) && !off(r) && !set.contains(i)).map(|(_, i)| i.clone()).collect();
+                let more: Vec<String> = includes
+                    .iter()
+                    .filter(|(r, i)| set.contains(r) && !off(r) && !set.contains(i))
+                    .map(|(_, i)| i.clone())
+                    .collect();
                 if more.is_empty() {
                     return set;
                 }
@@ -216,18 +319,50 @@ impl Store {
         };
         // a module's carrier never acts as a guardian (assignments of an earlier version stay),
         // neither through its own assignments nor through a group it is a member of
-        let module_carriers: BTreeSet<Uuid> =
-            c.query("SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &carriers]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let module_carriers: BTreeSet<Uuid> = c
+            .query(
+                "SELECT account FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)",
+                &[&tenant, &carriers],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         let acting_as_module = module_carriers.contains(&account);
-        let root: Uuid = c.query_opt("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.and_then(|r| r.get::<_, Option<Uuid>>(0)).unwrap_or_default();
-        let mut subject = Subject { account, carriers: carriers.clone(), root, ..Default::default() };
+        let root: Uuid = c
+            .query_opt("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get::<_, Option<Uuid>>(0))
+            .unwrap_or_default();
+        let mut subject = Subject {
+            account,
+            carriers: carriers.clone(),
+            root,
+            ..Default::default()
+        };
+        // what a delegated account never acts with: administration, the guardian role, granting
+        let excluded = |p: &str| {
+            AGENT_EXCLUDED_PROFILES.contains(&p) || guardians.contains(p) || grants.contains(p)
+        };
         for r in rows {
             let carrier: Uuid = r.get(0);
             let profile: String = r.get(1);
             // an assignment lies in the room it acts at; with `profileRooms` (only in the root)
             // each right acts at its fixed room
             let lies: Uuid = r.get(2);
-            let at: Option<Uuid> = if r.get::<_, bool>(3) { None } else { Some(lies) };
+            let at: Option<Uuid> = if r.get::<_, bool>(3) {
+                None
+            } else {
+                Some(lies)
+            };
+            let read_only: bool = r.get(4);
+            // a delegated account: an assignment whose profile is, or includes, one it never acts
+            // with gives nothing at all (also when the profile gained `grant` after the copy)
+            if delegated.is_some() && expand(&profile).iter().any(|x| excluded(x)) {
+                continue;
+            }
             if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
                 subject.assigned_rooms.push(lies);
             }
@@ -243,18 +378,26 @@ impl Store {
                     subject.profiles.insert(x.clone());
                 }
                 // the guardian role acts only from the root
-                if guardians.contains(&x) && lies == root && !acting_as_module && !module_carriers.contains(&carrier) {
+                if guardians.contains(&x)
+                    && lies == root
+                    && !read_only
+                    && !acting_as_module
+                    && !module_carriers.contains(&carrier)
+                {
                     subject.guardian = true;
                 }
                 if let Some(rs) = profile_rights.get(&x) {
                     let mine = subject.rights.entry(carrier).or_default();
                     // an assignment at a room gives every right of the profile there; without a
                     // room each right acts at the fixed room the profile names
-                    mine.extend(rs.iter().cloned().filter_map(|mut e| {
-                        match at {
-                            Some(room) => e.room = room,
-                            None if e.room.is_nil() => return None,
-                            None => {}
+                    mine.extend(rs.iter().cloned().filter_map(|e| {
+                        let mut e = placed(e, at)?;
+                        // the mask `read`: of the plus rights only `read` acts; blocks stay
+                        if read_only && e.sign == Sign::Plus {
+                            e.arts.retain(|a| *a == Art::Read);
+                            if e.arts.is_empty() {
+                                return None;
+                            }
                         }
                         Some(e)
                     }));
@@ -262,6 +405,51 @@ impl Store {
             }
         }
         subject.assigned_rooms.sort();
+
+        // a delegated account: never a guardian, never `grant`, and every block that hits the
+        // person (through the person's own assignments or a group the person is in) hits it too
+        if let Some(d) = &delegated {
+            subject.guardian = false;
+            for rs in subject.rights.values_mut() {
+                for r in rs.iter_mut() {
+                    r.arts.retain(|a| *a != Art::Grant);
+                }
+            }
+            let person_carriers: Vec<Uuid> = c
+                .query(&sql, &[&tenant, &d.person])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let prows = c
+                .query("SELECT profile, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&tenant, &person_carriers])
+                .await
+                .map_err(db)?;
+            let mut blocks: Vec<EffRight> = vec![];
+            for r in prows {
+                let profile: String = r.get(0);
+                let lies: Uuid = r.get(1);
+                let at: Option<Uuid> = if r.get::<_, bool>(2) {
+                    None
+                } else {
+                    Some(lies)
+                };
+                for x in expand(&profile) {
+                    for e in profile_rights
+                        .get(&x)
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| e.sign == Sign::Block)
+                    {
+                        blocks.extend(placed(e.clone(), at));
+                    }
+                }
+            }
+            if !blocks.is_empty() {
+                subject.rights.entry(account).or_default().extend(blocks);
+            }
+        }
 
         // a drone acts with the abilities of its profiles, never with the right to grant rights
         if self.is_drone(c, tenant, account).await? {
@@ -286,11 +474,71 @@ impl Store {
             .unwrap_or((false, None, None, false, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, pane_op: None })
+        Ok(Ctx {
+            tenant,
+            subject,
+            root,
+            inactive,
+            development,
+            operator,
+            time_zone,
+            search_configs,
+            hides,
+            show_hidden: false,
+            hide_limit: None,
+            order: Default::default(),
+            requested: false,
+            pane_op: None,
+            delegated,
+        })
+    }
+
+    /// Whether `account` is a delegated account (an agent a person invited: a `base:Delegation`
+    /// names it, in any state): its sponsor and mode. A record without the mode `own`, or whose
+    /// rows are incomplete, counts as read only (fail closed); without a person the sponsor is nil.
+    pub(crate) async fn delegation_of<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        account: Uuid,
+    ) -> Result<Option<Delegated>> {
+        let m = &self.model;
+        let (Some(agent_ref), Some(person_ref), Some(dt)) = (
+            m.ref_def(crate::agents::DELEGATION_AGENT),
+            m.ref_def(crate::agents::DELEGATION_PERSON),
+            m.type_def(crate::agents::DELEGATION),
+        ) else {
+            return Ok(None);
+        };
+        let (agent_ref, person_ref, dt) = (
+            ref_table(agent_ref),
+            ref_table(person_ref),
+            crate::schema::type_table(dt),
+        );
+        let row = c
+            .query_opt(
+                &format!(
+                    "SELECT p.b_id, d.\"mode\" FROM {agent_ref} a LEFT JOIN {dt} d ON d.tenant_id=a.tenant_id AND d.object_id=a.a_id AND d.valid_to IS NULL \
+                     LEFT JOIN {person_ref} p ON p.tenant_id=a.tenant_id AND p.a_id=a.a_id \
+                     WHERE a.tenant_id=$1 AND a.b_id=$2 ORDER BY a.valid_to DESC NULLS FIRST, p.valid_to DESC NULLS FIRST, a.valid_from DESC LIMIT 1"
+                ),
+                &[&tenant, &account],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| Delegated {
+            agent: account,
+            person: r.get::<_, Option<Uuid>>(0).unwrap_or_default(),
+            read_only: r.get::<_, Option<String>>(1).as_deref() != Some(crate::agents::MODE_OWN),
+        }))
     }
 
     /// Modules of the catalog that are neither default (in this tenant) nor activated in the tenant.
-    pub(crate) async fn inactive_modules<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<std::collections::BTreeSet<String>> {
+    pub(crate) async fn inactive_modules<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+    ) -> Result<std::collections::BTreeSet<String>> {
         let development = self.development_on(c, tenant).await?;
         self.inactive_modules_in(c, tenant, development).await
     }
@@ -298,17 +546,32 @@ impl Store {
     /// Like [`Self::inactive_modules`], for a tenant whose kind (`development`) is known. A module
     /// only for development tenants (`developmentOnly`, or mandatory there only) is inactive in any
     /// other tenant, also when an earlier version of it was activated there.
-    pub(crate) async fn inactive_modules_in<C: GenericClient>(&self, c: &C, tenant: Uuid, development: bool) -> Result<std::collections::BTreeSet<String>> {
-        let active: std::collections::BTreeSet<String> =
-            c.query("SELECT name FROM module_active WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+    pub(crate) async fn inactive_modules_in<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        development: bool,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let active: std::collections::BTreeSet<String> = c
+            .query(
+                "SELECT name FROM module_active WHERE tenant_id=$1",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         Ok(self
             .model
             .catalog
             .modules
             .iter()
             .filter(|m| {
-                let only_development = m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development;
-                !self.model.is_default_module_in(&m.name, development) && (!active.contains(&m.name) || (only_development && !development))
+                let only_development =
+                    m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development;
+                !self.model.is_default_module_in(&m.name, development)
+                    && (!active.contains(&m.name) || (only_development && !development))
             })
             .map(|m| m.name.clone())
             .collect())
@@ -316,7 +579,12 @@ impl Store {
 
     /// Whether the kernel keeps a module active in the tenant by itself: `base`, a module
     /// mandatory everywhere, or one mandatory in development tenants when the tenant is one.
-    pub(crate) async fn default_module_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
+    pub(crate) async fn default_module_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        module: &str,
+    ) -> Result<bool> {
         Ok(match self.model.mandatory_of(module) {
             i3cm_core::catalog::Mandatory::Development => self.development_on(c, tenant).await?,
             _ => self.model.is_default_module(module),
@@ -325,10 +593,20 @@ impl Store {
 
     /// Whether the tenant is a development tenant; asked only when the catalog has a module only
     /// for development tenants (otherwise the answer changes nothing).
-    pub(crate) async fn development_on<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
+    pub(crate) async fn development_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+    ) -> Result<bool> {
         if !self.model.has_development_modules() {
             return Ok(false);
         }
-        Ok(c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false))
+        Ok(
+            c.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant])
+                .await
+                .map_err(db)?
+                .map(|r| r.get(0))
+                .unwrap_or(false),
+        )
     }
 }

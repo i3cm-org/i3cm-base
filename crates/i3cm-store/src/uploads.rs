@@ -1,9 +1,9 @@
 //! Content bytes (file store or database), the sweep of the staging area, idempotent requests
 //! and moving old database blobs to the file store. Uploads and tickets are in `blobs`.
 
-use crate::context::{db, Ctx};
-use crate::files::{FileStore, IDEMPOTENCY_TTL};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::files::{FileStore, IDEMPOTENCY_TTL};
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -59,7 +59,11 @@ impl Store {
 
     pub fn files(&self) -> Result<&FileStore> {
         self.files.as_deref().ok_or_else(|| {
-            BaseError::new(ErrorKind::Internal, "upload.no_store", "this server runs without a data directory; operator: set I3CM_DATA_DIR")
+            BaseError::new(
+                ErrorKind::Internal,
+                "upload.no_store",
+                "this server runs without a data directory; operator: set I3CM_DATA_DIR",
+            )
         })
     }
 
@@ -78,7 +82,11 @@ impl Store {
     /// Bytes for content written by an order: with a file store they wait in the staging area
     /// (returned id, linked in when the order commits, swept if it does not), without one they go
     /// into the database inside the order's transaction.
-    pub(crate) async fn stage_bytes<C: GenericClient>(&self, c: &C, data: &[u8]) -> Result<(String, Option<String>)> {
+    pub(crate) async fn stage_bytes<C: GenericClient>(
+        &self,
+        c: &C,
+        data: &[u8],
+    ) -> Result<(String, Option<String>)> {
         match &self.files {
             Some(f) => {
                 let (id, sha) = f.stage_bytes(data).await?;
@@ -90,15 +98,27 @@ impl Store {
 
     /// The bytes of a stored content of a tenant: its file, the file of older content, then the
     /// database (content written without a file store).
-    pub(crate) async fn body_of<C: GenericClient>(&self, c: &C, tenant: uuid::Uuid, sha: &str, size: u64) -> Result<ContentBody> {
+    pub(crate) async fn body_of<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: uuid::Uuid,
+        sha: &str,
+        size: u64,
+    ) -> Result<ContentBody> {
         if let Some(p) = self.blob_file(tenant, sha, size as i64) {
             return Ok(ContentBody::File { path: p, size });
         }
-        let r = c.query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha]).await.map_err(db)?;
+        let r = c
+            .query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha])
+            .await
+            .map_err(db)?;
         if let Some(r) = r {
             return Ok(ContentBody::Bytes(r.get(0)));
         }
-        Err(BaseError::internal("a content is missing in the file store and the database").with("tenant", tenant.to_string()))
+        Err(
+            BaseError::internal("a content is missing in the file store and the database")
+                .with("tenant", tenant.to_string()),
+        )
     }
 
     /// Expire tickets and upload sessions, clean the staging area and old idempotent answers.
@@ -106,11 +126,18 @@ impl Store {
     pub async fn sweep(&self) -> Result<u64> {
         let n = self.sweep_tickets().await?;
         let c = self.client().await?;
-        c.execute("DELETE FROM idempotency WHERE created_at < now() - make_interval(secs => $1)", &[&(IDEMPOTENCY_TTL as f64)]).await.map_err(db)?;
+        c.execute(
+            "DELETE FROM idempotency WHERE created_at < now() - make_interval(secs => $1)",
+            &[&(IDEMPOTENCY_TTL as f64)],
+        )
+        .await
+        .map_err(db)?;
         if let Some(fs) = &self.files {
             // bytes of content staged by orders: an order runs for seconds, an hour is plenty
             for id in fs.staged() {
-                if !id.starts_with("session-") && fs.staging_age(&id).is_some_and(|a| a.as_secs() > 3600) {
+                if !id.starts_with("session-")
+                    && fs.staging_age(&id).is_some_and(|a| a.as_secs() > 3600)
+                {
                     fs.remove_staging(&id);
                 }
             }
@@ -124,9 +151,18 @@ impl Store {
     /// Begin an idempotent request: `New` (go on, then `idem_finish` or `idem_abort`) or the
     /// stored answer. The same key with another body, or while the first request still runs,
     /// is a conflict.
-    pub async fn idem_begin(&self, ctx: &Ctx, key: &str, scope: &str, body_sha: &str) -> Result<IdemStart> {
+    pub async fn idem_begin(
+        &self,
+        ctx: &Ctx,
+        key: &str,
+        scope: &str,
+        body_sha: &str,
+    ) -> Result<IdemStart> {
         if key.is_empty() || key.len() > 255 || key.chars().any(|ch| ch.is_control()) {
-            return Err(BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be 1 to 255 visible characters"));
+            return Err(BaseError::invalid(
+                "idempotency.bad_key",
+                "Idempotency-Key must be 1 to 255 visible characters",
+            ));
         }
         let c = self.client().await?;
         // a key older than the retention counts as new
@@ -161,7 +197,11 @@ impl Store {
         };
         let (sc, bs, st): (String, String, String) = (r.get(0), r.get(1), r.get(2));
         if sc != scope || bs != body_sha {
-            return Err(BaseError::conflict("idempotency.conflict", "this Idempotency-Key was used for another request").hint("use a new key for a new request"));
+            return Err(BaseError::conflict(
+                "idempotency.conflict",
+                "this Idempotency-Key was used for another request",
+            )
+            .hint("use a new key for a new request"));
         }
         if st != "done" {
             // a request that ran longer than the slowest request can run was cut off (server
@@ -176,14 +216,27 @@ impl Store {
             if taken == 1 {
                 return Ok(IdemStart::New);
             }
-            return Err(BaseError::conflict("idempotency.in_progress", "the first request with this Idempotency-Key is still running").hint("retry in a moment with the same key"));
+            return Err(BaseError::conflict(
+                "idempotency.in_progress",
+                "the first request with this Idempotency-Key is still running",
+            )
+            .hint("retry in a moment with the same key"));
         }
         let status: i32 = r.get(3);
-        Ok(IdemStart::Replay(status as u16, r.get::<_, Option<Value>>(4).unwrap_or(Value::Null)))
+        Ok(IdemStart::Replay(
+            status as u16,
+            r.get::<_, Option<Value>>(4).unwrap_or(Value::Null),
+        ))
     }
 
     /// Record the answer of an idempotent request.
-    pub async fn idem_finish(&self, ctx: &Ctx, key: &str, status: u16, response: &Value) -> Result<()> {
+    pub async fn idem_finish(
+        &self,
+        ctx: &Ctx,
+        key: &str,
+        status: u16,
+        response: &Value,
+    ) -> Result<()> {
         let c = self.client().await?;
         c.execute(
             "UPDATE idempotency SET state='done', status=$4, response=$5 WHERE tenant_id=$1 AND account=$2 AND key=$3",
@@ -207,19 +260,35 @@ impl Store {
         let c = self.client().await?;
         let mut moved = 0u64;
         loop {
-            let keys: Vec<String> = c.query("SELECT sha256 FROM blob ORDER BY sha256 LIMIT 50", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+            let keys: Vec<String> = c
+                .query("SELECT sha256 FROM blob ORDER BY sha256 LIMIT 50", &[])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
             if keys.is_empty() {
                 break;
             }
             for sha in keys {
                 // one blob in memory at a time
-                let Some(r) = c.query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha]).await.map_err(db)? else { continue };
+                let Some(r) = c
+                    .query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha])
+                    .await
+                    .map_err(db)?
+                else {
+                    continue;
+                };
                 let data: Vec<u8> = r.get(0);
                 let got = fs.put_bytes(&data).await?;
                 if got != sha {
-                    return Err(BaseError::internal(format!("blob {sha} has the hash {got}; left in the database")));
+                    return Err(BaseError::internal(format!(
+                        "blob {sha} has the hash {got}; left in the database"
+                    )));
                 }
-                c.execute("DELETE FROM blob WHERE sha256=$1", &[&sha]).await.map_err(db)?;
+                c.execute("DELETE FROM blob WHERE sha256=$1", &[&sha])
+                    .await
+                    .map_err(db)?;
                 moved += 1;
             }
         }

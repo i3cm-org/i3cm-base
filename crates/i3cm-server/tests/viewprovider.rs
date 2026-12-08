@@ -3,9 +3,9 @@
 //! on the tenant's state; the declared default view is the fallback. The example module's
 //! `example:Note` names `describeNote` as its provider.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -20,7 +20,10 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -37,7 +40,8 @@ fn db_url() -> String {
                         rt.block_on(async {
                             let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                             let st = db.pg.settings();
-                            *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                            *PG_STOP.lock().unwrap() =
+                                Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                             unsafe { atexit(stop_pg) };
                             &*Box::leak(Box::new(db))
                         })
@@ -55,7 +59,10 @@ fn db_url() -> String {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
 
 /// The example component and a catalog with the example module plus a profile `noteHider`
@@ -101,19 +108,49 @@ impl Env {
     async fn new() -> Env {
         let (cat, dir) = example();
         let data = std::env::temp_dir().join(format!("i3cm-vp-data-{}", uuid::Uuid::new_v4()));
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { keys: vec![], allow_unsigned: true }).unwrap();
-        let init = store.init_tenant(&format!("vp-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let e = Env { base: format!("http://{addr}"), token: init.token, http: reqwest::Client::new() };
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16)
+            .await
+            .unwrap()
+            .with_files(&data)
+            .unwrap();
+        let rt = i3cm_server::runtime_with(
+            &store,
+            dir,
+            &i3cm_server::install::Trust {
+                keys: vec![],
+                allow_unsigned: true,
+            },
+        )
+        .unwrap();
+        let init = store
+            .init_tenant(&format!("vp-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let e = Env {
+            base: format!("http://{addr}"),
+            token: init.token,
+            http: reqwest::Client::new(),
+        };
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{v}");
         e
     }
 
-    async fn call(&self, token: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+    async fn call(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         for attempt in 0.. {
-            let mut r = self.http.request(method.clone(), format!("{}{path}", self.base)).bearer_auth(token);
+            let mut r = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.base))
+                .bearer_auth(token);
             if let Some(b) = &body {
                 r = r.json(b);
             }
@@ -130,7 +167,8 @@ impl Env {
     }
 
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
-        self.call(&self.token, reqwest::Method::POST, path, Some(body)).await
+        self.call(&self.token, reqwest::Method::POST, path, Some(body))
+            .await
     }
 
     /// Run an order as the administrator; returns the created ids by local name.
@@ -148,27 +186,46 @@ impl Env {
         for p in profiles {
             self.assign(&id, p).await;
         }
-        let (code, t) = self.post("/v1/tokens", json!({"account": id, "label": "test", "ttl": 1})).await;
+        let (code, t) = self
+            .post(
+                "/v1/tokens",
+                json!({"account": id, "label": "test", "ttl": 1}),
+            )
+            .await;
         assert_eq!(code, 200, "{t}");
         (id, t["token"].as_str().unwrap().to_string())
     }
 
     /// Assign a profile at the root; returns the assignment's id.
     async fn assign(&self, carrier: &str, profile: &str) -> String {
-        let (code, v) = self.post("/v1/assignments", json!({"profile": profile, "carrier": carrier})).await;
+        let (code, v) = self
+            .post(
+                "/v1/assignments",
+                json!({"profile": profile, "carrier": carrier}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         v["id"].as_str().unwrap().to_string()
     }
 
     /// The default views of objects as `token` sees them.
     async fn views(&self, token: &str, ids: &[&str]) -> Value {
-        let (code, v) = self.call(token, reqwest::Method::POST, "/v1/objects/default-views", Some(json!({ "ids": ids }))).await;
+        let (code, v) = self
+            .call(
+                token,
+                reqwest::Method::POST,
+                "/v1/objects/default-views",
+                Some(json!({ "ids": ids })),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         v
     }
 
     async fn room(&self, path: &str) -> String {
-        let (code, v) = self.call(&self.token, reqwest::Method::GET, "/v1/rooms", None).await;
+        let (code, v) = self
+            .call(&self.token, reqwest::Method::GET, "/v1/rooms", None)
+            .await;
         assert_eq!(code, 200, "{v}");
         v[path].as_str().unwrap().to_string()
     }
@@ -176,12 +233,34 @@ impl Env {
 
 /// The entry of `example:Note` of object `id` in an answer of the default views.
 fn note_entry(v: &Value, id: &str) -> Value {
-    let o = v["objects"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap_or_else(|| panic!("{id} missing: {v}"));
-    o["entries"].as_array().unwrap().iter().find(|e| e["type"] == "example:Note").cloned().unwrap_or_else(|| panic!("no note entry: {v}"))
+    let o = v["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {v}"));
+    o["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "example:Note")
+        .cloned()
+        .unwrap_or_else(|| panic!("no note entry: {v}"))
 }
 
 fn fields(e: &Value) -> Vec<(String, String, String)> {
-    e["fields"].as_array().unwrap().iter().map(|f| (f["key"].as_str().unwrap().into(), f["label"].as_str().unwrap().into(), f["value"].as_str().unwrap().into())).collect()
+    e["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["key"].as_str().unwrap().into(),
+                f["label"].as_str().unwrap().into(),
+                f["value"].as_str().unwrap().into(),
+            )
+        })
+        .collect()
 }
 
 fn rt() -> &'static tokio::runtime::Runtime {
@@ -312,30 +391,63 @@ fn hidden_objects_stay_hidden_from_providers() {
                 {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}
             ]))
             .await;
-        let (p, child) = (c["p"].as_str().unwrap().to_string(), c["c"].as_str().unwrap().to_string());
+        let (p, child) = (
+            c["p"].as_str().unwrap().to_string(),
+            c["c"].as_str().unwrap().to_string(),
+        );
         let (_, writer) = e.person(&["example:writer"]).await;
         let (_, hider) = e.person(&["example:noteHider"]).await;
-        assert_eq!(note_entry(&e.views(&writer, &[&child]).await, &child)["description"], "Below **Spam folder**");
-        let (code, v) = e.call(&hider, reqwest::Method::POST, "/v1/orders", Some(json!({"ops": [{"op": "hide", "id": p}]}))).await;
+        assert_eq!(
+            note_entry(&e.views(&writer, &[&child]).await, &child)["description"],
+            "Below **Spam folder**"
+        );
+        let (code, v) = e
+            .call(
+                &hider,
+                reqwest::Method::POST,
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "hide", "id": p}]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         // a caller who may not hide it: the provider cannot read it either
         let v = e.views(&writer, &[&child, &p]).await;
         assert_eq!(v["missing"], json!([p]), "{v}");
         let we = note_entry(&v, &child);
-        assert_eq!(we["provider"]["cached"], false, "hiding is a new state of the tenant: {we}");
+        assert_eq!(
+            we["provider"]["cached"], false,
+            "hiding is a new state of the tenant: {we}"
+        );
         assert_eq!(we["description"], "A note", "{we}");
         assert!(!v.to_string().contains("Spam"), "{v}");
         // a caller who may hide it: the reference ends the provider reads are lists, which take
         // hidden objects in only when the request asked with ?hidden=true, as everywhere
         let he = note_entry(&e.views(&hider, &[&child]).await, &child);
         assert_eq!(he["description"], "A note", "{he}");
-        let (code, v) = e.call(&hider, reqwest::Method::POST, "/v1/objects/default-views?hidden=true", Some(json!({ "ids": [child] }))).await;
+        let (code, v) = e
+            .call(
+                &hider,
+                reqwest::Method::POST,
+                "/v1/objects/default-views?hidden=true",
+                Some(json!({ "ids": [child] })),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let he = note_entry(&v, &child);
-        assert_eq!(he["provider"]["cached"], false, "not the answer without hidden=true: {he}");
+        assert_eq!(
+            he["provider"]["cached"], false,
+            "not the answer without hidden=true: {he}"
+        );
         assert_eq!(he["description"], "Below **Spam folder**", "{he}");
         // shown again: a new state of the tenant, the writer sees the note above again
-        let (code, v) = e.call(&hider, reqwest::Method::POST, "/v1/orders", Some(json!({"ops": [{"op": "unhide", "id": p}]}))).await;
+        let (code, v) = e
+            .call(
+                &hider,
+                reqwest::Method::POST,
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "unhide", "id": p}]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let we = note_entry(&e.views(&writer, &[&child]).await, &child);
         assert_eq!(we["provider"]["cached"], false, "{we}");
@@ -465,13 +577,31 @@ fn a_list_of_100_takes_one_provider_call_within_the_budget() {
 fn the_catalog_refuses_providers_that_are_no_data_source_of_the_module() {
     let set = |op: &'static str| {
         move |c: &mut Value| {
-            let t = c["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
+            let t = c["types"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == "example:Note")
+                .unwrap();
             t["defaultView"]["provider"] = json!(op);
         }
     };
-    let err = |p: PathBuf| i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err(variant("vp-writer", set("example:greet"))).starts_with("defaultView.provider_not_data_source"));
-    assert!(err(variant("vp-unknown", set("example:nope"))).starts_with("defaultView.provider_unknown"));
-    assert!(err(variant("vp-other", set("base:describeNote"))).starts_with("defaultView.provider_unknown"));
+    let err = |p: PathBuf| {
+        i3cm_server::load_catalog(&p)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    };
+    assert!(
+        err(variant("vp-writer", set("example:greet")))
+            .starts_with("defaultView.provider_not_data_source")
+    );
+    assert!(
+        err(variant("vp-unknown", set("example:nope"))).starts_with("defaultView.provider_unknown")
+    );
+    assert!(
+        err(variant("vp-other", set("base:describeNote")))
+            .starts_with("defaultView.provider_unknown")
+    );
     assert!(i3cm_server::load_catalog(&example().0).is_ok());
 }

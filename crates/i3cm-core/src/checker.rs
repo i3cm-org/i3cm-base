@@ -1,10 +1,17 @@
 //! Type checker: validates a catalog before the core uses it.
 
-use crate::catalog::{Model, ANY};
+use crate::catalog::{ANY, Model};
 use crate::error::{BaseError, Result};
 use std::collections::{BTreeSet, HashMap};
 
-pub const RESERVED: &[&str] = &["tenant_id", "object_id", "valid_from", "valid_to", "deleted_at", "id"];
+pub const RESERVED: &[&str] = &[
+    "tenant_id",
+    "object_id",
+    "valid_from",
+    "valid_to",
+    "deleted_at",
+    "id",
+];
 
 fn err(id: &str, d: &str) -> BaseError {
     BaseError::invalid(id, d)
@@ -17,14 +24,20 @@ pub fn check(m: &Model) -> Result<()> {
     for t in &c.types {
         if let Some(p) = &t.extends {
             if m.type_def(p).is_none() {
-                return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
+                return Err(err("type.unknown_supertype", "unknown supertype")
+                    .with("type", t.name.clone())
+                    .with("supertype", p.clone()));
             }
         }
         // rooms, groups, memberships, assignments and accounts shape rights, and the module records
         // are the kernel's: only the base defines their kinds, so `rights::STRUCTURAL` names them all
         if Model::module_of(&t.name) != "base" {
             if let Some(p) = &t.extends {
-                if crate::rights::STRUCTURAL.contains(&p.as_str()) || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())) {
+                if crate::rights::STRUCTURAL.contains(&p.as_str())
+                    || m.ancestors(p)
+                        .iter()
+                        .any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str()))
+                {
                     return Err(err("type.structural_subtype", "a module cannot derive a type from a room, group, membership, assignment, account or module record type")
                         .with("type", t.name.clone())
                         .with("supertype", p.clone())
@@ -32,33 +45,67 @@ pub fn check(m: &Model) -> Result<()> {
                 }
             }
         }
-        for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
+        for x in t
+            .requires
+            .types
+            .iter()
+            .chain(&t.imprints_on)
+            .chain(&t.brings)
+        {
             if !known(x) {
-                return Err(err("type.unknown_rule_type", "query rule names an unknown type").with("type", t.name.clone()).with("other", x.clone()));
+                return Err(
+                    err("type.unknown_rule_type", "query rule names an unknown type")
+                        .with("type", t.name.clone())
+                        .with("other", x.clone()),
+                );
             }
         }
         // a type that brings a module record along could never be created outside the module sync
         // (`base.managed`); requiring one (`@requires(Registered)`) is fine
-        if let Some(x) = t.brings.iter().find(|x| crate::rights::MANAGED.contains(&x.as_str())) {
-            return Err(err("type.brings_managed", "a type cannot bring a type only the module sync writes").with("type", t.name.clone()).with("other", x.clone()));
+        if let Some(x) = t
+            .brings
+            .iter()
+            .find(|x| crate::rights::MANAGED.contains(&x.as_str()))
+        {
+            return Err(err(
+                "type.brings_managed",
+                "a type cannot bring a type only the module sync writes",
+            )
+            .with("type", t.name.clone())
+            .with("other", x.clone()));
         }
         let mut seen = BTreeSet::new();
         for a in &t.attributes {
             if RESERVED.contains(&a.name.as_str()) || a.name.starts_with('_') {
-                return Err(err("type.reserved_attribute", "attribute name is reserved").with("type", t.name.clone()).with("attribute", a.name.clone()));
+                return Err(err("type.reserved_attribute", "attribute name is reserved")
+                    .with("type", t.name.clone())
+                    .with("attribute", a.name.clone()));
             }
             if !seen.insert(a.name.clone()) {
-                return Err(err("type.duplicate_attribute", "attribute defined twice").with("type", t.name.clone()).with("attribute", a.name.clone()));
+                return Err(err("type.duplicate_attribute", "attribute defined twice")
+                    .with("type", t.name.clone())
+                    .with("attribute", a.name.clone()));
             }
             if let Some(w) = &a.searchable {
                 use crate::catalog::ValueType as V;
                 if !matches!(w.as_str(), "A" | "B" | "C" | "D") {
-                    return Err(err("type.bad_searchable", "@searchable takes a weight A, B, C or D").with("type", t.name.clone()).with("attribute", a.name.clone()));
+                    return Err(err(
+                        "type.bad_searchable",
+                        "@searchable takes a weight A, B, C or D",
+                    )
+                    .with("type", t.name.clone())
+                    .with("attribute", a.name.clone()));
                 }
-                if !matches!(a.vt, V::String | V::Text { .. } | V::Enum { .. } | V::Date | V::Formatted { .. }) {
-                    return Err(err("type.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable")
-                        .with("type", t.name.clone())
-                        .with("attribute", a.name.clone()));
+                if !matches!(
+                    a.vt,
+                    V::String | V::Text { .. } | V::Enum { .. } | V::Date | V::Formatted { .. }
+                ) {
+                    return Err(err(
+                        "type.bad_searchable",
+                        "only string, text, enum, date and formatted attributes can be searchable",
+                    )
+                    .with("type", t.name.clone())
+                    .with("attribute", a.name.clone()));
                 }
             }
         }
@@ -66,8 +113,13 @@ pub fn check(m: &Model) -> Result<()> {
         for anc in m.ancestors(&t.name).iter().skip(1) {
             for a in &t.attributes {
                 if anc.attributes.iter().any(|x| x.name == a.name) {
-                    return Err(err("type.redefined_attribute", "attribute already defined by a supertype")
-                        .with("type", t.name.clone()).with("attribute", a.name.clone()).with("supertype", anc.name.clone()));
+                    return Err(err(
+                        "type.redefined_attribute",
+                        "attribute already defined by a supertype",
+                    )
+                    .with("type", t.name.clone())
+                    .with("attribute", a.name.clone())
+                    .with("supertype", anc.name.clone()));
                 }
             }
         }
@@ -77,10 +129,25 @@ pub fn check(m: &Model) -> Result<()> {
     for t in &c.types {
         // uniqueness per room for the carriers of a type: an own or inherited single value
         for a in &t.unique_in_room {
-            let def = m.defining_type(&t.name, a).and_then(|d| d.attributes.iter().find(|x| &x.name == a));
+            let def = m
+                .defining_type(&t.name, a)
+                .and_then(|d| d.attributes.iter().find(|x| &x.name == a));
             match def {
-                None => return Err(err("type.unknown_unique_attribute", "@uniqueIn names an attribute the type does not have").with("type", t.name.clone()).with("attribute", a.clone())),
-                Some(x) if x.list => return Err(err("type.bad_unique_in", "@uniqueIn applies to single values").with("type", t.name.clone()).with("attribute", a.clone())),
+                None => {
+                    return Err(err(
+                        "type.unknown_unique_attribute",
+                        "@uniqueIn names an attribute the type does not have",
+                    )
+                    .with("type", t.name.clone())
+                    .with("attribute", a.clone()));
+                }
+                Some(x) if x.list => {
+                    return Err(
+                        err("type.bad_unique_in", "@uniqueIn applies to single values")
+                            .with("type", t.name.clone())
+                            .with("attribute", a.clone()),
+                    );
+                }
                 _ => {}
             }
         }
@@ -88,7 +155,9 @@ pub fn check(m: &Model) -> Result<()> {
         let mut steps = 0;
         while let Some(p) = cur {
             if p == t.name || steps > c.types.len() {
-                return Err(err("type.inheritance_cycle", "inheritance cycle").with("type", t.name.clone()));
+                return Err(
+                    err("type.inheritance_cycle", "inheritance cycle").with("type", t.name.clone())
+                );
             }
             cur = m.type_def(&p).and_then(|x| x.extends.clone());
             steps += 1;
@@ -105,7 +174,12 @@ pub fn check(m: &Model) -> Result<()> {
             edges.entry(on.clone()).or_default().push(t.name.clone());
         }
     }
-    fn dfs(n: &str, e: &HashMap<String, Vec<String>>, stack: &mut Vec<String>, done: &mut BTreeSet<String>) -> Option<Vec<String>> {
+    fn dfs(
+        n: &str,
+        e: &HashMap<String, Vec<String>>,
+        stack: &mut Vec<String>,
+        done: &mut BTreeSet<String>,
+    ) -> Option<Vec<String>> {
         if let Some(pos) = stack.iter().position(|x| x == n) {
             return Some(stack[pos..].to_vec());
         }
@@ -125,7 +199,8 @@ pub fn check(m: &Model) -> Result<()> {
     let mut done = BTreeSet::new();
     for t in &c.types {
         if let Some(cycle) = dfs(&t.name, &edges, &mut Vec::new(), &mut done) {
-            return Err(err("type.implication_cycle", "query rules form a cycle").with("cycle", cycle.join(" -> ")));
+            return Err(err("type.implication_cycle", "query rules form a cycle")
+                .with("cycle", cycle.join(" -> ")));
         }
     }
 
@@ -133,33 +208,66 @@ pub fn check(m: &Model) -> Result<()> {
     let mut ends: HashMap<(String, String), String> = HashMap::new();
     for r in &c.references {
         if m.type_def(&r.holder.type_name).is_none() {
-            return Err(err("reference.unknown_type", "reference holder is unknown").with("reference", r.name.clone()));
+            return Err(err("reference.unknown_type", "reference holder is unknown")
+                .with("reference", r.name.clone()));
         }
         if !known(&r.target.type_name) {
-            return Err(err("reference.unknown_type", "reference target is unknown").with("reference", r.name.clone()).with("target", r.target.type_name.clone()));
+            return Err(err("reference.unknown_type", "reference target is unknown")
+                .with("reference", r.name.clone())
+                .with("target", r.target.type_name.clone()));
         }
-        for (t, e) in [(&r.holder.type_name, &r.holder.end), (&r.target.type_name, &r.target.end)] {
+        for (t, e) in [
+            (&r.holder.type_name, &r.holder.end),
+            (&r.target.type_name, &r.target.end),
+        ] {
             if e.starts_with('_') {
-                return Err(err("reference.reserved_end", "end names starting with _ are reserved").with("reference", r.name.clone()).with("end", e.clone()));
+                return Err(err(
+                    "reference.reserved_end",
+                    "end names starting with _ are reserved",
+                )
+                .with("reference", r.name.clone())
+                .with("end", e.clone()));
             }
             if let Some(prev) = ends.insert((t.clone(), e.clone()), r.name.clone()) {
-                return Err(err("reference.duplicate_end", "end name used twice on a type")
-                    .with("type", t.clone()).with("end", e.clone()).with("references", format!("{prev}, {}", r.name)));
+                return Err(
+                    err("reference.duplicate_end", "end name used twice on a type")
+                        .with("type", t.clone())
+                        .with("end", e.clone())
+                        .with("references", format!("{prev}, {}", r.name)),
+                );
             }
-            if t != ANY && m.ancestors(t).iter().any(|a| a.attributes.iter().any(|x| &x.name == e)) {
-                return Err(err("reference.end_clashes_attribute", "end name equals an attribute name").with("type", t.clone()).with("end", e.clone()));
+            if t != ANY
+                && m.ancestors(t)
+                    .iter()
+                    .any(|a| a.attributes.iter().any(|x| &x.name == e))
+            {
+                return Err(err(
+                    "reference.end_clashes_attribute",
+                    "end name equals an attribute name",
+                )
+                .with("type", t.clone())
+                .with("end", e.clone()));
             }
         }
         // inherited rights come from the whole of a part: only on a "part of" reference to a named type
         if r.inherit_rights && !r.part_of {
-            return Err(err("reference.inherits_without_part", "inheritRights needs a part-of reference").with("reference", r.name.clone()));
+            return Err(err(
+                "reference.inherits_without_part",
+                "inheritRights needs a part-of reference",
+            )
+            .with("reference", r.name.clone()));
         }
         if r.inherit_rights && r.target.type_name == ANY {
-            return Err(err("reference.inherits_any", "inheritRights needs a named target type, not *").with("reference", r.name.clone()));
+            return Err(err(
+                "reference.inherits_any",
+                "inheritRights needs a named target type, not *",
+            )
+            .with("reference", r.name.clone()));
         }
         if let Some(max) = r.target.max {
             if max < r.target.min {
-                return Err(err("reference.bad_cardinality", "max below min").with("reference", r.name.clone()));
+                return Err(err("reference.bad_cardinality", "max below min")
+                    .with("reference", r.name.clone()));
             }
         }
     }
@@ -171,10 +279,18 @@ pub fn check(m: &Model) -> Result<()> {
         // a declared room is a path: its parent is declared by the same module (`park` exists
         // for every module and is not declared)
         for p in &module.rooms {
-            let bad = p.is_empty() || p == "root" || p.split('/').any(|s| s.is_empty())
-                || p.rsplit_once('/').is_some_and(|(up, _)| up != "park" && !module.rooms.iter().any(|x| x == up));
+            let bad = p.is_empty()
+                || p == "root"
+                || p.split('/').any(|s| s.is_empty())
+                || p.rsplit_once('/')
+                    .is_some_and(|(up, _)| up != "park" && !module.rooms.iter().any(|x| x == up));
             if bad {
-                return Err(err("rooms.bad_path", "a room path whose parent the module does not declare").with("module", module.name.clone()).with("room", p.clone()));
+                return Err(err(
+                    "rooms.bad_path",
+                    "a room path whose parent the module does not declare",
+                )
+                .with("module", module.name.clone())
+                .with("room", p.clone()));
             }
         }
         // a carrier's name is its key among what the module registers, as `<module>:<path>` is a
@@ -182,44 +298,105 @@ pub fn check(m: &Model) -> Result<()> {
         for cr in &module.carriers {
             let short = cr.name.split_once(':').map(|(_, n)| n).unwrap_or(&cr.name);
             if module.rooms.iter().any(|p| p == short) {
-                return Err(err("carrier.name_taken", "a carrier is named like a room the module declares").with("module", module.name.clone()).with("carrier", cr.name.clone()));
+                return Err(err(
+                    "carrier.name_taken",
+                    "a carrier is named like a room the module declares",
+                )
+                .with("module", module.name.clone())
+                .with("carrier", cr.name.clone()));
             }
         }
-        rooms.extend(module.rooms.iter().filter(|p| !crate::catalog::is_park_path(p)).cloned());
+        rooms.extend(
+            module
+                .rooms
+                .iter()
+                .filter(|p| !crate::catalog::is_park_path(p))
+                .cloned(),
+        );
         // the park room keeps types of the module itself or of a module it requires
         for t in module.park.iter().flat_map(|p| &p.types) {
             let owner = t.split(':').next().unwrap_or_default();
-            if !known(t) || t == ANY || (owner != module.name && !module.requires.iter().any(|q| q == owner)) {
-                return Err(err("park.bad_type", "park.types names a type of the module itself or of a module in `requires`").with("module", module.name.clone()).with("type", t.clone()));
+            if !known(t)
+                || t == ANY
+                || (owner != module.name && !module.requires.iter().any(|q| q == owner))
+            {
+                return Err(err(
+                    "park.bad_type",
+                    "park.types names a type of the module itself or of a module in `requires`",
+                )
+                .with("module", module.name.clone())
+                .with("type", t.clone()));
             }
         }
     }
     for module in &c.modules {
         // at most one subtype of the person settings and one of the module configuration
-        for (base, id) in [(crate::catalog::PERSON_SETTINGS, "settings.multiple"), (crate::catalog::MODULE_CONFIG, "config.multiple")] {
-            let own: Vec<&str> = c.types.iter().filter(|t| t.ns == module.name && t.name != base && m.is_a(&t.name, base)).map(|t| t.name.as_str()).collect();
+        for (base, id) in [
+            (crate::catalog::PERSON_SETTINGS, "settings.multiple"),
+            (crate::catalog::MODULE_CONFIG, "config.multiple"),
+        ] {
+            let own: Vec<&str> = c
+                .types
+                .iter()
+                .filter(|t| t.ns == module.name && t.name != base && m.is_a(&t.name, base))
+                .map(|t| t.name.as_str())
+                .collect();
             if own.len() > 1 {
-                return Err(err(id, "a module declares at most one subtype of this type").with("module", module.name.clone()).with("type", base).with("types", own.join(", ")));
+                return Err(
+                    err(id, "a module declares at most one subtype of this type")
+                        .with("module", module.name.clone())
+                        .with("type", base)
+                        .with("types", own.join(", ")),
+                );
             }
         }
-        if module.name != "base" && module.carriers.iter().any(|c| c.profiles.iter().any(|p| p == crate::catalog::SELF_PROFILE)) {
-            return Err(err("profile.reserved", "a module's carrier may not hold the person's own profile").with("module", module.name.clone()).with("profile", crate::catalog::SELF_PROFILE));
+        if module.name != "base"
+            && module
+                .carriers
+                .iter()
+                .any(|c| c.profiles.iter().any(|p| p == crate::catalog::SELF_PROFILE))
+        {
+            return Err(err(
+                "profile.reserved",
+                "a module's carrier may not hold the person's own profile",
+            )
+            .with("module", module.name.clone())
+            .with("profile", crate::catalog::SELF_PROFILE));
         }
         for r in &module.profiles {
             if !profile_names.insert(r.name.clone()) {
-                return Err(err("profile.duplicate", "profile defined twice").with("profile", r.name.clone()));
+                return Err(err("profile.duplicate", "profile defined twice")
+                    .with("profile", r.name.clone()));
             }
             // the person's own profile is the kernel's, at the person's own room only
-            if module.name != "base" && r.includes.iter().any(|i| i == crate::catalog::SELF_PROFILE) {
-                return Err(err("profile.reserved", "a module's profile may not include the person's own profile").with("profile", r.name.clone()).with("include", crate::catalog::SELF_PROFILE));
+            if module.name != "base" && r.includes.iter().any(|i| i == crate::catalog::SELF_PROFILE)
+            {
+                return Err(err(
+                    "profile.reserved",
+                    "a module's profile may not include the person's own profile",
+                )
+                .with("profile", r.name.clone())
+                .with("include", crate::catalog::SELF_PROFILE));
             }
-            if r.assign.as_deref().is_some_and(|a| !crate::catalog::PROFILE_ASSIGN.contains(&a)) {
-                return Err(err("profile.bad_assign", "assign is person, account or data").with("profile", r.name.clone()).with("assign", r.assign.clone().unwrap_or_default()));
+            if r.assign
+                .as_deref()
+                .is_some_and(|a| !crate::catalog::PROFILE_ASSIGN.contains(&a))
+            {
+                return Err(
+                    err("profile.bad_assign", "assign is person, account or data")
+                        .with("profile", r.name.clone())
+                        .with("assign", r.assign.clone().unwrap_or_default()),
+                );
             }
             for right in &r.rights {
                 for t in &right.types {
                     if !known(t) {
-                        return Err(err("profile.unknown_type", "profile right names an unknown type").with("profile", r.name.clone()).with("type", t.clone()));
+                        return Err(err(
+                            "profile.unknown_type",
+                            "profile right names an unknown type",
+                        )
+                        .with("profile", r.name.clone())
+                        .with("type", t.clone()));
                     }
                 }
                 // no fixed room: the right acts where the profile is assigned
@@ -227,25 +404,42 @@ pub fn check(m: &Model) -> Result<()> {
                 } else if crate::catalog::is_park_path(&right.room) {
                     // the module's own park room, or a room it declares below it
                     if right.room != "park" && !module.rooms.contains(&right.room) {
-                        return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
+                        return Err(err(
+                            "profile.unknown_room",
+                            "profile right names an unknown room",
+                        )
+                        .with("profile", r.name.clone())
+                        .with("room", right.room.clone()));
                     }
                 } else {
                     if !rooms.contains(&right.room) {
-                        return Err(err("profile.unknown_room", "profile right names an unknown room").with("profile", r.name.clone()).with("room", right.room.clone()));
+                        return Err(err(
+                            "profile.unknown_room",
+                            "profile right names an unknown room",
+                        )
+                        .with("profile", r.name.clone())
+                        .with("room", right.room.clone()));
                     }
                     // a room of another module only if this module requires that module (it is
                     // then active, and its rooms exist, before this one)
-                    let owner = c.modules.iter().find(|x| x.rooms.contains(&right.room)).map(|x| x.name.as_str());
+                    let owner = c
+                        .modules
+                        .iter()
+                        .find(|x| x.rooms.contains(&right.room))
+                        .map(|x| x.name.as_str());
                     if let Some(o) = owner
                         && o != module.name
                         && !module.requires.iter().any(|q| q == o)
                         && !module.rooms.contains(&right.room)
                     {
-                        return Err(err("profile.foreign_room", "profile right names a room of a module this module does not require")
-                            .hint("add the module to `requires`, or use a room of this module")
-                            .with("profile", r.name.clone())
-                            .with("room", right.room.clone())
-                            .with("module", o));
+                        return Err(err(
+                            "profile.foreign_room",
+                            "profile right names a room of a module this module does not require",
+                        )
+                        .hint("add the module to `requires`, or use a room of this module")
+                        .with("profile", r.name.clone())
+                        .with("room", right.room.clone())
+                        .with("module", o));
                     }
                 }
                 // rights come only from assignments at rooms: no conditions, no minus rights
@@ -263,7 +457,11 @@ pub fn check(m: &Model) -> Result<()> {
     for r in m.profiles() {
         for inc in &r.includes {
             if !profile_names.contains(inc) {
-                return Err(err("profile.unknown_include", "included profile is unknown").with("profile", r.name.clone()).with("include", inc.clone()));
+                return Err(
+                    err("profile.unknown_include", "included profile is unknown")
+                        .with("profile", r.name.clone())
+                        .with("include", inc.clone()),
+                );
             }
         }
     }
@@ -272,19 +470,36 @@ pub fn check(m: &Model) -> Result<()> {
     for module in &c.modules {
         for f in &module.filters {
             if !f.name.starts_with(&format!("{}:", module.name)) {
-                return Err(err("filter.foreign_name", "a named filter is named in its own module's namespace").with("filter", f.name.clone()));
+                return Err(err(
+                    "filter.foreign_name",
+                    "a named filter is named in its own module's namespace",
+                )
+                .with("filter", f.name.clone()));
             }
             if !filter_names.insert(f.name.clone()) {
-                return Err(err("filter.duplicate", "named filter defined twice").with("filter", f.name.clone()));
+                return Err(err("filter.duplicate", "named filter defined twice")
+                    .with("filter", f.name.clone()));
             }
             if m.type_def(&f.type_name).is_none() {
-                return Err(err("filter.unknown_type", "named filter names an unknown type").with("filter", f.name.clone()).with("type", f.type_name.clone()));
+                return Err(
+                    err("filter.unknown_type", "named filter names an unknown type")
+                        .with("filter", f.name.clone())
+                        .with("type", f.type_name.clone()),
+                );
             }
         }
     }
     for module in &c.modules {
         for f in &module.filters {
-            crate::paths::filter_in(m, &f.type_name, &f.filter, crate::paths::Origin::Catalog, &module.name, &BTreeSet::new()).map_err(|e| e.with("filter", f.name.clone()))?;
+            crate::paths::filter_in(
+                m,
+                &f.type_name,
+                &f.filter,
+                crate::paths::Origin::Catalog,
+                &module.name,
+                &BTreeSet::new(),
+            )
+            .map_err(|e| e.with("filter", f.name.clone()))?;
         }
     }
     // hooks: on a type (create, update, delete, content, text) or on a named filter (enter,
@@ -292,19 +507,30 @@ pub fn check(m: &Model) -> Result<()> {
     for module in &c.modules {
         for h in &module.hooks {
             if !module.operations.iter().any(|o| o.name == h.op) {
-                return Err(err("hook.unknown_operation", "a hook names an operation the module does not declare").with("module", module.name.clone()).with("op", h.op.clone()));
+                return Err(err(
+                    "hook.unknown_operation",
+                    "a hook names an operation the module does not declare",
+                )
+                .with("module", module.name.clone())
+                .with("op", h.op.clone()));
             }
             check_hook(m, &module.name, h)?;
         }
         // operations for hooks only: run by a hook, never scheduled, no data source (as typecat)
         for o in module.operations.iter().filter(|o| o.hook_only) {
-            if o.data_source || !module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
+            if o.data_source
+                || !module.hooks.iter().any(|h| h.op == o.name)
+                || module.schedules.iter().any(|s| s.op == o.name)
+            {
                 return Err(err("operation.hook_only", "an operation for hooks only needs a hook that runs it, is no data source and no schedule target").with("module", module.name.clone()).with("op", o.name.clone()));
             }
         }
         // operations only a request starts: no hook and no schedule runs them (as typecat)
         for o in module.operations.iter().filter(|o| o.direct()) {
-            if o.hook_only || module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
+            if o.hook_only
+                || module.hooks.iter().any(|h| h.op == o.name)
+                || module.schedules.iter().any(|s| s.op == o.name)
+            {
                 return Err(err("operation.direct_only", "an operation only a request starts is not for hooks only, and no hook or schedule runs it").with("module", module.name.clone()).with("op", o.name.clone()));
             }
         }
@@ -314,15 +540,31 @@ pub fn check(m: &Model) -> Result<()> {
     }
     // view providers: a data-source operation of the module that declares the default view
     for t in &c.types {
-        let Some(p) = t.default_view.as_ref().and_then(|d| d.provider.as_ref()) else { continue };
+        let Some(p) = t.default_view.as_ref().and_then(|d| d.provider.as_ref()) else {
+            continue;
+        };
         let module = Model::module_of(&t.name);
         let (ns, op) = p.split_once(':').unwrap_or(("", p.as_str()));
-        let found = c.modules.iter().find(|x| x.name == module && ns == module).and_then(|x| x.operations.iter().find(|o| o.name == op));
+        let found = c
+            .modules
+            .iter()
+            .find(|x| x.name == module && ns == module)
+            .and_then(|x| x.operations.iter().find(|o| o.name == op));
         let Some(o) = found else {
-            return Err(err("defaultView.provider_unknown", "the view provider names no operation of the module that declares the default view").with("type", t.name.clone()).with("provider", p.clone()));
+            return Err(err(
+                "defaultView.provider_unknown",
+                "the view provider names no operation of the module that declares the default view",
+            )
+            .with("type", t.name.clone())
+            .with("provider", p.clone()));
         };
         if !o.data_source || o.hook_only {
-            return Err(err("defaultView.provider_not_data_source", "a view provider is an operation marked dataSource").with("type", t.name.clone()).with("provider", p.clone()));
+            return Err(err(
+                "defaultView.provider_not_data_source",
+                "a view provider is an operation marked dataSource",
+            )
+            .with("type", t.name.clone())
+            .with("provider", p.clone()));
         }
     }
     for a in m.aspects() {
@@ -330,18 +572,28 @@ pub fn check(m: &Model) -> Result<()> {
     }
     crate::pages::check_pages(c)?;
     // include cycles
-    let incl: HashMap<String, Vec<String>> = m.profiles().map(|r| (r.name.clone(), r.includes.clone())).collect();
+    let incl: HashMap<String, Vec<String>> = m
+        .profiles()
+        .map(|r| (r.name.clone(), r.includes.clone()))
+        .collect();
     let mut done = BTreeSet::new();
     for r in m.profiles() {
         if let Some(cycle) = dfs(&r.name, &incl, &mut Vec::new(), &mut done) {
-            return Err(err("profile.include_cycle", "profile includes form a cycle").with("cycle", cycle.join(" -> ")));
+            return Err(
+                err("profile.include_cycle", "profile includes form a cycle")
+                    .with("cycle", cycle.join(" -> ")),
+            );
         }
     }
     Ok(())
 }
 
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
-    let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
+    let bad = |d: &str| {
+        err("hook.invalid", d)
+            .with("module", module)
+            .with("op", h.op.clone())
+    };
     if !["before", "after", "commit"].contains(&h.phase.as_str()) {
         return Err(bad("a hook runs in phase before, after or commit"));
     }
@@ -353,21 +605,37 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         // module's carrier
         ("activate" | "upgrade", None) => {
             if !h.type_name.is_empty() || h.text_type.is_some() {
-                return Err(bad("a hook on activate or upgrade names no type, text type or end"));
+                return Err(bad(
+                    "a hook on activate or upgrade names no type, text type or end",
+                ));
             }
             if h.phase != "after" {
                 return Err(bad("hooks on activate and upgrade run in phase after"));
             }
-            if !m.catalog.modules.iter().any(|x| x.name == module && !x.carriers.is_empty()) {
-                return Err(bad("a hook on activate or upgrade runs as a carrier of its module: declare one"));
+            if !m
+                .catalog
+                .modules
+                .iter()
+                .any(|x| x.name == module && !x.carriers.is_empty())
+            {
+                return Err(bad(
+                    "a hook on activate or upgrade runs as a carrier of its module: declare one",
+                ));
             }
         }
         ("link" | "unlink", None) => {
             if m.type_def(&h.type_name).is_none() {
-                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
             }
-            let Some(end) = &h.end else { return Err(bad("a hook on link or unlink names the reference end (`end`)")) };
-            crate::paths::step(m, &h.type_name, end).map_err(|e| e.with("module", module).with("op", h.op.clone()))?;
+            let Some(end) = &h.end else {
+                return Err(bad(
+                    "a hook on link or unlink names the reference end (`end`)",
+                ));
+            };
+            crate::paths::step(m, &h.type_name, end)
+                .map_err(|e| e.with("module", module).with("op", h.op.clone()))?;
             if h.text_type.is_some() {
                 return Err(bad("textType belongs to hooks on text"));
             }
@@ -380,18 +648,36 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 return Err(bad("filter hooks run in phase after"));
             }
             let n = name.strip_prefix('@').unwrap_or(name);
-            let def = m
-                .named_filter(n, module)
-                .ok_or_else(|| err("filter.unknown", "unknown named filter").with("module", module).with("filter", name.clone()))?;
-            let ns = def.name.split(':').next().unwrap_or(module);
-            let required = m.catalog.modules.iter().find(|x| x.name == module).map(|x| x.requires.iter().any(|r| r == ns)).unwrap_or(false);
-            if ns != module && !required {
-                return Err(err("filter.not_required", "a hook binds a filter of a module its module does not require")
-                    .hint("add the module to `requires` of the module")
+            let def = m.named_filter(n, module).ok_or_else(|| {
+                err("filter.unknown", "unknown named filter")
                     .with("module", module)
-                    .with("filter", def.name.clone()));
+                    .with("filter", name.clone())
+            })?;
+            let ns = def.name.split(':').next().unwrap_or(module);
+            let required = m
+                .catalog
+                .modules
+                .iter()
+                .find(|x| x.name == module)
+                .map(|x| x.requires.iter().any(|r| r == ns))
+                .unwrap_or(false);
+            if ns != module && !required {
+                return Err(err(
+                    "filter.not_required",
+                    "a hook binds a filter of a module its module does not require",
+                )
+                .hint("add the module to `requires` of the module")
+                .with("module", module)
+                .with("filter", def.name.clone()));
             }
-            let f = crate::paths::filter_in(m, &def.type_name, &def.filter, crate::paths::Origin::Catalog, ns, &BTreeSet::new())?;
+            let f = crate::paths::filter_in(
+                m,
+                &def.type_name,
+                &def.filter,
+                crate::paths::Origin::Catalog,
+                ns,
+                &BTreeSet::new(),
+            )?;
             if let Some(why) = f.not_bindable() {
                 return Err(err("filter.not_bindable", "a filter of a hook may not use %me, now(), today() or paths over references")
                     .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
@@ -403,7 +689,9 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         // freezing: `before` at the operation (may still write), `commit` on the end state
         ("freeze", None) => {
             if m.type_def(&h.type_name).is_none() {
-                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
             }
             if h.text_type.is_some() || h.end.is_some() {
                 return Err(bad("a hook on freeze names a type only"));
@@ -415,7 +703,9 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         // hiding and showing again: like an update, in any phase, with a type only
         ("hide" | "unhide", None) => {
             if m.type_def(&h.type_name).is_none() {
-                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
             }
             if h.text_type.is_some() || h.end.is_some() {
                 return Err(bad("a hook on hide or unhide names a type only"));
@@ -423,49 +713,91 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         }
         ("create" | "update" | "delete" | "content" | "text", None) => {
             if m.type_def(&h.type_name).is_none() {
-                return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
             }
             match (&h.text_type, h.on.as_str()) {
                 (Some(tt), "text") => {
                     let Some(def) = m.text_type(tt) else {
-                        return Err(err("text.unknown_type", "a hook names an unknown text type").with("module", module).with("textType", tt.clone()));
+                        return Err(
+                            err("text.unknown_type", "a hook names an unknown text type")
+                                .with("module", module)
+                                .with("textType", tt.clone()),
+                        );
                     };
                     // the text must be one an object of the hook's type can carry
                     let t = h.type_name.as_str();
                     let o = def.owner.as_str();
-                    let fits = m.is_a(t, o) || m.is_a(o, t) || m.path_types(t).iter().any(|d| d.name == o) || m.attachable_types(t).iter().any(|d| d.name == o);
+                    let fits = m.is_a(t, o)
+                        || m.is_a(o, t)
+                        || m.path_types(t).iter().any(|d| d.name == o)
+                        || m.attachable_types(t).iter().any(|d| d.name == o);
                     if !fits {
-                        return Err(err("text.wrong_type", "a hook names a text type its type cannot carry").with("module", module).with("type", t).with("textType", tt.clone()));
+                        return Err(err(
+                            "text.wrong_type",
+                            "a hook names a text type its type cannot carry",
+                        )
+                        .with("module", module)
+                        .with("type", t)
+                        .with("textType", tt.clone()));
                     }
                 }
                 (Some(_), _) => return Err(bad("textType belongs to hooks on text")),
                 _ => {}
             }
         }
-        _ => return Err(bad("a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter")),
-    }
-    Ok(())
-}
-
-/// Names that every object has in paths; names with a leading underscore are reserved.
-pub const PATH_RESERVED: &[&str] = &["_frozen", "_content", "_texts", "_id", "_room", "_createdBy", "_createdAt", "_changedBy", "_changedAt", "_version"];
-
-/// The column labels of a tab are distinct and not empty (they are the keys of the cells).
-fn tab_columns_distinct(aspect: &str, tab: &str, columns: &[crate::catalog::Labeled]) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for c in columns {
-        if c.label.trim().is_empty() || !seen.insert(c.label.as_str()) {
-            return Err(err("aspect.bad_tab", "the column labels of a tab must be distinct and not empty")
-                .with("aspect", aspect.to_string())
-                .with("tab", tab.to_string())
-                .with("column", c.label.clone()));
+        _ => {
+            return Err(bad(
+                "a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter",
+            ));
         }
     }
     Ok(())
 }
 
-fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Result<crate::fhirpath::Expr> {
-    use crate::fhirpath::{check_profile, first_name, parse, VIEW_FUNCTIONS};
+/// Names that every object has in paths; names with a leading underscore are reserved.
+pub const PATH_RESERVED: &[&str] = &[
+    "_frozen",
+    "_content",
+    "_texts",
+    "_id",
+    "_room",
+    "_createdBy",
+    "_createdAt",
+    "_changedBy",
+    "_changedAt",
+    "_version",
+];
+
+/// The column labels of a tab are distinct and not empty (they are the keys of the cells).
+fn tab_columns_distinct(
+    aspect: &str,
+    tab: &str,
+    columns: &[crate::catalog::Labeled],
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for c in columns {
+        if c.label.trim().is_empty() || !seen.insert(c.label.as_str()) {
+            return Err(err(
+                "aspect.bad_tab",
+                "the column labels of a tab must be distinct and not empty",
+            )
+            .with("aspect", aspect.to_string())
+            .with("tab", tab.to_string())
+            .with("column", c.label.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn check_path(
+    m: &Model,
+    aspect: &str,
+    focus: Option<&str>,
+    path: &str,
+) -> Result<crate::fhirpath::Expr> {
+    use crate::fhirpath::{VIEW_FUNCTIONS, check_profile, first_name, parse};
     let e = parse(path).map_err(|e| e.with("aspect", aspect))?;
     check_profile(&e, VIEW_FUNCTIONS, path).map_err(|e| e.with("aspect", aspect))?;
     if let (Some(t), Some(n)) = (focus, first_name(&e)) {
@@ -474,10 +806,18 @@ fn check_path(m: &Model, aspect: &str, focus: Option<&str>, path: &str) -> Resul
         let known = PATH_RESERVED.contains(&n)
             || m.path_defining_type(t, n).is_some()
             || m.end_by_name(&set, n).is_some()
-            || m.subtypes_closure(t).iter().any(|s| m.defining_type(s, n).is_some() || m.end_by_name(&[s.clone()].into(), n).is_some());
+            || m.subtypes_closure(t).iter().any(|s| {
+                m.defining_type(s, n).is_some() || m.end_by_name(&[s.clone()].into(), n).is_some()
+            });
         if !known {
-            return Err(err("aspect.unknown_name", "path starts with a name the type does not have")
-                .with("aspect", aspect).with("type", t).with("name", n).with("path", path));
+            return Err(err(
+                "aspect.unknown_name",
+                "path starts with a name the type does not have",
+            )
+            .with("aspect", aspect)
+            .with("type", t)
+            .with("name", n)
+            .with("path", path));
         }
     }
     Ok(e)
@@ -488,16 +828,25 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
     let own = Model::module_of(&a.name);
     for (t, n) in &a.nodes {
         for f in &n.functions {
-            let bad = |why: &str| err("aspect.bad_function", "a function names either a url or an operation of the aspect's module that is not for hooks only").with("aspect", a.name.clone()).with("type", t.clone()).with("function", f.name.clone()).with("detail", why.to_string());
+            let bad = |why: &str| {
+                err("aspect.bad_function", "a function names either a url or an operation of the aspect's module that is not for hooks only").with("aspect", a.name.clone()).with("type", t.clone()).with("function", f.name.clone()).with("detail", why.to_string())
+            };
             match &f.op {
                 Some(op) => {
                     if !f.url.is_empty() {
                         return Err(bad("url and op"));
                     }
                     let (ns, name) = op.split_once(':').ok_or_else(|| bad("op is ns:op"))?;
-                    let def = m.catalog.modules.iter().find(|x| x.name == ns).and_then(|x| x.operations.iter().find(|o| o.name == name));
+                    let def = m
+                        .catalog
+                        .modules
+                        .iter()
+                        .find(|x| x.name == ns)
+                        .and_then(|x| x.operations.iter().find(|o| o.name == name));
                     if ns != own || def.is_none_or(|d| d.hook_only) {
-                        return Err(bad("op is no operation of the aspect's module a caller may start"));
+                        return Err(bad(
+                            "op is no operation of the aspect's module a caller may start",
+                        ));
                     }
                 }
                 None if f.url.is_empty() => return Err(bad("neither url nor op")),
@@ -507,10 +856,20 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
     }
     let entry = &a.entry.type_name;
     if m.type_def(entry).is_none() {
-        return Err(err("aspect.unknown_type", "aspect names an unknown type").with("aspect", a.name.clone()).with("type", entry.clone()));
+        return Err(err("aspect.unknown_type", "aspect names an unknown type")
+            .with("aspect", a.name.clone())
+            .with("type", entry.clone()));
     }
     if let Some(w) = &a.entry.filter {
-        crate::paths::filter_in(m, entry, w, crate::paths::Origin::Catalog, Model::module_of(&a.name), &BTreeSet::new()).map_err(|e| e.with("aspect", a.name.clone()))?;
+        crate::paths::filter_in(
+            m,
+            entry,
+            w,
+            crate::paths::Origin::Catalog,
+            Model::module_of(&a.name),
+            &BTreeSet::new(),
+        )
+        .map_err(|e| e.with("aspect", a.name.clone()))?;
     }
     for g in &a.entry.group_by {
         let e = check_path(m, &a.name, Some(entry), g)?;
@@ -518,29 +877,41 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
             err("aspect.bad_group", "a grouping rule is an attribute of the entry type, optionally with a standard function")
                 .with("aspect", a.name.clone()).with("rule", g.clone()).with("reason", why)
         };
-        let k = crate::fhirpath::group_key(&e).ok_or_else(|| bad("not an attribute with a standard function"))?;
+        let k = crate::fhirpath::group_key(&e)
+            .ok_or_else(|| bad("not an attribute with a standard function"))?;
         let ad = m
             .path_defining_type(entry, &k.attr)
             .and_then(|d| d.attributes.iter().find(|x| x.name == k.attr))
-            .ok_or_else(|| bad("not an attribute of the entry type, its supertypes or its required host type"))?;
+            .ok_or_else(|| {
+                bad("not an attribute of the entry type, its supertypes or its required host type")
+            })?;
         if crate::values::Col::of(&ad.vt) == crate::values::Col::Json {
             return Err(bad("structured attributes cannot be grouped"));
         }
     }
     if a.entry.group_tabs.len() > a.entry.group_by.len() {
-        return Err(err("aspect.bad_group_tabs", "groupTabs has more levels than groupBy")
-            .with("aspect", a.name.clone())
-            .with("levels", a.entry.group_by.len().to_string())
-            .with("groupTabs", a.entry.group_tabs.len().to_string()));
+        return Err(err(
+            "aspect.bad_group_tabs",
+            "groupTabs has more levels than groupBy",
+        )
+        .with("aspect", a.name.clone())
+        .with("levels", a.entry.group_by.len().to_string())
+        .with("groupTabs", a.entry.group_tabs.len().to_string()));
     }
     for level in &a.entry.group_tabs {
         let mut seen = BTreeSet::new();
         for t in level {
             if t.label.trim().is_empty() {
-                return Err(err("aspect.bad_group_tabs", "a tab name must not be empty").with("aspect", a.name.clone()));
+                return Err(err("aspect.bad_group_tabs", "a tab name must not be empty")
+                    .with("aspect", a.name.clone()));
             }
             if !seen.insert(t.label.as_str()) {
-                return Err(err("aspect.bad_group_tabs", "a tab name is used twice on one grouping level").with("aspect", a.name.clone()).with("tab", t.label.clone()));
+                return Err(err(
+                    "aspect.bad_group_tabs",
+                    "a tab name is used twice on one grouping level",
+                )
+                .with("aspect", a.name.clone())
+                .with("tab", t.label.clone()));
             }
             tab_columns_distinct(&a.name, &t.label, &t.columns)?;
             for c in &t.columns {
@@ -550,7 +921,9 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
     }
     for (t, n) in &a.nodes {
         if m.type_def(t).is_none() {
-            return Err(err("aspect.unknown_type", "aspect names an unknown type").with("aspect", a.name.clone()).with("type", t.clone()));
+            return Err(err("aspect.unknown_type", "aspect names an unknown type")
+                .with("aspect", a.name.clone())
+                .with("type", t.clone()));
         }
         for x in &n.attributes {
             check_path(m, &a.name, Some(t), &x.path)?;
@@ -558,14 +931,24 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
         for x in &n.sub_nodes {
             check_path(m, &a.name, Some(t), &x.path)?;
             if let Some(d) = &x.drop_type {
-                if m.type_def(d).is_none() || !x.folder || crate::paths::step(m, t, &x.path).is_err() {
-                    return Err(err("aspect.bad_drop", "dropType needs a folder over one reference end and a known type").with("aspect", a.name.clone()).with("folder", x.label.clone()));
+                if m.type_def(d).is_none()
+                    || !x.folder
+                    || crate::paths::step(m, t, &x.path).is_err()
+                {
+                    return Err(err(
+                        "aspect.bad_drop",
+                        "dropType needs a folder over one reference end and a known type",
+                    )
+                    .with("aspect", a.name.clone())
+                    .with("folder", x.label.clone()));
                 }
             }
         }
         for x in &n.tabs {
             if x.label.trim().is_empty() {
-                return Err(err("aspect.bad_tab", "a tab name must not be empty").with("aspect", a.name.clone()).with("type", t.clone()));
+                return Err(err("aspect.bad_tab", "a tab name must not be empty")
+                    .with("aspect", a.name.clone())
+                    .with("type", t.clone()));
             }
             tab_columns_distinct(&a.name, &x.label, &x.columns)?;
             check_path(m, &a.name, Some(t), &x.path)?;
@@ -576,12 +959,22 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
         for f in &n.files {
             let src_ok = |p: &str| {
                 p == "_content" && m.ancestors(t).iter().any(|x| x.content.is_some())
-                    || p.strip_prefix("_texts.").map(|tt| m.text_type_for(&[t.clone()].into(), tt.trim_matches('`')).is_some()).unwrap_or(false)
+                    || p.strip_prefix("_texts.")
+                        .map(|tt| {
+                            m.text_type_for(&[t.clone()].into(), tt.trim_matches('`'))
+                                .is_some()
+                        })
+                        .unwrap_or(false)
             };
             let ok = src_ok(&f.path) && f.fallback.iter().all(|p| src_ok(p));
             if !ok {
-                return Err(err("aspect.bad_file", "a file must be _content or _texts.<text type> of the node type")
-                    .with("aspect", a.name.clone()).with("type", t.clone()).with("file", f.name.clone()));
+                return Err(err(
+                    "aspect.bad_file",
+                    "a file must be _content or _texts.<text type> of the node type",
+                )
+                .with("aspect", a.name.clone())
+                .with("type", t.clone())
+                .with("file", f.name.clone()));
             }
         }
     }
@@ -591,18 +984,44 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
 /// A pane provider (`pane` in `module.ts`, as typecat checks it): a type of the module itself with
 /// exactly one reference to `base:AgentAccount` (or a subtype), and two operations of the module
 /// that only a request starts.
-fn check_pane(m: &Model, module: &crate::catalog::Module, p: &crate::catalog::PaneDef) -> Result<()> {
-    let bad = |id: &str, d: &str| err(id, d).with("module", module.name.clone()).with("type", p.type_name.clone());
+fn check_pane(
+    m: &Model,
+    module: &crate::catalog::Module,
+    p: &crate::catalog::PaneDef,
+) -> Result<()> {
+    let bad = |id: &str, d: &str| {
+        err(id, d)
+            .with("module", module.name.clone())
+            .with("type", p.type_name.clone())
+    };
     if Model::module_of(&p.type_name) != module.name || m.type_def(&p.type_name).is_none() {
-        return Err(bad("pane.bad_type", "a pane provider names a type of its own module"));
+        return Err(bad(
+            "pane.bad_type",
+            "a pane provider names a type of its own module",
+        ));
     }
     if pane_refs(m, &p.type_name).len() != 1 {
-        return Err(bad("pane.agent_ref", "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype"));
+        return Err(bad(
+            "pane.agent_ref",
+            "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype",
+        ));
     }
     for op in [&p.show, &p.keys] {
         match module.operations.iter().find(|o| &o.name == op) {
-            None => return Err(bad("pane.unknown_operation", "show and keys of a pane provider name operations of its module").with("op", op.clone())),
-            Some(o) if !o.direct() => return Err(bad("pane.not_direct", "the operations behind a pane are directOnly (or humanOnly)").with("op", op.clone())),
+            None => {
+                return Err(bad(
+                    "pane.unknown_operation",
+                    "show and keys of a pane provider name operations of its module",
+                )
+                .with("op", op.clone()));
+            }
+            Some(o) if !o.direct() => {
+                return Err(bad(
+                    "pane.not_direct",
+                    "the operations behind a pane are directOnly (or humanOnly)",
+                )
+                .with("op", op.clone()));
+            }
             Some(_) => {}
         }
     }
@@ -611,5 +1030,14 @@ fn check_pane(m: &Model, module: &crate::catalog::Module, p: &crate::catalog::Pa
 
 /// The references from objects of type `t` (or a supertype) to an agent account.
 pub fn pane_refs<'a>(m: &'a Model, t: &str) -> Vec<&'a crate::catalog::RefDef> {
-    m.catalog.references.iter().filter(|r| m.is_a(t, &r.holder.type_name) && r.holder.type_name != ANY && m.is_a(&r.target.type_name, "base:AgentAccount") && r.target.type_name != ANY).collect()
+    m.catalog
+        .references
+        .iter()
+        .filter(|r| {
+            m.is_a(t, &r.holder.type_name)
+                && r.holder.type_name != ANY
+                && m.is_a(&r.target.type_name, "base:AgentAccount")
+                && r.target.type_name != ANY
+        })
+        .collect()
 }

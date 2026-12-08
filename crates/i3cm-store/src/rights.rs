@@ -5,13 +5,13 @@
 //! when one of its placements lies in a room below (or at) a `grant` room and none lies below a
 //! `block` room: one `EXISTS` over `object_room` and `room_anc` each, no room tree in memory.
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::schema::ref_table;
 use crate::sql::Param;
-use crate::Store;
+use i3cm_core::Result;
 use i3cm_core::catalog::Art;
 use i3cm_core::rights::{Places, RoomSets};
-use i3cm_core::Result;
 use std::collections::BTreeMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -84,8 +84,16 @@ pub(crate) fn step_table(m: &i3cm_core::Model, s: &Step) -> (String, &'static st
     if s.is_room() {
         return ("object_room".to_string(), "object_id", "room_id");
     }
-    let (a, b) = if s.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
-    (ref_table(m.ref_def(&s.reference).expect("checked reference")), a, b)
+    let (a, b) = if s.from_holder {
+        ("a_id", "b_id")
+    } else {
+        ("b_id", "a_id")
+    };
+    (
+        ref_table(m.ref_def(&s.reference).expect("checked reference")),
+        a,
+        b,
+    )
 }
 
 /// `EXISTS`: object `x` has a current placement in a room below (or at) one of the rooms in
@@ -103,22 +111,31 @@ pub(crate) fn placed_below(n: usize) -> String {
 /// one of the rooms in parameter `$n` (any room when `n` is none).
 fn placed_by(o: usize, n: Option<usize>) -> String {
     let rooms = n.map(|n| format!(" AND p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n})))")).unwrap_or_default();
-    format!("EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL AND p.origin = ANY(${o}){rooms})")
+    format!(
+        "EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL AND p.origin = ANY(${o}){rooms})"
+    )
 }
 
 /// Creation time of the entry object `x`.
-const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
+const CREATED_AT: &str =
+    "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
 
 impl Store {
     /// The rooms under which `me` may perform `art` on type `t`.
     pub fn access(&self, ctx: &Ctx, art: Art, t: &str) -> Result<Access> {
-        let mut a = Access { t: t.to_string(), root: ctx.root, read: art == Art::Read, ..Access::default() };
+        let mut a = Access {
+            t: t.to_string(),
+            root: ctx.root,
+            read: art == Art::Read,
+            ..Access::default()
+        };
         // types of modules not active in the tenant do not exist for it
         if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
             return Ok(a);
         }
         a.sets = ctx.subject.room_sets(art, t);
-        a.parks = !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
+        a.parks =
+            !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
         if a.parks && (t == i3cm_core::catalog::ANY || self.model.is_settings(t) || t == ROOM) {
             a.personal = ctx.subject.personal;
         }
@@ -129,7 +146,14 @@ impl Store {
             // a branch through wholes whose rooms the direct right covers adds nothing: such a
             // placement lies below a room of the direct right already
             let direct = &a.sets.grant;
-            a.wholes = self.whole_access(ctx, art, t).into_iter().filter(|w| !((!a.parks && direct.contains(&a.root)) || (!w.all && w.grant.iter().all(|r| direct.contains(r))))).collect();
+            a.wholes = self
+                .whole_access(ctx, art, t)
+                .into_iter()
+                .filter(|w| {
+                    !((!a.parks && direct.contains(&a.root))
+                        || (!w.all && w.grant.iter().all(|r| direct.contains(r))))
+                })
+                .collect();
         }
         Ok(a)
     }
@@ -140,7 +164,11 @@ impl Store {
         let mut out: Vec<WholeAccess> = vec![];
         for o in self.model.whole_plan(t).iter() {
             let mut w = WholeAccess::default();
-            for wt in o.types.iter().filter(|wt| !ctx.inactive.contains(i3cm_core::Model::module_of(wt))) {
+            for wt in o
+                .types
+                .iter()
+                .filter(|wt| !ctx.inactive.contains(i3cm_core::Model::module_of(wt)))
+            {
                 let s = ctx.subject.room_sets(art, wt);
                 w.all |= s.all;
                 w.grant.extend(s.grant);
@@ -156,9 +184,15 @@ impl Store {
             if w.all {
                 w.grant.clear();
             }
-            match out.iter_mut().find(|x| x.all == w.all && x.grant == w.grant && x.block == w.block) {
+            match out
+                .iter_mut()
+                .find(|x| x.all == w.all && x.grant == w.grant && x.block == w.block)
+            {
                 Some(x) => x.origins.push(o.origin.clone()),
-                None => out.push(WholeAccess { origins: vec![o.origin.clone()], ..w }),
+                None => out.push(WholeAccess {
+                    origins: vec![o.origin.clone()],
+                    ..w
+                }),
             }
         }
         out
@@ -177,7 +211,13 @@ impl Store {
             }
             params.push(Box::new(vec![a.personal]));
             let mut s = format!(" AND {}", placed_below(params.len()));
-            let rest: Vec<Uuid> = a.sets.block.iter().copied().filter(|r| *r != a.root).collect();
+            let rest: Vec<Uuid> = a
+                .sets
+                .block
+                .iter()
+                .copied()
+                .filter(|r| *r != a.root)
+                .collect();
             if !rest.is_empty() {
                 params.push(Box::new(rest));
                 s.push_str(&format!(" AND NOT {}", placed_below(params.len())));
@@ -254,12 +294,21 @@ impl Store {
         };
         let mut blocks = Self::block_sql(a, params);
         blocks.push_str(&self.hidden_sql(a, ctx, params)?);
-        Ok(if blocks.is_empty() { any } else { format!("({any}{blocks})") })
+        Ok(if blocks.is_empty() {
+            any
+        } else {
+            format!("({any}{blocks})")
+        })
     }
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
     /// `x` without `OR`. Pushes the parameters.
-    pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
+    pub fn rights_branches(
+        &self,
+        a: &Access,
+        ctx: &Ctx,
+        params: &mut Vec<Param>,
+    ) -> Result<Vec<String>> {
         let mut out = Self::direct_branches(a, params);
         if !out.iter().any(|p| p == "true") {
             for w in &a.wholes {
@@ -280,7 +329,15 @@ impl Store {
     /// answer as the list queries give with [`Store::rights_clause`]. A hidden object exists only
     /// for a caller who may hide it (whatever `show_hidden` says: this is about one object), for
     /// every art: who may not hide it can neither read nor write it.
-    pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+    pub async fn may_obj<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        t: &str,
+        places: &Places,
+        id: Uuid,
+    ) -> Result<bool> {
         if !self.may_obj_raw(c, ctx, art, t, places, id).await? {
             return Ok(false);
         }
@@ -291,7 +348,13 @@ impl Store {
     }
 
     /// Whether object `id` (lying at `places`) is not hidden, or the caller may see it hidden.
-    pub(crate) async fn hidden_seen<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, places: &Places) -> Result<bool> {
+    pub(crate) async fn hidden_seen<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        places: &Places,
+    ) -> Result<bool> {
         if !ctx.hides || self.hidden_of(c, ctx, id).await?.is_none() {
             return Ok(true);
         }
@@ -302,12 +365,21 @@ impl Store {
     /// May `me` hide object `id` (and see it hidden)? `hide` on one of the types the object
     /// carries (or a supertype of one) in one of its rooms, as rights through its wholes give it
     /// too; reading is asked separately.
-    pub(crate) async fn may_hide<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, places: &Places, types: &BTreeMap<String, bool>) -> Result<bool> {
+    pub(crate) async fn may_hide<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        places: &Places,
+        types: &BTreeMap<String, bool>,
+    ) -> Result<bool> {
         if ctx.subject.may(Art::Hide, i3cm_core::catalog::ANY, places) {
             return Ok(true);
         }
         for t in self.model.table_types(&types.keys().cloned().collect()) {
-            if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj_raw(c, ctx, Art::Hide, &t, places, id).await? {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(&t))
+                && self.may_obj_raw(c, ctx, Art::Hide, &t, places, id).await?
+            {
                 return Ok(true);
             }
         }
@@ -315,7 +387,15 @@ impl Store {
     }
 
     /// [`Store::may_obj`] without asking whether the object is hidden.
-    pub(crate) async fn may_obj_raw<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+    pub(crate) async fn may_obj_raw<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        t: &str,
+        places: &Places,
+        id: Uuid,
+    ) -> Result<bool> {
         match self.may_obj_direct(ctx, art, t, places, id) {
             Direct::Yes => return Ok(true),
             Direct::Blocked => return Ok(false),
@@ -341,8 +421,11 @@ impl Store {
         let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         Ok(wholes.iter().any(|w| {
             let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
-            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(&vec![path.clone()]);
-            mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r))) && !w.block.contains(&ctx.root) && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
+            let all =
+                |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(&vec![path.clone()]);
+            mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
+                && !w.block.contains(&ctx.root)
+                && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
         }))
     }
 
@@ -352,7 +435,11 @@ impl Store {
             i3cm_core::rights::Decision::Blocked { .. } => Direct::Blocked,
             i3cm_core::rights::Decision::Allowed { .. } => Direct::Yes,
             // an assignment in a room lets its holders read the room
-            i3cm_core::rights::Decision::Denied if art == Art::Read && t == ROOM && ctx.subject.assigned_rooms.contains(&id) => Direct::Yes,
+            i3cm_core::rights::Decision::Denied
+                if art == Art::Read && t == ROOM && ctx.subject.assigned_rooms.contains(&id) =>
+            {
+                Direct::Yes
+            }
             i3cm_core::rights::Decision::Denied => Direct::No,
         }
     }
@@ -373,7 +460,11 @@ pub struct Hidden {
     pub on_behalf_of: Option<Uuid>,
     pub reason: Option<String>,
     /// The whole the object is hidden through; none when it is hidden itself.
-    #[serde(rename = "inheritedFrom", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "inheritedFrom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub from: Option<Uuid>,
 }
 
@@ -387,9 +478,18 @@ impl Store {
             .references
             .iter()
             .filter(|r| r.part_of)
-            .map(|r| format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND valid_to IS NULL", ref_table(r)))
+            .map(|r| {
+                format!(
+                    "SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND valid_to IS NULL",
+                    ref_table(r)
+                )
+            })
             .collect();
-        if parts.is_empty() { None } else { Some(parts.join(" UNION ALL ")) }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" UNION ALL "))
+        }
     }
 
     /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole. The set of
@@ -399,7 +499,8 @@ impl Store {
     /// than `= ANY` of an array, which compares each row with every element).
     pub(crate) fn is_hidden_sql(&self) -> String {
         match self.part_links_sql() {
-            None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
+            None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)"
+                .to_string(),
             Some(links) => format!(
                 "x.object_id IN (WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
                  UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT id FROM hd)"
@@ -410,7 +511,12 @@ impl Store {
     /// ` AND …` on object `x` for a read access: not hidden, or (lists asked with
     /// `hidden=true`) hidden and the caller may hide it. Empty when the access is not for
     /// reading or the tenant hides nothing.
-    pub(crate) fn hidden_sql(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+    pub(crate) fn hidden_sql(
+        &self,
+        a: &Access,
+        ctx: &Ctx,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
         if !a.read || !ctx.hides {
             return Ok(String::new());
         }
@@ -422,7 +528,11 @@ impl Store {
         // a carrier lists hidden objects only of the types its caller may hide
         if let Some(limit) = &ctx.hide_limit {
             if !limit.iter().any(|t| t == i3cm_core::catalog::ANY) {
-                let mut names: Vec<String> = limit.iter().filter(|t| self.model.type_def(t).is_some()).flat_map(|t| self.model.subtypes_closure(t)).collect();
+                let mut names: Vec<String> = limit
+                    .iter()
+                    .filter(|t| self.model.type_def(t).is_some())
+                    .flat_map(|t| self.model.subtypes_closure(t))
+                    .collect();
                 names.sort();
                 names.dedup();
                 params.push(Box::new(names));
@@ -437,8 +547,17 @@ impl Store {
 
     /// Condition on object `x`: the caller may hide it (`hide` on one of its types or a supertype
     /// of one, in one of its rooms or through its whole). One branch per type a right names.
-    pub(crate) fn may_hide_sql(&self, ctx: &Ctx, table: &str, params: &mut Vec<Param>) -> Result<String> {
-        let named = if ctx.subject.guardian { vec![i3cm_core::catalog::ANY.to_string()] } else { ctx.subject.types_with(Art::Hide) };
+    pub(crate) fn may_hide_sql(
+        &self,
+        ctx: &Ctx,
+        table: &str,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
+        let named = if ctx.subject.guardian {
+            vec![i3cm_core::catalog::ANY.to_string()]
+        } else {
+            ctx.subject.types_with(Art::Hide)
+        };
         let mut out = vec![];
         // the type part the query reads: a right on it, a supertype or (for parts) a whole
         if !ctx.subject.guardian && self.model.type_def(table).is_some() {
@@ -479,7 +598,11 @@ impl Store {
     /// Whether a list of the caller takes in a hidden object carrying `types` (whether the caller
     /// may see it is asked by the read): with `hidden=true`, and for a carrier only of the types
     /// its caller may hide.
-    pub(crate) fn lists_hidden<'t>(&self, ctx: &Ctx, mut types: impl Iterator<Item = &'t str>) -> bool {
+    pub(crate) fn lists_hidden<'t>(
+        &self,
+        ctx: &Ctx,
+        mut types: impl Iterator<Item = &'t str>,
+    ) -> bool {
         if !ctx.show_hidden {
             return false;
         }
@@ -492,22 +615,47 @@ impl Store {
 
     /// Whether tenant `tenant` has hidden objects now (one index probe).
     pub async fn tenant_hides<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<bool> {
-        Ok(c.query_one("SELECT EXISTS (SELECT 1 FROM object_hidden WHERE tenant_id=$1)", &[&tenant]).await.map_err(db)?.get(0))
+        Ok(c.query_one(
+            "SELECT EXISTS (SELECT 1 FROM object_hidden WHERE tenant_id=$1)",
+            &[&tenant],
+        )
+        .await
+        .map_err(db)?
+        .get(0))
     }
 
     /// Whether object `id` is hidden, itself or through a whole (the nearest one counts), and
     /// how. Always asks the database; callers skip it while `ctx.hides` is off.
-    pub async fn hidden_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Option<Hidden>> {
+    pub async fn hidden_of<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+    ) -> Result<Option<Hidden>> {
         self.hidden_from(c, ctx.tenant, id, 0).await
     }
 
     /// The nearest whole that hides object `id` (the object's own state left aside).
-    pub(crate) async fn hidden_whole<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Uuid>> {
-        Ok(self.hidden_from(c, tenant, id, 1).await?.and_then(|h| h.from))
+    pub(crate) async fn hidden_whole<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<Option<Uuid>> {
+        Ok(self
+            .hidden_from(c, tenant, id, 1)
+            .await?
+            .and_then(|h| h.from))
     }
 
     /// The hidden state of `id` from its wholes `min` or more levels up (0: the object itself).
-    async fn hidden_from<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, min: i32) -> Result<Option<Hidden>> {
+    async fn hidden_from<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+        min: i32,
+    ) -> Result<Option<Hidden>> {
         crate::read::trip();
         let sql = match self.part_links_sql() {
             None if min > 0 => return Ok(None),
@@ -520,14 +668,25 @@ impl Store {
         let row = c.query_opt(&sql, &[&tenant, &id, &min]).await.map_err(db)?;
         Ok(row.map(|r| {
             let whole: Uuid = r.get(0);
-            Hidden { at: r.get(1), by: r.get(2), on_behalf_of: r.get(3), reason: r.get(4), from: (whole != id).then_some(whole) }
+            Hidden {
+                at: r.get(1),
+                by: r.get(2),
+                on_behalf_of: r.get(3),
+                reason: r.get(4),
+                from: (whole != id).then_some(whole),
+            }
         }))
     }
 }
 
 impl Store {
     /// The live parts of `whole`, transitively (what deleting it deletes as well).
-    pub async fn parts_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, whole: Uuid) -> Result<Vec<Uuid>> {
+    pub async fn parts_deep<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        whole: Uuid,
+    ) -> Result<Vec<Uuid>> {
         let mut out: Vec<Uuid> = vec![];
         let mut todo = vec![whole];
         while let Some(w) = todo.pop() {
@@ -555,12 +714,26 @@ impl Store {
     /// as part of a task); chains through other types are limited by the catalog check.
     ///
     /// [`INHERIT_DEPTH`]: i3cm_core::catalog::INHERIT_DEPTH
-    pub(crate) async fn part_depth_ok<C: GenericClient>(&self, c: &C, tenant: Uuid, def: &i3cm_core::catalog::RefDef, part: Option<Uuid>, whole: Uuid) -> Result<bool> {
+    pub(crate) async fn part_depth_ok<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        def: &i3cm_core::catalog::RefDef,
+        part: Option<Uuid>,
+        whole: Uuid,
+    ) -> Result<bool> {
         if !def.part_of || def.holder.type_name != def.target.type_name {
             return Ok(true);
         }
         let t = &def.holder.type_name;
-        let tables: Vec<String> = self.model.catalog.references.iter().filter(|r| r.part_of && &r.holder.type_name == t && &r.target.type_name == t).map(ref_table).collect();
+        let tables: Vec<String> = self
+            .model
+            .catalog
+            .references
+            .iter()
+            .filter(|r| r.part_of && &r.holder.type_name == t && &r.target.type_name == t)
+            .map(ref_table)
+            .collect();
         let max = i3cm_core::catalog::INHERIT_DEPTH as i32;
         // levels above the whole, and below the part; one past the limit is enough to know
         let step = |from: &str, to: &str, at: &str| {
@@ -574,7 +747,12 @@ impl Store {
             "WITH RECURSIVE w(id, d) AS (SELECT $2::uuid, 0 UNION ALL SELECT l.nxt, w.d + 1 FROM w CROSS JOIN LATERAL ({}) l WHERE w.d <= $3) SELECT max(d) FROM w",
             step("a_id", "b_id", "w.id")
         );
-        let above: i32 = c.query_one(&up, &[&tenant, &whole, &max]).await.map_err(db)?.get::<_, Option<i32>>(0).unwrap_or(0);
+        let above: i32 = c
+            .query_one(&up, &[&tenant, &whole, &max])
+            .await
+            .map_err(db)?
+            .get::<_, Option<i32>>(0)
+            .unwrap_or(0);
         let below: i32 = match part {
             None => 0,
             Some(p) => {
@@ -582,7 +760,11 @@ impl Store {
                     "WITH RECURSIVE w(id, d) AS (SELECT $2::uuid, 0 UNION ALL SELECT l.nxt, w.d + 1 FROM w CROSS JOIN LATERAL ({}) l WHERE w.d <= $3) SELECT max(d) FROM w",
                     step("b_id", "a_id", "w.id")
                 );
-                c.query_one(&down, &[&tenant, &p, &max]).await.map_err(db)?.get::<_, Option<i32>>(0).unwrap_or(0)
+                c.query_one(&down, &[&tenant, &p, &max])
+                    .await
+                    .map_err(db)?
+                    .get::<_, Option<i32>>(0)
+                    .unwrap_or(0)
             }
         };
         Ok(above + 1 + below <= max)
@@ -591,7 +773,14 @@ impl Store {
     /// Does object `id` match filter `f` on entry type `t`, in the state the transaction of `c`
     /// sees (false when the object lacks the type or is deleted)? For bindable filters (hooks,
     /// events): no caller, time or paths involved.
-    pub async fn object_matches<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, f: &Filter, id: Uuid) -> Result<bool> {
+    pub async fn object_matches<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        t: &str,
+        f: &Filter,
+        id: Uuid,
+    ) -> Result<bool> {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(id)];
         let cond_sql = self.filter_sql(f, t, ctx, &mut params)?;
         let tb = crate::schema::type_table(self.model.require_type(t)?);
@@ -599,7 +788,10 @@ impl Store {
             "SELECT EXISTS (SELECT 1 FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {cond_sql})"
         );
-        Ok(c.query_one(&sql, &crate::sql::refs(&params)).await.map_err(db)?.get(0))
+        Ok(c.query_one(&sql, &crate::sql::refs(&params))
+            .await
+            .map_err(db)?
+            .get(0))
     }
 }
 
@@ -607,9 +799,9 @@ impl Store {
 
 use crate::schema::{col, type_table};
 use crate::sql::param;
-use i3cm_core::paths::{AttrRef, Filter, MeField, Operand, Step};
-use i3cm_core::values::{to_val, Col};
 use i3cm_core::BaseError;
+use i3cm_core::paths::{AttrRef, Filter, MeField, Operand, Step};
+use i3cm_core::values::{Col, to_val};
 
 /// State of one filter translation: entry type, request, whether other type parts are guarded
 /// by read rights (free queries), and the guards built so far.
@@ -626,7 +818,10 @@ impl Store {
     fn path_sql(&self, steps: &[Step]) -> (String, String) {
         // the parser never yields an empty path; an empty one would match nothing
         if steps.is_empty() {
-            return ("FROM (SELECT 1) r0 WHERE false".to_string(), "NULL".to_string());
+            return (
+                "FROM (SELECT 1) r0 WHERE false".to_string(),
+                "NULL".to_string(),
+            );
         }
         let ends = |s: &Step| -> (&'static str, &'static str) {
             let (_, a, b) = step_table(&self.model, s);
@@ -644,7 +839,13 @@ impl Store {
             ));
         }
         let last = format!("r{}.{}", steps.len() - 1, ends(&steps[steps.len() - 1]).1);
-        (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)
+        (
+            format!(
+                "{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL",
+                ends(&steps[0]).0
+            ),
+            last,
+        )
     }
 
     /// The tenant's zone ([`Store::zone_of`]) as an SQL operand of `AT TIME ZONE`, bound as a
@@ -722,14 +923,23 @@ impl Store {
 
     fn attr_def_of(&self, a: &AttrRef) -> Result<i3cm_core::catalog::AttrDef> {
         let d = self.model.require_type(&a.owner)?;
-        d.attributes.iter().find(|x| x.name == a.name).cloned().ok_or_else(|| BaseError::invalid("path.unknown_attribute", "no attribute with this name").with("name", a.name.clone()))
+        d.attributes
+            .iter()
+            .find(|x| x.name == a.name)
+            .cloned()
+            .ok_or_else(|| {
+                BaseError::invalid("path.unknown_attribute", "no attribute with this name")
+                    .with("name", a.name.clone())
+            })
     }
 
     /// Wrap `cond` (on alias `o`, the object reached over `a.steps`) as an existence test.
     fn over_path(&self, a: &AttrRef, cond: &str) -> Result<String> {
         let (from, last) = self.path_sql(&a.steps);
         let ot = type_table(self.model.require_type(&a.owner)?);
-        Ok(format!("EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM {ot} o WHERE o.tenant_id=x.tenant_id AND o.object_id={last} AND o.valid_to IS NULL AND o.deleted_at IS NULL AND {cond}))"))
+        Ok(format!(
+            "EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM {ot} o WHERE o.tenant_id=x.tenant_id AND o.object_id={last} AND o.valid_to IS NULL AND o.deleted_at IS NULL AND {cond}))"
+        ))
     }
 
     fn content_sql(field: &str) -> String {
@@ -738,11 +948,18 @@ impl Store {
             "size" => "size",
             _ => "sha256",
         };
-        format!("(SELECT cn.{c} FROM content cn WHERE cn.tenant_id=x.tenant_id AND cn.object_id=x.object_id AND cn.valid_to IS NULL)")
+        format!(
+            "(SELECT cn.{c} FROM content cn WHERE cn.tenant_id=x.tenant_id AND cn.object_id=x.object_id AND cn.valid_to IS NULL)"
+        )
     }
 
     /// A literal as a parameter typed like the operand it is compared with.
-    fn lit_param(&self, other: Option<&Operand>, v: &serde_json::Value, params: &mut Vec<Param>) -> Result<String> {
+    fn lit_param(
+        &self,
+        other: Option<&Operand>,
+        v: &serde_json::Value,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
         match other {
             // a day compared with a calendar day stays a day
             Some(o @ (Operand::Today | Operand::Shifted(..))) if self.lit_is_day(Some(o), v) => {
@@ -756,7 +973,9 @@ impl Store {
             Some(Operand::Now | Operand::Today | Operand::CreatedAt | Operand::Shifted(..)) => {
                 let s = i3cm_core::paths::point_in_time(v)
                     .ok_or_else(|| BaseError::invalid("path.bad_filter", "a point in time is compared with a date (YYYY-MM-DD) or a date-time with offset (RFC 3339)").with("value", v.to_string()))?;
-                let t = chrono::DateTime::parse_from_rfc3339(&s).map_err(|_| BaseError::invalid("path.bad_filter", "not a point in time"))?.with_timezone(&chrono::Utc);
+                let t = chrono::DateTime::parse_from_rfc3339(&s)
+                    .map_err(|_| BaseError::invalid("path.bad_filter", "not a point in time"))?
+                    .with_timezone(&chrono::Utc);
                 params.push(Box::new(t));
                 return Ok(format!("${}::timestamptz", params.len()));
             }
@@ -768,24 +987,47 @@ impl Store {
                 params.push(param(&to_val(&ad, v)?, Col::of(&ad.vt), false));
             }
             Some(Operand::Count(_)) => {
-                let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "count() is compared with a whole number"))?;
+                let n = v.as_i64().ok_or_else(|| {
+                    BaseError::invalid("path.bad_filter", "count() is compared with a whole number")
+                })?;
                 params.push(Box::new(n));
             }
             Some(Operand::Content("size")) => {
-                let n = v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "the content size is compared with a whole number"))?;
+                let n = v.as_i64().ok_or_else(|| {
+                    BaseError::invalid(
+                        "path.bad_filter",
+                        "the content size is compared with a whole number",
+                    )
+                })?;
                 params.push(Box::new(n));
             }
             Some(Operand::Content(_)) => {
-                let s = v.as_str().ok_or_else(|| BaseError::invalid("path.bad_filter", "this content field is compared with a text"))?;
+                let s = v.as_str().ok_or_else(|| {
+                    BaseError::invalid(
+                        "path.bad_filter",
+                        "this content field is compared with a text",
+                    )
+                })?;
                 params.push(Box::new(s.to_string()));
             }
-            _ => return Err(BaseError::invalid("path.bad_filter", "a comparison needs an attribute or a content field")),
+            _ => {
+                return Err(BaseError::invalid(
+                    "path.bad_filter",
+                    "a comparison needs an attribute or a content field",
+                ));
+            }
         }
         Ok(format!("${}", params.len()))
     }
 
     /// SQL of an operand; attributes over a path appear as `o.<col>` (the caller wraps them).
-    fn operand_sql(&self, q: &mut FilterSql, o: &Operand, other: Option<&Operand>, params: &mut Vec<Param>) -> Result<String> {
+    fn operand_sql(
+        &self,
+        q: &mut FilterSql,
+        o: &Operand,
+        other: Option<&Operand>,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
         Ok(match o {
             Operand::Attr(a) if a.steps.is_empty() => self.entry_attr(q, a, params)?,
             Operand::Attr(a) => format!("o.{}", col(&a.name)),
@@ -803,14 +1045,23 @@ impl Store {
                     Operand::Today => self.today_sql(q, params),
                     Operand::Attr(a) if a.steps.is_empty() => self.entry_attr(q, a, params)?,
                     Operand::Attr(a) => format!("o.{}", col(&a.name)),
-                    _ => return Err(BaseError::invalid("path.bad_filter", "a quantity is added to now(), today() or a date attribute")),
+                    _ => {
+                        return Err(BaseError::invalid(
+                            "path.bad_filter",
+                            "a quantity is added to now(), today() or a date attribute",
+                        ));
+                    }
                 };
                 // numbers and units come from the parser (closed list), not from input text
                 format!("({b} {op} interval '{n} {unit}')")
             }
             Operand::Lit(v) => self.lit_param(other, v, params)?,
             Operand::Count(a) => {
-                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                let c = if a.steps.is_empty() {
+                    self.entry_attr(q, a, params)?
+                } else {
+                    format!("o.{}", col(&a.name))
+                };
                 format!("COALESCE(cardinality({c}), 0)::bigint")
             }
         })
@@ -825,20 +1076,55 @@ impl Store {
     }
 
     /// SQL for a filter of the catalog on the entry object `x` of type `t`; `$1` is the tenant.
-    pub fn filter_sql(&self, f: &Filter, t: &str, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        self.fsql(&mut FilterSql { t, ctx, guard: false, readable: BTreeMap::new() }, f, params)
+    pub fn filter_sql(
+        &self,
+        f: &Filter,
+        t: &str,
+        ctx: &Ctx,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
+        self.fsql(
+            &mut FilterSql {
+                t,
+                ctx,
+                guard: false,
+                readable: BTreeMap::new(),
+            },
+            f,
+            params,
+        )
     }
 
     /// SQL for a free query's filter on `x` of type `t`: values of other type parts of the
     /// object (supertypes, hosts, attached types, their texts) count only where the caller may
     /// read that part; elsewhere they are absent, so the result reveals nothing about them.
-    pub fn query_filter_sql(&self, f: &Filter, t: &str, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        self.fsql(&mut FilterSql { t, ctx, guard: true, readable: BTreeMap::new() }, f, params)
+    pub fn query_filter_sql(
+        &self,
+        f: &Filter,
+        t: &str,
+        ctx: &Ctx,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
+        self.fsql(
+            &mut FilterSql {
+                t,
+                ctx,
+                guard: true,
+                readable: BTreeMap::new(),
+            },
+            f,
+            params,
+        )
     }
 
     /// Condition: the caller may read type part `owner` of the entry object `x` (built once per
     /// filter and owner).
-    pub(crate) fn readable_part(&self, q: &mut FilterSql, owner: &str, params: &mut Vec<Param>) -> Result<String> {
+    pub(crate) fn readable_part(
+        &self,
+        q: &mut FilterSql,
+        owner: &str,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
         if let Some(c) = q.readable.get(owner) {
             return Ok(c.clone());
         }
@@ -865,8 +1151,19 @@ impl Store {
             return Ok(None);
         }
         let mut owners: Vec<String> = vec![];
-        for d in self.model.path_types(q.t).into_iter().chain(self.model.attachable_types(q.t)) {
-            if d.content.is_some() && !q.ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)) && !owners.contains(&d.name) {
+        for d in self
+            .model
+            .path_types(q.t)
+            .into_iter()
+            .chain(self.model.attachable_types(q.t))
+        {
+            if d.content.is_some()
+                && !q
+                    .ctx
+                    .inactive
+                    .contains(i3cm_core::Model::module_of(&d.name))
+                && !owners.contains(&d.name)
+            {
                 owners.push(d.name.clone());
             }
         }
@@ -884,7 +1181,12 @@ impl Store {
     }
 
     /// An attribute of the entry object (own, inherited, host or attached), guarded if asked.
-    fn entry_attr(&self, q: &mut FilterSql, a: &AttrRef, params: &mut Vec<Param>) -> Result<String> {
+    fn entry_attr(
+        &self,
+        q: &mut FilterSql,
+        a: &AttrRef,
+        params: &mut Vec<Param>,
+    ) -> Result<String> {
         let v = self.attr_col(q.t, &a.owner, &a.name);
         if !q.guard || a.owner == q.t {
             return Ok(v);
@@ -896,17 +1198,33 @@ impl Store {
     fn fsql(&self, q: &mut FilterSql, f: &Filter, params: &mut Vec<Param>) -> Result<String> {
         let path_attr = |o: &Operand| -> Option<AttrRef> { o.path_attr().cloned() };
         Ok(match f {
-            Filter::And(a, b) => format!("({} AND {})", self.fsql(q, a, params)?, self.fsql(q, b, params)?),
-            Filter::Or(a, b) => format!("({} OR {})", self.fsql(q, a, params)?, self.fsql(q, b, params)?),
+            Filter::And(a, b) => format!(
+                "({} AND {})",
+                self.fsql(q, a, params)?,
+                self.fsql(q, b, params)?
+            ),
+            Filter::Or(a, b) => format!(
+                "({} OR {})",
+                self.fsql(q, a, params)?,
+                self.fsql(q, b, params)?
+            ),
             // two-valued: an absent value makes a comparison false, so its negation true
             Filter::Not(a) => format!("(({}) IS NOT TRUE)", self.fsql(q, a, params)?),
             Filter::RefMe(steps) => {
                 // in a free query, the first end must belong to a type part the caller may read
                 let guard = match (q.guard, steps.first()) {
                     (true, Some(s0)) => {
-                        let owner = self.model.ref_def(&s0.reference).map(|d| if s0.from_holder { d.holder.type_name.clone() } else { d.target.type_name.clone() });
+                        let owner = self.model.ref_def(&s0.reference).map(|d| {
+                            if s0.from_holder {
+                                d.holder.type_name.clone()
+                            } else {
+                                d.target.type_name.clone()
+                            }
+                        });
                         match owner {
-                            Some(o) if o != q.t && o != i3cm_core::catalog::ANY => format!("{} AND ", self.readable_part(q, &o, params)?),
+                            Some(o) if o != q.t && o != i3cm_core::catalog::ANY => {
+                                format!("{} AND ", self.readable_part(q, &o, params)?)
+                            }
                             _ => String::new(),
                         }
                     }
@@ -931,7 +1249,9 @@ impl Store {
                 params.push(Box::new(q.ctx.subject.carriers.clone()));
                 let me = params.len();
                 let (from, last) = self.path_sql(steps);
-                format!("(EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id={last} AND ob.created_by = ANY(${me}))))")
+                format!(
+                    "(EXISTS (SELECT 1 {from} AND EXISTS (SELECT 1 FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id={last} AND ob.created_by = ANY(${me}))))"
+                )
             }
             Filter::RefExists(steps, yes) => {
                 let (from, _) = self.path_sql(steps);
@@ -939,22 +1259,45 @@ impl Store {
             }
             Filter::AttrExists(a, yes) if self.attr_def_of(a).is_ok_and(|d| d.list) => {
                 // a list exists when it has a value; an empty list counts as absent
-                let c = if a.steps.is_empty() { self.entry_attr(q, a, params)? } else { format!("o.{}", col(&a.name)) };
+                let c = if a.steps.is_empty() {
+                    self.entry_attr(q, a, params)?
+                } else {
+                    format!("o.{}", col(&a.name))
+                };
                 let has = format!("COALESCE(cardinality({c}), 0) > 0");
-                let e = if a.steps.is_empty() { format!("({has})") } else { self.over_path(a, &has)? };
+                let e = if a.steps.is_empty() {
+                    format!("({has})")
+                } else {
+                    self.over_path(a, &has)?
+                };
                 if *yes { e } else { format!("(NOT {e})") }
             }
             Filter::AttrExists(a, yes) => {
                 if a.steps.is_empty() {
-                    format!("{} IS {}NULL", self.entry_attr(q, a, params)?, if *yes { "NOT " } else { "" })
+                    format!(
+                        "{} IS {}NULL",
+                        self.entry_attr(q, a, params)?,
+                        if *yes { "NOT " } else { "" }
+                    )
                 } else {
                     let e = self.over_path(a, &format!("o.{} IS NOT NULL", col(&a.name)))?;
                     if *yes { e } else { format!("NOT {e}") }
                 }
             }
             Filter::Text(tt, yes) => {
-                let owner = self.model.catalog.text_types.iter().find(|x| &x.name == tt).map(|x| x.owner.clone()).unwrap_or_default();
-                let guard = if q.guard && owner != q.t { format!("{} AND ", self.readable_part(q, &owner, params)?) } else { String::new() };
+                let owner = self
+                    .model
+                    .catalog
+                    .text_types
+                    .iter()
+                    .find(|x| &x.name == tt)
+                    .map(|x| x.owner.clone())
+                    .unwrap_or_default();
+                let guard = if q.guard && owner != q.t {
+                    format!("{} AND ", self.readable_part(q, &owner, params)?)
+                } else {
+                    String::new()
+                };
                 params.push(Box::new(tt.clone()));
                 format!(
                     "{}({guard}EXISTS (SELECT 1 FROM text_part tp WHERE tp.tenant_id=x.tenant_id AND tp.object_id=x.object_id AND tp.text_type=${} AND tp.valid_to IS NULL))",
@@ -968,16 +1311,30 @@ impl Store {
             ),
             Filter::Hidden(yes) => {
                 if !q.ctx.subject.holds_anywhere(Art::Hide) {
-                    return Err(BaseError::invalid("query.hidden_needs_right", "only a caller with the right `hide` filters on `_hidden`"));
+                    return Err(BaseError::invalid(
+                        "query.hidden_needs_right",
+                        "only a caller with the right `hide` filters on `_hidden`",
+                    ));
                 }
                 if !q.ctx.hides {
                     // nothing is hidden in the tenant
-                    return Ok(if *yes { "false".to_string() } else { "true".to_string() });
+                    return Ok(if *yes {
+                        "false".to_string()
+                    } else {
+                        "true".to_string()
+                    });
                 }
-                format!("{}({})", if *yes { "" } else { "NOT " }, self.is_hidden_sql())
+                format!(
+                    "{}({})",
+                    if *yes { "" } else { "NOT " },
+                    self.is_hidden_sql()
+                )
             }
             Filter::HasContent(yes) => {
-                let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();
+                let guard = self
+                    .content_guard(q, params)?
+                    .map(|r| format!("{r} AND "))
+                    .unwrap_or_default();
                 format!(
                     "{}({guard}EXISTS (SELECT 1 FROM content cn WHERE cn.tenant_id=x.tenant_id AND cn.object_id=x.object_id AND cn.valid_to IS NULL))",
                     if *yes { "" } else { "NOT " }
@@ -992,7 +1349,14 @@ impl Store {
                 // a list contains one of the values: `= ANY` per value takes the element type of
                 // the column (an ARRAY[...] of untyped parameters would be text[])
                 let cond = if self.list_attr(o).is_some() {
-                    format!("({})", items.iter().map(|i| format!("{i} = ANY({lhs})")).collect::<Vec<_>>().join(" OR "))
+                    format!(
+                        "({})",
+                        items
+                            .iter()
+                            .map(|i| format!("{i} = ANY({lhs})"))
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    )
                 } else {
                     format!("{lhs} IN ({})", items.join(", "))
                 };
@@ -1057,7 +1421,10 @@ impl Store {
             format!("x.{}", col(n))
         } else {
             let tb = type_table(self.model.require_type(owner).expect("checked type"));
-            format!("(SELECT o.{} FROM {tb} o WHERE o.tenant_id=x.tenant_id AND o.object_id=x.object_id AND o.valid_to IS NULL AND o.deleted_at IS NULL)", col(n))
+            format!(
+                "(SELECT o.{} FROM {tb} o WHERE o.tenant_id=x.tenant_id AND o.object_id=x.object_id AND o.valid_to IS NULL AND o.deleted_at IS NULL)",
+                col(n)
+            )
         }
     }
 }

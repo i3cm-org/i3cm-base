@@ -3,10 +3,10 @@
 //! own: an instance has one operator tenant at most.
 
 use i3cm_client::{Client, Order};
-use i3cm_server::{serve, EmbeddedDb};
-use i3cm_store::tenant::hash_token;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use i3cm_store::tenant::hash_token;
+use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,7 +22,10 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -39,7 +42,8 @@ fn db_named(name: &str) -> String {
                     rt.block_on(async {
                         let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                         let st = db.pg.settings();
-                        *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                        *PG_STOP.lock().unwrap() =
+                            Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                         unsafe { atexit(stop_pg) };
                         &*Box::leak(Box::new(db))
                     })
@@ -57,7 +61,11 @@ fn db_named(name: &str) -> String {
 async fn store(url: &str) -> Store {
     let model = i3cm_server::load_catalog(&i3cm_server::test_catalog()).unwrap();
     let dir = std::env::temp_dir().join(format!("i3cm-op-data-{}", Uuid::new_v4()));
-    Store::connect(url, model, 8).await.unwrap().with_files(&dir).unwrap()
+    Store::connect(url, model, 8)
+        .await
+        .unwrap()
+        .with_files(&dir)
+        .unwrap()
 }
 
 /// A server on its own database with the operator tenant `ops` (first person `alice`).
@@ -72,20 +80,45 @@ async fn env(db: &str) -> Env {
     static PROXY: std::sync::Once = std::sync::Once::new();
     PROXY.call_once(|| unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") });
     let store = store(&db_named(db)).await;
-    let ops = store.init_operator_tenant("ops", "alice", None).await.unwrap();
-    let (addr, _t) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-    Env { store, base: format!("http://{addr}"), ops }
+    let ops = store
+        .init_operator_tenant("ops", "alice", None)
+        .await
+        .unwrap();
+    let (addr, _t) = serve(store.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    Env {
+        store,
+        base: format!("http://{addr}"),
+        ops,
+    }
 }
 
 impl Env {
-    async fn req(&self, method: &str, path: &str, body: Option<Value>, bearer: Option<&str>, cookie: Option<&str>) -> (u16, Value) {
+    async fn req(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (u16, Value) {
         let (st, _, v) = self.req_h(method, path, body, bearer, cookie).await;
         (st, v)
     }
 
-    async fn req_h(&self, method: &str, path: &str, body: Option<Value>, bearer: Option<&str>, cookie: Option<&str>) -> (u16, reqwest::header::HeaderMap, Value) {
+    async fn req_h(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (u16, reqwest::header::HeaderMap, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-        let mut r = reqwest::Client::new().request(m, format!("{}{}", self.base, path)).header("x-real-ip", format!("10.7.{}.{}", rand_byte(), rand_byte()));
+        let mut r = reqwest::Client::new()
+            .request(m, format!("{}{}", self.base, path))
+            .header("x-real-ip", format!("10.7.{}.{}", rand_byte(), rand_byte()));
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -93,13 +126,19 @@ impl Env {
             r = r.bearer_auth(t);
         }
         if let Some(c) = cookie {
-            r = r.header("cookie", format!("i3cm_device={c}")).header("x-i3cm-request", "1");
+            r = r
+                .header("cookie", format!("i3cm_device={c}"))
+                .header("x-i3cm-request", "1");
         }
         let resp = r.send().await.unwrap();
         let st = resp.status().as_u16();
         let h = resp.headers().clone();
         let text = resp.text().await.unwrap();
-        (st, h, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+        (
+            st,
+            h,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
     }
 
     fn client(&self, token: &str) -> Client {
@@ -110,19 +149,37 @@ impl Env {
     async fn person(&self, login: &str) -> (Uuid, String) {
         let alice = self.client(&self.ops.token);
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}),
+        );
         let id = alice.order(&o).await.unwrap().created["p"];
         (id, alice.create_token(id).await.unwrap())
     }
 
     /// A device cookie for the holder of `token` (a self-invitation, redeemed).
     async fn cookie(&self, token: &str) -> String {
-        let (st, inv) = self.req("POST", "/v1/invitations", Some(json!({})), Some(token), None).await;
+        let (st, inv) = self
+            .req(
+                "POST",
+                "/v1/invitations",
+                Some(json!({})),
+                Some(token),
+                None,
+            )
+            .await;
         assert_eq!(st, 200, "{inv}");
         let (st, h, v) = self.redeem(inv["secret"].as_str().unwrap()).await;
         assert_eq!(st, 200, "{v}");
         let c = h.get("set-cookie").unwrap().to_str().unwrap();
-        c.split(';').next().unwrap().trim().strip_prefix("i3cm_device=").unwrap().to_string()
+        c.split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .strip_prefix("i3cm_device=")
+            .unwrap()
+            .to_string()
     }
 
     async fn redeem(&self, secret: &str) -> (u16, reqwest::header::HeaderMap, Value) {
@@ -169,17 +226,37 @@ async fn the_operator_tenant_and_who_holds_base_operator() {
     let e = env("op_profile").await;
     let alice = e.ops.admin_account;
     assert!(e.store.is_operator(e.ops.tenant, alice).await.unwrap());
-    assert_eq!(e.store.operator_tenant().await.unwrap(), Some((e.ops.tenant, "ops".to_string())));
+    assert_eq!(
+        e.store.operator_tenant().await.unwrap(),
+        Some((e.ops.tenant, "ops".to_string()))
+    );
     // a second operator tenant is refused, and nothing of it stays
-    let second = e.store.init_operator_tenant("ops2", "eve", None).await.unwrap_err();
+    let second = e
+        .store
+        .init_operator_tenant("ops2", "eve", None)
+        .await
+        .unwrap_err();
     assert_eq!(second.error_id, "operator.exists");
     assert!(e.store.tenant_by_name("ops2").await.is_err());
 
     // in another tenant: reserved, even for its administrator
     let plain = e.store.init_tenant("plain", "bob").await.unwrap();
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": plain.admin_account})), Some(&plain.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/assignments",
+            Some(json!({"profile": "base:operator", "carrier": plain.admin_account})),
+            Some(&plain.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
-    assert!(!e.store.is_operator(plain.tenant, plain.admin_account).await.unwrap());
+    assert!(
+        !e.store
+            .is_operator(plain.tenant, plain.admin_account)
+            .await
+            .unwrap()
+    );
 
     // at another room, to an agent account, to a group: reserved
     let a = e.client(&e.ops.token);
@@ -193,35 +270,108 @@ async fn the_operator_tenant_and_who_holds_base_operator() {
         json!({"profile": "base:operator", "carrier": made["bot"]}),
         json!({"profile": "base:operator", "carrier": e.ops.admin_group}),
     ] {
-        let (st, v) = e.req("POST", "/v1/assignments", Some(body.clone()), Some(&e.ops.token), None).await;
+        let (st, v) = e
+            .req(
+                "POST",
+                "/v1/assignments",
+                Some(body.clone()),
+                Some(&e.ops.token),
+                None,
+            )
+            .await;
         assert_eq!((st, err(&v)), (404, "grant.reserved"), "{body}: {v}");
     }
     // an administrator of the operator tenant who does not hold it: reserved
     let (dave, dave_token) = e.person("dave").await;
     let mut o = Order::new();
     o.create("m", None, json!({"base:GroupMembership": {}}));
-    o.link("base:GroupMembership.group", "m", e.ops.admin_group).link("base:GroupMembership.member", "m", dave);
+    o.link("base:GroupMembership.group", "m", e.ops.admin_group)
+        .link("base:GroupMembership.member", "m", dave);
     a.order(&o).await.unwrap();
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&dave_token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/assignments",
+            Some(json!({"profile": "base:operator", "carrier": carol})),
+            Some(&dave_token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
     // alice, who holds it, gives it to carol at the root
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/assignments",
+            Some(json!({"profile": "base:operator", "carrier": carol})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let carols = v["id"].as_str().unwrap().to_string();
     assert!(e.store.is_operator(e.ops.tenant, carol).await.unwrap());
     // dave cannot end it either
-    let (st, v) = e.req("DELETE", &format!("/v1/assignments/{carols}"), None, Some(&dave_token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            &format!("/v1/assignments/{carols}"),
+            None,
+            Some(&dave_token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
     // carol cannot end it without the right to grant rights; alice ends it, and hers is the last
     // one, which does not end
-    let (st, _) = e.req("DELETE", &format!("/v1/assignments/{carols}"), None, Some(&carol_token), None).await;
+    let (st, _) = e
+        .req(
+            "DELETE",
+            &format!("/v1/assignments/{carols}"),
+            None,
+            Some(&carol_token),
+            None,
+        )
+        .await;
     assert_eq!(st, 404);
-    let (st, v) = e.req("DELETE", &format!("/v1/assignments/{carols}"), None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            &format!("/v1/assignments/{carols}"),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(!e.store.is_operator(e.ops.tenant, carol).await.unwrap());
-    let (_, list) = e.req("GET", &format!("/v1/assignments?carrier={alice}"), None, Some(&e.ops.token), None).await;
-    let alices = list.as_array().unwrap().iter().find(|x| x["profile"] == "base:operator").unwrap_or_else(|| panic!("{list}"))["id"].as_str().unwrap().to_string();
-    let (st, v) = e.req("DELETE", &format!("/v1/assignments/{alices}"), None, Some(&e.ops.token), None).await;
+    let (_, list) = e
+        .req(
+            "GET",
+            &format!("/v1/assignments?carrier={alice}"),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
+    let alices = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["profile"] == "base:operator")
+        .unwrap_or_else(|| panic!("{list}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, v) = e
+        .req(
+            "DELETE",
+            &format!("/v1/assignments/{alices}"),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (409, "operator.last"), "{v}");
     // nor does deactivating her account take the last one away
     let mut o = Order::new();
@@ -239,19 +389,47 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let secret = format!("clm_{}", Uuid::new_v4().simple());
     let hash = hash_token(&secret);
     // the operator secret is not set: the routes take the person
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "acme", "adminLogin": "boss", "adminClaim": hash})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "acme", "adminLogin": "boss", "adminClaim": hash})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let text = v.to_string();
-    assert!(!text.contains(&secret) && v.get("token").is_none() && v.get("secret").is_none(), "{v}");
+    assert!(
+        !text.contains(&secret) && v.get("token").is_none() && v.get("secret").is_none(),
+        "{v}"
+    );
     let acme: Uuid = v["id"].as_str().unwrap().parse().unwrap();
     let boss: Uuid = v["adminAccount"].as_str().unwrap().parse().unwrap();
-    let expires: chrono::DateTime<chrono::Utc> = v["claimExpiresAt"].as_str().unwrap().parse().unwrap();
+    let expires: chrono::DateTime<chrono::Utc> =
+        v["claimExpiresAt"].as_str().unwrap().parse().unwrap();
     let days = (expires - chrono::Utc::now()).num_hours();
     assert!((167..=168).contains(&days), "{days}");
     // a bad hash, a hash given before
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x1", "adminLogin": "a", "adminClaim": "abc"})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "x1", "adminLogin": "a", "adminClaim": "abc"})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "{v}");
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x2", "adminLogin": "a", "adminClaim": hash})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "x2", "adminLogin": "a", "adminClaim": hash})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "{v}");
     assert!(e.store.tenant_by_name("x2").await.is_err());
 
@@ -259,9 +437,19 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let (_, carol_token) = e.person("carol").await;
     let plain = e.store.init_tenant("plain", "bob").await.unwrap();
     for t in [&carol_token, &plain.token] {
-        let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "nope", "adminLogin": "a", "adminClaim": hash_token("x")})), Some(t), None).await;
+        let (st, v) = e
+            .req(
+                "POST",
+                "/v1/operator/tenants",
+                Some(json!({"name": "nope", "adminLogin": "a", "adminClaim": hash_token("x")})),
+                Some(t),
+                None,
+            )
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-        let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(t), None).await;
+        let (st, v) = e
+            .req("GET", "/v1/operator/tenants", None, Some(t), None)
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
     }
 
@@ -269,9 +457,18 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let audit_ops = e.audit(e.ops.tenant).await;
     let audit_acme = e.audit(acme).await;
     for (_, _, target, tool) in audit_ops.iter().chain(audit_acme.iter()) {
-        assert!(!target.clone().unwrap_or_default().contains(&secret) && !tool.clone().unwrap_or_default().contains(&secret));
+        assert!(
+            !target.clone().unwrap_or_default().contains(&secret)
+                && !tool.clone().unwrap_or_default().contains(&secret)
+        );
     }
-    for guess in [hash.clone(), format!("clm_{hash}"), acme.to_string(), boss.to_string(), expires.to_rfc3339()] {
+    for guess in [
+        hash.clone(),
+        format!("clm_{hash}"),
+        acme.to_string(),
+        boss.to_string(),
+        expires.to_rfc3339(),
+    ] {
         let (st, _, v) = e.redeem(&guess).await;
         assert_eq!((st, err(&v)), (409, "claim.invalid"), "{guess}: {v}");
     }
@@ -280,13 +477,24 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["account"].as_str(), Some(boss.to_string().as_str()));
     assert!(h.get("set-cookie").is_some());
-    assert!(e.store.ctx(acme, boss).await.unwrap().subject.guardian, "the claim's holder is the administrator");
+    assert!(
+        e.store.ctx(acme, boss).await.unwrap().subject.guardian,
+        "the claim's holder is the administrator"
+    );
     // once only
     let (st, _, v) = e.redeem(&secret).await;
     assert_eq!((st, err(&v)), (409, "claim.invalid"), "{v}");
     // after 7 days no more
     let late = format!("clm_{}", Uuid::new_v4().simple());
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "late", "adminLogin": "boss", "adminClaim": hash_token(&late)})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "late", "adminLogin": "boss", "adminClaim": hash_token(&late)})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     {
         let c = e.store.client().await.unwrap();
@@ -297,44 +505,154 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     // a new claim for the tenant nobody claimed; the lapsed one stays invalid
     let late_id = e.store.tenant_by_name("late").await.unwrap();
     let again = format!("clm_{}", Uuid::new_v4().simple());
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash})), Some(&e.ops.token), None).await;
-    assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "a hash given before: {v}");
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash_token(&again)})), Some(&carol_token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            &format!("/v1/operator/tenants/{late_id}/claim"),
+            Some(json!({"adminClaim": hash})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (st, err(&v)),
+        (400, "claim.bad_hash"),
+        "a hash given before: {v}"
+    );
+    let (st, v) = e
+        .req(
+            "POST",
+            &format!("/v1/operator/tenants/{late_id}/claim"),
+            Some(json!({"adminClaim": hash_token(&again)})),
+            Some(&carol_token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash_token(&again)})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            &format!("/v1/operator/tenants/{late_id}/claim"),
+            Some(json!({"adminClaim": hash_token(&again)})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
-    assert!(!v.to_string().contains(&again) && v["claimExpiresAt"].is_string(), "{v}");
+    assert!(
+        !v.to_string().contains(&again) && v["claimExpiresAt"].is_string(),
+        "{v}"
+    );
     let (st, _, v) = e.redeem(&late).await;
     assert_eq!((st, err(&v)), (409, "claim.invalid"), "{v}");
     let (st, _, v) = e.redeem(&again).await;
     assert_eq!(st, 200, "{v}");
     // claimed now, created without a claim, unknown: no new claim
     let fresh = hash_token(&format!("clm_{}", Uuid::new_v4().simple()));
-    for (t, want) in [(late_id, (409, "claim.redeemed")), (acme, (409, "claim.redeemed")), (plain.tenant, (409, "claim.redeemed")), (Uuid::new_v4(), (404, "tenant.unknown"))] {
-        let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{t}/claim"), Some(json!({"adminClaim": fresh})), Some(&e.ops.token), None).await;
+    for (t, want) in [
+        (late_id, (409, "claim.redeemed")),
+        (acme, (409, "claim.redeemed")),
+        (plain.tenant, (409, "claim.redeemed")),
+        (Uuid::new_v4(), (404, "tenant.unknown")),
+    ] {
+        let (st, v) = e
+            .req(
+                "POST",
+                &format!("/v1/operator/tenants/{t}/claim"),
+                Some(json!({"adminClaim": fresh})),
+                Some(&e.ops.token),
+                None,
+            )
+            .await;
         assert_eq!((st, err(&v)), want, "{t}: {v}");
     }
     let late_audit = e.audit(late_id).await;
-    assert!(late_audit.iter().any(|(_, action, target, _)| action == "operator.claim_reissued" && target.as_deref() == Some("operator:alice")), "{late_audit:?}");
+    assert!(
+        late_audit
+            .iter()
+            .any(|(_, action, target, _)| action == "operator.claim_reissued"
+                && target.as_deref() == Some("operator:alice")),
+        "{late_audit:?}"
+    );
 
     // the audit of both sides
     let alice = e.ops.admin_account;
-    assert!(audit_ops.iter().any(|(who, action, target, _)| *who == alice && action == "operator.tenant_created" && target.as_deref().is_some_and(|t| t.contains(&acme.to_string()))), "{audit_ops:?}");
-    assert!(audit_acme.iter().any(|(_, action, target, tool)| action == "operator.tenant_created" && target.as_deref() == Some("operator:alice") && tool.as_deref() == Some("operator:alice")), "{audit_acme:?}");
+    assert!(
+        audit_ops
+            .iter()
+            .any(|(who, action, target, _)| *who == alice
+                && action == "operator.tenant_created"
+                && target
+                    .as_deref()
+                    .is_some_and(|t| t.contains(&acme.to_string()))),
+        "{audit_ops:?}"
+    );
+    assert!(
+        audit_acme.iter().any(
+            |(_, action, target, tool)| action == "operator.tenant_created"
+                && target.as_deref() == Some("operator:alice")
+                && tool.as_deref() == Some("operator:alice")
+        ),
+        "{audit_acme:?}"
+    );
 
     // the list of tenants
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "GET",
+            "/v1/operator/tenants",
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
-    let names: Vec<(&str, bool)> = v.as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["operator"].as_bool().unwrap())).collect();
-    assert!(names.contains(&("ops", true)) && names.contains(&("acme", false)) && names.contains(&("plain", false)), "{v}");
+    let names: Vec<(&str, bool)> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap(),
+                t["operator"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        names.contains(&("ops", true))
+            && names.contains(&("acme", false))
+            && names.contains(&("plain", false)),
+        "{v}"
+    );
     assert!(v[0]["createdAt"].is_string() && v[0]["id"].is_string());
     // listing the tenants reads across the instance: audited in the operator tenant
-    assert!(e.audit(e.ops.tenant).await.iter().any(|(who, action, _, _)| *who == alice && action == "operator.tenants_listed"));
+    assert!(
+        e.audit(e.ops.tenant)
+            .await
+            .iter()
+            .any(|(who, action, _, _)| *who == alice && action == "operator.tenants_listed")
+    );
 
     // the operator reads no object of another tenant through the object API
-    let (st, _) = e.req("GET", &format!("/v1/objects/{boss}"), None, Some(&e.ops.token), None).await;
+    let (st, _) = e
+        .req(
+            "GET",
+            &format!("/v1/objects/{boss}"),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 404);
-    let (st, _) = e.req("GET", &format!("/v1/objects/{}", plain.admin_account), None, Some(&e.ops.token), None).await;
+    let (st, _) = e
+        .req(
+            "GET",
+            &format!("/v1/objects/{}", plain.admin_account),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 404);
 }
 
@@ -345,96 +663,227 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     let e = env("op_session").await;
     let cookie = e.cookie(&e.ops.token).await;
     // page code running for alice in this origin has her cookie, and nothing more
-    for (m, p) in [("GET", "/v1/operator/tenants"), ("POST", "/v1/operator/session"), ("GET", "/v1/operator/ui/pages")] {
+    for (m, p) in [
+        ("GET", "/v1/operator/tenants"),
+        ("POST", "/v1/operator/session"),
+        ("GET", "/v1/operator/ui/pages"),
+    ] {
         let (st, v) = e.req(m, p, None, None, Some(&cookie)).await;
-        assert_eq!((st, err(&v)), (401, "operator.session_required"), "{m} {p}: {v}");
+        assert_eq!(
+            (st, err(&v)),
+            (401, "operator.session_required"),
+            "{m} {p}: {v}"
+        );
     }
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x", "adminLogin": "a", "adminClaim": hash_token("x")})), None, Some(&cookie)).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "x", "adminLogin": "a", "adminClaim": hash_token("x")})),
+            None,
+            Some(&cookie),
+        )
+        .await;
     assert_eq!((st, err(&v)), (401, "operator.session_required"), "{v}");
     // a token made with the cookie, or with such a token, is no way in either
-    let (st, v) = e.req("POST", "/v1/tokens", Some(json!({"label": "page"})), None, Some(&cookie)).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/tokens",
+            Some(json!({"label": "page"})),
+            None,
+            Some(&cookie),
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let made = v["token"].as_str().unwrap().to_string();
-    let (st, v) = e.req("POST", "/v1/tokens", Some(json!({"label": "page 2"})), Some(&made), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/tokens",
+            Some(json!({"label": "page 2"})),
+            Some(&made),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let made2 = v["token"].as_str().unwrap().to_string();
     for t in [&made, &made2] {
-        let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(t), None).await;
+        let (st, v) = e
+            .req("GET", "/v1/operator/tenants", None, Some(t), None)
+            .await;
         assert_eq!((st, err(&v)), (401, "operator.session_required"), "{v}");
-        let (st, v) = e.req("POST", "/v1/operator/session", None, Some(t), None).await;
+        let (st, v) = e
+            .req("POST", "/v1/operator/session", None, Some(t), None)
+            .await;
         assert_eq!((st, err(&v)), (401, "operator.session_required"), "{v}");
     }
     // the person's own token opens a session of 30 minutes
-    let (st, h, v) = e.req_h("POST", "/v1/operator/session", None, Some(&e.ops.token), None).await;
+    let (st, h, v) = e
+        .req_h(
+            "POST",
+            "/v1/operator/session",
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
-    assert_eq!(h.get("cache-control").and_then(|x| x.to_str().ok()), Some("no-store"));
+    assert_eq!(
+        h.get("cache-control").and_then(|x| x.to_str().ok()),
+        Some("no-store")
+    );
     let session = v["token"].as_str().unwrap().to_string();
     let expires: chrono::DateTime<chrono::Utc> = v["expiresAt"].as_str().unwrap().parse().unwrap();
     let minutes = (expires - chrono::Utc::now()).num_minutes();
     assert!((29..=30).contains(&minutes), "{minutes}");
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&session), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/tenants", None, Some(&session), None)
+        .await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = e.req("GET", "/v1/operator/ui/pages", None, Some(&session), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/ui/pages", None, Some(&session), None)
+        .await;
     assert_eq!(st, 200, "{v}");
     // only at operator routes; it does not extend itself
     let (st, v) = e.req("GET", "/v1/me", None, Some(&session), None).await;
     assert_eq!((st, err(&v)), (401, "auth.operator_session"), "{v}");
-    let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&session), None).await;
+    let (st, v) = e
+        .req("POST", "/v1/operator/session", None, Some(&session), None)
+        .await;
     assert_eq!((st, err(&v)), (401, "operator.session_required"), "{v}");
-    assert!(e.audit(e.ops.tenant).await.iter().any(|(who, action, _, _)| *who == e.ops.admin_account && action == "operator.session"));
+    assert!(
+        e.audit(e.ops.tenant)
+            .await
+            .iter()
+            .any(|(who, action, _, _)| *who == e.ops.admin_account && action == "operator.session")
+    );
     // after 30 minutes it no longer counts
     {
         let c = e.store.client().await.unwrap();
         c.execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=(SELECT object_id FROM token_hash WHERE hash=$1) AND valid_to IS NULL", &[&hash_token(&session)]).await.unwrap();
     }
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&session), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/tenants", None, Some(&session), None)
+        .await;
     assert_eq!((st, err(&v)), (401, "auth.expired_token"), "{v}");
 
     // a session ends with the token it was opened with: never later, and when it is revoked
     let (_, carol_token) = e.person("carol").await;
-    let alice2 = e.store.create_token_unchecked(e.ops.tenant, e.ops.admin_account, Some(1)).await.unwrap();
+    let alice2 = e
+        .store
+        .create_token_unchecked(e.ops.tenant, e.ops.admin_account, Some(1))
+        .await
+        .unwrap();
     {
         let c = e.store.client().await.unwrap();
         c.execute("UPDATE t_base_token SET \"expiresAt\" = now() + interval '10 minutes' WHERE object_id=$1 AND valid_to IS NULL", &[&alice2.id]).await.unwrap();
     }
-    let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&alice2.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/session",
+            None,
+            Some(&alice2.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let short = v["token"].as_str().unwrap().to_string();
     let expires: chrono::DateTime<chrono::Utc> = v["expiresAt"].as_str().unwrap().parse().unwrap();
     assert!((expires - chrono::Utc::now()).num_minutes() <= 10, "{v}");
-    let (st, v) = e.req("DELETE", &format!("/v1/tokens/{}", alice2.id), None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            &format!("/v1/tokens/{}", alice2.id),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&short), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/tenants", None, Some(&short), None)
+        .await;
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
     // at most five open sessions per person: the oldest end first
     let mut opened = vec![];
     for _ in 0..6 {
-        let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&e.ops.token), None).await;
+        let (st, v) = e
+            .req(
+                "POST",
+                "/v1/operator/session",
+                None,
+                Some(&e.ops.token),
+                None,
+            )
+            .await;
         assert_eq!(st, 200, "{v}");
         opened.push(v["token"].as_str().unwrap().to_string());
     }
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&opened[0]), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/tenants", None, Some(&opened[0]), None)
+        .await;
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
     for t in &opened[1..] {
-        let (st, v) = e.req("GET", "/v1/operator/ui/pages", None, Some(t), None).await;
+        let (st, v) = e
+            .req("GET", "/v1/operator/ui/pages", None, Some(t), None)
+            .await;
         assert_eq!(st, 200, "{v}");
     }
     // the session ends itself; the own token or another's session cannot end it this way
-    let (st, v) = e.req("DELETE", "/v1/operator/session", None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            "/v1/operator/session",
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-    let (st, v) = e.req("DELETE", "/v1/operator/session", None, Some(&carol_token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            "/v1/operator/session",
+            None,
+            Some(&carol_token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-    let (st, v) = e.req("DELETE", "/v1/operator/session", None, Some(&opened[5]), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            "/v1/operator/session",
+            None,
+            Some(&opened[5]),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&opened[5]), None).await;
+    let (st, v) = e
+        .req("GET", "/v1/operator/tenants", None, Some(&opened[5]), None)
+        .await;
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
-    assert!(e.audit(e.ops.tenant).await.iter().any(|(_, action, _, _)| action == "operator.session_ended"));
+    assert!(
+        e.audit(e.ops.tenant)
+            .await
+            .iter()
+            .any(|(_, action, _, _)| action == "operator.session_ended")
+    );
 
     // accounts that are no person holding base:operator: a module's carrier and an agent of the
     // operator tenant (module code acts as them), a person without the profile
     let carrier: Option<Uuid> = {
         let c = e.store.client().await.unwrap();
-        c.query_opt("SELECT account FROM module_carrier WHERE tenant_id=$1 LIMIT 1", &[&e.ops.tenant]).await.unwrap().map(|r| r.get(0))
+        c.query_opt(
+            "SELECT account FROM module_carrier WHERE tenant_id=$1 LIMIT 1",
+            &[&e.ops.tenant],
+        )
+        .await
+        .unwrap()
+        .map(|r| r.get(0))
     };
     let mut o = Order::new();
     o.create("bot", None, json!({"base:AgentAccount": {"login": "bot"}}));
@@ -442,10 +891,19 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     let mut accounts = vec![bot];
     accounts.extend(carrier);
     for acc in accounts {
-        let t = e.store.create_token_unchecked(e.ops.tenant, acc, Some(1)).await.unwrap().token;
-        let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&t), None).await;
+        let t = e
+            .store
+            .create_token_unchecked(e.ops.tenant, acc, Some(1))
+            .await
+            .unwrap()
+            .token;
+        let (st, v) = e
+            .req("GET", "/v1/operator/tenants", None, Some(&t), None)
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-        let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&t), None).await;
+        let (st, v) = e
+            .req("POST", "/v1/operator/session", None, Some(&t), None)
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
     }
 }
@@ -455,10 +913,26 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
 #[tokio::test]
 async fn an_operator_session_is_no_way_in_for_the_last_administrator() {
     let e = env("op_lastadmin").await;
-    let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/session",
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let start = e.store.authenticate(&e.ops.token).await.unwrap().token;
-    let (st, v) = e.req("DELETE", &format!("/v1/tokens/{start}"), None, Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "DELETE",
+            &format!("/v1/tokens/{start}"),
+            None,
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (409, "tenant.last_admin"), "{v}");
 }
 
@@ -478,7 +952,11 @@ async fn a_failed_tenant_creation_leaves_nothing_behind() {
     assert!(s.init_operator_tenant("ops", "alice", None).await.is_err());
     assert!(s.tenant_by_name("ops").await.is_err());
     assert_eq!(s.operator_tenant().await.unwrap(), None);
-    c.batch_execute("DROP TRIGGER test_refuse_operator ON room_grant; DROP FUNCTION test_refuse_operator();").await.unwrap();
+    c.batch_execute(
+        "DROP TRIGGER test_refuse_operator ON room_grant; DROP FUNCTION test_refuse_operator();",
+    )
+    .await
+    .unwrap();
     drop(c);
     let ops = s.init_operator_tenant("ops", "alice", None).await.unwrap();
     assert!(s.is_operator(ops.tenant, ops.admin_account).await.unwrap());
@@ -494,7 +972,10 @@ async fn a_failed_tenant_creation_leaves_nothing_behind() {
         .unwrap();
     }
     let caller = i3cm_store::operator::OperatorCaller::Host;
-    let e = s.operator_create_tenant(&caller, "acme", "boss", &taken, None).await.unwrap_err();
+    let e = s
+        .operator_create_tenant(&caller, "acme", "boss", &taken, None)
+        .await
+        .unwrap_err();
     assert_eq!(e.error_id, "claim.bad_hash");
     assert!(s.tenant_by_name("acme").await.is_err());
 }
@@ -506,7 +987,10 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
     let url = db_named("op_upgrade");
     let old = store(&url).await;
     let t = old.init_tenant("old", "admin").await.unwrap();
-    let inv = old.create_invitation_unchecked(t.tenant, t.admin_account, None).await.unwrap();
+    let inv = old
+        .create_invitation_unchecked(t.tenant, t.admin_account, None)
+        .await
+        .unwrap();
     let token_id = old.authenticate(&t.token).await.unwrap().token;
     // the database as an earlier version left it: tokens and invitations in tables of their own
     // (without the columns of later versions), no operator tenant
@@ -544,23 +1028,54 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
     assert_eq!(a.token, token_id);
     {
         let c = s.client().await.unwrap();
-        let left: bool = c.query_one("SELECT to_regclass('token') IS NULL AND to_regclass('invitation') IS NULL", &[]).await.unwrap().get(0);
+        let left: bool = c
+            .query_one(
+                "SELECT to_regclass('token') IS NULL AND to_regclass('invitation') IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert!(left, "the former tables are dropped");
         let objects: i64 = c.query_one("SELECT count(*) FROM token_hash h JOIN object_type t ON t.tenant_id=h.tenant_id AND t.object_id=h.object_id AND t.valid_to IS NULL", &[]).await.unwrap().get(0);
         assert_eq!(objects, 2);
     }
-    let redeemed = s.redeem_invitation(&inv.secret, Some("laptop")).await.unwrap();
+    let redeemed = s
+        .redeem_invitation(&inv.secret, Some("laptop"))
+        .await
+        .unwrap();
     assert_eq!(redeemed.account, t.admin_account);
     assert!(!s.ctx(t.tenant, t.admin_account).await.unwrap().operator);
-    let (addr, _t) = serve(s.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let (addr, _t) = serve(s.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     // the existing tenant's administrator is no operator
-    let r = reqwest::Client::new().get(format!("http://{addr}/v1/operator/tenants")).bearer_auth(&t.token).send().await.unwrap();
+    let r = reqwest::Client::new()
+        .get(format!("http://{addr}/v1/operator/tenants"))
+        .bearer_auth(&t.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 404);
     // the operator creates the operator tenant, once
     let ops = s.init_operator_tenant("ops", "alice", None).await.unwrap();
-    assert_eq!(s.operator_tenant().await.unwrap(), Some((ops.tenant, "ops".into())));
-    assert_eq!(s.init_operator_tenant("ops-again", "x", None).await.unwrap_err().error_id, "operator.exists");
-    let r = reqwest::Client::new().get(format!("http://{addr}/v1/operator/tenants")).bearer_auth(&ops.token).send().await.unwrap();
+    assert_eq!(
+        s.operator_tenant().await.unwrap(),
+        Some((ops.tenant, "ops".into()))
+    );
+    assert_eq!(
+        s.init_operator_tenant("ops-again", "x", None)
+            .await
+            .unwrap_err()
+            .error_id,
+        "operator.exists"
+    );
+    let r = reqwest::Client::new()
+        .get(format!("http://{addr}/v1/operator/tenants"))
+        .bearer_auth(&ops.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let list: Value = r.json().await.unwrap();
     assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
@@ -571,8 +1086,18 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
 async fn version_names_the_features() {
     let s = store(&db_named("op_version")).await;
     let (addr, _t) = serve(s, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let v: Value = reqwest::get(format!("http://{addr}/v1/version")).await.unwrap().json().await.unwrap();
-    let f: Vec<&str> = v["features"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    let v: Value = reqwest::get(format!("http://{addr}/v1/version"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let f: Vec<&str> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
     for want in ["solo-http", "cli-out", "operator-tenant", "ui-pages"] {
         assert!(f.contains(&want), "{v}");
     }
@@ -599,15 +1124,29 @@ async fn out_writes_the_secret_to_a_private_file_only() {
     };
     let mode = |p: &PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     let f = dir.join("admin.token");
-    let out = run(&["init-tenant", "cli-ops", "--operator", "--admin", "root", "--out", f.to_str().unwrap()]);
+    let out = run(&[
+        "init-tenant",
+        "cli-ops",
+        "--operator",
+        "--admin",
+        "root",
+        "--out",
+        f.to_str().unwrap(),
+    ]);
     assert!(out.status.success(), "{out:?}");
     let token = std::fs::read_to_string(&f).unwrap().trim().to_string();
     assert!(token.starts_with("bt_"), "{token}");
     assert_eq!(mode(&f), 0o600);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(!stdout.contains(&token) && !String::from_utf8_lossy(&out.stderr).contains(&token), "{out:?}");
+    assert!(
+        !stdout.contains(&token) && !String::from_utf8_lossy(&out.stderr).contains(&token),
+        "{out:?}"
+    );
     let v: Value = serde_json::from_str(&stdout).unwrap();
-    assert!(v.get("token").is_none() && v["tokenFile"].is_string() && v["operator"] == json!(true), "{v}");
+    assert!(
+        v.get("token").is_none() && v["tokenFile"].is_string() && v["operator"] == json!(true),
+        "{v}"
+    );
     let a = s.authenticate(&token).await.unwrap();
     assert!(s.is_operator(a.tenant, a.account).await.unwrap());
     // an existing file stays as it is; nothing is created
@@ -617,16 +1156,35 @@ async fn out_writes_the_secret_to_a_private_file_only() {
     assert!(s.tenant_by_name("cli-two").await.is_err());
     // a second operator tenant from the command line
     let out = run(&["init-tenant", "cli-ops2", "--operator"]);
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("operator.exists"), "{out:?}");
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("operator.exists"),
+        "{out:?}"
+    );
     // create-token and invite
     let f2 = dir.join("second.token");
-    let out = run(&["create-token", "cli-ops", "root", "--out", f2.to_str().unwrap()]);
+    let out = run(&[
+        "create-token",
+        "cli-ops",
+        "root",
+        "--out",
+        f2.to_str().unwrap(),
+    ]);
     assert!(out.status.success(), "{out:?}");
     let t2 = std::fs::read_to_string(&f2).unwrap().trim().to_string();
     assert!(t2.starts_with("bt_") && mode(&f2) == 0o600);
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(&t2) && !String::from_utf8_lossy(&out.stderr).contains(&t2), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(&t2)
+            && !String::from_utf8_lossy(&out.stderr).contains(&t2),
+        "{out:?}"
+    );
     assert!(s.authenticate(&t2).await.is_ok());
-    let out = run(&["create-token", "cli-ops", "root", "--out", f2.to_str().unwrap()]);
+    let out = run(&[
+        "create-token",
+        "cli-ops",
+        "root",
+        "--out",
+        f2.to_str().unwrap(),
+    ]);
     assert!(!out.status.success());
     assert_eq!(std::fs::read_to_string(&f2).unwrap().trim(), t2);
     let f3 = dir.join("invite.link");
@@ -634,16 +1192,35 @@ async fn out_writes_the_secret_to_a_private_file_only() {
     assert!(out.status.success(), "{out:?}");
     let link = std::fs::read_to_string(&f3).unwrap().trim().to_string();
     let secret = link.split_once("#invite=").unwrap().1.to_string();
-    assert!(link.starts_with("https://example.org/#invite=inv_") && mode(&f3) == 0o600, "{link}");
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret) && !String::from_utf8_lossy(&out.stderr).contains(&secret), "{out:?}");
+    assert!(
+        link.starts_with("https://example.org/#invite=inv_") && mode(&f3) == 0o600,
+        "{link}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(&secret)
+            && !String::from_utf8_lossy(&out.stderr).contains(&secret),
+        "{out:?}"
+    );
     let out = run(&["invite", "cli-ops", "root", "--out", f3.to_str().unwrap()]);
     assert!(!out.status.success());
     // nothing else was left in the directory (no temporary files of the failed commands)
-    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
     names.sort();
     assert_eq!(names, ["admin.token", "invite.link", "second.token"]);
     // a new claim from the command line for a tenant nobody claimed
-    let made = s.operator_create_tenant(&i3cm_store::operator::OperatorCaller::Host, "claimed-late", "boss", &hash_token("clm_first"), None).await.unwrap();
+    let made = s
+        .operator_create_tenant(
+            &i3cm_store::operator::OperatorCaller::Host,
+            "claimed-late",
+            "boss",
+            &hash_token("clm_first"),
+            None,
+        )
+        .await
+        .unwrap();
     let out = run(&["new-claim", "claimed-late", &hash_token("clm_second")]);
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();

@@ -2,16 +2,17 @@
 //! a datum end and read on a lookup end; only objects at datum ends get a version.
 
 use i3cm_client::{Client, Order};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
 static DB_URL: OnceLock<String> = OnceLock::new();
-static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+    std::sync::Mutex::new(None);
 
 unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> i32;
@@ -20,7 +21,10 @@ unsafe extern "C" {
 /// Stop the embedded PostgreSQL when the test binary exits.
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = std::process::Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = std::process::Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -34,7 +38,8 @@ fn db_url() -> String {
                     let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                     let url = db.database("refs_test").await.unwrap();
                     let st = db.pg.settings();
-                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    *PG_STOP.lock().unwrap() =
+                        Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
                     url
@@ -49,7 +54,8 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `r`: documents filed under topics (a lookup at the topic),
 /// and partners (`@mutual`: both ends are data).
 fn model() -> Model {
-    let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
+    let json = std::fs::read_to_string(i3cm_server::test_catalog())
+        .expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
     let ty = |name: &str| {
         let (ns, local) = name.split_once(':').unwrap();
@@ -90,11 +96,21 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-refs-{}", Uuid::new_v4()))).unwrap();
-    let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-refs-{}", Uuid::new_v4())))
+        .unwrap();
+    let init = store
+        .init_tenant(&format!("t-{}", Uuid::new_v4()), "admin")
+        .await
+        .unwrap();
     let (addr, _task) = serve(store, "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
-    Env { admin: Client::new(&base, &init.token), base }
+    Env {
+        admin: Client::new(&base, &init.token),
+        base,
+    }
 }
 
 impl Env {
@@ -131,11 +147,19 @@ async fn datum_and_lookup_ends() {
     let tw = env.user("r:topic-writer").await;
     let mut o = Order::new();
     o.link("r:Doc.topic", doc, topic);
-    assert_eq!(err_id(tw.order(&o).await.unwrap_err()), "rights.denied", "only the target written");
+    assert_eq!(
+        err_id(tw.order(&o).await.unwrap_err()),
+        "rights.denied",
+        "only the target written"
+    );
 
     // write on the doc without read on the topic: the lookup end needs read
     let blind = env.user("r:blind-doc-writer").await;
-    assert_eq!(err_id(blind.order(&o).await.unwrap_err()), "rights.denied", "lookup end not readable");
+    assert_eq!(
+        err_id(blind.order(&o).await.unwrap_err()),
+        "rights.denied",
+        "lookup end not readable"
+    );
 
     // write on the doc and read on the topic links
     let dw = env.user("r:doc-writer").await;
@@ -149,13 +173,25 @@ async fn datum_and_lookup_ends() {
     // `@mutual`: write at both ends
     let mut m = Order::new();
     m.link("r:Doc.partner", doc, topic);
-    assert_eq!(err_id(dw.order(&m).await.unwrap_err()), "rights.denied", "mutual needs write on the topic too");
-    assert_eq!(err_id(tw.order(&m).await.unwrap_err()), "rights.denied", "mutual needs write on the doc too");
+    assert_eq!(
+        err_id(dw.order(&m).await.unwrap_err()),
+        "rights.denied",
+        "mutual needs write on the topic too"
+    );
+    assert_eq!(
+        err_id(tw.order(&m).await.unwrap_err()),
+        "rights.denied",
+        "mutual needs write on the doc too"
+    );
     let bw = env.user("r:both-writer").await;
     let plink = bw.order(&m).await.unwrap().links[0];
     let mut mu = Order::new();
     mu.unlink("r:Doc.partner", plink);
-    assert_eq!(err_id(dw.order(&mu).await.unwrap_err()), "rights.denied", "unlinking a mutual end needs write on it");
+    assert_eq!(
+        err_id(dw.order(&mu).await.unwrap_err()),
+        "rights.denied",
+        "unlinking a mutual end needs write on it"
+    );
     bw.order(&mu).await.unwrap();
 }
 
@@ -172,41 +208,70 @@ async fn no_version_at_the_lookup_end() {
 
     // someone else holds a write lock on the topic
     let tw = env.user("r:topic-writer").await;
-    let lock: Value = tw.post_value("/locks", &json!({"objects": [topic], "ttl": 60})).await.unwrap();
+    let lock: Value = tw
+        .post_value("/locks", &json!({"objects": [topic], "ttl": 60}))
+        .await
+        .unwrap();
     assert!(lock["lock"].is_string(), "lock taken: {lock}");
 
     let dw = env.user("r:doc-writer").await;
     let mut o = Order::new();
     o.link("r:Doc.topic", doc, topic);
     let link = dw.order(&o).await.unwrap().links[0];
-    assert_eq!(env.admin.get_object(topic, None).await.unwrap().version, before, "the lookup end keeps its version");
-    assert!(env.admin.get_object(doc, None).await.unwrap().version > doc_before, "the datum end gets a version");
+    assert_eq!(
+        env.admin.get_object(topic, None).await.unwrap().version,
+        before,
+        "the lookup end keeps its version"
+    );
+    assert!(
+        env.admin.get_object(doc, None).await.unwrap().version > doc_before,
+        "the datum end gets a version"
+    );
     let versions = env.admin.versions(topic).await.unwrap();
-    assert_eq!(versions.len(), 1, "the topic's versions show only its creation: {versions:?}");
+    assert_eq!(
+        versions.len(),
+        1,
+        "the topic's versions show only its creation: {versions:?}"
+    );
 
     let mut u = Order::new();
     u.unlink("r:Doc.topic", link);
     dw.order(&u).await.unwrap();
-    assert_eq!(env.admin.get_object(topic, None).await.unwrap().version, before, "ending the link gives no version either");
+    assert_eq!(
+        env.admin.get_object(topic, None).await.unwrap().version,
+        before,
+        "ending the link gives no version either"
+    );
 
     // the lookup end's cardinality (at most two docs) holds on the end state
     let d2 = env.make("r:Doc", "d2").await;
     let d3 = env.make("r:Doc", "d3").await;
     let mut o = Order::new();
-    o.link("r:Doc.topic", doc, topic).link("r:Doc.topic", d2, topic).link("r:Doc.topic", d3, topic);
-    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "integrity.violated");
+    o.link("r:Doc.topic", doc, topic)
+        .link("r:Doc.topic", d2, topic)
+        .link("r:Doc.topic", d3, topic);
+    assert_eq!(
+        err_id(env.admin.order(&o).await.unwrap_err()),
+        "integrity.violated"
+    );
 
     // a mutual end is a datum: someone else's write lock stops the link, and it gets a version
     let mut m = Order::new();
     m.link("r:Doc.partner", doc, topic);
     let e = err_id(env.admin.order(&m).await.unwrap_err());
-    assert!(e.starts_with("lock."), "the locked topic is a datum end of a mutual reference: {e}");
+    assert!(
+        e.starts_with("lock."),
+        "the locked topic is a datum end of a mutual reference: {e}"
+    );
     let t2 = env.make("r:Topic", "t2").await;
     let tb = env.admin.get_object(t2, None).await.unwrap().version;
     let mut m = Order::new();
     m.link("r:Doc.partner", doc, t2);
     env.admin.order(&m).await.unwrap();
-    assert!(env.admin.get_object(t2, None).await.unwrap().version > tb, "a mutual end gets a version");
+    assert!(
+        env.admin.get_object(t2, None).await.unwrap().version > tb,
+        "a mutual end gets a version"
+    );
 }
 
 /// 107: every end in the catalog and in the type description names its kind.
@@ -219,15 +284,43 @@ async fn catalog_names_the_kind_of_each_end() {
             let k = r[side]["kind"].as_str().unwrap_or_default();
             assert!(k == "datum" || k == "lookup", "{} {side}: {k:?}", r["name"]);
         }
-        assert_eq!(r["holder"]["kind"], "datum", "the declaring end is a datum: {}", r["name"]);
+        assert_eq!(
+            r["holder"]["kind"], "datum",
+            "the declaring end is a datum: {}",
+            r["name"]
+        );
     }
-    let find = |name: &str| cat["references"].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap();
+    let find = |name: &str| {
+        cat["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap()
+    };
     assert_eq!(find("r:Doc.topic")["target"]["kind"], "lookup");
     assert_eq!(find("r:Doc.partner")["target"]["kind"], "datum");
     let t = env.admin.get_q_value("/types/r:Topic", &[]).await.unwrap();
-    let kinds: Vec<(String, String)> = t["references"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_string(), r["target"]["kind"].as_str().unwrap().to_string())).collect();
-    assert!(kinds.contains(&("r:Doc.topic".into(), "lookup".into())), "{kinds:?}");
-    assert!(kinds.contains(&("r:Doc.partner".into(), "datum".into())), "{kinds:?}");
+    let kinds: Vec<(String, String)> = t["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["target"]["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        kinds.contains(&("r:Doc.topic".into(), "lookup".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("r:Doc.partner".into(), "datum".into())),
+        "{kinds:?}"
+    );
 }
 
 /// Orders linking to the same lookup end at once are counted one after the other: of eight
@@ -250,7 +343,10 @@ async fn concurrent_links_respect_the_lookup_end_cardinality() {
     let ok = results.iter().filter(|r| r.is_ok()).count();
     for r in results.into_iter().filter_map(|r| r.err()) {
         let id = err_id(r);
-        assert!(id == "integrity.violated" || id == "order.retry", "unexpected refusal: {id}");
+        assert!(
+            id == "integrity.violated" || id == "order.retry",
+            "unexpected refusal: {id}"
+        );
     }
     assert_eq!(ok, 2, "the lookup end takes two links");
 }

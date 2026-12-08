@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use i3cm_client::{Client, Order};
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -20,13 +20,21 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
 
 pub fn rt() -> &'static tokio::runtime::Runtime {
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap())
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    })
 }
 
 /// `I3CM_TEST_DATABASE_URL` points to an existing PostgreSQL; otherwise one runs embedded.
@@ -40,7 +48,8 @@ fn db_url() -> String {
                 let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                 let url = db.database("i3cm_cli_test").await.unwrap();
                 let st = db.pg.settings();
-                *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                *PG_STOP.lock().unwrap() =
+                    Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                 unsafe { atexit(stop_pg) };
                 Box::leak(Box::new(db));
                 url
@@ -103,22 +112,36 @@ impl Env {
     /// Links to the program in `<home>/bin` (as `i3cm links` creates them).
     pub fn links(&self) -> PathBuf {
         let dir = self.home.join("bin");
-        let out = Command::new(bin()).args(["links", dir.to_str().unwrap()]).output().unwrap();
+        let out = Command::new(bin())
+            .args(["links", dir.to_str().unwrap()])
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
         dir
     }
 
     /// Run `name args…` (a link in `<home>/bin`) with the test configuration directory.
-    pub fn run(&self, name: &str, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Output {
+    pub fn run(
+        &self,
+        name: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Output {
         let dir = self.home.join("bin");
         let mut c = Command::new(dir.join(name));
-        c.args(args).env("XDG_CONFIG_HOME", self.home.join("config")).env("HOME", &self.home).env("LANG", "de_DE.UTF-8");
+        c.args(args)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("HOME", &self.home)
+            .env("LANG", "de_DE.UTF-8");
         for (k, v) in envs {
             c.env(k, v);
         }
         if let Some(s) = stdin {
             use std::io::Write;
-            c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            c.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             let mut ch = c.spawn().unwrap();
             ch.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
             return ch.wait_with_output().unwrap();
@@ -127,7 +150,12 @@ impl Env {
     }
 
     pub fn init(&self) {
-        let out = self.run("i3cm-init", &["--server", &self.url, "--tenant", "t"], &[], Some(&format!("{}\n", self.token)));
+        let out = self.run(
+            "i3cm-init",
+            &["--server", &self.url, "--tenant", "t"],
+            &[],
+            Some(&format!("{}\n", self.token)),
+        );
         assert!(out.status.success(), "{out:?}");
     }
 

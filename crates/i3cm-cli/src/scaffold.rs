@@ -27,7 +27,16 @@ pub type Files = Vec<(String, String)>;
 
 /// Crate name for a module name: `[a-z0-9-]`, prefixed with `i3cm-`.
 pub fn crate_name(module: &str) -> String {
-    let s: String = module.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let s: String = module
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
     format!("i3cm-{}", s.trim_matches('-'))
 }
 
@@ -124,19 +133,30 @@ fn ident_char(c: char) -> bool {
 /// The source of one `export const <name>` up to the next `export` at the top level (or the end);
 /// `export` inside strings or nested code does not count. Comments must be stripped first.
 fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
-    let starts: Vec<usize> = outside_strings(source).into_iter()
-        .filter(|&(i, c, d)| d == 0 && c == 'e' && source[i..].starts_with("export")
-            && !source[..i].chars().next_back().is_some_and(ident_char)
-            && !source[i + 6..].chars().next().is_some_and(ident_char))
+    let starts: Vec<usize> = outside_strings(source)
+        .into_iter()
+        .filter(|&(i, c, d)| {
+            d == 0
+                && c == 'e'
+                && source[i..].starts_with("export")
+                && !source[..i].chars().next_back().is_some_and(ident_char)
+                && !source[i + 6..].chars().next().is_some_and(ident_char)
+        })
         .map(|(i, _, _)| i)
         .collect();
     for (k, &at) in starts.iter().enumerate() {
         let rest = source[at + 6..].trim_start();
-        let Some(rest) = rest.strip_prefix("const") else { continue };
+        let Some(rest) = rest.strip_prefix("const") else {
+            continue;
+        };
         if !rest.starts_with(char::is_whitespace) {
             continue;
         }
-        let ident: String = rest.trim_start().chars().take_while(|&c| ident_char(c)).collect();
+        let ident: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|&c| ident_char(c))
+            .collect();
         if ident == name {
             let end = starts.get(k + 1).copied().unwrap_or(source.len());
             return Some(&source[at..end]);
@@ -148,8 +168,16 @@ fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
 /// The `{ … }` items of the list a block assigns (`= [ … ]`), at the list's own level only.
 fn items(block: &str) -> Vec<&str> {
     let scan = outside_strings(block);
-    let Some(eq) = scan.iter().position(|&(_, c, d)| c == '=' && d == 0) else { return vec![] };
-    let Some(open) = scan[eq..].iter().position(|&(_, c, d)| c == '[' && d == 0).map(|k| eq + k) else { return vec![] };
+    let Some(eq) = scan.iter().position(|&(_, c, d)| c == '=' && d == 0) else {
+        return vec![];
+    };
+    let Some(open) = scan[eq..]
+        .iter()
+        .position(|&(_, c, d)| c == '[' && d == 0)
+        .map(|k| eq + k)
+    else {
+        return vec![];
+    };
     let mut out = vec![];
     let mut start = None;
     for &(i, c, d) in &scan[open + 1..] {
@@ -192,10 +220,14 @@ fn field(item: &str, key: &str) -> Option<String> {
         if d != 1 || !c.is_ascii_alphabetic() || !item[i..].starts_with(key) {
             continue;
         }
-        if item[..i].chars().next_back().is_some_and(ident_char) || item[i + key.len()..].chars().next().is_some_and(ident_char) {
+        if item[..i].chars().next_back().is_some_and(ident_char)
+            || item[i + key.len()..].chars().next().is_some_and(ident_char)
+        {
             continue;
         }
-        let Some(rest) = item[i + key.len()..].trim_start().strip_prefix(':') else { continue };
+        let Some(rest) = item[i + key.len()..].trim_start().strip_prefix(':') else {
+            continue;
+        };
         return string_literal(rest.trim_start());
     }
     None
@@ -205,28 +237,39 @@ fn field(item: &str, key: &str) -> Option<String> {
 /// most 64 characters; so it is safe in paths, tags and generated code.
 pub fn module_name_ok(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && name.len() <= 64
 }
 
 /// Whether `op` can name an operation in generated code: a letter or `_`, then letters, digits,
 /// `_` or `-`, at most 64 characters.
 pub fn operation_name_ok(op: &str) -> bool {
-    op.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && op.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    op.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && op
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && op.len() <= 64
 }
 
 /// Text for a `///` comment: control characters (line breaks included) become spaces.
 fn comment_text(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Operations, hooks and schedules of `i3cm/module.ts`.
 pub fn module_code(source: &str) -> ModuleCode {
     let source = &strip_comments(source);
     let mut code = ModuleCode::default();
-    for item in export_block(source, "operations").map(items).unwrap_or_default() {
+    for item in export_block(source, "operations")
+        .map(items)
+        .unwrap_or_default()
+    {
         if let Some(n) = field(item, "name") {
             if !code.operations.contains(&n) {
                 code.operations.push(n);
@@ -234,20 +277,37 @@ pub fn module_code(source: &str) -> ModuleCode {
         }
     }
     for item in export_block(source, "hooks").map(items).unwrap_or_default() {
-        let Some(op) = field(item, "op") else { continue };
+        let Some(op) = field(item, "op") else {
+            continue;
+        };
         let on = field(item, "on").unwrap_or_default();
         let phase = field(item, "phase").unwrap_or_else(|| "after".into());
-        let what = match (field(item, "filter"), field(item, "type"), field(item, "end")) {
+        let what = match (
+            field(item, "filter"),
+            field(item, "type"),
+            field(item, "end"),
+        ) {
             (Some(f), _, _) => f,
             (None, Some(t), Some(e)) => format!("{t}.{e}"),
             (None, Some(t), None) => t,
             _ => String::new(),
         };
-        code.callers.entry(op).or_default().push(format!("hook: {phase} {on} {what}").trim_end().to_string());
+        code.callers
+            .entry(op)
+            .or_default()
+            .push(format!("hook: {phase} {on} {what}").trim_end().to_string());
     }
-    for item in export_block(source, "schedules").map(items).unwrap_or_default() {
-        let Some(op) = field(item, "op") else { continue };
-        code.callers.entry(op).or_default().push(format!("schedule: {}", field(item, "rrule").unwrap_or_default()));
+    for item in export_block(source, "schedules")
+        .map(items)
+        .unwrap_or_default()
+    {
+        let Some(op) = field(item, "op") else {
+            continue;
+        };
+        code.callers.entry(op).or_default().push(format!(
+            "schedule: {}",
+            field(item, "rrule").unwrap_or_default()
+        ));
     }
     code
 }
@@ -272,7 +332,11 @@ pub fn op_fn(op: &str) -> String {
 
 pub fn ops_rust(module: &str, code: &ModuleCode) -> Files {
     let name = crate_name(module);
-    let ops: Vec<String> = if code.operations.is_empty() { vec!["hello".into()] } else { code.operations.clone() };
+    let ops: Vec<String> = if code.operations.is_empty() {
+        vec!["hello".into()]
+    } else {
+        code.operations.clone()
+    };
     let mut arms = String::new();
     let mut fns = String::new();
     let mut used = BTreeSet::new();
@@ -401,7 +465,9 @@ pub fn aspects_in(source: &str) -> Vec<(String, Vec<String>)> {
     while let Some(i) = rest.find("aspect(") {
         rest = &rest[i + 7..];
         let s = rest.trim_start();
-        let Some(q) = s.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { continue };
+        let Some(q) = s.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else {
+            continue;
+        };
         let Some(end) = s[1..].find(q) else { continue };
         let name = s[1..1 + end].to_string();
         let body_end = rest.find("aspect(").unwrap_or(rest.len());
@@ -413,7 +479,14 @@ pub fn aspects_in(source: &str) -> Vec<(String, Vec<String>)> {
             let Some(k) = after.find('"') else { break };
             let key = &after[..k];
             let tail = after[k + 1..].trim_start();
-            if tail.starts_with(':') && key.contains(':') && !key.contains(' ') && key.split(':').nth(1).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase())) {
+            if tail.starts_with(':')
+                && key.contains(':')
+                && !key.contains(' ')
+                && key
+                    .split(':')
+                    .nth(1)
+                    .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase()))
+            {
                 types.insert(key.to_string());
             }
             b = &after[k + 1..];
@@ -431,13 +504,26 @@ pub fn component_tag(module: &str) -> String {
 
 /// Text for an HTML attribute value in double quotes.
 fn html_attr(s: &str) -> String {
-    s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;")
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&#39;")
 }
 
 /// A CSS class for a type: `lend:Loan` becomes `lend-loan`; anything but letters, digits, `_` and `-`
 /// becomes `-`.
 fn type_class(t: &str) -> String {
-    t.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect()
+    t.to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files {
@@ -448,7 +534,11 @@ pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files 
         for t in types {
             let class = type_class(t);
             let (aspect, t) = (html_attr(aspect), html_attr(t));
-            let component = if code && first { format!("    <{tag}></{tag}>\n") } else { String::new() };
+            let component = if code && first {
+                format!("    <{tag}></{tag}>\n")
+            } else {
+                String::new()
+            };
             first = false;
             html.push_str(&format!(
                 "<template data-aspect=\"{aspect}\" data-type=\"{t}\">\n  <div class=\"{class}\">\n    <!-- <span data-label=\"key\"></span>: <span data-attr=\"key\"></span> for an attribute of the aspect -->\n    <div data-field=\"displayName\"></div>\n{component}  </div>\n</template>\n"
@@ -460,8 +550,20 @@ pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files 
     }
     let mut files = vec![(format!("i3cm/ui/{module}.html"), html)];
     if code {
-        let words: String = tag.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default() }).collect();
-        let class = if words.starts_with(|c: char| c.is_ascii_digit()) { format!("M{words}") } else { words };
+        let words: String = tag
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| {
+                let mut c = w.chars();
+                c.next()
+                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let class = if words.starts_with(|c: char| c.is_ascii_digit()) {
+            format!("M{words}")
+        } else {
+            words
+        };
         files.push((format!("i3cm/ui/{module}.ts"), format!(
             r#"// Browser code of the module `{module}`: the entry the frame imports (see the kernel's docs/developer/ui.md).
 // Imports: "@i3cm/ui" and this module's own files only; tags start with `{prefix}-`.
@@ -485,7 +587,9 @@ customElements.define("{tag}", {class});
 /// Whether `name` can name a worker: lower case letters, digits and `-`, starting with a letter.
 pub fn worker_name_ok(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && name.len() <= 64
 }
 
@@ -659,7 +763,8 @@ kernel's interface; see the kernel's docs/developer/workers.md.
     ]
 }
 
-pub const USAGE: &str = "usage: i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]";
+pub const USAGE: &str =
+    "usage: i3cm scaffold ops --lang rust | ui [--code] | worker --lang rust NAME [--force]";
 
 /// What `i3cm scaffold` is asked to write.
 #[derive(Debug, PartialEq)]
@@ -687,16 +792,29 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--code" if kind == Some("ui") => code = true,
             "--lang" if matches!(kind, Some("ops" | "worker")) => match rest.next() {
                 Some(l) if !l.starts_with('-') => lang = Some(l.clone()),
-                _ => return Err(format!("--lang needs a language (known: {})", LANGUAGES.join(" "))),
+                _ => {
+                    return Err(format!(
+                        "--lang needs a language (known: {})",
+                        LANGUAGES.join(" ")
+                    ));
+                }
             },
-            name if kind == Some("worker") && !name.starts_with('-') => names.push(name.to_string()),
+            name if kind == Some("worker") && !name.starts_with('-') => {
+                names.push(name.to_string())
+            }
             bad => return Err(format!("unknown option {bad}; {USAGE}")),
         }
     }
     let check_lang = |what: &str| match lang.as_deref() {
         Some(l) if LANGUAGES.contains(&l) => Ok(()),
-        Some(l) => Err(format!("unknown language {l} for {what} (known: {})", LANGUAGES.join(" "))),
-        None => Err(format!("--lang is required (known: {})", LANGUAGES.join(" "))),
+        Some(l) => Err(format!(
+            "unknown language {l} for {what} (known: {})",
+            LANGUAGES.join(" ")
+        )),
+        None => Err(format!(
+            "--lang is required (known: {})",
+            LANGUAGES.join(" ")
+        )),
     };
     let kind = match kind {
         Some("ops") => {
@@ -706,9 +824,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         Some("ui") => Kind::Ui { code },
         Some("worker") => {
             check_lang("worker")?;
-            let [name] = names.as_slice() else { return Err(USAGE.into()) };
+            let [name] = names.as_slice() else {
+                return Err(USAGE.into());
+            };
             if !worker_name_ok(name) {
-                return Err(format!("{name}: a worker name has lower case letters, digits and -, and starts with a letter"));
+                return Err(format!(
+                    "{name}: a worker name has lower case letters, digits and -, and starts with a letter"
+                ));
             }
             Kind::Worker { name: name.clone() }
         }
@@ -720,16 +842,26 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 /// Write files below `root`; refuses existing files unless `force`. Returns the written paths.
 pub fn write(root: &Path, files: &Files, force: bool) -> Result<Vec<PathBuf>, String> {
     for (p, _) in files {
-        let inside = !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+        let inside = !p.is_empty()
+            && !p.starts_with('/')
+            && !p.contains('\\')
+            && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
         if !inside {
             return Err(format!("{p}: not a path inside the repository"));
         }
         crate::studio::no_symlinks(root, p)?;
     }
     if !force {
-        let existing: Vec<String> = files.iter().filter(|(p, _)| root.join(p).exists()).map(|(p, _)| p.clone()).collect();
+        let existing: Vec<String> = files
+            .iter()
+            .filter(|(p, _)| root.join(p).exists())
+            .map(|(p, _)| p.clone())
+            .collect();
         if !existing.is_empty() {
-            return Err(format!("exists already (use --force to overwrite): {}", existing.join(", ")));
+            return Err(format!(
+                "exists already (use --force to overwrite): {}",
+                existing.join(", ")
+            ));
         }
     }
     let mut out = vec![];
@@ -749,7 +881,9 @@ pub fn aspect_sources(repo: &Path) -> String {
     let mut all = String::new();
     let mut stack = vec![repo.join("i3cm").join("aspects")];
     while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
         paths.sort();
         for p in paths {
@@ -778,11 +912,25 @@ mod tests {
     fn rust_scaffold_uses_the_kernel_wit() {
         let files = ops_rust("demo", &ModuleCode::default());
         let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["ops/Cargo.toml", "ops/src/lib.rs", "ops/wit/module.wit", "ops/README.md", "ops/.gitignore"]);
+        assert_eq!(
+            paths,
+            [
+                "ops/Cargo.toml",
+                "ops/src/lib.rs",
+                "ops/wit/module.wit",
+                "ops/README.md",
+                "ops/.gitignore"
+            ]
+        );
         assert!(files[0].1.contains("name = \"i3cm-demo\""));
-        assert!(files[1].1.contains("world: \"module\"") && files[1].1.contains("demo.unknown_operation"));
+        assert!(
+            files[1].1.contains("world: \"module\"")
+                && files[1].1.contains("demo.unknown_operation")
+        );
         assert!(files[2].1.contains("world module"));
-        assert!(files[3].1.contains("i3cm_demo.wasm") && files[3].1.contains("../modules/demo.wasm"));
+        assert!(
+            files[3].1.contains("i3cm_demo.wasm") && files[3].1.contains("../modules/demo.wasm")
+        );
         assert!(files[1].1.contains("\"hello\" => op_hello(conn, &p),"));
     }
 
@@ -803,9 +951,21 @@ export const schedules: ScheduleDef[] = [ { op: "remind", rrule: "FREQ=DAILY;BYH
     fn module_code_from_module_ts() {
         let code = module_code(MODULE_TS);
         assert_eq!(code.operations, ["checkLoan", "remind"]);
-        assert_eq!(code.callers["checkLoan"], ["hook: before create lend:Loan", "hook: commit link lend:Loan.item"]);
-        assert_eq!(code.callers["remind"], ["hook: after enter @late", "schedule: FREQ=DAILY;BYHOUR=7"]);
-        assert_eq!(module_code("export const module = { name: \"x\" };"), ModuleCode::default());
+        assert_eq!(
+            code.callers["checkLoan"],
+            [
+                "hook: before create lend:Loan",
+                "hook: commit link lend:Loan.item"
+            ]
+        );
+        assert_eq!(
+            code.callers["remind"],
+            ["hook: after enter @late", "schedule: FREQ=DAILY;BYHOUR=7"]
+        );
+        assert_eq!(
+            module_code("export const module = { name: \"x\" };"),
+            ModuleCode::default()
+        );
         let commented = r#"
 // export const operations = [ { name: "old" } ];
 export const operations: OperationDef[] = [
@@ -818,7 +978,10 @@ export const hooks = [ { type: "x:Y", on: "create", op: "a" } ]; // "export cons
         let code = module_code(commented);
         assert_eq!(code.operations, ["a", "d\\", "e"]);
         assert_eq!(code.callers["a"], ["hook: after create x:Y"]);
-        assert_eq!(strip_comments("a // b\nc /* d\ne */ f \"//x\""), "a     \nc     \n     f \"//x\"");
+        assert_eq!(
+            strip_comments("a // b\nc /* d\ne */ f \"//x\""),
+            "a     \nc     \n     f \"//x\""
+        );
         assert_eq!(op_fn("checkLoan"), "op_check_loan");
         assert_eq!(op_fn("x-y"), "op_x_y");
     }
@@ -832,8 +995,20 @@ export const hooks = [ { type: "x:Y", on: "create", op: "a" } ]; // "export cons
         assert!(lib.contains("/// Run by hook: before create lend:Loan."));
         assert!(lib.contains("/// Run by schedule: FREQ=DAILY;BYHOUR=7."));
         assert!(!lib.contains("op_hello"));
-        let clash = ops_rust("x", &module_code("export const operations = [ { name: \"checkPath\" }, { name: \"check_path\" } ];"));
-        assert!(clash[1].1.contains("\"checkPath\" => op_check_path(conn, &p),") && clash[1].1.contains("\"check_path\" => op_check_path_2(conn, &p),"));
+        let clash = ops_rust(
+            "x",
+            &module_code(
+                "export const operations = [ { name: \"checkPath\" }, { name: \"check_path\" } ];",
+            ),
+        );
+        assert!(
+            clash[1]
+                .1
+                .contains("\"checkPath\" => op_check_path(conn, &p),")
+                && clash[1]
+                    .1
+                    .contains("\"check_path\" => op_check_path_2(conn, &p),")
+        );
         assert!(lib.contains("\"status\": status"));
     }
 
@@ -850,10 +1025,16 @@ export const loans = aspect("loans", {
 });
 export const people = aspect('people', { entry: { type: "base:Person" }, nodes: { "base:Person": {} } });
 "#;
-        assert_eq!(aspects_in(src), vec![
-            ("loans".to_string(), vec!["lend:Item".to_string(), "lend:Loan".to_string()]),
-            ("people".to_string(), vec!["base:Person".to_string()]),
-        ]);
+        assert_eq!(
+            aspects_in(src),
+            vec![
+                (
+                    "loans".to_string(),
+                    vec!["lend:Item".to_string(), "lend:Loan".to_string()]
+                ),
+                ("people".to_string(), vec!["base:Person".to_string()]),
+            ]
+        );
     }
 
     #[test]
@@ -861,27 +1042,52 @@ export const people = aspect('people', { entry: { type: "base:Person" }, nodes: 
         let files = ui("lend", &[("loans".into(), vec!["lend:Loan".into()])], false);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "i3cm/ui/lend.html");
-        assert!(files[0].1.contains("<template data-aspect=\"loans\" data-type=\"lend:Loan\">"));
+        assert!(
+            files[0]
+                .1
+                .contains("<template data-aspect=\"loans\" data-type=\"lend:Loan\">")
+        );
         assert!(!files[0].1.contains("lend-summary"));
         assert!(ui("lend", &[], false)[0].1.starts_with("<!--"));
     }
 
     #[test]
     fn ui_with_code_adds_the_entry_and_uses_its_component_once() {
-        let files = ui("lend", &[("loans".into(), vec!["lend:Item".into(), "lend:Loan".into()])], true);
-        assert_eq!(files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["i3cm/ui/lend.html", "i3cm/ui/lend.ts"]);
-        assert_eq!(files[0].1.matches("<lend-summary></lend-summary>").count(), 1);
-        assert!(files[1].1.contains("customElements.define(\"lend-summary\", LendSummary);"));
+        let files = ui(
+            "lend",
+            &[("loans".into(), vec!["lend:Item".into(), "lend:Loan".into()])],
+            true,
+        );
+        assert_eq!(
+            files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["i3cm/ui/lend.html", "i3cm/ui/lend.ts"]
+        );
+        assert_eq!(
+            files[0].1.matches("<lend-summary></lend-summary>").count(),
+            1
+        );
+        assert!(
+            files[1]
+                .1
+                .contains("customElements.define(\"lend-summary\", LendSummary);")
+        );
         assert!(files[1].1.contains("from \"@i3cm/ui\""));
         assert_eq!(component_tag("my_club"), "my_club-summary");
-        assert!(ui("2do", &[], true)[1].1.contains("class M2doSummary extends I3cmElement"));
+        assert!(
+            ui("2do", &[], true)[1]
+                .1
+                .contains("class M2doSummary extends I3cmElement")
+        );
     }
 
     #[test]
     fn group_tabs_are_no_node_types() {
         let src = r#"export const a = aspect("loans", { entry: { type: "lend:Loan", groupBy: ["status"],
           groupTabs: { open: { path: "items", columns: { "due": "due" } } } }, nodes: { "lend:Loan": {} } });"#;
-        assert_eq!(aspects_in(src), vec![("loans".to_string(), vec!["lend:Loan".to_string()])]);
+        assert_eq!(
+            aspects_in(src),
+            vec![("loans".to_string(), vec!["lend:Loan".to_string()])]
+        );
     }
 
     #[test]
@@ -901,7 +1107,14 @@ export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
         assert_eq!(code.callers["a"], ["hook: after create x:Y"]);
         assert_eq!(code.callers["b"], ["schedule: FREQ=DAILY\nINJECTED"]);
         // line breaks never leave a doc comment; literals are escaped
-        let lib = &ops_rust("lend", &ModuleCode { operations: vec!["b".into()], callers: code.callers.clone() })[1].1;
+        let lib = &ops_rust(
+            "lend",
+            &ModuleCode {
+                operations: vec!["b".into()],
+                callers: code.callers.clone(),
+            },
+        )[1]
+        .1;
         assert!(lib.contains("/// Run by schedule: FREQ=DAILY INJECTED."));
         assert!(!lib.contains("\nINJECTED"));
     }
@@ -911,10 +1124,21 @@ export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
         for ok in ["lend", "my_club", "a-b", "Tasks2"] {
             assert!(module_name_ok(ok), "{ok}");
         }
-        for bad in ["", "../../x", "a/b", "a b", "1x", "x\"y", "a\nb", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "../../x",
+            "a/b",
+            "a b",
+            "1x",
+            "x\"y",
+            "a\nb",
+            &"a".repeat(65),
+        ] {
             assert!(!module_name_ok(bad), "{bad:?}");
         }
-        assert!(operation_name_ok("checkPath") && operation_name_ok("_x") && operation_name_ok("a-b"));
+        assert!(
+            operation_name_ok("checkPath") && operation_name_ok("_x") && operation_name_ok("a-b")
+        );
         for bad in ["", "a\"); evil(); (\"", "a b", "a\nb", "1x"] {
             assert!(!operation_name_ok(bad), "{bad:?}");
         }
@@ -922,59 +1146,154 @@ export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
 
     #[test]
     fn write_stays_inside_the_repository() {
-        let root = std::env::temp_dir().join(format!("i3cm-scaffold-inside-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("i3cm-scaffold-inside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         for bad in ["../x", "/etc/x", "a//b", "./a", "a\\b", ""] {
-            assert!(write(&root, &vec![(bad.to_string(), "1".into())], true).unwrap_err().contains("inside"), "{bad}");
+            assert!(
+                write(&root, &vec![(bad.to_string(), "1".into())], true)
+                    .unwrap_err()
+                    .contains("inside"),
+                "{bad}"
+            );
         }
-        assert!(write(&root, &vec![("ops/.gitignore".into(), "/target\n".into())], false).is_ok());
+        assert!(
+            write(
+                &root,
+                &vec![("ops/.gitignore".into(), "/target\n".into())],
+                false
+            )
+            .is_ok()
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn arguments() {
         let a = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
-        assert_eq!(a("ops --lang rust").unwrap(), Args { kind: Kind::Ops, force: false });
-        assert_eq!(a("ops --force --lang rust").unwrap(), Args { kind: Kind::Ops, force: true });
-        assert_eq!(a("ui --code").unwrap(), Args { kind: Kind::Ui { code: true }, force: false });
-        assert_eq!(a("ui").unwrap(), Args { kind: Kind::Ui { code: false }, force: false });
-        assert_eq!(a("worker count --lang rust --force").unwrap(), Args { kind: Kind::Worker { name: "count".into() }, force: true });
+        assert_eq!(
+            a("ops --lang rust").unwrap(),
+            Args {
+                kind: Kind::Ops,
+                force: false
+            }
+        );
+        assert_eq!(
+            a("ops --force --lang rust").unwrap(),
+            Args {
+                kind: Kind::Ops,
+                force: true
+            }
+        );
+        assert_eq!(
+            a("ui --code").unwrap(),
+            Args {
+                kind: Kind::Ui { code: true },
+                force: false
+            }
+        );
+        assert_eq!(
+            a("ui").unwrap(),
+            Args {
+                kind: Kind::Ui { code: false },
+                force: false
+            }
+        );
+        assert_eq!(
+            a("worker count --lang rust --force").unwrap(),
+            Args {
+                kind: Kind::Worker {
+                    name: "count".into()
+                },
+                force: true
+            }
+        );
         assert!(a("ops").unwrap_err().contains("--lang is required"));
         assert!(a("ops --lang go").unwrap_err().contains("unknown language"));
-        assert!(a("worker --lang --force x").unwrap_err().contains("needs a language"));
+        assert!(
+            a("worker --lang --force x")
+                .unwrap_err()
+                .contains("needs a language")
+        );
         assert!(a("worker --lang rust").is_err() && a("worker --lang rust a b").is_err());
-        assert!(a("worker --lang rust ../x").unwrap_err().contains("worker name"));
-        assert!(a("ops --lang rust --code").unwrap_err().contains("unknown option"));
+        assert!(
+            a("worker --lang rust ../x")
+                .unwrap_err()
+                .contains("worker name")
+        );
+        assert!(
+            a("ops --lang rust --code")
+                .unwrap_err()
+                .contains("unknown option")
+        );
         assert!(a("ui name").unwrap_err().contains("unknown option"));
         assert!(a("").is_err() && a("other").is_err());
     }
 
     #[test]
     fn ui_scaffold_escapes_names_in_html() {
-        let html = &ui("lend", &[("x\"><script>a</script>".into(), vec!["lend:Lo\"an<b>".into()])], false)[0].1;
-        assert!(!html.contains("<script>") && !html.contains("<b>"), "{html}");
-        assert!(html.contains("data-aspect=\"x&quot;&gt;&lt;script&gt;a&lt;/script&gt;\""), "{html}");
-        assert!(html.contains("data-type=\"lend:Lo&quot;an&lt;b&gt;\""), "{html}");
+        let html = &ui(
+            "lend",
+            &[(
+                "x\"><script>a</script>".into(),
+                vec!["lend:Lo\"an<b>".into()],
+            )],
+            false,
+        )[0]
+        .1;
+        assert!(
+            !html.contains("<script>") && !html.contains("<b>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-aspect=\"x&quot;&gt;&lt;script&gt;a&lt;/script&gt;\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-type=\"lend:Lo&quot;an&lt;b&gt;\""),
+            "{html}"
+        );
         assert!(html.contains("<div class=\"lend-lo-an-b-\">"), "{html}");
     }
 
     #[test]
     fn worker_reads_its_input_within_limits() {
         let src = &worker_rust("count")[2].1;
-        for needle in ["pub const MAX_INPUT", "pub const MAX_READS", "pub fn read_all", "ReadError::TooLarge", "ReadError::TooManyReads",
-                       "fn a_host_that_ignores_the_offset_cannot_keep_it_reading"] {
+        for needle in [
+            "pub const MAX_INPUT",
+            "pub const MAX_READS",
+            "pub fn read_all",
+            "ReadError::TooLarge",
+            "ReadError::TooManyReads",
+            "fn a_host_that_ignores_the_offset_cannot_keep_it_reading",
+        ] {
             assert!(src.contains(needle), "{needle}");
         }
     }
 
     #[test]
     fn worker_scaffold() {
-        assert!(worker_name_ok("ocr-pages2") && !worker_name_ok("Ocr") && !worker_name_ok("2x") && !worker_name_ok("a/b") && !worker_name_ok(""));
+        assert!(
+            worker_name_ok("ocr-pages2")
+                && !worker_name_ok("Ocr")
+                && !worker_name_ok("2x")
+                && !worker_name_ok("a/b")
+                && !worker_name_ok("")
+        );
         let files = worker_rust("count");
         let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["workers/count/Cargo.toml", "workers/count/worker.json", "workers/count/src/lib.rs",
-            "workers/count/wit/worker.wit", "workers/count/README.md", "workers/count/.gitignore"]);
+        assert_eq!(
+            paths,
+            [
+                "workers/count/Cargo.toml",
+                "workers/count/worker.json",
+                "workers/count/src/lib.rs",
+                "workers/count/wit/worker.wit",
+                "workers/count/README.md",
+                "workers/count/.gitignore"
+            ]
+        );
         let json: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
         assert_eq!(json["world"], "i3cm:worker@0.1.0");
         assert_eq!(json["name"], "count");

@@ -135,7 +135,11 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             }
             d if d.is_ascii_digit() => {
                 let mut s = String::new();
-                while i < cs.len() && (cs[i].is_ascii_digit() || (cs[i] == '.' && cs.get(i + 1).map(|x| x.is_ascii_digit()).unwrap_or(false))) {
+                while i < cs.len()
+                    && (cs[i].is_ascii_digit()
+                        || (cs[i] == '.'
+                            && cs.get(i + 1).map(|x| x.is_ascii_digit()).unwrap_or(false)))
+                {
                     s.push(cs[i]);
                     i += 1;
                 }
@@ -158,7 +162,12 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             '@' if cs.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) => {
                 let mut s = String::from("@");
                 i += 1;
-                while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_' || cs[i] == '-' || cs[i] == ':') {
+                while i < cs.len()
+                    && (cs[i].is_ascii_alphanumeric()
+                        || cs[i] == '_'
+                        || cs[i] == '-'
+                        || cs[i] == ':')
+                {
                     s.push(cs[i]);
                     i += 1;
                 }
@@ -197,10 +206,26 @@ pub enum Expr {
 }
 
 /// Calendar units of quantities (`7 days`), singular or plural.
-pub const QUANTITY_UNITS: &[&str] = &["minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years"];
+pub const QUANTITY_UNITS: &[&str] = &[
+    "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months",
+    "year", "years",
+];
 
 /// Functions of the profile "views".
-pub const VIEW_FUNCTIONS: &[&str] = &["where", "ofType", "first", "last", "count", "exists", "empty", "not", "toString", "substring", "upper", "lower"];
+pub const VIEW_FUNCTIONS: &[&str] = &[
+    "where",
+    "ofType",
+    "first",
+    "last",
+    "count",
+    "exists",
+    "empty",
+    "not",
+    "toString",
+    "substring",
+    "upper",
+    "lower",
+];
 
 struct P<'a> {
     t: Vec<Tok>,
@@ -218,7 +243,11 @@ impl P<'_> {
         t
     }
     fn expect(&mut self, t: Tok) -> Result<()> {
-        if self.next() == Some(t.clone()) { Ok(()) } else { Err(err(&format!("expected {t:?}"), self.src)) }
+        if self.next() == Some(t.clone()) {
+            Ok(())
+        } else {
+            Err(err(&format!("expected {t:?}"), self.src))
+        }
     }
     fn or(&mut self) -> Result<Expr> {
         let mut l = self.and()?;
@@ -248,7 +277,11 @@ impl P<'_> {
                 self.next();
                 self.expect(Tok::LParen)?;
                 let items = self.args()?;
-                return Ok(Expr::Bin("in", Box::new(l), Box::new(Expr::Call(None, "list".into(), items))));
+                return Ok(Expr::Bin(
+                    "in",
+                    Box::new(l),
+                    Box::new(Expr::Call(None, "list".into(), items)),
+                ));
             }
         }
         Ok(l)
@@ -307,7 +340,9 @@ impl P<'_> {
                 match self.peek().cloned() {
                     Some(Tok::Ident(u)) if QUANTITY_UNITS.contains(&u.as_str()) => {
                         self.next();
-                        Expr::Lit(serde_json::json!({ "quantity": v, "unit": u.trim_end_matches('s') }))
+                        Expr::Lit(
+                            serde_json::json!({ "quantity": v, "unit": u.trim_end_matches('s') }),
+                        )
                     }
                     _ => Expr::Lit(v),
                 }
@@ -354,10 +389,18 @@ pub fn parse(src: &str) -> Result<Expr> {
 pub fn check_profile(e: &Expr, allowed: &[&str], src: &str) -> Result<()> {
     match e {
         Expr::This | Expr::Lit(_) => Ok(()),
-        Expr::Member(t, _) => t.as_ref().map(|t| check_profile(t, allowed, src)).unwrap_or(Ok(())),
+        Expr::Member(t, _) => t
+            .as_ref()
+            .map(|t| check_profile(t, allowed, src))
+            .unwrap_or(Ok(())),
         Expr::Call(t, f, a) => {
             if !allowed.contains(&f.as_str()) {
-                return Err(BaseError::invalid("path.function_not_allowed", "function not allowed in this profile").with("function", f.clone()).with("expr", src));
+                return Err(BaseError::invalid(
+                    "path.function_not_allowed",
+                    "function not allowed in this profile",
+                )
+                .with("function", f.clone())
+                .with("expr", src));
             }
             if let Some(t) = t {
                 check_profile(t, allowed, src)?;
@@ -434,19 +477,30 @@ fn single_bool(c: &[Item]) -> Option<bool> {
 fn cmp_vals(op: &str, a: &Item, b: &Item) -> Option<bool> {
     use std::cmp::Ordering;
     let ord = match (a, b) {
-        (Item::Val(Value::Number(x)), Item::Val(Value::Number(y))) => x.as_f64()?.partial_cmp(&y.as_f64()?)?,
+        (Item::Val(Value::Number(x)), Item::Val(Value::Number(y))) => {
+            x.as_f64()?.partial_cmp(&y.as_f64()?)?
+        }
         (Item::Val(Value::String(x)), Item::Val(Value::String(y))) => x.cmp(y),
         (Item::Val(Value::Bool(x)), Item::Val(Value::Bool(y))) => x.cmp(y),
         (Item::Obj(x), Item::Obj(y)) => x.cmp(y),
-        (Item::Obj(x), Item::Val(Value::String(y))) | (Item::Val(Value::String(y)), Item::Obj(x)) => {
+        (Item::Obj(x), Item::Val(Value::String(y)))
+        | (Item::Val(Value::String(y)), Item::Obj(x)) => {
             if op == "=" || op == "!=" {
-                if x.to_string() == *y { Ordering::Equal } else { Ordering::Less }
+                if x.to_string() == *y {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                }
             } else {
                 return None;
             }
         }
         (Item::Val(x), Item::Val(y)) if op == "=" || op == "!=" => {
-            if x == y { Ordering::Equal } else { Ordering::Less }
+            if x == y {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
         }
         _ => return None,
     };
@@ -464,7 +518,9 @@ fn to_string(i: &Item) -> Option<String> {
     match i {
         Item::Val(Value::String(s)) => Some(s.clone()),
         Item::Val(Value::Null) => None,
-        Item::Val(Value::Object(o)) if o.contains_key("amount") => Some(crate::values::display(&Value::Object(o.clone()))),
+        Item::Val(Value::Object(o)) if o.contains_key("amount") => {
+            Some(crate::values::display(&Value::Object(o.clone())))
+        }
         Item::Val(v) => Some(match v {
             Value::Number(n) => n.to_string(),
             Value::Bool(b) => b.to_string(),
@@ -564,7 +620,9 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
     let b = |x: bool| vec![Item::Val(Value::Bool(x))];
     Ok(match f {
         "where" => {
-            let cond = args.first().ok_or_else(|| BaseError::invalid("path.arguments", "where needs a condition"))?;
+            let cond = args
+                .first()
+                .ok_or_else(|| BaseError::invalid("path.arguments", "where needs a condition"))?;
             let mut out = vec![];
             for it in base {
                 let r = eval(nav, cond, std::slice::from_ref(&it)).await?;
@@ -575,7 +633,10 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
             out
         }
         "ofType" => {
-            let t = args.first().and_then(type_name_arg).ok_or_else(|| BaseError::invalid("path.arguments", "ofType needs a type name"))?;
+            let t = args
+                .first()
+                .and_then(type_name_arg)
+                .ok_or_else(|| BaseError::invalid("path.arguments", "ofType needs a type name"))?;
             let mut out = vec![];
             for it in base {
                 if let Item::Obj(id) = it {
@@ -595,11 +656,20 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
             Some(x) => b(!x),
             None => vec![],
         },
-        "toString" => base.iter().filter_map(to_string).map(|s| Item::Val(Value::String(s))).take(1).collect(),
+        "toString" => base
+            .iter()
+            .filter_map(to_string)
+            .map(|s| Item::Val(Value::String(s)))
+            .take(1)
+            .collect(),
         "upper" | "lower" => base
             .iter()
             .filter_map(|i| match i {
-                Item::Val(Value::String(s)) => Some(Item::Val(Value::String(if f == "upper" { s.to_uppercase() } else { s.to_lowercase() }))),
+                Item::Val(Value::String(s)) => Some(Item::Val(Value::String(if f == "upper" {
+                    s.to_uppercase()
+                } else {
+                    s.to_lowercase()
+                }))),
                 _ => None,
             })
             .collect(),
@@ -612,7 +682,9 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
                 Some(a) => int_arg(&eval(nav, a, &[]).await?),
                 None => None,
             };
-            let Some(start) = start else { return Ok(vec![]) };
+            let Some(start) = start else {
+                return Ok(vec![]);
+            };
             base.iter()
                 .filter_map(|i| match i {
                     Item::Val(Value::String(s)) => {
@@ -631,7 +703,12 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
                 })
                 .collect()
         }
-        other => return Err(BaseError::invalid("path.unknown_function", "unknown function").with("function", other)),
+        other => {
+            return Err(
+                BaseError::invalid("path.unknown_function", "unknown function")
+                    .with("function", other),
+            );
+        }
     })
 }
 
@@ -645,9 +722,15 @@ pub fn simple_prefix(e: &Expr) -> Option<(String, Option<usize>)> {
             _ => None,
         },
         Expr::Call(Some(t), f, args) if f == "substring" && args.len() == 2 => {
-            let (a, None) = simple_prefix(t)? else { return None };
+            let (a, None) = simple_prefix(t)? else {
+                return None;
+            };
             match (&args[0], &args[1]) {
-                (Expr::Lit(Value::Number(s)), Expr::Lit(Value::Number(n))) if s.as_i64() == Some(0) => Some((a, Some(n.as_u64()? as usize))),
+                (Expr::Lit(Value::Number(s)), Expr::Lit(Value::Number(n)))
+                    if s.as_i64() == Some(0) =>
+                {
+                    Some((a, Some(n.as_u64()? as usize)))
+                }
                 _ => None,
             }
         }
@@ -674,7 +757,11 @@ pub fn group_key(e: &Expr) -> Option<GroupKey> {
             k.case = Some(if f == "upper" { "upper" } else { "lower" });
             Some(k)
         }
-        _ => simple_prefix(e).map(|(attr, len)| GroupKey { attr, len, case: None }),
+        _ => simple_prefix(e).map(|(attr, len)| GroupKey {
+            attr,
+            len,
+            case: None,
+        }),
     }
 }
 
@@ -693,13 +780,23 @@ mod tests {
         fn member<'a>(&'a self, focus: &'a Item, name: &'a str) -> BoxFut<'a, Result<Vec<Item>>> {
             Box::pin(async move {
                 Ok(match focus {
-                    Item::Obj(id) => self.members.get(&(*id, name.to_string())).cloned().unwrap_or_default(),
+                    Item::Obj(id) => self
+                        .members
+                        .get(&(*id, name.to_string()))
+                        .cloned()
+                        .unwrap_or_default(),
                     _ => vec![],
                 })
             })
         }
         fn is_type<'a>(&'a self, obj: Uuid, t: &'a str) -> BoxFut<'a, Result<bool>> {
-            Box::pin(async move { Ok(self.types.get(&obj).map(|v| v.iter().any(|x| x == t)).unwrap_or(false)) })
+            Box::pin(async move {
+                Ok(self
+                    .types
+                    .get(&obj)
+                    .map(|v| v.iter().any(|x| x == t))
+                    .unwrap_or(false))
+            })
         }
     }
 
@@ -723,15 +820,30 @@ mod tests {
 
     fn fixture() -> (Mem, Uuid) {
         let (asm, p1, p2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let mut m = Mem { members: HashMap::new(), types: HashMap::new() };
-        m.members.insert((asm, "parts".into()), vec![Item::Obj(p1), Item::Obj(p2)]);
-        m.members.insert((asm, "name".into()), vec![Item::Val(json!("Gearbox"))]);
-        m.members.insert((asm, "built".into()), vec![Item::Val(json!("2026-11-24T07:15:00+00:00"))]);
-        m.members.insert((p1, "number".into()), vec![Item::Val(json!("A-1"))]);
-        m.members.insert((p1, "qty".into()), vec![Item::Val(json!(2))]);
-        m.members.insert((p1, "price".into()), vec![Item::Val(json!({"amount": "1.50", "currency": "EUR"}))]);
-        m.members.insert((p2, "number".into()), vec![Item::Val(json!("B-2"))]);
-        m.members.insert((p2, "qty".into()), vec![Item::Val(json!(5))]);
+        let mut m = Mem {
+            members: HashMap::new(),
+            types: HashMap::new(),
+        };
+        m.members
+            .insert((asm, "parts".into()), vec![Item::Obj(p1), Item::Obj(p2)]);
+        m.members
+            .insert((asm, "name".into()), vec![Item::Val(json!("Gearbox"))]);
+        m.members.insert(
+            (asm, "built".into()),
+            vec![Item::Val(json!("2026-11-24T07:15:00+00:00"))],
+        );
+        m.members
+            .insert((p1, "number".into()), vec![Item::Val(json!("A-1"))]);
+        m.members
+            .insert((p1, "qty".into()), vec![Item::Val(json!(2))]);
+        m.members.insert(
+            (p1, "price".into()),
+            vec![Item::Val(json!({"amount": "1.50", "currency": "EUR"}))],
+        );
+        m.members
+            .insert((p2, "number".into()), vec![Item::Val(json!("B-2"))]);
+        m.members
+            .insert((p2, "qty".into()), vec![Item::Val(json!(5))]);
         m.types.insert(p1, vec!["x:Screw".into()]);
         m.types.insert(p2, vec!["x:Nut".into()]);
         (m, asm)
@@ -740,7 +852,11 @@ mod tests {
     fn run(src: &str) -> Vec<Value> {
         let (m, asm) = fixture();
         let e = parse(src).unwrap();
-        block(eval(&m, &e, &[Item::Obj(asm)])).unwrap().iter().map(|i| i.to_json()).collect()
+        block(eval(&m, &e, &[Item::Obj(asm)]))
+            .unwrap()
+            .iter()
+            .map(|i| i.to_json())
+            .collect()
     }
 
     #[test]
@@ -758,15 +874,24 @@ mod tests {
     fn empty_paths_and_three_valued_logic() {
         assert!(run("nothing.at.all").is_empty());
         assert_eq!(run("nothing.exists()"), vec![json!(false)]);
-        assert!(run("nothing = 'x'").is_empty(), "comparison with empty is empty");
+        assert!(
+            run("nothing = 'x'").is_empty(),
+            "comparison with empty is empty"
+        );
         assert_eq!(run("nothing = 'x' or name = 'Gearbox'"), vec![json!(true)]);
-        assert_eq!(run("name = 'Gearbox' and parts.count() > 1"), vec![json!(true)]);
+        assert_eq!(
+            run("name = 'Gearbox' and parts.count() > 1"),
+            vec![json!(true)]
+        );
         assert_eq!(run("(name = 'x').not()"), vec![json!(true)]);
     }
 
     #[test]
     fn strings() {
-        assert_eq!(run("built.toString().substring(0, 10)"), vec![json!("2026-11-24")]);
+        assert_eq!(
+            run("built.toString().substring(0, 10)"),
+            vec![json!("2026-11-24")]
+        );
         assert_eq!(run("name.upper()"), vec![json!("GEARBOX")]);
     }
 
@@ -776,13 +901,33 @@ mod tests {
         assert!(parse("a..b").is_err());
         assert!(parse("`inventar:kundennummer`").is_ok());
         let e = parse("a.repeat(b)").unwrap();
-        assert_eq!(check_profile(&e, VIEW_FUNCTIONS, "a.repeat(b)").unwrap_err().error_id, "path.function_not_allowed");
-        assert_eq!(first_name(&parse("attachments.where(x = 1).filename").unwrap()), Some("attachments"));
-        assert_eq!(simple_prefix(&parse("receivedAt.toString().substring(0, 7)").unwrap()), Some(("receivedAt".into(), Some(7))));
-        assert_eq!(simple_prefix(&parse("receivedAt").unwrap()), Some(("receivedAt".into(), None)));
-        assert_eq!(simple_prefix(&parse("subject.substring(0, 1)").unwrap()), Some(("subject".into(), Some(1))));
+        assert_eq!(
+            check_profile(&e, VIEW_FUNCTIONS, "a.repeat(b)")
+                .unwrap_err()
+                .error_id,
+            "path.function_not_allowed"
+        );
+        assert_eq!(
+            first_name(&parse("attachments.where(x = 1).filename").unwrap()),
+            Some("attachments")
+        );
+        assert_eq!(
+            simple_prefix(&parse("receivedAt.toString().substring(0, 7)").unwrap()),
+            Some(("receivedAt".into(), Some(7)))
+        );
+        assert_eq!(
+            simple_prefix(&parse("receivedAt").unwrap()),
+            Some(("receivedAt".into(), None))
+        );
+        assert_eq!(
+            simple_prefix(&parse("subject.substring(0, 1)").unwrap()),
+            Some(("subject".into(), Some(1)))
+        );
         let k = group_key(&parse("subject.substring(0, 1).upper()").unwrap()).unwrap();
-        assert_eq!((k.attr.as_str(), k.len, k.case), ("subject", Some(1), Some("upper")));
+        assert_eq!(
+            (k.attr.as_str(), k.len, k.case),
+            ("subject", Some(1), Some("upper"))
+        );
         assert_eq!(group_key(&parse("subject.upper().lower()").unwrap()), None);
         assert_eq!(group_key(&parse("attachments.filename").unwrap()), None);
         assert_eq!(group_key(&parse("subject.count()").unwrap()), None);
@@ -796,9 +941,16 @@ mod quantity_tests {
     #[test]
     fn quantities_and_date_arithmetic_parse() {
         let e = parse("due <= today() + 7 days").unwrap();
-        let Expr::Bin("<=", _, r) = e else { panic!("comparison expected") };
-        let Expr::Bin("+", _, q) = *r else { panic!("addition expected") };
-        assert_eq!(*q, Expr::Lit(serde_json::json!({"quantity": 7, "unit": "day"})));
+        let Expr::Bin("<=", _, r) = e else {
+            panic!("comparison expected")
+        };
+        let Expr::Bin("+", _, q) = *r else {
+            panic!("addition expected")
+        };
+        assert_eq!(
+            *q,
+            Expr::Lit(serde_json::json!({"quantity": 7, "unit": "day"}))
+        );
         assert!(parse("now() - 2 hours").is_ok());
         assert!(parse("1 - 2").is_ok());
     }

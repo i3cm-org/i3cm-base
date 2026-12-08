@@ -10,15 +10,16 @@ mod engine;
 mod parse;
 mod render;
 
-pub use engine::{is_word, run, run_limited, Fut, Limits, Node, Tree};
+pub use engine::{Fut, Limits, Node, Tree, is_word, run, run_limited};
 pub use parse::{check, parse, supported};
 pub use render::render;
-
 
 use serde::{Deserialize, Serialize};
 
 /// The tools, by their Unix names.
-pub const TOOLS: &[&str] = &["ls", "cat", "head", "tail", "wc", "stat", "grep", "find", "tree", "sed"];
+pub const TOOLS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "stat", "grep", "find", "tree", "sed",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -294,7 +295,12 @@ impl std::fmt::Display for ToolError {
         if self.supported.is_empty() {
             write!(f, "{}", self.message)
         } else {
-            write!(f, "{} (supported: {})", self.message, self.supported.join(" "))
+            write!(
+                f,
+                "{} (supported: {})",
+                self.message,
+                self.supported.join(" ")
+            )
         }
     }
 }
@@ -307,14 +313,19 @@ mod b64 {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
-        base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom)
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(serde::de::Error::custom)
     }
 }
 
 /// File name of an entry shown under a display name: no `/`, no NUL, not empty, not `.`/`..`,
 /// at most 255 bytes.
 pub fn fs_name(display: &str) -> String {
-    let mut s: String = display.chars().map(|c| if c == '/' || c == '\0' { '_' } else { c }).collect();
+    let mut s: String = display
+        .chars()
+        .map(|c| if c == '/' || c == '\0' { '_' } else { c })
+        .collect();
     if s.is_empty() || s == "." || s == ".." {
         s = format!("_{s}");
     }
@@ -341,7 +352,12 @@ pub struct Named<'a> {
 
 impl<'a> Named<'a> {
     pub fn new(name: &'a str, file: bool, key: &'a str) -> Self {
-        Named { name, file, fallback: None, key }
+        Named {
+            name,
+            file,
+            fallback: None,
+            key,
+        }
     }
 }
 
@@ -400,23 +416,42 @@ pub enum Slot {
 /// index `<name>.md`, a file gives `<name>`. Names are made unique as in [`unique_names`]; the slot
 /// points into `children`.
 pub fn project(children: &[Named]) -> Vec<(String, Slot)> {
-    let base = unique_names(&children.iter().map(|c| (c.name, c.fallback, c.key)).collect::<Vec<_>>());
+    let base = unique_names(
+        &children
+            .iter()
+            .map(|c| (c.name, c.fallback, c.key))
+            .collect::<Vec<_>>(),
+    );
     let mut seq: Vec<(String, Slot, String)> = vec![];
     for (i, (b, c)) in base.iter().zip(children).enumerate() {
         if c.file {
-            seq.push((b.clone(), Slot::File(i), format!("{}\0f\0{}", c.key, c.name)));
+            seq.push((
+                b.clone(),
+                Slot::File(i),
+                format!("{}\0f\0{}", c.key, c.name),
+            ));
         } else {
             seq.push((b.clone(), Slot::Dir(i), format!("{}\0d", c.key)));
             seq.push((format!("{b}.md"), Slot::Index(i), format!("{}\0i", c.key)));
         }
     }
-    let names = unique_names(&seq.iter().map(|x| (x.0.as_str(), None, x.2.as_str())).collect::<Vec<_>>());
-    seq.into_iter().zip(names).map(|((_, slot, _), n)| (n, slot)).collect()
+    let names = unique_names(
+        &seq.iter()
+            .map(|x| (x.0.as_str(), None, x.2.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    seq.into_iter()
+        .zip(names)
+        .map(|((_, slot, _), n)| (n, slot))
+        .collect()
 }
 
 /// The directory name of child `i` in a result of [`project`] (also the name its index links from).
 pub fn dir_name(entries: &[(String, Slot)], i: usize) -> Option<&str> {
-    entries.iter().find(|e| e.1 == Slot::Dir(i)).map(|e| e.0.as_str())
+    entries
+        .iter()
+        .find(|e| e.1 == Slot::Dir(i))
+        .map(|e| e.0.as_str())
 }
 
 /// Stable inode number from a key (content: `["c", id]`, text: `["t", id, textType]`, object
@@ -437,7 +472,11 @@ pub fn ino(parts: &[&str]) -> u64 {
 /// Normalise `p` against `cwd` into an absolute tree path (`/a/b`), resolving `.` and `..`.
 pub fn join(cwd: &str, p: &str) -> String {
     let mut parts: Vec<&str> = vec![];
-    let full = if p.starts_with('/') { p.to_string() } else { format!("{cwd}/{p}") };
+    let full = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("{cwd}/{p}")
+    };
     for seg in full.split('/') {
         match seg {
             "" | "." => {}
@@ -453,7 +492,10 @@ pub fn join(cwd: &str, p: &str) -> String {
 /// Shell-style pattern match (`*`, `?`, `[...]`, `\`), `*` also matching `/`.
 pub fn glob(pat: &str, s: &str, icase: bool) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = if icase {
-        (pat.to_lowercase().chars().collect(), s.to_lowercase().chars().collect())
+        (
+            pat.to_lowercase().chars().collect(),
+            s.to_lowercase().chars().collect(),
+        )
     } else {
         (pat.chars().collect(), s.chars().collect())
     };
@@ -510,16 +552,36 @@ mod tests {
     fn names_paths_and_globs() {
         assert_eq!(fs_name("a/b"), "a_b");
         assert_eq!(fs_name(".."), "_..");
-        let n = |v: &[(&str, &str)]| unique_names(&v.iter().map(|(a, k)| (*a, None, *k)).collect::<Vec<_>>());
-        assert_eq!(n(&[("x", "1"), ("y", "2"), ("x", "3"), ("x", "4")]), vec!["x", "y", "x ~2", "x ~3"]);
+        let n = |v: &[(&str, &str)]| {
+            unique_names(&v.iter().map(|(a, k)| (*a, None, *k)).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            n(&[("x", "1"), ("y", "2"), ("x", "3"), ("x", "4")]),
+            vec!["x", "y", "x ~2", "x ~3"]
+        );
         // numbering follows the key, not the order of the listing
-        assert_eq!(n(&[("x", "9"), ("x", "1"), ("x", "5")]), vec!["x ~3", "x", "x ~2"]);
+        assert_eq!(
+            n(&[("x", "9"), ("x", "1"), ("x", "5")]),
+            vec!["x ~3", "x", "x ~2"]
+        );
         // a taken name is skipped
-        assert_eq!(n(&[("x", "1"), ("x", "2"), ("x ~2", "0")]), vec!["x", "x ~3", "x ~2"]);
+        assert_eq!(
+            n(&[("x", "1"), ("x", "2"), ("x ~2", "0")]),
+            vec!["x", "x ~3", "x ~2"]
+        );
         // the fallback applies only to colliding names, then the key decides
-        let f = unique_names(&[("a", Some("a (1)"), "k1"), ("a", Some("a (2)"), "k2"), ("b", Some("b (3)"), "k3"), ("a", Some("a (2)"), "k0")]);
+        let f = unique_names(&[
+            ("a", Some("a (1)"), "k1"),
+            ("a", Some("a (2)"), "k2"),
+            ("b", Some("b (3)"), "k3"),
+            ("a", Some("a (2)"), "k0"),
+        ]);
         assert_eq!(f, vec!["a (1)", "a (2) ~2", "b", "a (2)"]);
-        let p = project(&[Named::new("a", false, "o:1"), Named::new("f", true, "o:2"), Named::new("a", false, "o:3")]);
+        let p = project(&[
+            Named::new("a", false, "o:1"),
+            Named::new("f", true, "o:2"),
+            Named::new("a", false, "o:3"),
+        ]);
         let names: Vec<&str> = p.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(names, vec!["a", "a.md", "f", "a ~2", "a ~2.md"]);
         assert_eq!(p[4].1, Slot::Index(2));

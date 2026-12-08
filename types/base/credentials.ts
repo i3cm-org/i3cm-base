@@ -1,4 +1,4 @@
-import { ns, indexed, noFreeze, DateTime } from "../lib";
+import { ns, indexed, noFreeze, Int, DateTime } from "../lib";
 
 /** A token: a bearer token (`kind` `bearer`), a device (`device`, its cookie) or an operator
  * session (`operator`). Lies in the park room of `base` and is written only by the kernel, through
@@ -21,8 +21,9 @@ export class Token {
   provisional?: boolean;
 }
 
-/** An invitation: a one-time link for a new device of a person account, or (`claim`) the claim
- * of a new tenant's administrator. Lies in the park room of `base` and is written only by the
+/** An invitation: a one-time link for a new device of a person account (`kind` `device`), for an
+ * agent a person invites (`agent`, with `label`, `mode`, `tokenDays` as asked and the redemption
+ * attempts after use, `attemptsAfterUse`), or (`claim`) the claim of a new tenant's administrator. Lies in the park room of `base` and is written only by the
  * kernel (`base.managed` for every order); the hash of its secret lives in `token_hash`, not here.
  * `createdBy` is the account that invited; `device` the token its redemption made;
  * `deviceExpiresAt` the latest expiry of that device (a self-invitation never outlives the token
@@ -37,4 +38,9 @@ export class Invitation {
   device?: string;
   deviceExpiresAt?: DateTime;
   claim?: boolean;
+  kind?: string;
+  label?: string;
+  mode?: string;
+  attemptsAfterUse?: Int;
+  tokenDays?: Int;
 }

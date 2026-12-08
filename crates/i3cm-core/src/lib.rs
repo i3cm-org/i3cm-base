@@ -15,7 +15,7 @@ pub mod qr;
 pub mod rights;
 pub mod values;
 
-pub use catalog::{Art, Catalog, Model, Sign, ANY};
+pub use catalog::{ANY, Art, Catalog, Model, Sign};
 pub use error::{BaseError, ErrorKind, Result};
 
 /// Unicode format characters (general category Cf): bidi controls, zero-width characters,
@@ -53,7 +53,13 @@ mod tests {
     fn loads_and_closes_implications() {
         let m = Model::new(serde_json::from_value(catalog()).unwrap()).unwrap();
         let set = m.implied_closure(&["m:A".to_string()].into());
-        assert_eq!(set, ["m:A", "m:B", "m:C"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            set,
+            ["m:A", "m:B", "m:C"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
         assert!(m.is_a("m:C", "m:B"));
         assert!(!m.is_a("m:B", "m:C"));
         let i = i18n::I18n::new(&m).unwrap();
@@ -109,21 +115,41 @@ mod tests {
         reg["local"] = json!("Registered");
         c["types"].as_array_mut().unwrap().push(reg);
         c["types"][1]["brings"] = json!(["base:Registered"]);
-        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "type.brings_managed");
+        assert_eq!(
+            Model::new(serde_json::from_value(c).unwrap())
+                .unwrap_err()
+                .error_id,
+            "type.brings_managed"
+        );
         let mut c = catalog();
         c["modules"][0]["rooms"] = json!(["desk"]);
         c["modules"][0]["carriers"] = json!([{"name": "m:desk", "profiles": []}]);
-        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "carrier.name_taken");
+        assert_eq!(
+            Model::new(serde_json::from_value(c).unwrap())
+                .unwrap_err()
+                .error_id,
+            "carrier.name_taken"
+        );
     }
 
     #[test]
     fn rejects_unknown_supertype_and_reserved_names() {
         let mut c = catalog();
         c["types"][2]["extends"] = json!("m:Nope");
-        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "type.unknown_supertype");
+        assert_eq!(
+            Model::new(serde_json::from_value(c).unwrap())
+                .unwrap_err()
+                .error_id,
+            "type.unknown_supertype"
+        );
         let mut c = catalog();
         c["types"][0]["attributes"][0]["name"] = json!("object_id");
-        assert_eq!(Model::new(serde_json::from_value(c).unwrap()).unwrap_err().error_id, "type.reserved_attribute");
+        assert_eq!(
+            Model::new(serde_json::from_value(c).unwrap())
+                .unwrap_err()
+                .error_id,
+            "type.reserved_attribute"
+        );
     }
 
     #[test]
@@ -134,18 +160,40 @@ mod tests {
         assert!(Model::new(serde_json::from_value(c.clone()).unwrap()).is_ok());
         let mut bad = c.clone();
         bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["attributes"][0]["path"] = json!("nope.x");
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.unknown_name");
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.unknown_name"
+        );
         let mut bad = c.clone();
         bad["modules"][0]["aspects"][0]["entry"]["type"] = json!("m:Z");
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.unknown_type");
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.unknown_type"
+        );
         let mut bad = c.clone();
-        bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["attributes"][0]["path"] = json!("x.repeat(y)");
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "path.function_not_allowed");
+        bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["attributes"][0]["path"] =
+            json!("x.repeat(y)");
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "path.function_not_allowed"
+        );
         let mut bad = c.clone();
         bad["modules"][0]["aspects"][0]["entry"]["groupBy"] = json!(["x.count()"]);
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_group");
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.bad_group"
+        );
         let mut ok = c.clone();
-        ok["modules"][0]["aspects"][0]["entry"]["groupBy"] = json!(["x.toString().substring(0, 2).upper()"]);
+        ok["modules"][0]["aspects"][0]["entry"]["groupBy"] =
+            json!(["x.toString().substring(0, 2).upper()"]);
         assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
         // tabs of group nodes: at most one level per grouping, columns relative to the entry type
         let mut ok = c.clone();
@@ -153,16 +201,39 @@ mod tests {
         assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
         let mut bad = c.clone();
         bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[], [{"label": "all"}]]);
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_group_tabs");
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.bad_group_tabs"
+        );
         let mut bad = c.clone();
-        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "a"}, {"label": "a"}]]);
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_group_tabs");
+        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] =
+            json!([[{"label": "a"}, {"label": "a"}]]);
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.bad_group_tabs"
+        );
         let mut bad = c.clone();
-        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "a", "columns": [{"label": "n", "path": "nope"}]}]]);
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.unknown_name");
+        bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] =
+            json!([[{"label": "a", "columns": [{"label": "n", "path": "nope"}]}]]);
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.unknown_name"
+        );
         let mut bad = c;
-        bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["files"] = json!([{"name": "f", "path": "_content"}]);
-        assert_eq!(Model::new(serde_json::from_value(bad).unwrap()).unwrap_err().error_id, "aspect.bad_file");
+        bad["modules"][0]["aspects"][0]["nodes"]["m:A"]["files"] =
+            json!([{"name": "f", "path": "_content"}]);
+        assert_eq!(
+            Model::new(serde_json::from_value(bad).unwrap())
+                .unwrap_err()
+                .error_id,
+            "aspect.bad_file"
+        );
     }
 
     #[test]

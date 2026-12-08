@@ -13,15 +13,15 @@
 //! The configuration of a module is an object of its subtype of `base:ModuleConfig`, at most one
 //! live object per tenant (`config.exists`, a unique index on the subtype's table).
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::order::Op;
 use crate::read::types_of;
 use crate::schema::type_table;
-use crate::Store;
 use i3cm_core::catalog::{PERSON_SETTINGS, SELF_PROFILE};
 use i3cm_core::rights::Subject;
 use i3cm_core::{BaseError, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -34,19 +34,40 @@ fn not_person() -> BaseError {
 }
 
 fn no_type(module: &str) -> BaseError {
-    BaseError::not_found("settings.no_type", "the module is unknown, not active or declares no settings").with("module", module.to_string())
+    BaseError::not_found(
+        "settings.no_type",
+        "the module is unknown, not active or declares no settings",
+    )
+    .with("module", module.to_string())
 }
 
 impl Store {
     /// Whether `account` is a person's account (not an agent's or a drone's).
-    pub async fn is_person_on<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+    pub async fn is_person_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        account: Uuid,
+    ) -> Result<bool> {
         let set = types_of(c, tenant, account, None).await?;
-        Ok(self.model.set_is_a(set.keys(), "base:PersonAccount") && !self.model.set_is_a(set.keys(), "base:AgentAccount"))
+        Ok(self.model.set_is_a(set.keys(), "base:PersonAccount")
+            && !self.model.set_is_a(set.keys(), "base:AgentAccount"))
     }
 
     /// The person's own room, if it was made.
-    pub async fn personal_room_on<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Option<Uuid>> {
-        Ok(c.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&tenant, &account]).await.map_err(db)?.map(|r| r.get(0)))
+    pub async fn personal_room_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        account: Uuid,
+    ) -> Result<Option<Uuid>> {
+        Ok(c.query_opt(
+            "SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2",
+            &[&tenant, &account],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0)))
     }
 
     /// The modules whose settings the caller can have: active, with a subtype of
@@ -58,7 +79,11 @@ impl Store {
             .modules
             .iter()
             .filter(|m| !ctx.inactive.contains(&m.name))
-            .filter_map(|m| self.model.settings_type(&m.name).map(|t| (m.name.clone(), t.to_string())))
+            .filter_map(|m| {
+                self.model
+                    .settings_type(&m.name)
+                    .map(|t| (m.name.clone(), t.to_string()))
+            })
             .collect();
         out.sort();
         out
@@ -66,14 +91,25 @@ impl Store {
 
     /// The type of the settings of `module`, for the caller (`settings.no_type` otherwise).
     fn settings_type_for(&self, ctx: &Ctx, module: &str) -> Result<String> {
-        if ctx.inactive.contains(module) || !self.model.catalog.modules.iter().any(|m| m.name == module) {
+        if ctx.inactive.contains(module)
+            || !self.model.catalog.modules.iter().any(|m| m.name == module)
+        {
             return Err(no_type(module));
         }
-        self.model.settings_type(module).map(str::to_string).ok_or_else(|| no_type(module))
+        self.model
+            .settings_type(module)
+            .map(str::to_string)
+            .ok_or_else(|| no_type(module))
     }
 
     /// The live object of type `t` in room `room`, if any.
-    async fn settings_object_on<C: GenericClient>(&self, c: &C, tenant: Uuid, room: Uuid, t: &str) -> Result<Option<Uuid>> {
+    async fn settings_object_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        room: Uuid,
+        t: &str,
+    ) -> Result<Option<Uuid>> {
         Ok(c.query_opt(
             "SELECT p.object_id FROM object_room p JOIN object_type y ON y.tenant_id=p.tenant_id AND y.object_id=p.object_id AND y.type_name=$3 AND y.valid_to IS NULL AND y.deleted_at IS NULL \
              JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
@@ -88,15 +124,31 @@ impl Store {
     /// The settings of the caller for `module` of type `t`: `{module, type, id, version, values}`;
     /// without an object `id: null`, `version: 0` and the type's defaults (types declare none, so
     /// an empty object).
-    async fn settings_entry_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str, t: &str, lang: &str) -> Result<Value> {
-        let mut entry = json!({ "module": module, "type": t, "id": null, "version": 0, "values": {} });
-        let Some(room) = self.personal_room_on(c, ctx.tenant, ctx.me()).await? else { return Ok(entry) };
+    async fn settings_entry_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        module: &str,
+        t: &str,
+        lang: &str,
+    ) -> Result<Value> {
+        let mut entry =
+            json!({ "module": module, "type": t, "id": null, "version": 0, "values": {} });
+        let Some(room) = self.personal_room_on(c, ctx.tenant, ctx.me()).await? else {
+            return Ok(entry);
+        };
         entry["room"] = json!(room);
-        let Some(id) = self.settings_object_on(c, ctx.tenant, room, t).await? else { return Ok(entry) };
+        let Some(id) = self.settings_object_on(c, ctx.tenant, room, t).await? else {
+            return Ok(entry);
+        };
         let view = self.view(c, ctx, id, None, lang).await?;
         // the attributes of the module's subtype and of its supertypes below base:PersonSettings
         let mut values = Map::new();
-        for part in view.parts.iter().filter(|p| p.type_name != PERSON_SETTINGS && self.model.is_a(t, &p.type_name)) {
+        for part in view
+            .parts
+            .iter()
+            .filter(|p| p.type_name != PERSON_SETTINGS && self.model.is_a(t, &p.type_name))
+        {
             values.extend(part.attributes.clone());
         }
         entry["id"] = json!(id);
@@ -132,13 +184,21 @@ impl Store {
     /// that module only, read on the order's connection with the handle's rights. Only for a
     /// person (`settings.not_person`) in a request the person made (`settings.not_requested`:
     /// schedules, generators), and a module with settings (`settings.no_type`).
-    pub async fn settings_for_code<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<Value> {
+    pub async fn settings_for_code<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        module: &str,
+    ) -> Result<Value> {
         let t = self.settings_type_for(ctx, module)?;
         if ctx.subject.account.is_nil() || !self.is_person_on(c, ctx.tenant, ctx.me()).await? {
             return Err(not_person());
         }
         if !ctx.requested {
-            return Err(BaseError::conflict("settings.not_requested", "a person's settings are read only in a request the person made"));
+            return Err(BaseError::conflict(
+                "settings.not_requested",
+                "a person's settings are read only in a request the person made",
+            ));
         }
         let mut v = self.settings_entry_on(c, ctx, module, &t, "en").await?;
         if let Some(o) = v.as_object_mut() {
@@ -152,7 +212,13 @@ impl Store {
     /// it is missing, so a refused order leaves nothing behind. The writes of one person's
     /// settings take turns: of two first writes at once, the second updates the object the first
     /// made (or answers `version.changed` when it expected version 0).
-    pub async fn put_settings(&self, ctx: &Ctx, module: &str, values: Map<String, Value>, expect: Option<i64>) -> Result<()> {
+    pub async fn put_settings(
+        &self,
+        ctx: &Ctx,
+        module: &str,
+        values: Map<String, Value>,
+        expect: Option<i64>,
+    ) -> Result<()> {
         let t = self.settings_type_for(ctx, module)?;
         {
             let c = self.client().await?;
@@ -162,16 +228,34 @@ impl Store {
         }
         let mut tries = 0;
         loop {
-            match self.put_settings_once(ctx, &t, values.clone(), expect).await {
+            match self
+                .put_settings_once(ctx, &t, values.clone(), expect)
+                .await
+            {
                 Err(e) if e.error_id == "order.retry" && tries == 0 => tries += 1,
                 other => return other,
             }
         }
     }
 
-    async fn put_settings_once(&self, ctx: &Ctx, t: &str, values: Map<String, Value>, expect: Option<i64>) -> Result<()> {
+    async fn put_settings_once(
+        &self,
+        ctx: &Ctx,
+        t: &str,
+        values: Map<String, Value>,
+        expect: Option<i64>,
+    ) -> Result<()> {
         let (tenant, account) = (ctx.tenant, ctx.me());
-        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("settings".into()), tool: None }).await?;
+        let mut sess = self
+            .begin(
+                ctx,
+                &crate::session::Audit {
+                    module: None,
+                    function: Some("settings".into()),
+                    tool: None,
+                },
+            )
+            .await?;
         let prepared: Result<(Ctx, crate::order::Order)> = async {
             sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")]).await.map_err(db)?;
             let room = match self.personal_room_on(sess.client(), tenant, account).await? {
@@ -191,6 +275,7 @@ impl Store {
                         hide_limit: None,
                         order: Default::default(),
                         requested: false,
+                        delegated: None,
                         pane_op: None,
                     };
                     let room = self.create_outside_room(&mut sess, tenant, "self").await?;
@@ -224,7 +309,10 @@ impl Store {
         }
         .await;
         match prepared {
-            Ok((mut pctx, order)) => self.execute_in_session(sess, &mut pctx, &order).await.map(|_| ()),
+            Ok((mut pctx, order)) => self
+                .execute_in_session(sess, &mut pctx, &order)
+                .await
+                .map(|_| ()),
             Err(e) => {
                 sess.abort().await;
                 Err(e)
@@ -233,16 +321,43 @@ impl Store {
     }
 
     /// A room that lies nowhere (its own only ancestor), like the root and the park rooms.
-    async fn create_outside_room(&self, sess: &mut crate::session::Session, tenant: Uuid, name: &str) -> Result<Uuid> {
+    async fn create_outside_room(
+        &self,
+        sess: &mut crate::session::Session,
+        tenant: Uuid,
+        name: &str,
+    ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         let txn = sess.txn;
         let c = sess.client();
-        c.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &id]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)",
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?;
         c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
-        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"), &[&tenant, &id, &txn, &name]).await.map_err(db)?;
+        c.execute(
+            &format!(
+                "INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"
+            ),
+            &[&tenant, &id, &txn, &name],
+        )
+        .await
+        .map_err(db)?;
         c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
         sess.mark_wrote();
         Ok(id)
@@ -251,9 +366,22 @@ impl Store {
     /// `GET /v1/modules/{module}/config`: the module's configuration in the tenant, if the
     /// caller may read it (`object.not_found` otherwise, also when there is none);
     /// `config.no_type` for a module that is unknown, not active or declares none.
-    pub async fn module_config(&self, ctx: &Ctx, module: &str, lang: &str) -> Result<crate::read::ObjectView> {
-        let Some(t) = self.model.config_type(module).filter(|_| !ctx.inactive.contains(module)) else {
-            return Err(BaseError::not_found("config.no_type", "the module is unknown, not active or declares no configuration").with("module", module.to_string()));
+    pub async fn module_config(
+        &self,
+        ctx: &Ctx,
+        module: &str,
+        lang: &str,
+    ) -> Result<crate::read::ObjectView> {
+        let Some(t) = self
+            .model
+            .config_type(module)
+            .filter(|_| !ctx.inactive.contains(module))
+        else {
+            return Err(BaseError::not_found(
+                "config.no_type",
+                "the module is unknown, not active or declares no configuration",
+            )
+            .with("module", module.to_string()));
         };
         let c = self.client().await?;
         let tb = type_table(self.model.require_type(t)?);
@@ -278,7 +406,10 @@ impl Store {
                 break;
             }
         }
-        let Some(id) = readable else { return Err(BaseError::not_found("object.not_found", "object not found").with("module", module.to_string())) };
+        let Some(id) = readable else {
+            return Err(BaseError::not_found("object.not_found", "object not found")
+                .with("module", module.to_string()));
+        };
         self.view(&**c, ctx, id, None, lang).await
     }
 }

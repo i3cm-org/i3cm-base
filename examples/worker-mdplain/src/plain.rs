@@ -14,7 +14,10 @@ pub fn to_mdplain(md: &str) -> String {
     let no_comments = strip_html_comments(md);
     let mut out = String::with_capacity(no_comments.len());
     for line in no_comments.lines() {
-        let l: String = strip_inline(line).chars().filter(|c| !c.is_control() || *c == '\t').collect();
+        let l: String = strip_inline(line)
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
         out.push_str(l.trim_end());
         out.push('\n');
     }
@@ -79,7 +82,10 @@ fn looks_like_tag(tag: &str) -> bool {
         return false;
     }
     let t = tag.strip_prefix('/').unwrap_or(tag);
-    let name: String = t.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let name: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
     if name.is_empty() || !name.as_bytes()[0].is_ascii_alphabetic() {
         return false;
     }
@@ -130,7 +136,11 @@ pub struct Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds { min_chars_per_page: 100.0, max_replacement_ratio: 0.01, min_chars_total: 20 }
+        Thresholds {
+            min_chars_per_page: 100.0,
+            max_replacement_ratio: 0.01,
+            min_chars_total: 20,
+        }
     }
 }
 
@@ -166,7 +176,9 @@ pub fn count_tables(md: &str) -> usize {
     md.lines()
         .filter(|l| {
             let t = l.trim();
-            t.starts_with('|') && t.contains("--") && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+            t.starts_with('|')
+                && t.contains("--")
+                && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
         })
         .count()
 }
@@ -177,7 +189,11 @@ pub fn verdict(text: &str, pages: u32, th: &Thresholds) -> Verdict {
     let repl = visible.iter().filter(|c| is_replacement(**c)).count();
     let pages_n = pages.max(1);
     let cpp = chars as f64 / pages_n as f64;
-    let ratio = if chars == 0 { 0.0 } else { repl as f64 / chars as f64 };
+    let ratio = if chars == 0 {
+        0.0
+    } else {
+        repl as f64 / chars as f64
+    };
     let grade = if chars < th.min_chars_total {
         Grade::Empty
     } else if cpp < th.min_chars_per_page || ratio > th.max_replacement_ratio {
@@ -204,7 +220,10 @@ mod tests {
     fn cuts_images_and_comments() {
         let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         let p = to_mdplain(md);
-        assert_eq!(p, "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        assert_eq!(
+            p,
+            "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        );
     }
 
     #[test]
@@ -222,7 +241,10 @@ mod tests {
 
     #[test]
     fn drops_control_characters_but_keeps_tab() {
-        assert_eq!(to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"), "ab\tcd\ne[0m\n");
+        assert_eq!(
+            to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"),
+            "ab\tcd\ne[0m\n"
+        );
     }
 
     #[test]
@@ -234,7 +256,10 @@ mod tests {
     fn verdict_grades() {
         let th = Thresholds::default();
         assert_eq!(verdict("", 1, &th).grade, Grade::Empty);
-        assert_eq!(verdict("short text here, two pages of nothing", 2, &th).grade, Grade::Poor);
+        assert_eq!(
+            verdict("short text here, two pages of nothing", 2, &th).grade,
+            Grade::Poor
+        );
         let good = "Sehr geehrte Damen und Herren, ".repeat(10);
         assert_eq!(verdict(&good, 1, &th).grade, Grade::Ok);
         let bad = format!("{}{}", good, "\u{FFFD}".repeat(20));
@@ -245,7 +270,10 @@ mod tests {
 
     #[test]
     fn counts_tables() {
-        assert_eq!(count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"), 2);
+        assert_eq!(
+            count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"),
+            2
+        );
         assert_eq!(count_tables("--- not a table\n"), 0);
     }
 }

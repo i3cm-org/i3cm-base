@@ -153,7 +153,9 @@ impl<'de> Deserialize<'de> for Mandatory {
             Raw::Flag(false) => Ok(Mandatory::No),
             Raw::Flag(true) => Ok(Mandatory::Yes),
             Raw::Word(w) if w == "development" => Ok(Mandatory::Development),
-            Raw::Word(w) => Err(serde::de::Error::custom(format!("mandatory is true, false or \"development\", not {w:?}"))),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!(
+                "mandatory is true, false or \"development\", not {w:?}"
+            ))),
         }
     }
 }
@@ -189,22 +191,38 @@ pub struct OperationDef {
     pub impersonates: Vec<String>,
     /// A data source: it only reads, whoever calls it (REST, another module, a schedule); every
     /// write it or what it calls tries is refused with `module.read_only`.
-    #[serde(rename = "dataSource", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "dataSource",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub data_source: bool,
     /// Runs only as a hook of its module: a request, a schedule, a user function or another
     /// operation (`call`, `call-data`) calling it is refused with `module.hook_only`, so nobody can
     /// pass it hook parameters (`phase`, `on`, …) of their own.
-    #[serde(rename = "hookOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "hookOnly",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub hook_only: bool,
     /// Runs only when an account started it with a request of its own (`POST
     /// /v1/modules/{m}/ops/{op}`, a function at a node, a pane route): a call from module code
     /// (`call`, `call-data`, also of its own module), a hook, a schedule or a generator is refused
     /// with `operation.direct_only`.
-    #[serde(rename = "directOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "directOnly",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub direct_only: bool,
     /// As `directOnly`, and the account is a person's: an agent account (a drone, a module
     /// carrier, an invited agent) is refused with `operation.human_only`.
-    #[serde(rename = "humanOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "humanOnly",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub human_only: bool,
 }
 
@@ -265,7 +283,11 @@ pub struct CarrierDef {
     #[serde(default)]
     pub profiles: Vec<String>,
     /// Tenant administrators may let tenant generators run as this carrier.
-    #[serde(default, rename = "forTenantGenerators", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        rename = "forTenantGenerators",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub for_tenant_generators: bool,
 }
 
@@ -382,7 +404,11 @@ pub struct ProfileDef {
     pub rights: Vec<RightDef>,
     /// Reason why this profile may write what its own conditions depend on (silences the
     /// `rights.self_service` warning of `typecat check`).
-    #[serde(rename = "selfService", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "selfService",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub self_service: Option<String>,
     /// Who the profile is meant for: `person` (none given), `account` (drones, workers,
     /// carriers) or `data` (assigned by module code from data, not by hand).
@@ -451,11 +477,32 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 11] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History, Art::Hide];
+    pub const EVERY: [Art; 11] = [
+        Art::Read,
+        Art::Write,
+        Art::Create,
+        Art::Place,
+        Art::Remove,
+        Art::Delete,
+        Art::Grant,
+        Art::Freeze,
+        Art::Derive,
+        Art::History,
+        Art::Hide,
+    ];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
-        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
+        matches!(
+            self,
+            Art::Read
+                | Art::Write
+                | Art::Delete
+                | Art::Freeze
+                | Art::Derive
+                | Art::History
+                | Art::Hide
+        )
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -504,21 +551,41 @@ pub struct TypeDef {
     #[serde(rename = "textTypes")]
     pub text_types: Vec<String>,
     /// Attributes (own or inherited) unique per room among the objects carrying this type.
-    #[serde(rename = "uniqueInRoom", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "uniqueInRoom",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub unique_in_room: Vec<String>,
     /// An object created with this type is frozen at the end of the creating order (`@autoFreeze`).
-    #[serde(rename = "autoFreeze", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "autoFreeze",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub auto_freeze: bool,
     /// An object carrying this type cannot be frozen (`@noFreeze`).
-    #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "noFreeze",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub no_freeze: bool,
     /// How an object of this type shows in mixed lists (`@defaultView`); subtypes without their
     /// own inherit it (see [`Model::default_view`]).
-    #[serde(rename = "defaultView", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "defaultView",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub default_view: Option<DefaultViewDef>,
     /// Order of the icons and default-view entries of an object's types (`@iconWeight`, 0 to
     /// 1000); subtypes without their own inherit it, none anywhere is 0.
-    #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "iconWeight",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub icon_weight: Option<i64>,
 }
 
@@ -616,7 +683,11 @@ pub struct RefDef {
     pub part_of: bool,
     /// The part (holder) takes every right the caller has on the whole (target): always with
     /// `partOf` (set when the model is built; `@inheritsRights` is accepted and changes nothing).
-    #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "inheritRights",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub inherit_rights: bool,
     pub ordered: bool,
     /// Both ends are data of their objects (`@mutual`): linking needs write on both, and both
@@ -625,7 +696,11 @@ pub struct RefDef {
     pub mutual: bool,
     /// Former `@rightsRelevant` marker; ignored. Which references are rights-relevant follows from
     /// the rights paths of the profiles (`Model::is_rights_relevant`).
-    #[serde(rename = "rightsRelevant", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "rightsRelevant",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub rights_relevant: bool,
 }
 
@@ -641,7 +716,11 @@ impl RefDef {
 
     /// `datum` or `lookup`, as the catalog and the type descriptions name an end.
     pub fn end_kind(&self, side: Side) -> &'static str {
-        if self.is_datum(side) { "datum" } else { "lookup" }
+        if self.is_datum(side) {
+            "datum"
+        } else {
+            "lookup"
+        }
     }
 }
 
@@ -746,7 +825,12 @@ pub fn whole_origin(reference: &str, level: usize) -> String {
 
 /// The level of a placement through a whole (`whole:<reference>:<level>`); none for other origins.
 pub fn whole_level(origin: &str) -> Option<usize> {
-    origin.strip_prefix("whole:")?.rsplit_once(':')?.1.parse().ok()
+    origin
+        .strip_prefix("whole:")?
+        .rsplit_once(':')?
+        .1
+        .parse()
+        .ok()
 }
 
 /// The checksums (SHA-256, hex) a module's files had when its package or bundle was checked.
@@ -790,7 +874,11 @@ pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(Str
             }
         }
     }
-    fn reaches(name: &str, profiles: &HashMap<&str, &ProfileDef>, seen: &mut HashSet<String>) -> bool {
+    fn reaches(
+        name: &str,
+        profiles: &HashMap<&str, &ProfileDef>,
+        seen: &mut HashSet<String>,
+    ) -> bool {
         if !seen.insert(name.to_string()) {
             return false;
         }
@@ -803,15 +891,38 @@ pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(Str
     for m in part.modules.iter().filter(|m| m.name != "base") {
         for p in &m.profiles {
             if p.guardian {
-                return Some((m.name.clone(), format!("the profile {} is a guardian", p.name)));
+                return Some((
+                    m.name.clone(),
+                    format!("the profile {} is a guardian", p.name),
+                ));
             }
-            if let Some(i) = p.includes.iter().find(|i| reaches(i, &profiles, &mut HashSet::new())) {
-                return Some((m.name.clone(), format!("the profile {} includes {i}, a guardian profile or one including it", p.name)));
+            if let Some(i) = p
+                .includes
+                .iter()
+                .find(|i| reaches(i, &profiles, &mut HashSet::new()))
+            {
+                return Some((
+                    m.name.clone(),
+                    format!(
+                        "the profile {} includes {i}, a guardian profile or one including it",
+                        p.name
+                    ),
+                ));
             }
         }
         for c in &m.carriers {
-            if let Some(p) = c.profiles.iter().find(|p| reaches(p, &profiles, &mut HashSet::new())) {
-                return Some((m.name.clone(), format!("the carrier {} holds {p}, a guardian profile or one including it", c.name)));
+            if let Some(p) = c
+                .profiles
+                .iter()
+                .find(|p| reaches(p, &profiles, &mut HashSet::new()))
+            {
+                return Some((
+                    m.name.clone(),
+                    format!(
+                        "the carrier {} holds {p}, a guardian profile or one including it",
+                        c.name
+                    ),
+                ));
             }
         }
     }
@@ -829,18 +940,30 @@ impl Model {
             }
         }
         if let Some((module, how)) = guardian_outside_base(&catalog) {
-            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
+            return Err(BaseError::invalid(
+                "profile.guardian_not_allowed",
+                "only the module base brings guardian profiles",
+            )
+            .with("module", module)
+            .with("profile", how));
         }
         let mut types = HashMap::new();
         for (i, t) in catalog.types.iter().enumerate() {
             if types.insert(t.name.clone(), i).is_some() {
-                return Err(BaseError::invalid("catalog.duplicate_type", "type defined twice").with("type", t.name.clone()));
+                return Err(
+                    BaseError::invalid("catalog.duplicate_type", "type defined twice")
+                        .with("type", t.name.clone()),
+                );
             }
         }
         let mut refs = HashMap::new();
         for (i, r) in catalog.references.iter().enumerate() {
             if refs.insert(r.name.clone(), i).is_some() {
-                return Err(BaseError::invalid("catalog.duplicate_reference", "reference defined twice").with("reference", r.name.clone()));
+                return Err(BaseError::invalid(
+                    "catalog.duplicate_reference",
+                    "reference defined twice",
+                )
+                .with("reference", r.name.clone()));
             }
         }
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
@@ -849,13 +972,34 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), module_subtypes: HashMap::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
+        let mut m = Model {
+            catalog,
+            types,
+            refs,
+            children,
+            rights_relevant: HashSet::new(),
+            whole_plans: Default::default(),
+            module_subtypes: HashMap::new(),
+            not_loaded: vec![],
+            untrusted: vec![],
+            bundled: vec![],
+            code: BTreeMap::new(),
+            checking: false,
+            rules: Default::default(),
+        };
         crate::checker::check(&m)?;
         m.rules = crate::placement::RuleIndex::build(&m)?;
         let mut subtypes = HashMap::new();
         for base in [PERSON_SETTINGS, MODULE_CONFIG] {
-            for t in m.catalog.types.iter().filter(|t| t.name != base && m.is_a(&t.name, base)) {
-                subtypes.entry((t.ns.clone(), base)).or_insert_with(|| t.name.clone());
+            for t in m
+                .catalog
+                .types
+                .iter()
+                .filter(|t| t.name != base && m.is_a(&t.name, base))
+            {
+                subtypes
+                    .entry((t.ns.clone(), base))
+                    .or_insert_with(|| t.name.clone());
             }
         }
         m.module_subtypes = subtypes;
@@ -865,9 +1009,21 @@ impl Model {
                 let Some(w) = &r.when else { continue };
                 for t in &r.types {
                     // the checker accepted every condition; an error here must not be swallowed
-                    let rc = crate::paths::rights_cond_in(&m, t, w, Model::module_of(&p.name), &std::collections::BTreeSet::new()).map_err(|e| e.with("profile", p.name.clone()))?;
+                    let rc = crate::paths::rights_cond_in(
+                        &m,
+                        t,
+                        w,
+                        Model::module_of(&p.name),
+                        &std::collections::BTreeSet::new(),
+                    )
+                    .map_err(|e| e.with("profile", p.name.clone()))?;
                     // `_room` is the room assignment, not a reference
-                    relevant.extend(rc.steps().iter().filter(|st| !st.is_room()).map(|st| st.reference.clone()));
+                    relevant.extend(
+                        rc.steps()
+                            .iter()
+                            .filter(|st| !st.is_room())
+                            .map(|st| st.reference.clone()),
+                    );
                 }
             }
         }
@@ -876,10 +1032,15 @@ impl Model {
     }
 
     pub fn from_json(json: &str) -> Result<Model> {
-        let c: Catalog = serde_json::from_str(json)
-            .map_err(|e| BaseError::invalid("catalog.parse", "catalog.json cannot be read").with("reason", e.to_string()))?;
+        let c: Catalog = serde_json::from_str(json).map_err(|e| {
+            BaseError::invalid("catalog.parse", "catalog.json cannot be read")
+                .with("reason", e.to_string())
+        })?;
         if c.format != FORMAT {
-            return Err(BaseError::invalid("catalog.format", "unsupported catalog format").with("format", c.format));
+            return Err(
+                BaseError::invalid("catalog.format", "unsupported catalog format")
+                    .with("format", c.format),
+            );
         }
         Model::new(c)
     }
@@ -893,7 +1054,8 @@ impl Model {
         self.types.get(name).map(|&i| &self.catalog.types[i])
     }
     pub fn require_type(&self, name: &str) -> Result<&TypeDef> {
-        self.type_def(name).ok_or_else(|| BaseError::invalid("type.unknown", "unknown type").with("type", name))
+        self.type_def(name)
+            .ok_or_else(|| BaseError::invalid("type.unknown", "unknown type").with("type", name))
     }
     /// Is the reference used by some rights path?
     pub fn is_rights_relevant(&self, reference: &str) -> bool {
@@ -922,12 +1084,17 @@ impl Model {
     /// The default view in force for type `t`: its own, else the nearest supertype's; with the
     /// type that declares it (whose module holds its icons).
     pub fn default_view(&self, t: &str) -> Option<(&TypeDef, &DefaultViewDef)> {
-        self.ancestors(t).into_iter().find_map(|a| a.default_view.as_ref().map(|d| (a, d)))
+        self.ancestors(t)
+            .into_iter()
+            .find_map(|a| a.default_view.as_ref().map(|d| (a, d)))
     }
 
     /// The icon weight in force for type `t`: its own, else the nearest supertype's, else 0.
     pub fn icon_weight(&self, t: &str) -> i64 {
-        self.ancestors(t).iter().find_map(|a| a.icon_weight).unwrap_or(0)
+        self.ancestors(t)
+            .iter()
+            .find_map(|a| a.icon_weight)
+            .unwrap_or(0)
     }
 
     pub fn is_a(&self, t: &str, of: &str) -> bool {
@@ -975,12 +1142,16 @@ impl Model {
 
     /// Like `defining_type`, also searching the guaranteed host types (`path_types`).
     pub fn path_defining_type(&self, t: &str, attr: &str) -> Option<&TypeDef> {
-        self.path_types(t).into_iter().find(|a| a.attributes.iter().any(|x| x.name == attr))
+        self.path_types(t)
+            .into_iter()
+            .find(|a| a.attributes.iter().any(|x| x.name == attr))
     }
 
     /// Type that defines attribute `attr`, searching `t` and its supertypes.
     pub fn defining_type(&self, t: &str, attr: &str) -> Option<&TypeDef> {
-        self.ancestors(t).into_iter().find(|a| a.attributes.iter().any(|x| x.name == attr))
+        self.ancestors(t)
+            .into_iter()
+            .find(|a| a.attributes.iter().any(|x| x.name == attr))
     }
 
     /// Module (namespace) of a type or reference name.
@@ -991,13 +1162,24 @@ impl Model {
     /// Modules a tenant has without activation: the base and the mandatory ones.
     /// The types allowed in park rooms besides what modules declare in `park.types`: rooms and
     /// what shapes rights.
-    pub const PARK_STRUCTURE: [&'static str; 4] = ["base:Room", "base:Group", "base:GroupMembership", "base:Assignment"];
+    pub const PARK_STRUCTURE: [&'static str; 4] = [
+        "base:Room",
+        "base:Group",
+        "base:GroupMembership",
+        "base:Assignment",
+    ];
 
     /// May type `t` (or the type part `t` of an object) lie in a park room of `module`: a
     /// structural type, a type the module names in `park.types` or one of its subtypes.
     pub fn allowed_in_park(&self, module: &str, t: &str) -> bool {
         Self::PARK_STRUCTURE.contains(&t)
-            || self.catalog.modules.iter().filter(|m| m.name == module).flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
+            || self
+                .catalog
+                .modules
+                .iter()
+                .filter(|m| m.name == module)
+                .flat_map(|m| m.park.iter().flat_map(|p| &p.types))
+                .any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
     }
 
     /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
@@ -1008,12 +1190,22 @@ impl Model {
             return true;
         }
         let ancestors_t: Vec<&str> = self.ancestors(t).iter().map(|a| a.name.as_str()).collect();
-        let imprints: Vec<&String> = self.type_def(t).map(|d| d.imprints_on.iter().collect()).unwrap_or_default();
-        self.catalog.modules.iter().flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| {
-            let up: Vec<&str> = self.ancestors(p).iter().map(|a| a.name.as_str()).collect();
-            // a subtype of a park type, a supertype of one, or a type imprinted on one
-            ancestors_t.contains(&p.as_str()) || up.contains(&t) || p == t || imprints.iter().any(|h| up.contains(&h.as_str()))
-        })
+        let imprints: Vec<&String> = self
+            .type_def(t)
+            .map(|d| d.imprints_on.iter().collect())
+            .unwrap_or_default();
+        self.catalog
+            .modules
+            .iter()
+            .flat_map(|m| m.park.iter().flat_map(|p| &p.types))
+            .any(|p| {
+                let up: Vec<&str> = self.ancestors(p).iter().map(|a| a.name.as_str()).collect();
+                // a subtype of a park type, a supertype of one, or a type imprinted on one
+                ancestors_t.contains(&p.as_str())
+                    || up.contains(&t)
+                    || p == t
+                    || imprints.iter().any(|h| up.contains(&h.as_str()))
+            })
     }
 
     /// Is `t` the settings of a person (`base:PersonSettings` or a subtype)?
@@ -1027,9 +1219,18 @@ impl Model {
         let base: &'static str = match base {
             PERSON_SETTINGS => PERSON_SETTINGS,
             MODULE_CONFIG => MODULE_CONFIG,
-            _ => return self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str()),
+            _ => {
+                return self
+                    .catalog
+                    .types
+                    .iter()
+                    .find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base))
+                    .map(|t| t.name.as_str());
+            }
         };
-        self.module_subtypes.get(&(module.to_string(), base)).map(String::as_str)
+        self.module_subtypes
+            .get(&(module.to_string(), base))
+            .map(String::as_str)
     }
 
     /// The type of the person settings `module` declares, if any.
@@ -1056,18 +1257,30 @@ impl Model {
 
     /// How a module of the catalog is mandatory (`No` for one the catalog lacks).
     pub fn mandatory_of(&self, name: &str) -> Mandatory {
-        self.catalog.modules.iter().find(|m| m.name == name).map(|m| m.mandatory).unwrap_or_default()
+        self.catalog
+            .modules
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.mandatory)
+            .unwrap_or_default()
     }
 
     /// Whether some module of the catalog is only for development tenants (`developmentOnly`, or
     /// mandatory in development tenants only): only then does the kind of a tenant change which
     /// modules are active there.
     pub fn has_development_modules(&self) -> bool {
-        self.catalog.modules.iter().any(|m| m.development_only || m.mandatory == Mandatory::Development)
+        self.catalog
+            .modules
+            .iter()
+            .any(|m| m.development_only || m.mandatory == Mandatory::Development)
     }
 
     /// Closure under implications, leaving out types of modules not active in the tenant.
-    pub fn implied_closure_in(&self, attached: &BTreeSet<String>, inactive: &BTreeSet<String>) -> BTreeSet<String> {
+    pub fn implied_closure_in(
+        &self,
+        attached: &BTreeSet<String>,
+        inactive: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
         if inactive.is_empty() {
             return self.implied_closure(attached);
         }
@@ -1192,7 +1405,11 @@ impl Model {
     /// supertype of it); a filter on `t` may read their attributes, absent when not attached.
     pub fn attachable_types(&self, t: &str) -> Vec<&TypeDef> {
         let anc: Vec<String> = self.ancestors(t).iter().map(|d| d.name.clone()).collect();
-        self.catalog.types.iter().filter(|d| d.requires.types.iter().any(|r| anc.contains(r))).collect()
+        self.catalog
+            .types
+            .iter()
+            .filter(|d| d.requires.types.iter().any(|r| anc.contains(r)))
+            .collect()
     }
 
     pub fn profiles(&self) -> impl Iterator<Item = &ProfileDef> {
@@ -1200,7 +1417,11 @@ impl Model {
     }
 
     pub fn aspect(&self, name: &str) -> Option<&AspectDef> {
-        self.catalog.modules.iter().flat_map(|m| m.aspects.iter()).find(|a| a.name == name)
+        self.catalog
+            .modules
+            .iter()
+            .flat_map(|m| m.aspects.iter())
+            .find(|a| a.name == name)
     }
 
     pub fn aspects(&self) -> impl Iterator<Item = &AspectDef> {
@@ -1209,7 +1430,11 @@ impl Model {
 
     /// Node definition for an object carrying `set`: the first attached type (or supertype)
     /// the aspect defines.
-    pub fn aspect_node<'a>(&self, a: &'a AspectDef, set: &BTreeSet<String>) -> Option<(String, &'a NodeDef)> {
+    pub fn aspect_node<'a>(
+        &self,
+        a: &'a AspectDef,
+        set: &BTreeSet<String>,
+    ) -> Option<(String, &'a NodeDef)> {
         for t in set {
             for anc in self.ancestors(t) {
                 if let Some(n) = a.nodes.get(&anc.name) {
@@ -1223,12 +1448,18 @@ impl Model {
     /// Text type by full or local name, owned by one of the given types.
     pub fn text_type_for(&self, set: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
         let tables = self.table_types(set);
-        self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
+        self.catalog.text_types.iter().find(|t| {
+            tables.contains(&t.owner)
+                && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name))
+        })
     }
 
     /// A text type by its name (`md` or `dms:md`) whose owner is one of the given table types.
     pub fn text_type_in(&self, tables: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
-        self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
+        self.catalog.text_types.iter().find(|t| {
+            tables.contains(&t.owner)
+                && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name))
+        })
     }
 
     pub fn text_type(&self, name: &str) -> Option<&TextTypeDef> {
@@ -1237,12 +1468,18 @@ impl Model {
 
     /// Does an object carrying `set` carry a type (or a subtype of one) marked `@autoFreeze`?
     pub fn auto_freezes<'a>(&self, set: impl IntoIterator<Item = &'a String>) -> bool {
-        set.into_iter().any(|t| self.ancestors(t).iter().any(|d| d.auto_freeze))
+        set.into_iter()
+            .any(|t| self.ancestors(t).iter().any(|d| d.auto_freeze))
     }
 
     /// The first type of `set` (or a supertype) marked `@noFreeze`.
     pub fn no_freeze<'a>(&self, set: impl IntoIterator<Item = &'a String>) -> Option<String> {
-        set.into_iter().find_map(|t| self.ancestors(t).iter().find(|d| d.no_freeze).map(|d| d.name.clone()))
+        set.into_iter().find_map(|t| {
+            self.ancestors(t)
+                .iter()
+                .find(|d| d.no_freeze)
+                .map(|d| d.name.clone())
+        })
     }
 
     /// References over which an object with type part `t` can be a part: the part references
@@ -1252,7 +1489,13 @@ impl Model {
         self.catalog
             .references
             .iter()
-            .filter(|r| r.part_of && r.target.type_name != ANY && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name) || self.is_a(&r.holder.type_name, t)))
+            .filter(|r| {
+                r.part_of
+                    && r.target.type_name != ANY
+                    && (r.holder.type_name == t
+                        || self.is_a(t, &r.holder.type_name)
+                        || self.is_a(&r.holder.type_name, t))
+            })
             .collect()
     }
 
@@ -1260,11 +1503,19 @@ impl Model {
     /// [`INHERIT_DEPTH`] levels: per origin, the whole types whose rights reach such a placement
     /// (the immediate whole, and at deeper levels the wholes above it). Computed once per type.
     pub fn whole_plan(&self, t: &str) -> std::sync::Arc<Vec<WholeOrigin>> {
-        if let Some(p) = self.whole_plans.lock().unwrap_or_else(|e| e.into_inner()).get(t) {
+        if let Some(p) = self
+            .whole_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(t)
+        {
             return p.clone();
         }
         let p = std::sync::Arc::new(self.plan_down(t, INHERIT_DEPTH));
-        self.whole_plans.lock().unwrap_or_else(|e| e.into_inner()).insert(t.to_string(), p.clone());
+        self.whole_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(t.to_string(), p.clone());
         p
     }
 
@@ -1275,9 +1526,14 @@ impl Model {
         }
         for r in self.part_refs(t) {
             let w = &r.target.type_name;
-            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: vec![w.clone()] });
+            out.push(WholeOrigin {
+                origin: whole_origin(&r.name, 1),
+                types: vec![w.clone()],
+            });
             for up in self.plan_down(w, depth - 1) {
-                let Some(level) = whole_level(&up.origin) else { continue };
+                let Some(level) = whole_level(&up.origin) else {
+                    continue;
+                };
                 let origin = whole_origin(&r.name, level + 1);
                 let mut types = vec![w.clone()];
                 for x in up.types {
@@ -1318,19 +1574,31 @@ mod mandatory_tests {
         for v in [Mandatory::No, Mandatory::Yes, Mandatory::Development] {
             assert_eq!(m(&serde_json::to_string(&v).unwrap()).unwrap(), v);
         }
-        assert_eq!(serde_json::to_string(&Mandatory::Development).unwrap(), "\"development\"");
+        assert_eq!(
+            serde_json::to_string(&Mandatory::Development).unwrap(),
+            "\"development\""
+        );
         assert!(Mandatory::Development.in_tenant(true) && !Mandatory::Development.in_tenant(false));
         assert!(Mandatory::Yes.in_tenant(false) && !Mandatory::No.in_tenant(true));
     }
 
     #[test]
     fn a_module_without_mandatory_or_min_kernel_reads_as_before() {
-        let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}}"#).unwrap();
-        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::No, None));
+        let m: Module = serde_json::from_str(
+            r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (m.mandatory, m.min_kernel.as_deref()),
+            (Mandatory::No, None)
+        );
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["mandatory"], serde_json::json!(false));
         assert!(v.get("minKernel").is_none());
         let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "mandatory": "development", "developmentOnly": true, "minKernel": "0.12.1"}"#).unwrap();
-        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::Development, Some("0.12.1")));
+        assert_eq!(
+            (m.mandatory, m.min_kernel.as_deref()),
+            (Mandatory::Development, Some("0.12.1"))
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Option parsing, shared by the program and the server. Options and operands may be mixed as
 //! with GNU; `--` ends the options. An option the tool does not know is always an error.
 
-use crate::{Call, Exec, FindTest, Options, Request, Tool, ToolError, TOOLS};
+use crate::{Call, Exec, FindTest, Options, Request, TOOLS, Tool, ToolError};
 
 /// The options a tool accepts, for help and error messages.
 pub fn supported(tool: Tool) -> Vec<String> {
@@ -12,13 +12,58 @@ pub fn supported(tool: Tool) -> Vec<String> {
         Tool::Tail => &["-n [+]N", "-c [+]N", "-N", "--lines=[+]N", "--bytes=[+]N"],
         Tool::Wc => &["-l", "-w", "-c", "--lines", "--words", "--bytes"],
         Tool::Grep => &[
-            "-r", "-R", "-i", "-n", "-l", "-c", "-v", "-w", "-F", "-E", "-e PATTERN", "--recursive", "--ignore-case", "--line-number",
-            "--files-with-matches", "--count", "--invert-match", "--word-regexp", "--fixed-strings", "--extended-regexp", "--regexp=PATTERN",
-            "-A N", "-B N", "-C N", "--after-context=N", "--before-context=N", "--context=N",
+            "-r",
+            "-R",
+            "-i",
+            "-n",
+            "-l",
+            "-c",
+            "-v",
+            "-w",
+            "-F",
+            "-E",
+            "-e PATTERN",
+            "--recursive",
+            "--ignore-case",
+            "--line-number",
+            "--files-with-matches",
+            "--count",
+            "--invert-match",
+            "--word-regexp",
+            "--fixed-strings",
+            "--extended-regexp",
+            "--regexp=PATTERN",
+            "-A N",
+            "-B N",
+            "-C N",
+            "--after-context=N",
+            "--before-context=N",
+            "--context=N",
         ],
         Tool::Tree => &["-L N", "-d", "-a"],
-        Tool::Sed => &["-e SCRIPT", "-i", "-n", "-E", "-r", "--expression=SCRIPT", "--in-place", "--quiet", "--silent", "--regexp-extended"],
-        Tool::Find => &["-name P", "-iname P", "-path P", "-type f|d", "-maxdepth N", "-mindepth N", "-print", "-exec CMD {} ;", "-exec CMD {} +"],
+        Tool::Sed => &[
+            "-e SCRIPT",
+            "-i",
+            "-n",
+            "-E",
+            "-r",
+            "--expression=SCRIPT",
+            "--in-place",
+            "--quiet",
+            "--silent",
+            "--regexp-extended",
+        ],
+        Tool::Find => &[
+            "-name P",
+            "-iname P",
+            "-path P",
+            "-type f|d",
+            "-maxdepth N",
+            "-mindepth N",
+            "-print",
+            "-exec CMD {} ;",
+            "-exec CMD {} +",
+        ],
     };
     s.iter().map(|x| x.to_string()).collect()
 }
@@ -31,7 +76,20 @@ fn fields(tool: Tool) -> &'static [&'static str] {
         Tool::Head => &["lines", "bytes"],
         Tool::Tail => &["lines", "bytes", "fromStart"],
         Tool::Wc => &["countLines", "countWords", "countBytes"],
-        Tool::Grep => &["patterns", "recursive", "ignoreCase", "lineNumber", "filesWithMatches", "count", "invert", "word", "fixed", "extended", "afterContext", "beforeContext"],
+        Tool::Grep => &[
+            "patterns",
+            "recursive",
+            "ignoreCase",
+            "lineNumber",
+            "filesWithMatches",
+            "count",
+            "invert",
+            "word",
+            "fixed",
+            "extended",
+            "afterContext",
+            "beforeContext",
+        ],
         Tool::Find => &["tests", "maxdepth", "mindepth", "exec"],
         Tool::Tree => &["level", "dirsOnly", "all"],
         Tool::Sed => &["scripts", "inPlace", "quiet", "extended"],
@@ -45,24 +103,44 @@ pub fn check(call: &Call) -> Result<(), ToolError> {
     let allowed = fields(call.tool);
     for (k, v) in set.as_object().into_iter().flatten() {
         if default.get(k) != Some(v) && !allowed.contains(&k.as_str()) {
-            return Err(ToolError { error_id: "tool.unknown_option".into(), message: format!("{}: unsupported option '{k}'", call.tool.name()), supported: allowed.iter().map(|s| s.to_string()).collect() });
+            return Err(ToolError {
+                error_id: "tool.unknown_option".into(),
+                message: format!("{}: unsupported option '{k}'", call.tool.name()),
+                supported: allowed.iter().map(|s| s.to_string()).collect(),
+            });
         }
     }
     if call.tool == Tool::Grep && call.req.options.patterns.is_empty() {
-        return Err(err(call.tool, "tool.missing_operand", "grep: no pattern given".into()));
+        return Err(err(
+            call.tool,
+            "tool.missing_operand",
+            "grep: no pattern given".into(),
+        ));
     }
     if call.tool == Tool::Sed && call.req.options.scripts.is_empty() {
-        return Err(err(call.tool, "tool.missing_operand", "sed: no script given".into()));
+        return Err(err(
+            call.tool,
+            "tool.missing_operand",
+            "sed: no script given".into(),
+        ));
     }
     Ok(())
 }
 
 fn err(tool: Tool, id: &str, msg: String) -> ToolError {
-    ToolError { error_id: id.into(), message: msg, supported: supported(tool) }
+    ToolError {
+        error_id: id.into(),
+        message: msg,
+        supported: supported(tool),
+    }
 }
 
 fn unknown(tool: Tool, opt: &str) -> ToolError {
-    err(tool, "tool.unknown_option", format!("{}: unsupported option '{opt}'", tool.name()))
+    err(
+        tool,
+        "tool.unknown_option",
+        format!("{}: unsupported option '{opt}'", tool.name()),
+    )
 }
 
 fn number(tool: Tool, v: &str, plus_ok: bool, o: &mut Options) -> Result<u64, ToolError> {
@@ -70,7 +148,13 @@ fn number(tool: Tool, v: &str, plus_ok: bool, o: &mut Options) -> Result<u64, To
         Some(d) if plus_ok => (true, d),
         _ => (false, v),
     };
-    let n = digits.parse::<u64>().map_err(|_| err(tool, "tool.bad_number", format!("{}: invalid number '{v}'", tool.name())))?;
+    let n = digits.parse::<u64>().map_err(|_| {
+        err(
+            tool,
+            "tool.bad_number",
+            format!("{}: invalid number '{v}'", tool.name()),
+        )
+    })?;
     if plus {
         o.from_start = true;
     }
@@ -123,7 +207,9 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
                     (Tool::Grep, "invert-match") => o.invert = true,
                     (Tool::Grep, "word-regexp") => o.word = true,
                     (Tool::Grep, "fixed-strings") => o.fixed = true,
-                    (Tool::Grep, "extended-regexp") | (Tool::Sed, "regexp-extended") => o.extended = true,
+                    (Tool::Grep, "extended-regexp") | (Tool::Sed, "regexp-extended") => {
+                        o.extended = true
+                    }
                     (Tool::Sed, "in-place") => o.in_place = true,
                     (Tool::Sed, "quiet") | (Tool::Sed, "silent") => o.quiet = true,
                     _ => return false,
@@ -131,11 +217,19 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
                 true
             };
             match (tool, k, v) {
-                (Tool::Head | Tool::Tail, "lines", Some(v)) => o.lines = Some(number(tool, &v, tool == Tool::Tail, &mut o)?),
-                (Tool::Head | Tool::Tail, "bytes", Some(v)) => o.bytes = Some(number(tool, &v, tool == Tool::Tail, &mut o)?),
+                (Tool::Head | Tool::Tail, "lines", Some(v)) => {
+                    o.lines = Some(number(tool, &v, tool == Tool::Tail, &mut o)?)
+                }
+                (Tool::Head | Tool::Tail, "bytes", Some(v)) => {
+                    o.bytes = Some(number(tool, &v, tool == Tool::Tail, &mut o)?)
+                }
                 (Tool::Grep, "regexp", Some(v)) => o.patterns.push(v),
-                (Tool::Grep, "after-context", Some(v)) => o.after_context = Some(number(tool, &v, false, &mut o)?),
-                (Tool::Grep, "before-context", Some(v)) => o.before_context = Some(number(tool, &v, false, &mut o)?),
+                (Tool::Grep, "after-context", Some(v)) => {
+                    o.after_context = Some(number(tool, &v, false, &mut o)?)
+                }
+                (Tool::Grep, "before-context", Some(v)) => {
+                    o.before_context = Some(number(tool, &v, false, &mut o)?)
+                }
                 (Tool::Grep, "context", Some(v)) => {
                     let n = number(tool, &v, false, &mut o)?;
                     o.after_context = Some(n);
@@ -160,7 +254,14 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
             // options with a value: rest of the cluster or the next argument
             let takes_value = matches!(
                 (tool, c),
-                (Tool::Head | Tool::Tail, 'n') | (Tool::Head | Tool::Tail, 'c') | (Tool::Grep, 'e') | (Tool::Grep, 'A') | (Tool::Grep, 'B') | (Tool::Grep, 'C') | (Tool::Tree, 'L') | (Tool::Sed, 'e')
+                (Tool::Head | Tool::Tail, 'n')
+                    | (Tool::Head | Tool::Tail, 'c')
+                    | (Tool::Grep, 'e')
+                    | (Tool::Grep, 'A')
+                    | (Tool::Grep, 'B')
+                    | (Tool::Grep, 'C')
+                    | (Tool::Tree, 'L')
+                    | (Tool::Sed, 'e')
             );
             if takes_value {
                 let rest: String = chars[j..].iter().collect();
@@ -170,7 +271,11 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
                     i += 1;
                     args[i - 1].clone()
                 } else {
-                    return Err(err(tool, "tool.missing_value", format!("{}: option '-{c}' requires a value", tool.name())));
+                    return Err(err(
+                        tool,
+                        "tool.missing_value",
+                        format!("{}: option '-{c}' requires a value", tool.name()),
+                    ));
                 };
                 j = chars.len();
                 match (tool, c) {
@@ -215,20 +320,47 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
     }
     if tool == Tool::Grep && o.patterns.is_empty() {
         if operands.is_empty() {
-            return Err(err(tool, "tool.missing_operand", "grep: no pattern given".into()));
+            return Err(err(
+                tool,
+                "tool.missing_operand",
+                "grep: no pattern given".into(),
+            ));
         }
         o.patterns.push(operands.remove(0));
     }
     if tool == Tool::Sed && o.scripts.is_empty() {
         if operands.is_empty() {
-            return Err(err(tool, "tool.missing_operand", "sed: no script given".into()));
+            return Err(err(
+                tool,
+                "tool.missing_operand",
+                "sed: no script given".into(),
+            ));
         }
         o.scripts.push(operands.remove(0));
     }
-    if matches!(tool, Tool::Cat | Tool::Head | Tool::Tail | Tool::Wc | Tool::Stat | Tool::Sed) && operands.is_empty() {
-        return Err(err(tool, "tool.missing_operand", format!("{}: missing file operand (standard input is not supported)", tool.name())));
+    if matches!(
+        tool,
+        Tool::Cat | Tool::Head | Tool::Tail | Tool::Wc | Tool::Stat | Tool::Sed
+    ) && operands.is_empty()
+    {
+        return Err(err(
+            tool,
+            "tool.missing_operand",
+            format!(
+                "{}: missing file operand (standard input is not supported)",
+                tool.name()
+            ),
+        ));
     }
-    Ok(Call { tool, req: Request { cwd: String::new(), paths: operands, display: vec![], options: o } })
+    Ok(Call {
+        tool,
+        req: Request {
+            cwd: String::new(),
+            paths: operands,
+            display: vec![],
+            options: o,
+        },
+    })
 }
 
 fn parse_find(args: &[String]) -> Result<Call, ToolError> {
@@ -242,7 +374,13 @@ fn parse_find(args: &[String]) -> Result<Call, ToolError> {
     }
     let value = |i: &mut usize, opt: &str| -> Result<String, ToolError> {
         *i += 1;
-        args.get(*i - 1).cloned().ok_or_else(|| err(tool, "tool.missing_value", format!("find: missing argument to '{opt}'")))
+        args.get(*i - 1).cloned().ok_or_else(|| {
+            err(
+                tool,
+                "tool.missing_value",
+                format!("find: missing argument to '{opt}'"),
+            )
+        })
     };
     while i < args.len() {
         let a = args[i].clone();
@@ -254,13 +392,23 @@ fn parse_find(args: &[String]) -> Result<Call, ToolError> {
             "-type" => {
                 let t = value(&mut i, &a)?;
                 if t != "f" && t != "d" {
-                    return Err(err(tool, "tool.bad_value", format!("find: unsupported type '{t}'")));
+                    return Err(err(
+                        tool,
+                        "tool.bad_value",
+                        format!("find: unsupported type '{t}'"),
+                    ));
                 }
                 o.tests.push(FindTest::Type(t));
             }
             "-maxdepth" | "-mindepth" => {
                 let v = value(&mut i, &a)?;
-                let n = v.parse::<u32>().map_err(|_| err(tool, "tool.bad_number", format!("find: invalid number '{v}'")))?;
+                let n = v.parse::<u32>().map_err(|_| {
+                    err(
+                        tool,
+                        "tool.bad_number",
+                        format!("find: invalid number '{v}'"),
+                    )
+                })?;
                 if a == "-maxdepth" {
                     o.maxdepth = Some(n)
                 } else {
@@ -284,19 +432,41 @@ fn parse_find(args: &[String]) -> Result<Call, ToolError> {
                     }
                     argv.push(x);
                 }
-                let batch = batch.ok_or_else(|| err(tool, "tool.missing_value", "find: missing argument to '-exec'".into()))?;
+                let batch = batch.ok_or_else(|| {
+                    err(
+                        tool,
+                        "tool.missing_value",
+                        "find: missing argument to '-exec'".into(),
+                    )
+                })?;
                 if argv.is_empty() || !argv.iter().any(|x| x.contains("{}")) {
-                    return Err(err(tool, "tool.bad_value", "find: -exec needs a command and {}".into()));
+                    return Err(err(
+                        tool,
+                        "tool.bad_value",
+                        "find: -exec needs a command and {}".into(),
+                    ));
                 }
                 if o.exec.is_some() {
-                    return Err(err(tool, "tool.unknown_option", "find: only one -exec is supported".into()));
+                    return Err(err(
+                        tool,
+                        "tool.unknown_option",
+                        "find: only one -exec is supported".into(),
+                    ));
                 }
                 o.exec = Some(Exec { argv, batch });
             }
             _ => return Err(unknown(tool, &a)),
         }
     }
-    Ok(Call { tool, req: Request { cwd: String::new(), paths, display: vec![], options: o } })
+    Ok(Call {
+        tool,
+        req: Request {
+            cwd: String::new(),
+            paths,
+            display: vec![],
+            options: o,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -325,8 +495,14 @@ mod tests {
         assert_eq!(e.error_id, "tool.unknown_option");
         assert!(e.supported.contains(&"-r".to_string()));
         assert!(e.to_string().contains("unsupported option '-P'"));
-        assert_eq!(p("ls --color=auto").unwrap_err().error_id, "tool.unknown_option");
-        assert_eq!(p("find . -newer x").unwrap_err().error_id, "tool.unknown_option");
+        assert_eq!(
+            p("ls --color=auto").unwrap_err().error_id,
+            "tool.unknown_option"
+        );
+        assert_eq!(
+            p("find . -newer x").unwrap_err().error_id,
+            "tool.unknown_option"
+        );
         assert_eq!(p("cat").unwrap_err().error_id, "tool.missing_operand");
     }
 
@@ -335,7 +511,10 @@ mod tests {
         assert_eq!(p("head -5 a").unwrap().req.options.lines, Some(5));
         assert_eq!(p("head -n3 a").unwrap().req.options.lines, Some(3));
         let t = p("tail -n +2 a").unwrap();
-        assert_eq!((t.req.options.lines, t.req.options.from_start), (Some(2), true));
+        assert_eq!(
+            (t.req.options.lines, t.req.options.from_start),
+            (Some(2), true)
+        );
         assert_eq!(p("head -n x a").unwrap_err().error_id, "tool.bad_number");
         assert_eq!(p("head --bytes=4 a").unwrap().req.options.bytes, Some(4));
     }
@@ -345,8 +524,24 @@ mod tests {
         let c = p("find a b -maxdepth 2 -name *.md -type f -exec grep -l x {} +").unwrap();
         assert_eq!(c.req.paths, vec!["a", "b"]);
         assert_eq!(c.req.options.maxdepth, Some(2));
-        assert_eq!(c.req.options.tests, vec![FindTest::Name("*.md".into()), FindTest::Type("f".into())]);
-        assert_eq!(c.req.options.exec, Some(Exec { argv: vec!["grep".into(), "-l".into(), "x".into(), "{}".into()], batch: true }));
-        assert!(p("find -name x -exec cat {} ;").unwrap().req.options.exec.is_some());
+        assert_eq!(
+            c.req.options.tests,
+            vec![FindTest::Name("*.md".into()), FindTest::Type("f".into())]
+        );
+        assert_eq!(
+            c.req.options.exec,
+            Some(Exec {
+                argv: vec!["grep".into(), "-l".into(), "x".into(), "{}".into()],
+                batch: true
+            })
+        );
+        assert!(
+            p("find -name x -exec cat {} ;")
+                .unwrap()
+                .req
+                .options
+                .exec
+                .is_some()
+        );
     }
 }

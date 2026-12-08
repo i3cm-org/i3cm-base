@@ -10,11 +10,11 @@
 
 use i3cm_core::{BaseError, Result as IResult};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter};
@@ -51,7 +51,11 @@ pub const SLOT_WAIT: Duration = Duration::from_secs(30);
 
 /// The slots of this process: `I3CM_WORKER_SLOTS` (at least 1), else [`WORKER_SLOTS`].
 fn worker_slots() -> usize {
-    std::env::var("I3CM_WORKER_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(WORKER_SLOTS)
+    std::env::var("I3CM_WORKER_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(WORKER_SLOTS)
 }
 /// Output files of one preview.
 pub const MAX_OUTPUT_FILES: usize = 32;
@@ -81,7 +85,12 @@ struct PreviewLimits {
 }
 
 impl ResourceLimiter for PreviewLimits {
-    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         let total = self.memory.saturating_sub(current).saturating_add(desired);
         if total > MAX_MEMORY_BYTES || maximum.is_some_and(|m| desired > m) {
             self.refused = true;
@@ -91,8 +100,16 @@ impl ResourceLimiter for PreviewLimits {
         Ok(true)
     }
 
-    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
-        let total = self.elements.saturating_sub(current).saturating_add(desired);
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let total = self
+            .elements
+            .saturating_sub(current)
+            .saturating_add(desired);
         if total > MAX_TABLE_ELEMENTS || maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
@@ -139,26 +156,64 @@ impl Manifest {
     /// Parse and check a manifest: name, version, world.
     pub fn parse(bytes: &[u8]) -> IResult<Manifest> {
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| {
-            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string())
+            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest")
+                .with("reason", e.to_string())
         })?;
-        let name_ok = !m.name.is_empty() && m.name.len() <= 64 && m.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !m.name.starts_with('-');
+        let name_ok = !m.name.is_empty()
+            && m.name.len() <= 64
+            && m.name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !m.name.starts_with('-');
         if !name_ok {
-            return Err(BaseError::invalid("worker.bad_manifest", "a worker name has lower-case letters, digits and hyphens").with("name", m.name.clone()));
+            return Err(BaseError::invalid(
+                "worker.bad_manifest",
+                "a worker name has lower-case letters, digits and hyphens",
+            )
+            .with("name", m.name.clone()));
         }
-        if m.version.is_empty() || m.version.len() > 64 || !m.version.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
-            return Err(BaseError::invalid("worker.bad_manifest", "the version of a worker is like 1.2.3").with("version", m.version.clone()));
+        if m.version.is_empty()
+            || m.version.len() > 64
+            || !m
+                .version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        {
+            return Err(BaseError::invalid(
+                "worker.bad_manifest",
+                "the version of a worker is like 1.2.3",
+            )
+            .with("version", m.version.clone()));
         }
         if !same_minor(&m.world, WORLD) {
-            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD));
+            return Err(BaseError::invalid(
+                "worker.bad_world",
+                "the worker is built against another world",
+            )
+            .with("world", m.world.clone())
+            .with("expected", WORLD));
         }
         for i in &m.inputs {
             if !input_role_ok(i) {
-                return Err(BaseError::invalid("worker.bad_manifest", "an input is `content` or the name of a text").with("input", i.clone()));
+                return Err(BaseError::invalid(
+                    "worker.bad_manifest",
+                    "an input is `content` or the name of a text",
+                )
+                .with("input", i.clone()));
             }
         }
         for t in &m.tools {
-            if t.is_empty() || t.len() > 64 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
-                return Err(BaseError::invalid("worker.bad_manifest", "a tool is named with letters, digits, `-`, `_` and `.`").with("tool", t.clone()));
+            if t.is_empty()
+                || t.len() > 64
+                || !t
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                return Err(BaseError::invalid(
+                    "worker.bad_manifest",
+                    "a tool is named with letters, digits, `-`, `_` and `.`",
+                )
+                .with("tool", t.clone()));
             }
         }
         Ok(m)
@@ -167,12 +222,24 @@ impl Manifest {
 
 /// An input role: `content`, or a text name like `md` or `dms:md`.
 pub fn input_role_ok(r: &str) -> bool {
-    !r.is_empty() && r.len() <= 100 && r.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && r.chars().all(|c| c.is_ascii_alphanumeric() || "_-:.".contains(c)) && r.matches(':').count() <= 1
+    !r.is_empty()
+        && r.len() <= 100
+        && r.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && r.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-:.".contains(c))
+        && r.matches(':').count() <= 1
 }
 
 /// `pkg:name@major.minor.patch`: same package, same major and minor.
 fn same_minor(a: &str, b: &str) -> bool {
-    let split = |s: &str| s.split_once('@').map(|(p, v)| (p.to_string(), v.split('.').take(2).collect::<Vec<_>>().join(".")));
+    let split = |s: &str| {
+        s.split_once('@').map(|(p, v)| {
+            (
+                p.to_string(),
+                v.split('.').take(2).collect::<Vec<_>>().join("."),
+            )
+        })
+    };
     matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
 }
 
@@ -204,16 +271,24 @@ fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
         if e.header().entry_type() != tar::EntryType::Regular {
             continue;
         }
-        let name = e.path().map_err(|e| format!("package.tar.gz: {e}"))?.to_string_lossy().to_string();
+        let name = e
+            .path()
+            .map_err(|e| format!("package.tar.gz: {e}"))?
+            .to_string_lossy()
+            .to_string();
         // only the two files that run and are listed are read; the rest is skipped unread
         if name != "worker.wasm" && name != "worker.json" {
             continue;
         }
         let mut b = vec![];
-        e.read_to_end(&mut b).map_err(|e| format!("package.tar.gz: {e}"))?;
+        e.read_to_end(&mut b)
+            .map_err(|e| format!("package.tar.gz: {e}"))?;
         unpacked += b.len() as u64;
         if unpacked > MAX_UNPACKED_BYTES {
-            return Err(format!("package.tar.gz unpacks to more than {} MiB", MAX_UNPACKED_BYTES >> 20));
+            return Err(format!(
+                "package.tar.gz unpacks to more than {} MiB",
+                MAX_UNPACKED_BYTES >> 20
+            ));
         }
         match name.as_str() {
             "worker.wasm" => wasm = Some(b),
@@ -221,7 +296,10 @@ fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
             _ => {}
         }
     }
-    Ok((wasm.ok_or("package.tar.gz without worker.wasm")?, manifest.ok_or("package.tar.gz without worker.json")?))
+    Ok((
+        wasm.ok_or("package.tar.gz without worker.wasm")?,
+        manifest.ok_or("package.tar.gz without worker.json")?,
+    ))
 }
 
 /// What the installer checked, kept next to the worker (`installed.json`). `signed` and `key`
@@ -301,41 +379,80 @@ struct State {
 
 impl WasiView for State {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
 fn werr(id: &str, d: &str, hint: Option<&str>) -> WError {
-    WError { error_id: id.into(), description: d.into(), hint: hint.map(str::to_string) }
+    WError {
+        error_id: id.into(),
+        description: d.into(),
+        hint: hint.map(str::to_string),
+    }
 }
 
 impl wit::i3cm::worker::types::Host for State {}
 
 impl wit::i3cm::worker::host::Host for State {
-    async fn read_input(&mut self, name: String, offset: u64, len: u32) -> wasmtime::Result<Result<Vec<u8>, WError>> {
+    async fn read_input(
+        &mut self,
+        name: String,
+        offset: u64,
+        len: u32,
+    ) -> wasmtime::Result<Result<Vec<u8>, WError>> {
         let Some(i) = self.inputs.iter().find(|i| i.name == name) else {
-            return Ok(Err(werr("worker.unknown_input", "no input of that name", Some("read the inputs named in `inputs`"))));
+            return Ok(Err(werr(
+                "worker.unknown_input",
+                "no input of that name",
+                Some("read the inputs named in `inputs`"),
+            )));
         };
         let start = (offset.min(i.bytes.len() as u64)) as usize;
-        let end = start.saturating_add(len.min(MAX_READ_BYTES) as usize).min(i.bytes.len());
+        let end = start
+            .saturating_add(len.min(MAX_READ_BYTES) as usize)
+            .min(i.bytes.len());
         Ok(Ok(i.bytes[start..end].to_vec()))
     }
 
-    async fn write_output(&mut self, name: String, media_type: String, bytes: Vec<u8>) -> wasmtime::Result<Result<(), WError>> {
+    async fn write_output(
+        &mut self,
+        name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+    ) -> wasmtime::Result<Result<(), WError>> {
         // Accepted as is (review of 0.11.1-d): `bytes` is already copied out of the guest into
         // host memory when this runs, so one buffer is materialised before its size can be
         // checked; there is no check before the copy. What caps it is the guest's memory: at most
         // MAX_MEMORY_BYTES (256 MiB) through `PreviewLimits`, so one call copies at most that much.
         // Everything beyond the output limit is refused here and never kept or stored.
-        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.chars().any(char::is_control) {
-            return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
+        if name.is_empty()
+            || name.len() > 200
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+            || name.chars().any(char::is_control)
+        {
+            return Ok(Err(werr(
+                "worker.bad_output",
+                "an output name is a plain file name",
+                None,
+            )));
         }
         let replaced = self.outputs.iter().position(|(n, _, _)| *n == name);
         let count = self.outputs.len() + usize::from(replaced.is_none());
-        let bytes_after = self.out_bytes + bytes.len() - replaced.map(|i| self.outputs[i].2.len()).unwrap_or(0);
+        let bytes_after =
+            self.out_bytes + bytes.len() - replaced.map(|i| self.outputs[i].2.len()).unwrap_or(0);
         if count > MAX_OUTPUT_FILES || bytes_after > self.max_output {
             self.too_large = Some("output");
-            return Ok(Err(werr("worker.too_large", "the outputs exceed the limits of this run", None)));
+            return Ok(Err(werr(
+                "worker.too_large",
+                "the outputs exceed the limits of this run",
+                None,
+            )));
         }
         self.out_bytes = bytes_after;
         match replaced {
@@ -355,14 +472,34 @@ impl wit::i3cm::worker::host::Host for State {
         Ok(())
     }
 
-    async fn run_tool(&mut self, tool: String, _cmd: String, _args: Vec<String>, _env: Vec<(String, String)>, _files: Vec<ToolFile>, _timeout_s: u32) -> wasmtime::Result<Result<ToolResult, WError>> {
+    async fn run_tool(
+        &mut self,
+        tool: String,
+        _cmd: String,
+        _args: Vec<String>,
+        _env: Vec<(String, String)>,
+        _files: Vec<ToolFile>,
+        _timeout_s: u32,
+    ) -> wasmtime::Result<Result<ToolResult, WError>> {
         self.wanted_tool = Some(tool);
-        Ok(Err(werr("worker.needs_tools", "the preview offers no tools", Some("run this worker in a drone with a runner for the tool"))))
+        Ok(Err(werr(
+            "worker.needs_tools",
+            "the preview offers no tools",
+            Some("run this worker in a drone with a runner for the tool"),
+        )))
     }
 
-    async fn fetch_tool_file(&mut self, tool: String, _path: String) -> wasmtime::Result<Result<Vec<u8>, WError>> {
+    async fn fetch_tool_file(
+        &mut self,
+        tool: String,
+        _path: String,
+    ) -> wasmtime::Result<Result<Vec<u8>, WError>> {
         self.wanted_tool = Some(tool);
-        Ok(Err(werr("worker.needs_tools", "the preview offers no tools", Some("run this worker in a drone with a runner for the tool"))))
+        Ok(Err(werr(
+            "worker.needs_tools",
+            "the preview offers no tools",
+            Some("run this worker in a drone with a runner for the tool"),
+        )))
     }
 }
 
@@ -374,19 +511,33 @@ fn engine() -> IResult<Engine> {
 
 fn linker(engine: &Engine) -> IResult<Linker<State>> {
     let mut l: Linker<State> = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut l).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
-    wit::Worker::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut l, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+    wasmtime_wasi::p2::add_to_linker_async(&mut l)
+        .map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
+    wit::Worker::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut l, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
     Ok(l)
 }
 
 /// Check that `wasm` is a component of the worker world this kernel offers.
 pub fn check_component(wasm: &[u8]) -> IResult<()> {
     let engine = engine()?;
-    let comp = Component::new(&engine, wasm).map_err(|e| BaseError::invalid("worker.bad_component", "worker.wasm is not a WebAssembly component").with("reason", format!("{e:#}")))?;
+    let comp = Component::new(&engine, wasm).map_err(|e| {
+        BaseError::invalid(
+            "worker.bad_component",
+            "worker.wasm is not a WebAssembly component",
+        )
+        .with("reason", format!("{e:#}"))
+    })?;
     linker(&engine)?
         .instantiate_pre(&comp)
         .and_then(wit::WorkerPre::new)
-        .map_err(|e| BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel").with("reason", format!("{e:#}")))?;
+        .map_err(|e| {
+            BaseError::invalid(
+                "worker.bad_component",
+                "the component does not fit the worker world of this kernel",
+            )
+            .with("reason", format!("{e:#}"))
+        })?;
     Ok(())
 }
 
@@ -420,24 +571,43 @@ impl Workers {
         // packages whose signature check failed or that are no longer trusted: their cache files
         // go at once, whatever their age
         let mut revoked: Vec<String> = vec![];
-        let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|r| {
+                r.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
         names.sort();
         for d in names {
-            let Some(name) = d.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            let Some(name) = d.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
             if name.starts_with('.') {
                 continue;
             }
             let mut one = || -> std::result::Result<(Loaded, bool), String> {
-                let manifest_bytes = std::fs::read(d.join("worker.json")).map_err(|e| format!("worker.json: {e}"))?;
-                let manifest = Manifest::parse(&manifest_bytes).map_err(|e| e.description.to_string())?;
+                let manifest_bytes = std::fs::read(d.join("worker.json"))
+                    .map_err(|e| format!("worker.json: {e}"))?;
+                let manifest =
+                    Manifest::parse(&manifest_bytes).map_err(|e| e.description.to_string())?;
                 if manifest.name != name {
                     return Err(format!("worker.json names {}", manifest.name));
                 }
-                let record: InstallRecord = serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?).map_err(|e| format!("installed.json: {e}"))?;
-                let wasm = std::fs::read(d.join("worker.wasm")).map_err(|e| format!("worker.wasm: {e}"))?;
-                let pkg = std::fs::read(d.join("package.tar.gz")).map_err(|e| format!("package.tar.gz: {e}"))?;
+                let record: InstallRecord = serde_json::from_slice(
+                    &std::fs::read(d.join("installed.json"))
+                        .map_err(|e| format!("installed.json: {e}"))?,
+                )
+                .map_err(|e| format!("installed.json: {e}"))?;
+                let wasm = std::fs::read(d.join("worker.wasm"))
+                    .map_err(|e| format!("worker.wasm: {e}"))?;
+                let pkg = std::fs::read(d.join("package.tar.gz"))
+                    .map_err(|e| format!("package.tar.gz: {e}"))?;
                 if pkg.len() > MAX_PACKAGE_BYTES {
-                    return Err(format!("package.tar.gz is larger than {} MiB", MAX_PACKAGE_BYTES >> 20));
+                    return Err(format!(
+                        "package.tar.gz is larger than {} MiB",
+                        MAX_PACKAGE_BYTES >> 20
+                    ));
                 }
                 let sig = std::fs::read(d.join("package.tar.gz.sig")).ok();
                 // what runs is what was installed: any change since then and the worker stays off
@@ -446,7 +616,11 @@ impl Workers {
                     (None, None) => !record.signed,
                     _ => false,
                 };
-                if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
+                if sha256_hex(&pkg) != record.sha256
+                    || sha256_hex(&wasm) != record.wasm_sha256
+                    || sha256_hex(&manifest_bytes) != record.manifest_sha256
+                    || !sig_ok
+                {
                     revoked.extend([record.sha256.clone(), sha256_hex(&pkg)]);
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
@@ -471,10 +645,25 @@ impl Workers {
                 // compiled once per package and wasmtime: later loads take the precompiled code,
                 // and only after the checks above (an untrusted package never loads from it)
                 let started = Instant::now();
-                let (comp, fresh) = cache.component(&record.sha256, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
-                let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
+                let (comp, fresh) = cache
+                    .component(&record.sha256, &pkg_wasm)
+                    .map_err(|e| format!("worker.wasm: {e:#}"))?;
+                let pre = linker
+                    .instantiate_pre(&comp)
+                    .and_then(wit::WorkerPre::new)
+                    .map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 tracing::info!(worker = %name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "worker loaded");
-                Ok((Loaded { manifest, record, sig, key, pre, dir: d.clone() }, fresh))
+                Ok((
+                    Loaded {
+                        manifest,
+                        record,
+                        sig,
+                        key,
+                        pre,
+                        dir: d.clone(),
+                    },
+                    fresh,
+                ))
             };
             match one() {
                 Ok((l, fresh)) => {
@@ -504,7 +693,15 @@ impl Workers {
             });
         }
         let slot_count = worker_slots();
-        Ok(Workers { engine, stop, loaded, broken, slots: Arc::new(tokio::sync::Semaphore::new(slot_count)), slot_count, compiled })
+        Ok(Workers {
+            engine,
+            stop,
+            loaded,
+            broken,
+            slots: Arc::new(tokio::sync::Semaphore::new(slot_count)),
+            slot_count,
+            compiled,
+        })
     }
 
     /// The installed workers: name, version, description, tools, signature, and the ones that
@@ -535,12 +732,23 @@ impl Workers {
     /// replaced since the start is not handed out until the next start.
     pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, bool, String)> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
-        let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
+        let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| {
+            BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string())
+        })?;
         if sha256_hex(&pkg) != l.record.sha256 {
-            return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
+            return Err(BaseError::conflict(
+                "worker.changed",
+                "the installed package changed since the start",
+            )
+            .with("worker", name.to_string()));
         }
         // the signature and trust as checked at load, whatever the files say now
-        Ok((pkg, l.sig.clone(), l.key.is_some(), l.manifest.version.clone()))
+        Ok((
+            pkg,
+            l.sig.clone(),
+            l.key.is_some(),
+            l.manifest.version.clone(),
+        ))
     }
 
     /// Whether a worker is installed and runs without tools (checked before inputs are read);
@@ -556,11 +764,23 @@ impl Workers {
     /// Run a worker on the inputs, without tools; nothing is stored. Outputs as base64.
     /// Previews over the number of slots wait up to [`SLOT_WAIT`], then `worker.busy`.
     pub async fn preview(&self, name: &str, task: &str, inputs: Vec<Input>) -> IResult<Value> {
-        let permit = match tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await {
+        let permit = match tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
+        {
             Ok(Ok(p)) => p,
             _ => return Err(busy(name)),
         };
-        let out = self.run(name, task, inputs, RunLimits { timeout: PREVIEW_TIMEOUT, max_output: MAX_OUTPUT_BYTES }, permit).await?;
+        let out = self
+            .run(
+                name,
+                task,
+                inputs,
+                RunLimits {
+                    timeout: PREVIEW_TIMEOUT,
+                    max_output: MAX_OUTPUT_BYTES,
+                },
+                permit,
+            )
+            .await?;
         use base64::Engine as _;
         let mut v = out.value;
         let blobs: Vec<Value> = out
@@ -574,26 +794,56 @@ impl Workers {
 
     /// Run a worker for module code (`run-worker`) in one of the process's slots, waiting at most
     /// until the deadline; outputs as bytes for the caller to store.
-    pub async fn run_for_module(&self, name: &str, task: &str, inputs: Vec<Input>, timeout: Duration) -> IResult<RunOut> {
+    pub async fn run_for_module(
+        &self,
+        name: &str,
+        task: &str,
+        inputs: Vec<Input>,
+        timeout: Duration,
+    ) -> IResult<RunOut> {
         let started = Instant::now();
         let permit = match tokio::time::timeout(timeout, self.slots.clone().acquire_owned()).await {
             Ok(Ok(p)) => p,
             _ => return Err(busy(name)),
         };
         let left = timeout.saturating_sub(started.elapsed());
-        self.run(name, task, inputs, RunLimits { timeout: left.min(PREVIEW_TIMEOUT), max_output: MAX_MODULE_OUTPUT_BYTES }, permit).await
+        self.run(
+            name,
+            task,
+            inputs,
+            RunLimits {
+                timeout: left.min(PREVIEW_TIMEOUT),
+                max_output: MAX_MODULE_OUTPUT_BYTES,
+            },
+            permit,
+        )
+        .await
     }
 
     /// Run a worker without tools within `limits`.
     /// `permit`: the slot; it moves into the worker's thread and is given back only when that
     /// thread ends, also when the caller went away meanwhile (a cancelled request).
-    async fn run(&self, name: &str, task: &str, inputs: Vec<Input>, limits: RunLimits, permit: tokio::sync::OwnedSemaphorePermit) -> IResult<RunOut> {
+    async fn run(
+        &self,
+        name: &str,
+        task: &str,
+        inputs: Vec<Input>,
+        limits: RunLimits,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> IResult<RunOut> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         if !l.manifest.tools.is_empty() {
             return Err(needs_tools(name, &l.manifest.tools.join(", ")));
         }
         check_inputs(&inputs)?;
-        let refs: Vec<InputRef> = inputs.iter().map(|i| InputRef { name: i.name.clone(), media_type: i.media_type.clone(), size: i.bytes.len() as u64 }).collect();
+        let refs: Vec<InputRef> = inputs
+            .iter()
+            .map(|i| InputRef {
+                name: i.name.clone(),
+                media_type: i.media_type.clone(),
+                size: i.bytes.len() as u64,
+            })
+            .collect();
         let state = State {
             table: ResourceTable::new(),
             wasi: WasiCtx::builder().build(),
@@ -608,7 +858,10 @@ impl Workers {
             too_large: None,
         };
         let timeout = limits.timeout.max(Duration::from_millis(TICK_MS));
-        let timed_out = || BaseError::invalid("worker.timeout", "the worker ran out of time").with("seconds", timeout.as_secs_f64());
+        let timed_out = || {
+            BaseError::invalid("worker.timeout", "the worker ran out of time")
+                .with("seconds", timeout.as_secs_f64())
+        };
         // the worker computes on a thread of the blocking pool with a runtime of its own: it never
         // holds a thread that serves requests (the caller holds a slot meanwhile)
         let (engine, pre, task) = (self.engine.clone(), l.pre.clone(), task.to_string());
@@ -616,7 +869,10 @@ impl Workers {
         let joined = tokio::task::spawn_blocking(move || {
             // held by this thread until it ends
             let _slot = permit;
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
             let mut store = wasmtime::Store::new(&engine, state);
             store.limiter(|s| &mut s.limits);
             store.set_epoch_deadline((timeout.as_millis() as u64 / TICK_MS).max(1));
@@ -643,22 +899,45 @@ impl Workers {
         if let Some(t) = &st.wanted_tool {
             return Err(needs_tools(name, t));
         }
-        let too_large = |what: &str| BaseError::invalid("worker.too_large", "the outputs exceed the limits").with("what", what.to_string()).with("maxBytes", limits.max_output).with("maxFiles", MAX_OUTPUT_FILES);
+        let too_large = |what: &str| {
+            BaseError::invalid("worker.too_large", "the outputs exceed the limits")
+                .with("what", what.to_string())
+                .with("maxBytes", limits.max_output)
+                .with("maxFiles", MAX_OUTPUT_FILES)
+        };
         if let Some(what) = st.too_large {
             return Err(too_large(what));
         }
         let out = match res {
             Err(trap) => {
-                if trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= timeout.as_millis() as u64 {
+                if trap
+                    .downcast_ref::<wasmtime::Trap>()
+                    .is_some_and(|t| *t == wasmtime::Trap::Interrupt)
+                    || ms >= timeout.as_millis() as u64
+                {
                     return Err(timed_out());
                 }
                 if st.limits.refused {
-                    return Err(BaseError::invalid("worker.out_of_memory", "the worker needed more memory than allowed").with("worker", name.to_string()).with("maxBytes", MAX_MEMORY_BYTES));
+                    return Err(BaseError::invalid(
+                        "worker.out_of_memory",
+                        "the worker needed more memory than allowed",
+                    )
+                    .with("worker", name.to_string())
+                    .with("maxBytes", MAX_MEMORY_BYTES));
                 }
-                return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")));
+                return Err(BaseError::invalid("worker.trap", "the worker failed")
+                    .with("worker", name.to_string())
+                    .with("detail", format!("{trap:#}")));
             }
             Ok(Err(e)) => {
-                let mut err = BaseError::new(i3cm_core::ErrorKind::Unprocessable, "worker.failed", "the worker refused the task").with("worker", name.to_string()).with("workerErrorId", e.error_id).with("workerDescription", e.description);
+                let mut err = BaseError::new(
+                    i3cm_core::ErrorKind::Unprocessable,
+                    "worker.failed",
+                    "the worker refused the task",
+                )
+                .with("worker", name.to_string())
+                .with("workerErrorId", e.error_id)
+                .with("workerDescription", e.description);
                 if let Some(h) = e.hint {
                     err = err.with("workerHint", h);
                 }
@@ -668,16 +947,31 @@ impl Workers {
         };
         // everything the worker hands back counts: texts with their names, note, tool version,
         // metrics, names of blobs, and the files
-        let answer_bytes: usize = out.texts.iter().map(|(k, t)| k.len() + t.len()).sum::<usize>()
+        let answer_bytes: usize = out
+            .texts
+            .iter()
+            .map(|(k, t)| k.len() + t.len())
+            .sum::<usize>()
             + out.note.as_ref().map_or(0, String::len)
             + out.tool_version.as_ref().map_or(0, String::len)
             + out.metrics.iter().map(|(k, _)| k.len() + 8).sum::<usize>()
             + out.blobs.iter().map(String::len).sum::<usize>();
-        if answer_bytes + st.out_bytes > limits.max_output || out.metrics.len() > 1000 || out.blobs.len() > MAX_OUTPUT_FILES {
+        if answer_bytes + st.out_bytes > limits.max_output
+            || out.metrics.len() > 1000
+            || out.blobs.len() > MAX_OUTPUT_FILES
+        {
             return Err(too_large("texts"));
         }
-        let texts: Map<String, Value> = out.texts.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-        let metrics: Map<String, Value> = out.metrics.into_iter().map(|(k, v)| (k, json!(v))).collect();
+        let texts: Map<String, Value> = out
+            .texts
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        let metrics: Map<String, Value> = out
+            .metrics
+            .into_iter()
+            .map(|(k, v)| (k, json!(v)))
+            .collect();
         Ok(RunOut {
             value: json!({
                 "worker": name, "version": l.manifest.version,
@@ -766,8 +1060,15 @@ fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     k[..32].copy_from_slice(key);
     let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
     let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let inner = sha2::Sha256::new().chain_update(&ipad).chain_update(data).finalize();
-    sha2::Sha256::new().chain_update(&opad).chain_update(inner).finalize().into()
+    let inner = sha2::Sha256::new()
+        .chain_update(&ipad)
+        .chain_update(data)
+        .finalize();
+    sha2::Sha256::new()
+        .chain_update(&opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
 }
 
 /// Equal without an early exit.
@@ -780,7 +1081,12 @@ impl Cache {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut h);
-        Cache { dir: workers.join(".cache"), engine: engine.clone(), hash: format!("{:016x}", h.finish()), key }
+        Cache {
+            dir: workers.join(".cache"),
+            engine: engine.clone(),
+            hash: format!("{:016x}", h.finish()),
+            key,
+        }
     }
 
     fn file_name(&self, sha: &str) -> String {
@@ -806,7 +1112,7 @@ impl Cache {
     /// afterwards changes nothing. `create`: a missing directory is made with mode 0700.
     #[cfg(unix)]
     fn open_dir(&self, create: bool) -> DirState {
-        use rustix::fs::{fstat, mkdirat, openat, FileType, Mode, OFlags, CWD};
+        use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, mkdirat, openat};
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = match openat(CWD, &self.dir, flags, Mode::empty()) {
             Ok(fd) => fd,
@@ -823,9 +1129,14 @@ impl Cache {
             Err(rustix::io::Errno::NOENT) => return DirState::Missing,
             Err(_) => return DirState::Bad,
         };
-        let Ok(st) = fstat(&fd) else { return DirState::Bad };
+        let Ok(st) = fstat(&fd) else {
+            return DirState::Bad;
+        };
         let uid = unsafe { libc::geteuid() };
-        if FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid && st.st_mode & 0o022 == 0 {
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory
+            && st.st_uid == uid
+            && st.st_mode & 0o022 == 0
+        {
             DirState::Ok(fd)
         } else {
             DirState::Bad
@@ -842,7 +1153,12 @@ impl Cache {
     }
 
     #[cfg(unix)]
-    fn component_cached(&self, key: &[u8; 32], sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
+    fn component_cached(
+        &self,
+        key: &[u8; 32],
+        sha: &str,
+        wasm: &[u8],
+    ) -> wasmtime::Result<(Component, bool)> {
         let name = self.file_name(sha);
         let dir = match self.open_dir(false) {
             DirState::Bad => {
@@ -869,7 +1185,9 @@ impl Cache {
                         let _ = file.set_modified(std::time::SystemTime::now());
                         return Ok((c, false));
                     }
-                    Err(e) => tracing::warn!(file = %name, "precompiled worker not usable, compiling again: {e:#}"),
+                    Err(e) => {
+                        tracing::warn!(file = %name, "precompiled worker not usable, compiling again: {e:#}")
+                    }
                 }
             } else {
                 tracing::warn!(file = %name, "precompiled worker without a valid signature of this instance (or too short); removed, compiling again");
@@ -885,7 +1203,9 @@ impl Cache {
             Some(fd) => Self::store_at(&fd, &name, &file),
             None => match self.open_dir(true) {
                 DirState::Ok(fd) => Self::store_at(&fd, &name, &file),
-                _ => Err(std::io::Error::other("the cache directory is not the server's own")),
+                _ => Err(std::io::Error::other(
+                    "the cache directory is not the server's own",
+                )),
             },
         };
         if let Err(e) = stored {
@@ -899,11 +1219,16 @@ impl Cache {
     /// acceptable (removed, logged).
     #[cfg(unix)]
     fn read_at(dir: &rustix::fd::OwnedFd, name: &str) -> Option<(Vec<u8>, std::fs::File)> {
-        use rustix::fs::{openat, AtFlags, Mode, OFlags};
+        use rustix::fs::{AtFlags, Mode, OFlags, openat};
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         let uid = unsafe { libc::geteuid() };
-        let fd = match openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        let fd = match openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => return None,
             Err(e) => {
@@ -928,12 +1253,20 @@ impl Cache {
     /// link), then renamed in the same directory.
     #[cfg(unix)]
     fn store_at(dir: &rustix::fd::OwnedFd, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        use rustix::fs::{openat, renameat, Mode, OFlags};
+        use rustix::fs::{Mode, OFlags, openat, renameat};
         use std::io::Write;
         let tmp = format!(".tmp-{}", uuid::Uuid::new_v4().simple());
-        let fd = openat(dir, tmp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))?;
+        let fd = openat(
+            dir,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
         let mut f = std::fs::File::from(fd);
-        let written = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| renameat(dir, tmp.as_str(), dir, name).map_err(std::io::Error::from));
+        let written = f
+            .write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .and_then(|_| renameat(dir, tmp.as_str(), dir, name).map_err(std::io::Error::from));
         if written.is_err() {
             // a failed write leaves no temporary file behind
             let _ = rustix::fs::unlinkat(dir, tmp.as_str(), rustix::fs::AtFlags::empty());
@@ -953,14 +1286,19 @@ impl Cache {
                 return None;
             }
         };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let mut out = vec![];
         for e in rustix::fs::Dir::read_from(&fd).ok()?.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             if n == "." || n == ".." {
                 continue;
             }
-            let age = rustix::fs::statat(&fd, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map(|st| Duration::from_secs((now - i64::from(st.st_mtime)).max(0) as u64)).unwrap_or_default();
+            let age = rustix::fs::statat(&fd, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| Duration::from_secs((now - i64::from(st.st_mtime)).max(0) as u64))
+                .unwrap_or_default();
             out.push((n, age));
         }
         Some((fd, out))
@@ -971,7 +1309,9 @@ impl Cache {
     fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
         #[cfg(unix)]
         {
-            let Some((fd, names)) = self.entries() else { return };
+            let Some((fd, names)) = self.entries() else {
+                return;
+            };
             let prefix = format!("{sha}-");
             for (n, _) in names {
                 if n.starts_with(&prefix) && n.ends_with(".cwasm") && !keep.contains(&n) {
@@ -991,7 +1331,9 @@ impl Cache {
     fn prune(&self, keep: &std::collections::BTreeSet<String>) {
         #[cfg(unix)]
         {
-            let Some((fd, names)) = self.entries() else { return };
+            let Some((fd, names)) = self.entries() else {
+                return;
+            };
             let ours = format!("-{}.cwasm", self.hash);
             for (n, age) in names {
                 let remove = if n.starts_with(".tmp-") {
@@ -1024,30 +1366,52 @@ fn verdict_name(v: Verdict) -> &'static str {
 }
 
 fn busy(name: &str) -> BaseError {
-    BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time").with("worker", name.to_string())
+    BaseError::new(
+        i3cm_core::ErrorKind::Unavailable,
+        "worker.busy",
+        "too many workers run at the same time",
+    )
+    .with("worker", name.to_string())
 }
 
 fn unknown(name: &str) -> BaseError {
-    BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.to_string())
+    BaseError::not_found("worker.unknown", "no such worker installed")
+        .with("worker", name.to_string())
 }
 
 fn needs_tools(name: &str, tools: &str) -> BaseError {
-    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none").with("worker", name.to_string()).with("tools", tools.to_string())
+    BaseError::invalid(
+        "worker.needs_tools",
+        "the worker runs tools, the preview offers none",
+    )
+    .with("worker", name.to_string())
+    .with("tools", tools.to_string())
 }
 
 /// Count, size and names of the inputs of a preview.
 pub fn check_inputs(inputs: &[Input]) -> IResult<()> {
     if inputs.len() > MAX_INPUTS {
-        return Err(BaseError::invalid("worker.too_large", "too many inputs").with("what", "inputs").with("max", MAX_INPUTS));
+        return Err(BaseError::invalid("worker.too_large", "too many inputs")
+            .with("what", "inputs")
+            .with("max", MAX_INPUTS));
     }
     let total: usize = inputs.iter().map(|i| i.bytes.len()).sum();
     if total > MAX_INPUT_BYTES {
-        return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES));
+        return Err(BaseError::invalid(
+            "worker.too_large",
+            "the inputs exceed the limits of the preview",
+        )
+        .with("what", "inputs")
+        .with("maxBytes", MAX_INPUT_BYTES));
     }
     let mut seen = std::collections::BTreeSet::new();
     for i in inputs {
         if i.name.is_empty() || i.name.len() > 200 || !seen.insert(i.name.as_str()) {
-            return Err(BaseError::invalid("worker.bad_input", "every input has its own, non-empty name").with("name", i.name.clone()));
+            return Err(BaseError::invalid(
+                "worker.bad_input",
+                "every input has its own, non-empty name",
+            )
+            .with("name", i.name.clone()));
         }
     }
     Ok(())
@@ -1063,26 +1427,73 @@ mod tests {
     fn hmac_sha256_known_answer() {
         let mut key = [0u8; 32];
         key[..20].fill(0x0b);
-        assert_eq!(hex::encode(hmac_sha256(&key, b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+        assert_eq!(
+            hex::encode(hmac_sha256(&key, b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
     }
 
     #[test]
     fn manifests_are_checked() {
-        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","tools":[]}"#).is_ok());
-        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.7"}"#).is_ok());
+        assert!(
+            Manifest::parse(
+                br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","tools":[]}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.7"}"#)
+                .is_ok()
+        );
         assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["md","content","dms:md"]}"#).is_ok());
         assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["Md File"]}"#).unwrap_err().error_id, "worker.bad_manifest");
-        assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#).unwrap_err().error_id, "worker.bad_world");
-        assert_eq!(Manifest::parse(br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#).unwrap_err().error_id, "worker.bad_manifest");
-        assert_eq!(Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#).unwrap_err().error_id, "worker.bad_manifest");
+        assert_eq!(
+            Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#)
+                .unwrap_err()
+                .error_id,
+            "worker.bad_world"
+        );
+        assert_eq!(
+            Manifest::parse(
+                br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#
+            )
+            .unwrap_err()
+            .error_id,
+            "worker.bad_manifest"
+        );
+        assert_eq!(
+            Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#)
+                .unwrap_err()
+                .error_id,
+            "worker.bad_manifest"
+        );
     }
 
     #[test]
     fn inputs_are_limited() {
-        let i = |n: &str, len: usize| Input { name: n.into(), media_type: "text/markdown".into(), bytes: vec![b'a'; len] };
+        let i = |n: &str, len: usize| Input {
+            name: n.into(),
+            media_type: "text/markdown".into(),
+            bytes: vec![b'a'; len],
+        };
         assert!(check_inputs(&[i("md", 10)]).is_ok());
-        assert_eq!(check_inputs(&[i("md", 1), i("md", 1)]).unwrap_err().error_id, "worker.bad_input");
-        assert_eq!(check_inputs(&(0..17).map(|k| i(&format!("i{k}"), 1)).collect::<Vec<_>>()).unwrap_err().error_id, "worker.too_large");
-        assert_eq!(check_inputs(&[i("a", MAX_INPUT_BYTES), i("b", 1)]).unwrap_err().error_id, "worker.too_large");
+        assert_eq!(
+            check_inputs(&[i("md", 1), i("md", 1)])
+                .unwrap_err()
+                .error_id,
+            "worker.bad_input"
+        );
+        assert_eq!(
+            check_inputs(&(0..17).map(|k| i(&format!("i{k}"), 1)).collect::<Vec<_>>())
+                .unwrap_err()
+                .error_id,
+            "worker.too_large"
+        );
+        assert_eq!(
+            check_inputs(&[i("a", MAX_INPUT_BYTES), i("b", 1)])
+                .unwrap_err()
+                .error_id,
+            "worker.too_large"
+        );
     }
 }

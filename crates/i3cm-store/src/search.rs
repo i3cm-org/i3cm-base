@@ -10,14 +10,14 @@
 //! Rights, deletion and placements are not in the index: a search joins the object's state and
 //! checks the rights per type part with the same SQL as the lists.
 
-use crate::context::{db, Ctx};
-use crate::schema::{col, type_table};
-use crate::sql::{refs, Param};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::schema::{col, type_table};
+use crate::sql::{Param, refs};
 use i3cm_core::catalog::{Art, ValueType};
-use i3cm_core::values::{display, Col};
+use i3cm_core::values::{Col, display};
 use i3cm_core::{BaseError, ErrorKind, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -48,14 +48,20 @@ pub const MAX_WHERE_BYTES: usize = 4096;
 pub fn default_configs() -> Vec<String> {
     let parse = |raw: &str| {
         let mut out: Vec<String> = vec![];
-        for c in raw.split(',').map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty()) {
+        for c in raw
+            .split(',')
+            .map(|c| c.trim().to_lowercase())
+            .filter(|c| !c.is_empty())
+        {
             if !out.contains(&c) {
                 out.push(c);
             }
         }
         out
     };
-    let out = std::env::var("I3CM_SEARCH_CONFIGS").map(|v| parse(&v)).unwrap_or_default();
+    let out = std::env::var("I3CM_SEARCH_CONFIGS")
+        .map(|v| parse(&v))
+        .unwrap_or_default();
     if out.is_empty() {
         parse(DEFAULT_CONFIGS)
     } else {
@@ -65,7 +71,10 @@ pub fn default_configs() -> Vec<String> {
 
 /// A configuration name as PostgreSQL knows it: letters, digits and `_`.
 fn valid_cfg_name(c: &str) -> bool {
-    !c.is_empty() && c.len() <= 63 && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    !c.is_empty()
+        && c.len() <= 63
+        && c.chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
 /// The language whose display names go into rows of a configuration: `german*` German,
@@ -88,9 +97,18 @@ pub fn lang_of_cfg(cfg: &str, list: &[String]) -> String {
         ("turkish", "tr"),
         ("hungarian", "hu"),
     ];
-    let of = |c: &str| LANGS.iter().find(|(p, _)| c.starts_with(p)).map(|(_, l)| l.to_string());
+    let of = |c: &str| {
+        LANGS
+            .iter()
+            .find(|(p, _)| c.starts_with(p))
+            .map(|(_, l)| l.to_string())
+    };
     if cfg == "simple" {
-        return list.iter().filter(|c| c.as_str() != "simple").find_map(|c| of(c)).unwrap_or_else(|| i3cm_core::i18n::DEFAULT_LANG.to_string());
+        return list
+            .iter()
+            .filter(|c| c.as_str() != "simple")
+            .find_map(|c| of(c))
+            .unwrap_or_else(|| i3cm_core::i18n::DEFAULT_LANG.to_string());
     }
     of(cfg).unwrap_or_else(|| i3cm_core::i18n::DEFAULT_LANG.to_string())
 }
@@ -133,7 +151,10 @@ pub fn index_word(p: &str) -> bool {
 /// The terms of a query for the term limit: its words as the rows split them (`a/b/c` is three,
 /// a quoted phrase one per word), without `or`.
 pub fn count_terms(q: &str) -> usize {
-    simple_text(q).split_whitespace().filter(|w| *w != "or").count()
+    simple_text(q)
+        .split_whitespace()
+        .filter(|w| *w != "or")
+        .count()
 }
 
 /// A query in web search syntax rewritten for `simple` rows: words inside a term are split as the
@@ -146,7 +167,10 @@ pub fn simple_query(q: &str) -> String {
         if rest.is_empty() {
             break;
         }
-        let neg = rest.starts_with("-\"") || (rest.starts_with('-') && rest.len() > 1 && !rest[1..].starts_with(char::is_whitespace));
+        let neg = rest.starts_with("-\"")
+            || (rest.starts_with('-')
+                && rest.len() > 1
+                && !rest[1..].starts_with(char::is_whitespace));
         let body = if neg { &rest[1..] } else { rest };
         let (term, next, quoted) = if let Some(b) = body.strip_prefix('"') {
             match b.find('"') {
@@ -167,7 +191,11 @@ pub fn simple_query(q: &str) -> String {
         if words.is_empty() {
             continue;
         }
-        let t = if words.len() > 1 || quoted { format!("\"{}\"", words.join(" ")) } else { words[0].to_string() };
+        let t = if words.len() > 1 || quoted {
+            format!("\"{}\"", words.join(" "))
+        } else {
+            words[0].to_string()
+        };
         out.push(if neg { format!("-{t}") } else { t });
     }
     out.join(" ")
@@ -205,22 +233,56 @@ impl SearchQuery {
     /// finds the types without a default view too unless it sends `"all": false`, and its hits
     /// carry no `defaultViews`.
     pub fn from_json(text: &str) -> Result<SearchQuery> {
-        let v: Value = serde_json::from_str(text).map_err(|e| BaseError::invalid("search.bad_request", format!("the request is not JSON: {e}")))?;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.trim().is_empty());
+        let v: Value = serde_json::from_str(text).map_err(|e| {
+            BaseError::invalid(
+                "search.bad_request",
+                format!("the request is not JSON: {e}"),
+            )
+        })?;
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|x| !x.trim().is_empty())
+        };
         let types = match v.get("types") {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-            Some(Value::String(t)) => t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(t)) => t
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
             _ => vec![],
         };
         let room = match s("room") {
             None => None,
-            Some(x) => Some(Uuid::parse_str(x.trim()).map_err(|_| BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.clone()))?),
+            Some(x) => Some(Uuid::parse_str(x.trim()).map_err(|_| {
+                BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.clone())
+            })?),
         };
         let limit = v.get("limit").and_then(Value::as_i64).unwrap_or(20);
         if !(1..=100).contains(&limit) {
-            return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", limit));
+            return Err(
+                BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", limit),
+            );
         }
-        Ok(SearchQuery { q: s("q").unwrap_or_default(), types, room, where_: s("where"), cfg: s("cfg"), limit, after: s("after"), prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false), all: v.get("all").and_then(Value::as_bool).unwrap_or(true), views: false, declared: false })
+        Ok(SearchQuery {
+            q: s("q").unwrap_or_default(),
+            types,
+            room,
+            where_: s("where"),
+            cfg: s("cfg"),
+            limit,
+            after: s("after"),
+            prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(false),
+            all: v.get("all").and_then(Value::as_bool).unwrap_or(true),
+            views: false,
+            declared: false,
+        })
     }
 }
 
@@ -254,7 +316,12 @@ impl Store {
     /// Whether an update of attribute `attr` of type part `t` changes what the index holds: it is
     /// searchable, or a display name uses it.
     pub(crate) fn search_relevant(&self, t: &str, attr: &str) -> bool {
-        self.name_vars.contains(attr) || self.model.type_def(t).is_some_and(|d| d.attributes.iter().any(|a| a.name == attr && a.searchable.is_some()))
+        self.name_vars.contains(attr)
+            || self.model.type_def(t).is_some_and(|d| {
+                d.attributes
+                    .iter()
+                    .any(|a| a.name == attr && a.searchable.is_some())
+            })
     }
 
     /// The configurations a tenant's rows are built with: its list (or the default) with
@@ -266,8 +333,13 @@ impl Store {
         let mut out: Vec<String> = vec![];
         let mut warnings = vec![];
         for c in list {
-            let e = if c == "german_compound" && !self.compound { "german".to_string() } else { c.clone() };
-            if !valid_cfg_name(&e) || (!self.ts_configs.is_empty() && !self.ts_configs.contains(&e)) {
+            let e = if c == "german_compound" && !self.compound {
+                "german".to_string()
+            } else {
+                c.clone()
+            };
+            if !valid_cfg_name(&e) || (!self.ts_configs.is_empty() && !self.ts_configs.contains(&e))
+            {
                 warnings.push(json!({"id": "config.unknown", "config": c,
                     "description": "PostgreSQL does not know this text search configuration; it is left out",
                     "hint": "correct I3CM_SEARCH_CONFIGS or the tenant's list (PUT /v1/tenant/search-configs)"}));
@@ -291,7 +363,10 @@ impl Store {
     /// The text search configurations PostgreSQL knows (empty when they cannot be read).
     pub(crate) async fn known_ts_configs(&self) -> BTreeSet<String> {
         let rows = match self.client().await {
-            Ok(c) => c.query("SELECT cfgname::text FROM pg_ts_config", &[]).await.map(|r| r.iter().map(|r| r.get::<_, String>(0)).collect()),
+            Ok(c) => c
+                .query("SELECT cfgname::text FROM pg_ts_config", &[])
+                .await
+                .map(|r| r.iter().map(|r| r.get::<_, String>(0)).collect()),
             Err(_) => return BTreeSet::new(),
         };
         rows.unwrap_or_else(|e| {
@@ -315,13 +390,24 @@ impl Store {
     }
 
     async fn tenant_configs<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<String>> {
-        let l: Option<Vec<String>> = c.query_opt("SELECT search_configs FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.and_then(|r| r.get(0));
+        let l: Option<Vec<String>> = c
+            .query_opt("SELECT search_configs FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get(0));
         Ok(l.unwrap_or_else(default_configs))
     }
 
     /// Rewrite the index rows of the objects an order changed, from its end state, inside its
     /// transaction. Rows of type parts the objects no longer carry go (detached types).
-    pub(crate) async fn index_written<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &BTreeSet<Uuid>, detached: &BTreeSet<Uuid>, txn: i64) -> Result<()> {
+    pub(crate) async fn index_written<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        ids: &BTreeSet<Uuid>,
+        detached: &BTreeSet<Uuid>,
+        txn: i64,
+    ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -329,15 +415,28 @@ impl Store {
         let (cfgs, _) = self.effective_configs(&list);
         let ids: Vec<Uuid> = ids.iter().copied().collect();
         let versions: HashMap<Uuid, i64> = ids.iter().map(|i| (*i, txn)).collect();
-        let prune: Vec<Uuid> = ids.iter().copied().filter(|i| detached.contains(i)).collect();
-        self.index_objects(c, ctx.tenant, &cfgs, &ids, &versions, &prune).await
+        let prune: Vec<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|i| detached.contains(i))
+            .collect();
+        self.index_objects(c, ctx.tenant, &cfgs, &ids, &versions, &prune)
+            .await
     }
 
     /// Build and write the rows of `ids` for `cfgs`, each with the version in `versions`: a row
     /// is only written over one of the same or an older version, so an order or rebuild that read
     /// an older state never overwrites a newer one. For the objects in `prune`, rows of other
     /// type parts or configurations go (up to their version).
-    pub(crate) async fn index_objects<C: GenericClient>(&self, c: &C, tenant: Uuid, cfgs: &[String], ids: &[Uuid], versions: &HashMap<Uuid, i64>, prune: &[Uuid]) -> Result<()> {
+    pub(crate) async fn index_objects<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        cfgs: &[String],
+        ids: &[Uuid],
+        versions: &HashMap<Uuid, i64>,
+        prune: &[Uuid],
+    ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -354,7 +453,10 @@ impl Store {
                 attached.entry(r.get(0)).or_default().insert(t);
             }
         }
-        let parts: HashMap<Uuid, BTreeSet<String>> = attached.iter().map(|(id, set)| (*id, self.model.table_types(set))).collect();
+        let parts: HashMap<Uuid, BTreeSet<String>> = attached
+            .iter()
+            .map(|(id, set)| (*id, self.model.table_types(set)))
+            .collect();
         // attributes per type part that has any (names and searchable values)
         let mut attrs: HashMap<(Uuid, String), Map<String, Value>> = HashMap::new();
         let mut by_type: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
@@ -364,7 +466,9 @@ impl Store {
             }
         }
         for (t, objs) in &by_type {
-            let Some(def) = self.model.type_def(t) else { continue };
+            let Some(def) = self.model.type_def(t) else {
+                continue;
+            };
             if def.attributes.is_empty() {
                 continue;
             }
@@ -389,7 +493,17 @@ impl Store {
             }
         }
         // texts of the objects whose parts declare any
-        let with_texts: Vec<Uuid> = parts.iter().filter(|(_, set)| set.iter().any(|t| self.model.type_def(t).is_some_and(|d| !d.text_types.is_empty()))).map(|(id, _)| *id).collect();
+        let with_texts: Vec<Uuid> = parts
+            .iter()
+            .filter(|(_, set)| {
+                set.iter().any(|t| {
+                    self.model
+                        .type_def(t)
+                        .is_some_and(|d| !d.text_types.is_empty())
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
         let mut texts: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
         if !with_texts.is_empty() {
             for r in c
@@ -415,27 +529,48 @@ impl Store {
                         }
                     }
                     for x in &a.attributes {
-                        all.entry(x.name.clone()).or_insert_with(|| Value::String(String::new()));
+                        all.entry(x.name.clone())
+                            .or_insert_with(|| Value::String(String::new()));
                     }
                 }
                 let own = attrs.get(&(*id, t.clone()));
                 let mine: Vec<&(String, String)> = texts
                     .get(id)
-                    .map(|v| v.iter().filter(|(tt, _)| self.model.text_type(tt).is_some_and(|d| d.owner == *t && d.search)).collect())
+                    .map(|v| {
+                        v.iter()
+                            .filter(|(tt, _)| {
+                                self.model
+                                    .text_type(tt)
+                                    .is_some_and(|d| d.owner == *t && d.search)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 for cfg in cfgs {
                     let lang = lang_of_cfg(cfg, cfgs);
                     let mut w: [String; 4] = Default::default();
-                    w[0] = self.i18n.name_or_default(&lang, t, &all).unwrap_or_default();
+                    w[0] = self
+                        .i18n
+                        .name_or_default(&lang, t, &all)
+                        .unwrap_or_default();
                     for a in def.attributes.iter().filter(|a| a.searchable.is_some()) {
-                        let Some(v) = own.and_then(|m| m.get(&a.name)) else { continue };
+                        let Some(v) = own.and_then(|m| m.get(&a.name)) else {
+                            continue;
+                        };
                         let text = match &a.vt {
                             ValueType::Enum { .. } => {
                                 let vals: Vec<String> = match v {
                                     Value::Array(xs) => xs.iter().map(display).collect(),
                                     x => vec![display(x)],
                                 };
-                                vals.iter().map(|x| self.i18n.enum_label(&lang, t, &a.name, x).unwrap_or_else(|| x.clone())).collect::<Vec<_>>().join(" ")
+                                vals.iter()
+                                    .map(|x| {
+                                        self.i18n
+                                            .enum_label(&lang, t, &a.name, x)
+                                            .unwrap_or_else(|| x.clone())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
                             }
                             _ => display(v),
                         };
@@ -451,7 +586,11 @@ impl Store {
                         w[k].push_str(&text);
                     }
                     for (tt, content) in &mine {
-                        let k = if self.model.text_type(tt).is_some_and(|d| d.derived) { 3 } else { 2 };
+                        let k = if self.model.text_type(tt).is_some_and(|d| d.derived) {
+                            3
+                        } else {
+                            2
+                        };
                         if !w[k].is_empty() {
                             w[k].push_str("\n\n");
                         }
@@ -462,11 +601,19 @@ impl Store {
                             *x = simple_text(x);
                         }
                     }
-                    out.push(Row { object: *id, type_name: t.clone(), cfg: cfg.clone(), w, txn });
+                    out.push(Row {
+                        object: *id,
+                        type_name: t.clone(),
+                        cfg: cfg.clone(),
+                        w,
+                        txn,
+                    });
                 }
             }
         }
-        let (big, small): (Vec<&Row>, Vec<&Row>) = out.iter().partition(|r| r.w.iter().map(|x| x.len()).sum::<usize>() > BIG_ROW);
+        let (big, small): (Vec<&Row>, Vec<&Row>) = out
+            .iter()
+            .partition(|r| r.w.iter().map(|x| x.len()).sum::<usize>() > BIG_ROW);
         for (rows, big) in [(small, false), (big, true)] {
             if rows.is_empty() {
                 continue;
@@ -480,7 +627,10 @@ impl Store {
             let d: Vec<&str> = rows.iter().map(|r| r.w[3].as_str()).collect();
             let u: Vec<i64> = rows.iter().map(|r| r.txn).collect();
             let (vec, from) = if big {
-                ("f.tsv, f.truncated", ", LATERAL i3cm_search_tsv(r.c::regconfig, r.a, r.b, r.cc, r.d) f")
+                (
+                    "f.tsv, f.truncated",
+                    ", LATERAL i3cm_search_tsv(r.c::regconfig, r.a, r.b, r.cc, r.d) f",
+                )
             } else {
                 (
                     "setweight(to_tsvector(r.c::regconfig, r.a), 'A') || setweight(to_tsvector(r.c::regconfig, r.b), 'B') || setweight(to_tsvector(r.c::regconfig, r.cc), 'C') || setweight(to_tsvector(r.c::regconfig, r.d), 'D'), false",
@@ -493,7 +643,9 @@ impl Store {
                  ON CONFLICT (tenant_id, object_id, type, cfg) DO UPDATE SET tsv=EXCLUDED.tsv, truncated=EXCLUDED.truncated, updated_txn=EXCLUDED.updated_txn \
                  WHERE s.updated_txn <= EXCLUDED.updated_txn"
             );
-            c.execute(&sql, &[&tenant, &o, &t, &cf, &a, &b, &cc, &d, &u]).await.map_err(db)?;
+            c.execute(&sql, &[&tenant, &o, &t, &cf, &a, &b, &cc, &d, &u])
+                .await
+                .map_err(db)?;
         }
         if !prune.is_empty() {
             let keep: Vec<&Row> = out.iter().filter(|r| prune.contains(&r.object)).collect();
@@ -501,7 +653,10 @@ impl Store {
             let kt: Vec<&str> = keep.iter().map(|r| r.type_name.as_str()).collect();
             let kc: Vec<&str> = keep.iter().map(|r| r.cfg.as_str()).collect();
             let po: Vec<Uuid> = prune.to_vec();
-            let pv: Vec<i64> = prune.iter().map(|i| versions.get(i).copied().unwrap_or(0)).collect();
+            let pv: Vec<i64> = prune
+                .iter()
+                .map(|i| versions.get(i).copied().unwrap_or(0))
+                .collect();
             c.execute(
                 "DELETE FROM search_doc d USING unnest($2::uuid[], $3::int8[]) AS p(o, v) WHERE d.tenant_id=$1 AND d.object_id=p.o AND d.updated_txn <= p.v \
                  AND NOT EXISTS (SELECT 1 FROM unnest($4::uuid[], $5::text[], $6::text[]) AS k(o, t, c) WHERE k.o=d.object_id AND k.t=d.type AND k.c=d.cfg)",
@@ -519,7 +674,14 @@ impl Store {
     /// types (display names, searchable attributes, imprinted types). A failure is logged; the
     /// next start or `reindex-search` repeats it.
     pub(crate) async fn reindex_module(&self, tenant: Uuid, module: &str) {
-        let types: Vec<String> = self.model.catalog.types.iter().filter(|t| i3cm_core::Model::module_of(&t.name) == module).map(|t| t.name.clone()).collect();
+        let types: Vec<String> = self
+            .model
+            .catalog
+            .types
+            .iter()
+            .filter(|t| i3cm_core::Model::module_of(&t.name) == module)
+            .map(|t| t.name.clone())
+            .collect();
         if types.is_empty() {
             return;
         }
@@ -539,7 +701,13 @@ impl Store {
     /// Queue a rebuild of a tenant's index: of all objects (`types` none) or of the objects
     /// carrying one of `types`. An open rebuild of the same scope and configurations goes on
     /// where it stopped, unless `restart`.
-    pub async fn queue_reindex(&self, tenant: Uuid, types: Option<Vec<String>>, first: bool, restart: bool) -> Result<()> {
+    pub async fn queue_reindex(
+        &self,
+        tenant: Uuid,
+        types: Option<Vec<String>>,
+        first: bool,
+        restart: bool,
+    ) -> Result<()> {
         let c = self.client().await?;
         let list = self.tenant_configs(&**c, tenant).await?;
         let (cfgs, _) = self.effective_configs(&list);
@@ -575,7 +743,9 @@ impl Store {
         let mut n = 0;
         for r in rows {
             let tenant: Uuid = r.get(0);
-            let list: Vec<String> = r.get::<_, Option<Vec<String>>>(1).unwrap_or_else(default_configs);
+            let list: Vec<String> = r
+                .get::<_, Option<Vec<String>>>(1)
+                .unwrap_or_else(default_configs);
             let (cfgs, _) = self.effective_configs(&list);
             match r.get::<_, Option<Vec<String>>>(2) {
                 None => {
@@ -595,10 +765,24 @@ impl Store {
 
     /// A new tenant starts with a complete index: its root room (written directly, version `txn`)
     /// is indexed here, its other objects as they are written.
-    pub(crate) async fn mark_index_built<C: GenericClient>(&self, c: &C, tenant: Uuid, root: Uuid, txn: i64) -> Result<()> {
+    pub(crate) async fn mark_index_built<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        root: Uuid,
+        txn: i64,
+    ) -> Result<()> {
         let list = self.tenant_configs(c, tenant).await?;
         let (cfgs, _) = self.effective_configs(&list);
-        self.index_objects(c, tenant, &cfgs, &[root], &HashMap::from([(root, txn)]), &[]).await?;
+        self.index_objects(
+            c,
+            tenant,
+            &cfgs,
+            &[root],
+            &HashMap::from([(root, txn)]),
+            &[],
+        )
+        .await?;
         c.execute(
             "INSERT INTO search_state (tenant_id, scope, configs, finished_at) VALUES ($1, '', $2, now()) ON CONFLICT DO NOTHING",
             &[&tenant, &cfgs],
@@ -628,9 +812,24 @@ impl Store {
         else {
             return Ok(false);
         };
-        let (tenant, scope, types, cfgs, cursor, total): (Uuid, String, Option<Vec<String>>, Vec<String>, Option<Uuid>, i64) =
-            (job.get(0), job.get(1), job.get(2), job.get(3), job.get(4), job.get(5));
-        let res = self.reindex_batch(&*tx, tenant, &scope, types.as_deref(), &cfgs, cursor, total).await;
+        let (tenant, scope, types, cfgs, cursor, total): (
+            Uuid,
+            String,
+            Option<Vec<String>>,
+            Vec<String>,
+            Option<Uuid>,
+            i64,
+        ) = (
+            job.get(0),
+            job.get(1),
+            job.get(2),
+            job.get(3),
+            job.get(4),
+            job.get(5),
+        );
+        let res = self
+            .reindex_batch(&*tx, tenant, &scope, types.as_deref(), &cfgs, cursor, total)
+            .await;
         match res {
             Ok(finished) => {
                 tx.commit().await.map_err(db)?;
@@ -660,7 +859,16 @@ impl Store {
     /// One batch of the rebuild of `tenant` and `scope`, in `tx`; returns whether the rebuild is
     /// finished.
     #[allow(clippy::too_many_arguments)]
-    async fn reindex_batch<C: GenericClient>(&self, tx: &C, tenant: Uuid, scope: &str, types: Option<&[String]>, cfgs: &[String], cursor: Option<Uuid>, total: i64) -> Result<bool> {
+    async fn reindex_batch<C: GenericClient>(
+        &self,
+        tx: &C,
+        tenant: Uuid,
+        scope: &str,
+        types: Option<&[String]>,
+        cfgs: &[String],
+        cursor: Option<Uuid>,
+        total: i64,
+    ) -> Result<bool> {
         let from = cursor.unwrap_or(Uuid::nil());
         if cursor.is_none() && total == 0 {
             let n: i64 = match types {
@@ -669,7 +877,12 @@ impl Store {
             }
             .map_err(db)?
             .get(0);
-            tx.execute("UPDATE search_state SET total=$3 WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &n]).await.map_err(db)?;
+            tx.execute(
+                "UPDATE search_state SET total=$3 WHERE tenant_id=$1 AND scope=$2",
+                &[&tenant, &scope, &n],
+            )
+            .await
+            .map_err(db)?;
         }
         let ids: Vec<Uuid> = match types {
             None => tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id > $2 ORDER BY id LIMIT $3", &[&tenant, &from, &REINDEX_BATCH]).await,
@@ -703,7 +916,8 @@ impl Store {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        self.index_objects(tx, tenant, cfgs, &ids, &versions, &ids).await?;
+        self.index_objects(tx, tenant, cfgs, &ids, &versions, &ids)
+            .await?;
         let last = *ids.last().expect("not empty");
         tx.execute("UPDATE search_state SET cursor=$3, done=done+$4, failures=0, retry_at=NULL, last_error=NULL WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &last, &(ids.len() as i64)])
             .await
@@ -729,7 +943,9 @@ impl Store {
                 match store.reindex_step().await {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(e) => tracing::warn!(error = %e.description, id = %e.error_id, "search index rebuild step failed; retried"),
+                    Err(e) => {
+                        tracing::warn!(error = %e.description, id = %e.error_id, "search index rebuild step failed; retried")
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
@@ -740,11 +956,19 @@ impl Store {
     /// another rebuild is open.
     pub async fn index_state<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<IndexState> {
         let rows = c.query("SELECT first, done, total FROM search_state WHERE tenant_id=$1 AND finished_at IS NULL", &[&tenant]).await.map_err(db)?;
-        let mut st = IndexState { complete: true, progress: None, rebuilding: false };
+        let mut st = IndexState {
+            complete: true,
+            progress: None,
+            rebuilding: false,
+        };
         for r in rows {
             let (first, done, total): (bool, i64, i64) = (r.get(0), r.get(1), r.get(2));
             if first {
-                let p = if total > 0 { (done as f64 * 100.0 / total as f64).min(99.9) } else { 0.0 };
+                let p = if total > 0 {
+                    (done as f64 * 100.0 / total as f64).min(99.9)
+                } else {
+                    0.0
+                };
                 st.complete = false;
                 st.progress = Some((p * 10.0).round() / 10.0);
             } else {
@@ -756,9 +980,17 @@ impl Store {
 
     /// Set the configurations of the caller's tenant (`null`: the server's default); queues a
     /// rebuild with them. Tenant administrators only.
-    pub async fn set_search_configs(&self, ctx: &Ctx, list: Option<Vec<String>>) -> Result<Vec<String>> {
+    pub async fn set_search_configs(
+        &self,
+        ctx: &Ctx,
+        list: Option<Vec<String>>,
+    ) -> Result<Vec<String>> {
         if !ctx.subject.guardian {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "searchConfigs").hint("only a tenant administrator sets the search configurations"));
+            return Err(
+                BaseError::not_found("rights.denied", "not allowed or not found")
+                    .with("art", "searchConfigs")
+                    .hint("only a tenant administrator sets the search configurations"),
+            );
         }
         let list = match list {
             None => None,
@@ -766,21 +998,36 @@ impl Store {
                 let mut out: Vec<String> = vec![];
                 for c in l.iter().map(|c| c.trim().to_lowercase()) {
                     if !valid_cfg_name(&c) {
-                        return Err(BaseError::invalid("search.unknown_config", "not a text search configuration").with("config", c));
+                        return Err(BaseError::invalid(
+                            "search.unknown_config",
+                            "not a text search configuration",
+                        )
+                        .with("config", c));
                     }
                     if !out.contains(&c) {
                         out.push(c);
                     }
                 }
                 if out.is_empty() || out.len() > 4 {
-                    return Err(BaseError::invalid("search.bad_configs", "between one and four configurations").hint("for example [\"simple\", \"german_compound\"]"));
+                    return Err(BaseError::invalid(
+                        "search.bad_configs",
+                        "between one and four configurations",
+                    )
+                    .hint("for example [\"simple\", \"german_compound\"]"));
                 }
                 Some(out)
             }
         };
         let c = self.client().await?;
         for cfg in list.iter().flatten() {
-            let known: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname=$1)", &[cfg]).await.map_err(db)?.get(0);
+            let known: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname=$1)",
+                    &[cfg],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
             if !known && cfg != "german_compound" {
                 return Err(BaseError::invalid("search.unknown_config", "PostgreSQL does not know this text search configuration")
                     .with("config", cfg.clone())
@@ -788,11 +1035,34 @@ impl Store {
             }
         }
         drop(c);
-        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("searchConfigs".into()), tool: None }).await?;
-        sess.client().execute("UPDATE tenant SET search_configs=$2 WHERE id=$1", &[&ctx.tenant, &list]).await.map_err(db)?;
+        let mut sess = self
+            .begin(
+                ctx,
+                &crate::session::Audit {
+                    module: None,
+                    function: Some("searchConfigs".into()),
+                    tool: None,
+                },
+            )
+            .await?;
+        sess.client()
+            .execute(
+                "UPDATE tenant SET search_configs=$2 WHERE id=$1",
+                &[&ctx.tenant, &list],
+            )
+            .await
+            .map_err(db)?;
         sess.mark_wrote();
         let shown = list.as_ref().map(|l| l.join(",")).unwrap_or_default();
-        sess.audit(ctx, 0, None, Some("searchConfigs"), "tenant.search_configs", Some(&shown)).await?;
+        sess.audit(
+            ctx,
+            0,
+            None,
+            Some("searchConfigs"),
+            "tenant.search_configs",
+            Some(&shown),
+        )
+        .await?;
         let mut cx = ctx.clone();
         sess.finish(self, &mut cx, true).await?;
         let effective = list.clone().unwrap_or_else(default_configs);
@@ -810,24 +1080,52 @@ impl Store {
 
     /// As `search`, on a given connection (module code: the open order's; what the order wrote
     /// is in the index only after its commit).
-    pub async fn search_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, q: &SearchQuery, lang: &str) -> Result<SearchResult> {
+    pub async fn search_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        q: &SearchQuery,
+        lang: &str,
+    ) -> Result<SearchResult> {
         if !self.search_ok {
             return Err(BaseError::new(ErrorKind::Unavailable, "search.unavailable", "the full-text search needs the PostgreSQL extension btree_gin")
                 .hint("run CREATE EXTENSION btree_gin in the database (it comes with the contrib modules of PostgreSQL) and restart the server"));
         }
         let text = q.q.trim();
         if text.is_empty() {
-            return Err(BaseError::invalid("search.missing_query", "the search needs words in `q`").hint("for example q=invoice"));
+            return Err(BaseError::invalid(
+                "search.missing_query",
+                "the search needs words in `q`",
+            )
+            .hint("for example q=invoice"));
         }
         if text.len() > MAX_QUERY_BYTES {
-            return Err(BaseError::invalid("search.query_too_long", "the query is too long").with("bytes", text.len() as i64).with("limit", MAX_QUERY_BYTES as i64).hint("search with fewer words"));
+            return Err(
+                BaseError::invalid("search.query_too_long", "the query is too long")
+                    .with("bytes", text.len() as i64)
+                    .with("limit", MAX_QUERY_BYTES as i64)
+                    .hint("search with fewer words"),
+            );
         }
-        if q.where_.as_deref().is_some_and(|w| w.len() > MAX_WHERE_BYTES) {
-            return Err(BaseError::invalid("search.where_too_long", "the filter is too long").with("limit", MAX_WHERE_BYTES as i64).hint("filter with fewer conditions"));
+        if q.where_
+            .as_deref()
+            .is_some_and(|w| w.len() > MAX_WHERE_BYTES)
+        {
+            return Err(
+                BaseError::invalid("search.where_too_long", "the filter is too long")
+                    .with("limit", MAX_WHERE_BYTES as i64)
+                    .hint("filter with fewer conditions"),
+            );
         }
         let terms = count_terms(text);
         if terms > MAX_TERMS {
-            return Err(BaseError::invalid("search.too_many_terms", "the query has too many terms").with("terms", terms as i64).with("limit", MAX_TERMS as i64).hint("search with fewer words"));
+            return Err(BaseError::invalid(
+                "search.too_many_terms",
+                "the query has too many terms",
+            )
+            .with("terms", terms as i64)
+            .with("limit", MAX_TERMS as i64)
+            .hint("search with fewer words"));
         }
         let limit = q.limit.clamp(1, 100);
         let list = self.configs_of(c, ctx).await?;
@@ -836,8 +1134,15 @@ impl Store {
             None => all,
             Some(want) => {
                 let (e, w) = self.effective_configs(std::slice::from_ref(want));
-                if (!list.contains(want) && !all.contains(want)) || w.iter().any(|x| x["id"] == "config.unknown") {
-                    return Err(BaseError::invalid("search.unknown_config", "the tenant does not search with this configuration").with("config", want.clone()).with("configs", list.clone()));
+                if (!list.contains(want) && !all.contains(want))
+                    || w.iter().any(|x| x["id"] == "config.unknown")
+                {
+                    return Err(BaseError::invalid(
+                        "search.unknown_config",
+                        "the tenant does not search with this configuration",
+                    )
+                    .with("config", want.clone())
+                    .with("configs", list.clone()));
                 }
                 warnings.retain(|w| w.get("config").and_then(Value::as_str) == Some(want.as_str()));
                 e
@@ -846,7 +1151,14 @@ impl Store {
         // types: each with its subtypes; without any, all types of active modules
         let mut types: Vec<String> = vec![];
         if q.types.is_empty() {
-            types.extend(self.model.catalog.types.iter().map(|t| t.name.clone()).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))));
+            types.extend(
+                self.model
+                    .catalog
+                    .types
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))),
+            );
         } else {
             for t in &q.types {
                 self.model.require_type(t)?;
@@ -864,7 +1176,9 @@ impl Store {
         if !q.all {
             for t in &types {
                 for s in self.model.subtypes_closure(t) {
-                    if self.model.default_view(&s).is_some() && !ctx.inactive.contains(i3cm_core::Model::module_of(&s)) {
+                    if self.model.default_view(&s).is_some()
+                        && !ctx.inactive.contains(i3cm_core::Model::module_of(&s))
+                    {
                         dv_parts.push(t.clone());
                         dv_carried.push(s);
                     }
@@ -886,14 +1200,29 @@ impl Store {
         let mut extra = String::new();
         if let Some(w) = q.where_.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
             let [t] = q.types.as_slice() else {
-                return Err(BaseError::invalid("search.where_needs_type", "`where` filters the attributes of one type: name it in `types`").hint("for example types=wiki:Page&where=status = 'open'"));
+                return Err(BaseError::invalid(
+                    "search.where_needs_type",
+                    "`where` filters the attributes of one type: name it in `types`",
+                )
+                .hint("for example types=wiki:Page&where=status = 'open'"));
             };
-            let f = i3cm_core::paths::filter_in(&self.model, t, w, i3cm_core::paths::Origin::Query, i3cm_core::Model::module_of(t), &ctx.inactive)?;
+            let f = i3cm_core::paths::filter_in(
+                &self.model,
+                t,
+                w,
+                i3cm_core::paths::Origin::Query,
+                i3cm_core::Model::module_of(t),
+                &ctx.inactive,
+            )?;
             let cond = self.query_filter_sql(&f, t, ctx, &mut params)?;
             // the filter reads the attributes of type part `t`: only where the caller may read
             // that part of the object (a hit through a readable subtype says nothing about them)
             let ta = self.access(ctx, Art::Read, t)?;
-            let readable = if ta.is_empty() { "false".to_string() } else { self.rights_clause(&ta, ctx, &mut params)? };
+            let readable = if ta.is_empty() {
+                "false".to_string()
+            } else {
+                self.rights_clause(&ta, ctx, &mut params)?
+            };
             let tb = type_table(self.model.require_type(t)?);
             extra.push_str(&format!(
                 " AND x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
@@ -902,7 +1231,10 @@ impl Store {
         }
         if let Some(room) = q.room {
             params.push(Box::new(vec![room]));
-            extra.push_str(&format!(" AND {}", crate::rights::placed_below(params.len())));
+            extra.push_str(&format!(
+                " AND {}",
+                crate::rights::placed_below(params.len())
+            ));
         }
         if !q.all && !dv_parts.is_empty() {
             params.push(Box::new(dv_parts.clone()));
@@ -927,7 +1259,9 @@ impl Store {
             if a.is_empty() {
                 continue;
             }
-            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+            match groups.iter_mut().find(|(g, _)| {
+                g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes
+            }) {
                 Some((_, ts)) => ts.push(t.clone()),
                 None => groups.push((a, vec![t.clone()])),
             }
@@ -939,7 +1273,10 @@ impl Store {
             body.insert("total".into(), json!(0));
             body.insert("ranked".into(), json!("full"));
             finish_body(&mut body, state, warnings);
-            return Ok(SearchResult { body: Value::Object(body), next: None });
+            return Ok(SearchResult {
+                body: Value::Object(body),
+                next: None,
+            });
         }
         let mut cfg_tq: Vec<(String, String)> = vec![];
         for cfg in &cfgs {
@@ -969,7 +1306,11 @@ impl Store {
         if let Some((r, id)) = after {
             params.push(Box::new(r));
             params.push(Box::new(id));
-            page_cond = format!("WHERE (g.r, g.object_id) < (${}::real, ${})", params.len() - 1, params.len());
+            page_cond = format!(
+                "WHERE (g.r, g.object_id) < (${}::real, ${})",
+                params.len() - 1,
+                params.len()
+            );
         }
         let sql = format!(
             "WITH m AS (SELECT * FROM ({}) u LIMIT {cap}), \
@@ -986,13 +1327,23 @@ impl Store {
         let partial = m as usize >= cap;
         let more = rows.len() as i64 > limit;
         let page: Vec<&tokio_postgres::Row> = rows.iter().take(limit as usize).collect();
-        let next = if more { page.last().map(|r| encode_cursor(r.get::<_, f32>(1), r.get(0), &fp)) } else { None };
+        let next = if more {
+            page.last()
+                .map(|r| encode_cursor(r.get::<_, f32>(1), r.get(0), &fp))
+        } else {
+            None
+        };
         // snippets: from the texts and searchable attributes of the best type part of each hit
         let snippets = self.snippets(c, ctx.tenant, &page, text, q.prefix).await?;
         // the default views of the page's hits, in one batch
         let page_ids: Vec<Uuid> = page.iter().map(|r| r.get(0)).collect();
         let mut views: HashMap<Uuid, Vec<crate::defaultview::Entry>> = if q.views {
-            self.default_views_on(c, ctx, &page_ids, q.all, None, lang, q.declared).await?.objects.into_iter().map(|o| (o.id, o.entries)).collect()
+            self.default_views_on(c, ctx, &page_ids, q.all, None, lang, q.declared)
+                .await?
+                .objects
+                .into_iter()
+                .map(|o| (o.id, o.entries))
+                .collect()
         } else {
             HashMap::new()
         };
@@ -1022,13 +1373,27 @@ impl Store {
             body.insert("ranked".into(), json!("full"));
         }
         finish_body(&mut body, state, warnings);
-        Ok(SearchResult { body: Value::Object(body), next })
+        Ok(SearchResult {
+            body: Value::Object(body),
+            next,
+        })
     }
 
     /// The SQL of the query of one configuration (its name in parameter `$cp`): web search syntax,
     /// rewritten for `simple` rows; with `prefix` the last word matches as a word start.
-    fn tsquery_sql(&self, params: &mut Vec<Param>, cp: usize, cfg: &str, q: &str, prefix: bool) -> String {
-        let q = if cfg == "simple" { simple_query(q) } else { q.to_string() };
+    fn tsquery_sql(
+        &self,
+        params: &mut Vec<Param>,
+        cp: usize,
+        cfg: &str,
+        q: &str,
+        prefix: bool,
+    ) -> String {
+        let q = if cfg == "simple" {
+            simple_query(q)
+        } else {
+            q.to_string()
+        };
         if prefix {
             // the last plain word (not negated, not quoted) becomes `word:*`
             let trimmed = q.trim_end();
@@ -1038,7 +1403,11 @@ impl Store {
                 None => ("", trimmed),
             };
             let word: String = last.chars().filter(|c| c.is_alphanumeric()).collect();
-            if ends_plain && !last.starts_with('-') && !word.is_empty() && !word.eq_ignore_ascii_case("or") {
+            if ends_plain
+                && !last.starts_with('-')
+                && !word.is_empty()
+                && !word.eq_ignore_ascii_case("or")
+            {
                 params.push(Box::new(format!("'{word}':*")));
                 let wp = params.len();
                 let pre = format!("to_tsquery(${cp}::text::regconfig, ${wp})");
@@ -1046,22 +1415,41 @@ impl Store {
                     return pre;
                 }
                 params.push(Box::new(rest.to_string()));
-                return format!("(websearch_to_tsquery(${cp}::text::regconfig, ${}) && {pre})", params.len());
+                return format!(
+                    "(websearch_to_tsquery(${cp}::text::regconfig, ${}) && {pre})",
+                    params.len()
+                );
             }
         }
         params.push(Box::new(q));
-        format!("websearch_to_tsquery(${cp}::text::regconfig, ${})", params.len())
+        format!(
+            "websearch_to_tsquery(${cp}::text::regconfig, ${})",
+            params.len()
+        )
     }
 
     /// The display name of a hit as the caller sees it.
-    async fn summary_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<crate::read::Summary>> {
+    async fn summary_of<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        lang: &str,
+    ) -> Result<Option<crate::read::Summary>> {
         self.summary(c, ctx, id, lang).await
     }
 
     /// One snippet per hit of the page (`ts_headline`, matches between `**`), from the texts
     /// and searchable attributes of the type part that ranked best, cut to 64 KiB around the
     /// first word of the query found.
-    async fn snippets<C: GenericClient>(&self, c: &C, tenant: Uuid, page: &[&tokio_postgres::Row], q: &str, prefix: bool) -> Result<Vec<String>> {
+    async fn snippets<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        page: &[&tokio_postgres::Row],
+        q: &str,
+        prefix: bool,
+    ) -> Result<Vec<String>> {
         if page.is_empty() {
             return Ok(vec![]);
         }
@@ -1080,8 +1468,14 @@ impl Store {
         }
         let mut attrs: HashMap<(Uuid, String), Map<String, Value>> = HashMap::new();
         for (t, objs) in &by_type {
-            let Some(def) = self.model.type_def(t) else { continue };
-            let sel: Vec<&i3cm_core::catalog::AttrDef> = def.attributes.iter().filter(|a| a.searchable.is_some()).collect();
+            let Some(def) = self.model.type_def(t) else {
+                continue;
+            };
+            let sel: Vec<&i3cm_core::catalog::AttrDef> = def
+                .attributes
+                .iter()
+                .filter(|a| a.searchable.is_some())
+                .collect();
             if sel.is_empty() {
                 continue;
             }
@@ -1093,10 +1487,17 @@ impl Store {
             );
             for r in c.query(&sql, &[&tenant, objs]).await.map_err(db)? {
                 let v: Value = r.get(1);
-                attrs.insert((r.get(0), t.clone()), v.as_object().cloned().unwrap_or_default());
+                attrs.insert(
+                    (r.get(0), t.clone()),
+                    v.as_object().cloned().unwrap_or_default(),
+                );
             }
         }
-        let words: Vec<String> = simple_text(q).split_whitespace().filter(|w| w.chars().count() >= 2 && *w != "or").map(String::from).collect();
+        let words: Vec<String> = simple_text(q)
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 2 && *w != "or")
+            .map(String::from)
+            .collect();
         let mut sources: Vec<String> = vec![];
         let mut cfgs: Vec<String> = vec![];
         for r in page {
@@ -1110,7 +1511,11 @@ impl Store {
                 }
             }
             for (tt, content) in texts.get(&id).into_iter().flatten() {
-                if self.model.text_type(tt).is_some_and(|d| d.owner == t && d.search) {
+                if self
+                    .model
+                    .text_type(tt)
+                    .is_some_and(|d| d.owner == t && d.search)
+                {
                     src.push_str(content);
                     src.push_str("\n\n");
                 }
@@ -1125,7 +1530,9 @@ impl Store {
             let srcs: Vec<&str> = idx.iter().map(|i| sources[*i].as_str()).collect();
             let mut params: Vec<Param> = vec![Box::new(cfg.clone())];
             let tq = self.tsquery_sql(&mut params, 1, &cfg, q, prefix);
-            params.push(Box::new(srcs.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+            params.push(Box::new(
+                srcs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            ));
             let sql = format!(
                 "SELECT ts_headline($1::text::regconfig, s, {tq}, 'MaxFragments=2, MaxWords=20, MinWords=5, StartSel=**, StopSel=**') FROM unnest(${}::text[]) WITH ORDINALITY AS u(s, i) ORDER BY i",
                 params.len()
@@ -1148,13 +1555,24 @@ impl Store {
     /// truncated rows) or not yet as it is (objects an open rebuild of some types has not reached
     /// yet). `None` when the index cannot answer (not complete, a rebuild of the whole tenant
     /// open, no `simple` rows).
-    pub async fn word_candidates(&self, ctx: &Ctx, word: &str, icase: bool) -> Result<Option<HashSet<String>>> {
+    pub async fn word_candidates(
+        &self,
+        ctx: &Ctx,
+        word: &str,
+        icase: bool,
+    ) -> Result<Option<HashSet<String>>> {
         if !self.search_ok || !index_word(word) {
             return Ok(None);
         }
         let c = self.client().await?;
         let list = self.configs_of(&**c, ctx).await?;
-        if !self.effective_configs(&list).0.iter().any(|x| x == "simple") || !self.index_state(&**c, ctx.tenant).await?.complete {
+        if !self
+            .effective_configs(&list)
+            .0
+            .iter()
+            .any(|x| x == "simple")
+            || !self.index_state(&**c, ctx.tenant).await?.complete
+        {
             return Ok(None);
         }
         // a rebuild of the whole tenant with other configurations may not have reached every
@@ -1168,9 +1586,19 @@ impl Store {
             return Ok(None);
         }
         let folded = simple_text(word);
-        let esc = word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let esc = word
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
         let op = if icase { "ILIKE" } else { "LIKE" };
-        let outside: Vec<String> = self.model.catalog.text_types.iter().filter(|t| !t.search).map(|t| t.name.clone()).collect();
+        let outside: Vec<String> = self
+            .model
+            .catalog
+            .text_types
+            .iter()
+            .filter(|t| !t.search)
+            .map(|t| t.name.clone())
+            .collect();
         let rows = c
             .query(
                 &format!(
@@ -1185,7 +1613,11 @@ impl Store {
             )
             .await
             .map_err(db)?;
-        Ok(Some(rows.iter().map(|r| format!("t:{}:{}", r.get::<_, Uuid>(0), r.get::<_, String>(1))).collect()))
+        Ok(Some(
+            rows.iter()
+                .map(|r| format!("t:{}:{}", r.get::<_, Uuid>(0), r.get::<_, String>(1)))
+                .collect(),
+        ))
     }
 
     /// Open rebuilds whose last batch failed (operators: `reindex-search` reports them).
@@ -1215,7 +1647,9 @@ impl Store {
             )
             .await
             .map_err(db)?;
-        Ok(json!({"totalBytes": r.get::<_, i64>(0), "tableBytes": r.get::<_, i64>(1), "ginBytes": r.get::<_, i64>(2), "rows": r.get::<_, i64>(3)}))
+        Ok(
+            json!({"totalBytes": r.get::<_, i64>(0), "tableBytes": r.get::<_, i64>(1), "ginBytes": r.get::<_, i64>(2), "rows": r.get::<_, i64>(3)}),
+        )
     }
 }
 
@@ -1240,7 +1674,12 @@ fn window(src: &str, words: &[String]) -> String {
     }
     let lower = src.to_lowercase();
     // positions in the lowercased text may differ from the original's; used only as a hint
-    let pos = words.iter().filter_map(|w| lower.find(w.as_str())).min().unwrap_or(0).min(src.len());
+    let pos = words
+        .iter()
+        .filter_map(|w| lower.find(w.as_str()))
+        .min()
+        .unwrap_or(0)
+        .min(src.len());
     let mut start = pos.saturating_sub(SNIPPET_WINDOW / 2);
     while start > 0 && !src.is_char_boundary(start) {
         start -= 1;
@@ -1266,9 +1705,13 @@ fn encode_cursor(rank: f32, id: Uuid, fp: &str) -> String {
 }
 
 fn decode_cursor(s: &str, fp: &str) -> Result<(f32, Uuid)> {
-    let bad = || BaseError::invalid("search.bad_cursor", "the page marker does not belong to this search").hint("start again without `after`, or pass the parameters of the search that gave the marker");
+    let bad = || {
+        BaseError::invalid("search.bad_cursor", "the page marker does not belong to this search").hint("start again without `after`, or pass the parameters of the search that gave the marker")
+    };
     let mut it = s.split('.');
-    let (Some(r), Some(id), Some(f), None) = (it.next(), it.next(), it.next(), it.next()) else { return Err(bad()) };
+    let (Some(r), Some(id), Some(f), None) = (it.next(), it.next(), it.next(), it.next()) else {
+        return Err(bad());
+    };
     if f != fp {
         return Err(bad());
     }
@@ -1283,18 +1726,29 @@ mod tests {
 
     #[test]
     fn simple_text_keeps_runs_of_letters_and_digits() {
-        assert_eq!(simple_text("Foo-bar a@host.de /p/x.txt v1.2"), "foo bar a host de  p x txt v1 2");
+        assert_eq!(
+            simple_text("Foo-bar a@host.de /p/x.txt v1.2"),
+            "foo bar a host de  p x txt v1 2"
+        );
         assert_eq!(simple_text("STRASSE Straße ẞ"), "strasse straße ß");
         // Kelvin sign and long s meet their ASCII letters, as with grep -i
         assert_eq!(simple_text("\u{212A}elvin \u{17F}un ΣΑΣ"), "kelvin sun σασ");
         // characters that are no word characters for grep -w split words here as well
-        assert_eq!(simple_text("100 m² CO₂ ½x").split_whitespace().collect::<Vec<_>>(), ["100", "m", "co", "x"]);
+        assert_eq!(
+            simple_text("100 m² CO₂ ½x")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["100", "m", "co", "x"]
+        );
     }
 
     #[test]
     fn simple_query_splits_like_the_rows() {
         assert_eq!(simple_query("foo-bar baz"), "\"foo bar\" baz");
-        assert_eq!(simple_query("\"Hello World\" -spam OR eggs"), "\"hello world\" -spam or eggs");
+        assert_eq!(
+            simple_query("\"Hello World\" -spam OR eggs"),
+            "\"hello world\" -spam or eggs"
+        );
         assert_eq!(simple_query("-foo.bar \"open"), "-\"foo bar\" \"open\"");
         assert_eq!(simple_query("--"), "");
     }
@@ -1322,7 +1776,10 @@ mod tests {
         let id = Uuid::new_v4();
         let c = encode_cursor(0.25, id, "abc");
         assert_eq!(decode_cursor(&c, "abc").unwrap(), (0.25, id));
-        assert_eq!(decode_cursor(&c, "abd").unwrap_err().error_id, "search.bad_cursor");
+        assert_eq!(
+            decode_cursor(&c, "abd").unwrap_err().error_id,
+            "search.bad_cursor"
+        );
         assert!(decode_cursor("x", "abc").is_err());
     }
 

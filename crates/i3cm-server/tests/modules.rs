@@ -3,9 +3,9 @@
 //! and run inside the server: operations, call, impersonate, hooks, abort on error, timeout,
 //! activation per tenant and the scheduler.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -19,7 +19,10 @@ unsafe extern "C" {
 
 extern "C" fn stop_pg() {
     if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
-        let _ = Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = Command::new(&pg_ctl)
+            .args(["stop", "-m", "immediate", "-D"])
+            .arg(&data)
+            .output();
         let _ = std::fs::remove_dir_all(&data);
     }
 }
@@ -38,7 +41,8 @@ fn db_named(name: &str) -> String {
                     rt.block_on(async {
                         let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                         let st = db.pg.settings();
-                        *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                        *PG_STOP.lock().unwrap() =
+                            Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                         unsafe { atexit(stop_pg) };
                         &*Box::leak(Box::new(db))
                     })
@@ -60,7 +64,10 @@ fn db_url() -> String {
 }
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
 
 /// Build the example component and a catalog with the example module; returns (model, wasm dir).
@@ -70,11 +77,20 @@ fn example() -> &'static (PathBuf, PathBuf) {
         let root = root();
         let ex = root.join("examples/example-module");
         let st = Command::new("cargo")
-            .args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"])
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--manifest-path",
+            ])
             .arg(ex.join("ops/Cargo.toml"))
             .status()
             .expect("cargo");
-        assert!(st.success(), "building the example component failed (rustup target add wasm32-wasip2)");
+        assert!(
+            st.success(),
+            "building the example component failed (rustup target add wasm32-wasip2)"
+        );
         let out = std::env::temp_dir().join(format!("i3cm-mod-test-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
         let cat = out.join("catalog.json");
@@ -88,7 +104,11 @@ fn example() -> &'static (PathBuf, PathBuf) {
             .status()
             .expect("node");
         assert!(st.success(), "typecat failed");
-        std::fs::copy(ex.join("ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"), out.join("example.wasm")).unwrap();
+        std::fs::copy(
+            ex.join("ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"),
+            out.join("example.wasm"),
+        )
+        .unwrap();
         (cat, out)
     })
 }
@@ -119,24 +139,73 @@ impl Env {
     async fn with_dir(model: &Path, url: &str, dir: &Path) -> Env {
         // a directory with workers was filled from the test packages: trust their key, whichever
         // test runs first
-        let keys = if dir.join("workers").is_dir() { vec![worker_packages().1.clone()] } else { WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default() };
-        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true }).await
+        let keys = if dir.join("workers").is_dir() {
+            vec![worker_packages().1.clone()]
+        } else {
+            WORKER_PACKAGES
+                .get()
+                .map(|w| vec![w.1.clone()])
+                .unwrap_or_default()
+        };
+        Env::with_dir_trust(
+            model,
+            url,
+            dir,
+            &i3cm_server::install::Trust {
+                keys,
+                allow_unsigned: true,
+            },
+        )
+        .await
     }
 
-    async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
+    async fn with_dir_trust(
+        model: &Path,
+        url: &str,
+        dir: &Path,
+        trust: &i3cm_server::install::Trust,
+    ) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
-        let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
+        let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16)
+            .await
+            .unwrap()
+            .with_files(&data)
+            .unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
-        let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
+        let init = store
+            .init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap();
+        let (addr, _t) = serve_with(
+            store.clone(),
+            Some(rt.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        Env {
+            base: format!("http://{addr}"),
+            token: init.token,
+            store,
+            rt,
+            tenant: init.tenant,
+            http: reqwest::Client::new(),
+            data,
+        }
     }
 
     /// POST as the administrator. A collision with a parallel writer (the scheduler serves the
     /// tenant too) answers `order.retry`; like any client, the test repeats the request then.
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         for attempt in 0.. {
-            let r = self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.token).json(&body).send().await.unwrap();
+            let r = self
+                .http
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
             let code = r.status().as_u16();
             let v: Value = r.json().await.unwrap_or(Value::Null);
             if code == 409 && v["error_id"] == "order.retry" && attempt < 5 {
@@ -149,19 +218,30 @@ impl Env {
     }
 
     async fn get(&self, path: &str) -> (u16, Value) {
-        let r = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).send().await.unwrap();
+        let r = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         (code, r.json().await.unwrap_or(Value::Null))
     }
 
     async fn op(&self, op: &str, params: Value) -> (u16, Value) {
-        self.post(&format!("/v1/modules/example/ops/{op}"), params).await
+        self.post(&format!("/v1/modules/example/ops/{op}"), params)
+            .await
     }
 
     async fn notes(&self) -> Vec<String> {
         let (code, v) = self.get("/v1/types/example:Note/objects?limit=500").await;
         assert_eq!(code, 200, "{v}");
-        v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect()
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["displayName"].as_str().unwrap_or_default().to_string())
+            .collect()
     }
 
     async fn activate(&self) {
@@ -180,17 +260,42 @@ fn activation_makes_the_module_visible_per_tenant() {
     rt().block_on(async {
         let e = Env::new().await;
         let (code, v) = e.op("greet", json!({})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.inactive")));
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "x"}}}]})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.inactive")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (404, Some("module.inactive"))
+        );
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "x"}}}]}),
+            )
+            .await;
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (404, Some("module.inactive")),
+            "{v}"
+        );
         let (code, v) = e.get("/v1/modules").await;
         assert_eq!(code, 200);
-        let ex = v.as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap().clone();
+        let ex = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "example")
+            .unwrap()
+            .clone();
         assert_eq!(ex["active"], false);
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
         assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader", "example:configurator"]));
+        assert_eq!(
+            a["profiles"],
+            json!([
+                "example:writer",
+                "example:roomReader",
+                "example:configurator"
+            ])
+        );
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -369,7 +474,6 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
     });
 }
 
-
 /// `_written` of an operation names only what the caller may read: objects and links the module
 /// wrote as its carrier count in `hidden` for a caller who cannot read them.
 #[test]
@@ -378,16 +482,31 @@ fn written_hides_what_the_carrier_wrote_for_the_caller() {
         let e = Env::new().await;
         e.activate().await;
         let (_, tok) = person(&e, "caller", &[]).await;
-        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/stampLinked", Some(json!({}))).await;
+        let (code, v) = call(
+            &e,
+            reqwest::Method::POST,
+            &tok,
+            "/v1/modules/example/ops/stampLinked",
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         let w = &v["_written"];
         assert_eq!(w["created"], json!([]), "{v}");
-        assert_eq!(w["linked"], json!([]), "a link between unreadable notes is not named: {v}");
+        assert_eq!(
+            w["linked"],
+            json!([]),
+            "a link between unreadable notes is not named: {v}"
+        );
         assert_eq!(w["hidden"], json!(3), "two notes and one link: {v}");
         // the admin reads the notes: the same kind of call names them
         let (code, v) = e.op("stampLinked", json!({})).await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(
+            v["_written"]["linked"].as_array().map(Vec::len),
+            Some(1),
+            "{v}"
+        );
         assert_eq!(v["_written"]["hidden"], json!(0), "{v}");
     });
 }
@@ -626,7 +745,10 @@ async fn ready(e: &Env) {
     for _ in 0..600 {
         if e.store.tenant_open(e.tenant).await.unwrap_or(false) {
             let st = e.store.sync_status();
-            if st["running"] == json!(0) && st["queuedBackground"] == json!(0) && st["queuedRequested"] == json!(0) {
+            if st["running"] == json!(0)
+                && st["queuedBackground"] == json!(0)
+                && st["queuedRequested"] == json!(0)
+            {
                 return;
             }
         }
@@ -642,23 +764,42 @@ fn the_scheduler_runs_a_due_operation_exactly_once_with_two_containers() {
         e.activate().await;
         let (model, dir) = example();
         // a second "main container": its own store and runtime at the same database
-        let store2 = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let store2 = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8)
+            .await
+            .unwrap();
         let rt2 = i3cm_server::runtime(&store2, dir).unwrap();
         // FREQ=MINUTELY: keep both ticks (and the repeated pair below) inside one minute
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 60;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % 60;
         if secs > 50 {
             tokio::time::sleep(std::time::Duration::from_secs(61 - secs)).await;
         }
         ready(&e).await;
         let (a, b) = tokio::join!(e.rt.tick("one"), rt2.tick("two"));
         let _ = (a.unwrap(), b.unwrap());
-        let ticks = e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count();
+        let ticks = e
+            .notes()
+            .await
+            .into_iter()
+            .filter(|n| n.starts_with("tick"))
+            .count();
         // every pass serves all tenants of the database (another test's pass may have run this
         // tenant's occurrence): what counts is that it ran exactly once
         assert_eq!(ticks, 1);
         let again = e.rt.tick("one").await.unwrap() + rt2.tick("two").await.unwrap();
         let _ = again;
-        assert_eq!(e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count(), 1, "same period: no second run");
+        assert_eq!(
+            e.notes()
+                .await
+                .into_iter()
+                .filter(|n| n.starts_with("tick"))
+                .count(),
+            1,
+            "same period: no second run"
+        );
     });
 }
 
@@ -772,7 +913,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
 
 #[test]
 fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instances() {
-    use i3cm_server::install::{verify_with, Trust};
+    use i3cm_server::install::{Trust, verify_with};
     let (_, _) = example();
     let root = root();
     let work = std::env::temp_dir().join(format!("i3cm-trust-test-{}", std::process::id()));
@@ -780,7 +921,12 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     std::fs::create_dir_all(&work).unwrap();
     let pack = root.join("tools/typecat/pack.mjs");
     let keygen = |dir: &Path| {
-        let out = Command::new("node").arg(&pack).arg("keygen").arg(dir).output().unwrap();
+        let out = Command::new("node")
+            .arg(&pack)
+            .arg("keygen")
+            .arg(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
@@ -792,7 +938,9 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
             .arg(root.join("types"))
             .arg(root.join("examples/example-module"))
             .arg("--wasm")
-            .arg(root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"))
+            .arg(root.join(
+                "examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm",
+            ))
             .args(["--version", "0.8.0", "--out"])
             .arg(work.join(out))
             .arg("--key")
@@ -813,9 +961,18 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     assert!(verify_with(&org_pkg, Some(&org_sig), &plain).is_ok());
     // a self-signed package is refused until the operator adds the key (list or key file)
     assert!(verify_with(&own_pkg, Some(&own_sig), &plain).is_err());
-    let with_file = Trust::build(&builtin, &[], "", Some(&format!("# own modules\n{own}\n")), false);
+    let with_file = Trust::build(
+        &builtin,
+        &[],
+        "",
+        Some(&format!("# own modules\n{own}\n")),
+        false,
+    );
     assert!(verify_with(&own_pkg, Some(&own_sig), &with_file).is_ok());
-    assert!(verify_with(&org_pkg, Some(&org_sig), &with_file).is_ok(), "operator keys add to the built-in key");
+    assert!(
+        verify_with(&org_pkg, Some(&org_sig), &with_file).is_ok(),
+        "operator keys add to the built-in key"
+    );
     let with_list = Trust::build(&builtin, &[], &format!(" {own} ,"), None, false);
     assert!(verify_with(&own_pkg, Some(&own_sig), &with_list).is_ok());
     // unsigned: refused, except on a development instance (with a warning); checksums still count
@@ -832,7 +989,10 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     let mut bad = own_pkg.clone();
     let n = bad.len() / 2;
     bad[n] ^= 0xff;
-    assert!(verify_with(&bad, None, &dev).is_err(), "a damaged package fails even on a development instance");
+    assert!(
+        verify_with(&bad, None, &dev).is_err(),
+        "a damaged package fails even on a development instance"
+    );
     // the shipped key file parses (no key until i3cm-org publishes one)
     let _ = Trust::builtin();
 }
@@ -924,30 +1084,70 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
     rt().block_on(async {
         // the kernel catalog plus deploy/modules (tasks, dms), as the image starts
         let kernel = root().join("target/kernel-catalog.json");
-        let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--out").arg(&kernel).stdout(std::process::Stdio::null()).status().unwrap();
+        let st = Command::new("node")
+            .arg(root().join("tools/typecat/typecat.mjs"))
+            .arg(root().join("types"))
+            .arg("--out")
+            .arg(&kernel)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
         assert!(st.success());
-        let model = i3cm_server::install::load_model(&kernel, Some(&root().join("deploy/modules"))).unwrap();
-        assert!(model.type_def("base:Mail").is_none() && model.type_def("base:Task").is_none(), "no business types in the kernel");
-        let store = Store::connect(&db_named("image_test"), model, 8).await.unwrap();
-        let init = store.init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let model = i3cm_server::install::load_model(&kernel, Some(&root().join("deploy/modules")))
+            .unwrap();
+        assert!(
+            model.type_def("base:Mail").is_none() && model.type_def("base:Task").is_none(),
+            "no business types in the kernel"
+        );
+        let store = Store::connect(&db_named("image_test"), model, 8)
+            .await
+            .unwrap();
+        let init = store
+            .init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap();
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
         // tasks and dms are active without activation; the optional fibu example and the bundled
         // but optional office module are not
-        assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
+        assert_eq!(
+            ctx.inactive.iter().cloned().collect::<Vec<_>>(),
+            vec!["fibu".to_string(), "office".to_string()]
+        );
         // a development tenant has the same modules active, and those mandatory in development
         // tenants besides (the image brings none yet)
-        let dev = store.init_tenant_with(&format!("mand-dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
+        let dev = store
+            .init_tenant_with(&format!("mand-dev-{}", uuid::Uuid::new_v4()), "admin", true)
+            .await
+            .unwrap();
         let dctx = store.ctx(dev.tenant, dev.admin_account).await.unwrap();
-        let for_development: Vec<String> =
-            store.model.catalog.modules.iter().filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development).map(|m| m.name.clone()).collect();
-        assert!(for_development.iter().all(|m| ctx.inactive.contains(m) && !dctx.inactive.contains(m)), "{for_development:?}");
-        let mut expected: Vec<String> = ctx.inactive.iter().filter(|m| !for_development.contains(m)).cloned().collect();
+        let for_development: Vec<String> = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development)
+            .map(|m| m.name.clone())
+            .collect();
+        assert!(
+            for_development
+                .iter()
+                .all(|m| ctx.inactive.contains(m) && !dctx.inactive.contains(m)),
+            "{for_development:?}"
+        );
+        let mut expected: Vec<String> = ctx
+            .inactive
+            .iter()
+            .filter(|m| !for_development.contains(m))
+            .cloned()
+            .collect();
         expected.sort();
         assert_eq!(dctx.inactive.iter().cloned().collect::<Vec<_>>(), expected);
         assert_eq!(expected, vec!["fibu".to_string(), "office".to_string()]);
         // the code of tasks comes with the image (deploy/modules/tasks.wasm)
         let rt = i3cm_server::runtime(&store, &root().join("deploy/modules")).unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
         let r = http
             .post(format!("http://{addr}/v1/orders"))
@@ -963,23 +1163,58 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let created: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{created}");
         // the operation of the bundled code runs in the new tenant
-        let task = created["created"].as_object().and_then(|m| m.values().next()).and_then(|v| v.as_str()).map(String::from);
+        let task = created["created"]
+            .as_object()
+            .and_then(|m| m.values().next())
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let task = match task {
             Some(t) => t,
             None => {
-                let v: Value = http.get(format!("http://{addr}/v1/types/tasks:Task/objects")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+                let v: Value = http
+                    .get(format!("http://{addr}/v1/types/tasks:Task/objects"))
+                    .bearer_auth(&init.token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 v[0]["id"].as_str().unwrap().to_string()
             }
         };
-        let r = http.post(format!("http://{addr}/v1/modules/tasks/ops/complete")).bearer_auth(&init.token).json(&json!({"id": task})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/modules/tasks/ops/complete"))
+            .bearer_auth(&init.token)
+            .json(&json!({"id": task}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["changed"], true, "{v}");
-        let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let mods: Value = http
+            .get(format!("http://{addr}/v1/modules"))
+            .bearer_auth(&init.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         for m in ["tasks", "dms"] {
-            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
-            assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
+            let e = mods
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == m)
+                .unwrap();
+            assert_eq!(
+                (e["mandatory"].as_bool(), e["active"].as_bool()),
+                (Some(true), Some(true)),
+                "{m}"
+            );
         }
     });
 }
@@ -994,33 +1229,84 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
         let build = |tag: &str, with: bool| -> PathBuf {
             let out = root().join(format!("target/devmand-{tag}.json"));
             let mut cmd = Command::new("node");
-            cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types"));
+            cmd.arg(root().join("tools/typecat/typecat.mjs"))
+                .arg(root().join("types"));
             if with {
-                cmd.arg("--module").arg(root().join("tests/modules/devmand"));
+                cmd.arg("--module")
+                    .arg(root().join("tests/modules/devmand"));
             }
-            assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+            assert!(
+                cmd.arg("--out")
+                    .arg(&out)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
             out
         };
         let (without, with) = (build("without", false), build("with", true));
         let name = |p: &str| format!("{p}-{}", uuid::Uuid::new_v4());
         // tenants created before the module came
-        let before = Store::connect(&url, i3cm_server::load_catalog(&without).unwrap(), 4).await.unwrap();
-        let old_dev = before.init_tenant_with(&name("olddev"), "admin", true).await.unwrap();
-        let old_plain = before.init_tenant(&name("oldplain"), "admin").await.unwrap();
-        let store = Store::connect(&url, i3cm_server::load_catalog(&with).unwrap(), 4).await.unwrap();
-        let m = store.model.catalog.modules.iter().find(|m| m.name == "devmand").unwrap();
-        assert_eq!((m.mandatory, m.development_only, m.min_kernel.as_deref()), (i3cm_core::catalog::Mandatory::Development, true, Some("0.12.0")));
+        let before = Store::connect(&url, i3cm_server::load_catalog(&without).unwrap(), 4)
+            .await
+            .unwrap();
+        let old_dev = before
+            .init_tenant_with(&name("olddev"), "admin", true)
+            .await
+            .unwrap();
+        let old_plain = before
+            .init_tenant(&name("oldplain"), "admin")
+            .await
+            .unwrap();
+        let store = Store::connect(&url, i3cm_server::load_catalog(&with).unwrap(), 4)
+            .await
+            .unwrap();
+        let m = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|m| m.name == "devmand")
+            .unwrap();
+        assert_eq!(
+            (m.mandatory, m.development_only, m.min_kernel.as_deref()),
+            (
+                i3cm_core::catalog::Mandatory::Development,
+                true,
+                Some("0.12.0")
+            )
+        );
         let c = store.client().await.unwrap();
         let has_profile = |t: uuid::Uuid| {
             let c = &c;
-            async move { c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t]).await.unwrap().is_some() }
+            async move {
+                c.query_opt(
+                    "SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'",
+                    &[&t],
+                )
+                .await
+                .unwrap()
+                .is_some()
+            }
         };
         let has_room = |t: uuid::Uuid| {
             let c = &c;
-            async move { c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t]).await.unwrap().is_some() }
+            async move {
+                c.query_opt(
+                    "SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'",
+                    &[&t],
+                )
+                .await
+                .unwrap()
+                .is_some()
+            }
         };
         // new tenants: active with room and profile in the development tenant only
-        let dev = store.init_tenant_with(&name("dev"), "admin", true).await.unwrap();
+        let dev = store
+            .init_tenant_with(&name("dev"), "admin", true)
+            .await
+            .unwrap();
         let plain = store.init_tenant(&name("plain"), "admin").await.unwrap();
         assert!(store.module_active(dev.tenant, "devmand").await.unwrap());
         assert!(has_profile(dev.tenant).await && has_room(dev.tenant).await);
@@ -1030,37 +1316,101 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
         assert!(!has_profile(old_dev.tenant).await);
         let s = store.sync_modules(old_dev.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
-        assert!(store.module_active(old_dev.tenant, "devmand").await.unwrap());
-        assert!(has_profile(old_dev.tenant).await && has_room(old_dev.tenant).await, "{s:?}");
+        assert!(
+            store
+                .module_active(old_dev.tenant, "devmand")
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_profile(old_dev.tenant).await && has_room(old_dev.tenant).await,
+            "{s:?}"
+        );
         let s = store.sync_modules(old_plain.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
-        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        assert!(
+            !store
+                .module_active(old_plain.tenant, "devmand")
+                .await
+                .unwrap()
+        );
         assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await);
         // an activation of an earlier version, when the module was not yet only for development
         // tenants, does not keep it active in another tenant, and the sync leaves it alone there
-        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'devmand')", &[&old_plain.tenant]).await.unwrap();
-        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
-        let ctx = store.ctx(old_plain.tenant, old_plain.admin_account).await.unwrap();
+        c.execute(
+            "INSERT INTO module_active (tenant_id, name) VALUES ($1, 'devmand')",
+            &[&old_plain.tenant],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !store
+                .module_active(old_plain.tenant, "devmand")
+                .await
+                .unwrap()
+        );
+        let ctx = store
+            .ctx(old_plain.tenant, old_plain.admin_account)
+            .await
+            .unwrap();
         assert!(ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
         let s = store.sync_modules(old_plain.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
-        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await, "{s:?}");
+        assert!(
+            !has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await,
+            "{s:?}"
+        );
         // over the API: refused outside development tenants, active already inside
-        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
-        let activate = |token: String| http.post(format!("http://{addr}/v1/modules/devmand/activate")).bearer_auth(token).send();
+        let activate = |token: String| {
+            http.post(format!("http://{addr}/v1/modules/devmand/activate"))
+                .bearer_auth(token)
+                .send()
+        };
         let r = activate(plain.token.clone()).await.unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.development_only")),
+            "{v}"
+        );
         let r = activate(dev.token.clone()).await.unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.active")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("module.active")),
+            "{v}"
+        );
         for (token, active) in [(&dev.token, true), (&plain.token, false)] {
-            let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
-            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "devmand").unwrap();
-            assert_eq!((e["mandatory"].as_str(), e["developmentOnly"].as_bool(), e["active"].as_bool()), (Some("development"), Some(true), Some(active)), "{e}");
+            let mods: Value = http
+                .get(format!("http://{addr}/v1/modules"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let e = mods
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == "devmand")
+                .unwrap();
+            assert_eq!(
+                (
+                    e["mandatory"].as_str(),
+                    e["developmentOnly"].as_bool(),
+                    e["active"].as_bool()
+                ),
+                (Some("development"), Some(true), Some(active)),
+                "{e}"
+            );
         }
     });
 }
@@ -1077,20 +1427,67 @@ fn aspects_of_inactive_modules_are_hidden() {
     }
     rt().block_on(async {
         let cat = std::env::temp_dir().join(format!("i3cm-mail-test-{}.json", std::process::id()));
-        let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).args(["--module"]).arg(&dms).args(["--module"]).arg(&mail).arg("--out").arg(&cat).stdout(std::process::Stdio::null()).status().unwrap();
+        let st = Command::new("node")
+            .arg(root().join("tools/typecat/typecat.mjs"))
+            .arg(root().join("types"))
+            .args(["--module"])
+            .arg(&dms)
+            .args(["--module"])
+            .arg(&mail)
+            .arg("--out")
+            .arg(&cat)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
         assert!(st.success());
-        let store = Store::connect(&db_named("mail_test"), i3cm_server::load_catalog(&cat).unwrap(), 8).await.unwrap();
-        let init = store.init_tenant(&format!("mail-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
-        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let store = Store::connect(
+            &db_named("mail_test"),
+            i3cm_server::load_catalog(&cat).unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        let init = store
+            .init_tenant(&format!("mail-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
         let names = || async {
-            let v: Value = http.get(format!("http://{addr}/v1/aspects")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
-            v.as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            let v: Value = http
+                .get(format!("http://{addr}/v1/aspects"))
+                .bearer_auth(&init.token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
         };
-        assert!(!names().await.iter().any(|n| n.starts_with("mail:")), "mail is not active yet");
-        let r = http.get(format!("http://{addr}/v1/aspects/mail:mailbox/children")).bearer_auth(&init.token).send().await.unwrap();
+        assert!(
+            !names().await.iter().any(|n| n.starts_with("mail:")),
+            "mail is not active yet"
+        );
+        let r = http
+            .get(format!("http://{addr}/v1/aspects/mail:mailbox/children"))
+            .bearer_auth(&init.token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 404);
-        let r = http.post(format!("http://{addr}/v1/modules/mail/activate")).bearer_auth(&init.token).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/modules/mail/activate"))
+            .bearer_auth(&init.token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
         assert!(names().await.iter().any(|n| n == "mail:mailbox"));
     });
@@ -1100,7 +1497,12 @@ fn aspects_of_inactive_modules_are_hidden() {
 fn example_catalog_variant(tag: &str, edit: impl Fn(&mut Value)) -> PathBuf {
     let (model, _) = example();
     let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
-    let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+    let ex = cat["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["name"] == "example")
+        .unwrap();
     ex["mandatory"] = json!(true);
     edit(ex);
     let p = model.with_file_name(format!("catalog-{tag}.json"));
@@ -1212,21 +1614,51 @@ fn hooks_run_on_every_write_path_not_only_orders() {
         let e = Env::new().await;
         e.activate().await;
         // the single-operation shortcut PATCH /v1/objects/{id} runs the after hook as an order does
-        let (code, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": "patched", "status": "open"}}})).await;
+        let (code, v) = e
+            .post(
+                "/v1/objects",
+                json!({"types": {"example:Note": {"title": "patched", "status": "open"}}}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["new"].as_str().unwrap().to_string();
-        let r = e.http.patch(format!("{}/v1/objects/{id}", e.base)).bearer_auth(&e.token).json(&json!({"types": {"example:Note": {"status": "done"}}})).send().await.unwrap();
+        let r = e
+            .http
+            .patch(format!("{}/v1/objects/{id}", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"types": {"example:Note": {"status": "done"}}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
         let (_, note) = e.get(&format!("/v1/objects/{id}")).await;
-        assert!(note["parts"][0]["attributes"]["doneAt"].is_string(), "{note}");
+        assert!(
+            note["parts"][0]["attributes"]["doneAt"].is_string(),
+            "{note}"
+        );
         assert!(e.notes().await.iter().any(|n| n == "log: patched done"));
         // a failing after hook rolls the shortcut back as well
-        let (_, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": "will fail", "status": "open"}}})).await;
+        let (_, v) = e
+            .post(
+                "/v1/objects",
+                json!({"types": {"example:Note": {"title": "will fail", "status": "open"}}}),
+            )
+            .await;
         let fid = v["created"]["new"].as_str().unwrap().to_string();
-        let r = e.http.patch(format!("{}/v1/objects/{fid}", e.base)).bearer_auth(&e.token).json(&json!({"types": {"example:Note": {"status": "done"}}})).send().await.unwrap();
+        let r = e
+            .http
+            .patch(format!("{}/v1/objects/{fid}", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"types": {"example:Note": {"status": "done"}}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 400);
         let (_, note) = e.get(&format!("/v1/objects/{fid}")).await;
-        assert_eq!(note["parts"][0]["attributes"]["status"], "open", "rolled back");
+        assert_eq!(
+            note["parts"][0]["attributes"]["status"], "open",
+            "rolled back"
+        );
     });
 }
 
@@ -1350,11 +1782,18 @@ fn hooks_of_inactive_modules_stay_silent_and_parts_deleted_with_their_whole_leav
 
 #[test]
 fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
-    for (tag, wher) in [("now", "due < now()"), ("path", "parent.status = 'done'"), ("me", "parent = %me")] {
+    for (tag, wher) in [
+        ("now", "due < now()"),
+        ("path", "parent.status = 'done'"),
+        ("me", "parent = %me"),
+    ] {
         let p = example_catalog_variant(&format!("unbindable-{tag}"), |ex| {
             ex["filters"] = json!([{ "name": "example:done", "type": "example:Note", "where": wher }, { "name": "example:stampMe", "type": "example:Note", "where": "title = 'stamp me'" }]);
         });
-        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        let e = i3cm_server::load_catalog(&p)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(e.contains("filter.not_bindable"), "{tag}: {e}");
     }
     // the same filters are fine where no hook binds them (views, profiles)
@@ -1366,24 +1805,32 @@ fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     let p = example_catalog_variant("hook-wrong-text", |ex| {
         ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "text", "phase": "after", "textType": "example:summary", "op": "onSummary"}));
     });
-    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = i3cm_server::load_catalog(&p)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
     assert!(e.contains("text.wrong_type"), "{e}");
     let (model, _) = example();
     let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
     for m in cat["modules"].as_array_mut().unwrap() {
         if m["name"] == "fibu" {
-            m["filters"] = json!([{ "name": "fibu:named", "type": "base:Person", "where": "lastName = 'x'" }]);
+            m["filters"] =
+                json!([{ "name": "fibu:named", "type": "base:Person", "where": "lastName = 'x'" }]);
         }
         if m["name"] == "example" {
-            m["hooks"].as_array_mut().unwrap().push(json!({"filter": "@fibu:named", "on": "enter", "phase": "after", "op": "onEnter"}));
+            m["hooks"].as_array_mut().unwrap().push(
+                json!({"filter": "@fibu:named", "on": "enter", "phase": "after", "op": "onEnter"}),
+            );
         }
     }
     let p = model.with_file_name("catalog-hook-foreign-filter.json");
     std::fs::write(&p, cat.to_string()).unwrap();
-    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = i3cm_server::load_catalog(&p)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
     assert!(e.contains("filter.not_required"), "{e}");
 }
-
 
 /// Module code reads content, texts and uploads by handle, hands bytes over as a new upload that
 /// the same order assigns, and names a room of its module by name; more than 16 MiB is refused.
@@ -1536,7 +1983,6 @@ fn drone_accounts_hold_locks_but_never_grant() {
         assert_eq!(r.status().as_u16(), 401);
     });
 }
-
 
 /// Control panel: configuration with named filters and no credentials, queue counted per filter
 /// as the drone sees it, state, switching off ends event streams, rotating the token revokes the
@@ -1938,16 +2384,32 @@ async fn person(e: &Env, login: &str, profiles: &[&str]) -> (String, String) {
     assert_eq!(code, 200, "{v}");
     let id = v["created"]["p"].as_str().unwrap().to_string();
     for p in profiles {
-        let (code, v) = e.post("/v1/assignments", json!({"profile": p, "carrier": id})).await;
+        let (code, v) = e
+            .post("/v1/assignments", json!({"profile": p, "carrier": id}))
+            .await;
         assert_eq!(code, 200, "{v}");
     }
-    let (code, t) = e.post("/v1/tokens", json!({"account": id, "label": "test", "ttl": 1})).await;
+    let (code, t) = e
+        .post(
+            "/v1/tokens",
+            json!({"account": id, "label": "test", "ttl": 1}),
+        )
+        .await;
     assert_eq!(code, 200, "{t}");
     (id, t["token"].as_str().unwrap().to_string())
 }
 
-async fn call(e: &Env, method: reqwest::Method, token: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-    let mut r = e.http.request(method, format!("{}{path}", e.base)).bearer_auth(token);
+async fn call(
+    e: &Env,
+    method: reqwest::Method,
+    token: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut r = e
+        .http
+        .request(method, format!("{}{path}", e.base))
+        .bearer_auth(token);
     if let Some(b) = body {
         r = r.json(&b);
     }
@@ -1958,13 +2420,20 @@ async fn call(e: &Env, method: reqwest::Method, token: &str, path: &str, body: O
 
 async fn gen_count(e: &Env, sql: &str, id: &str) -> i64 {
     let c = e.store.client().await.unwrap();
-    c.query_one(sql, &[&e.tenant, &uuid::Uuid::parse_str(id).unwrap()]).await.unwrap().get(0)
+    c.query_one(sql, &[&e.tenant, &uuid::Uuid::parse_str(id).unwrap()])
+        .await
+        .unwrap()
+        .get(0)
 }
 
 /// Notes other than the module's ticks (every scheduler pass serves all tenants) and the log
 /// notes of its content and text hooks.
 fn own(v: Vec<String>) -> Vec<String> {
-    v.into_iter().filter(|n| !n.starts_with("tick") && !n.starts_with("content ") && !n.starts_with("summary ")).collect()
+    v.into_iter()
+        .filter(|n| {
+            !n.starts_with("tick") && !n.starts_with("content ") && !n.starts_with("summary ")
+        })
+        .collect()
 }
 
 #[test]
@@ -2336,9 +2805,13 @@ fn g_db() -> String {
 }
 
 fn title_of(v: &Value) -> String {
-    v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or_default().to_string()
+    v["parts"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note"))
+        .and_then(|p| p["attributes"]["title"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
-
 
 #[test]
 fn a_room_of_a_module_not_required_is_refused_at_load() {
@@ -2351,7 +2824,6 @@ fn a_room_of_a_module_not_required_is_refused_at_load() {
     let e = i3cm_core::Model::from_json(&std::fs::read_to_string(p).unwrap()).unwrap_err();
     assert_eq!(e.error_id, "profile.foreign_room", "{e:?}");
 }
-
 
 #[test]
 fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_and_may() {
@@ -2514,7 +2986,7 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
 
 #[test]
 fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
-    use i3cm_server::install::{install_with, Trust};
+    use i3cm_server::install::{Trust, install_with};
     rt().block_on(async {
         let db = db_named("ui_upgrade_test");
         let root = root();
@@ -2593,9 +3065,15 @@ fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
     }
     files.retain(|(n, _)| n != "SHA256SUMS" && n != name);
     files.push((name.to_string(), data.to_vec()));
-    let sums: String = files.iter().map(|(n, d)| format!("{}  {n}\n", hex::encode(sha2::Sha256::digest(d)))).collect();
+    let sums: String = files
+        .iter()
+        .map(|(n, d)| format!("{}  {n}\n", hex::encode(sha2::Sha256::digest(d))))
+        .collect();
     files.push(("SHA256SUMS".into(), sums.into_bytes()));
-    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
+    let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+        vec![],
+        flate2::Compression::fast(),
+    ));
     for (n, d) in &files {
         let mut h = tar::Header::new_gnu();
         h.set_size(d.len() as u64);
@@ -2719,7 +3197,12 @@ fn k_catalog() -> PathBuf {
         cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.assignee",
             "holder": {"type": "example:Note", "end": "assignee", "min": 0, "max": 1},
             "target": {"type": "base:Carrier", "end": "assignedNotes", "min": 0, "max": null}, "partOf": false, "ordered": false}));
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let ex = cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == "example")
+            .unwrap();
         ex["aspects"] = json!([{"name": "example:allNotes", "entry": {"type": "example:Note", "groupBy": []},
             "nodes": {"example:Note": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}]);
     })
@@ -2733,7 +3216,12 @@ fn k_db() -> String {
 /// Catalog with a profile that writes rooms below the example room (for the module's carrier).
 fn r_catalog() -> PathBuf {
     catalog_variant("r", |cat| {
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let ex = cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == "example")
+            .unwrap();
         ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:roomKeeper", "includes": [], "guardian": false, "rights": [
             {"sign": "+", "art": ["read", "write", "create", "place", "remove"], "types": ["base:Room"], "room": "example"}]}));
     })
@@ -2752,34 +3240,72 @@ fn module_code_moves_rooms_as_its_carrier() {
     rt().block_on(async {
         let e = Env::with_catalog(&r_catalog(), &r_db()).await;
         e.activate().await;
-        let sys = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap();
-        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomKeeper", "carrier": sys})).await;
+        let sys = e
+            .store
+            .module_carrier(e.tenant, "example", "example:system")
+            .await
+            .unwrap();
+        let (code, v) = e
+            .post(
+                "/v1/assignments",
+                json!({"profile": "example:roomKeeper", "carrier": sys}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (_, rooms) = e.get("/v1/rooms").await;
         let home = rooms["example"].as_str().unwrap().to_string();
-        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let root: uuid::Uuid = e
+            .store
+            .client()
+            .await
+            .unwrap()
+            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant])
+            .await
+            .unwrap()
+            .get(0);
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "a", "room": home, "types": {"base:Room": {"name": "ra"}}},
             {"op": "link", "reference": "base:Room.parent", "from": "a", "to": home},
             {"op": "create", "ref": "b", "room": home, "types": {"base:Room": {"name": "rb"}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "b", "to": home}]})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": "b", "to": home}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
-        let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
+        let (a, b) = (
+            v["created"]["a"].as_str().unwrap().to_string(),
+            v["created"]["b"].as_str().unwrap().to_string(),
+        );
         // a under b, and a new room under a, in one order of the carrier
-        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+        let (code, v) = e
+            .op(
+                "orderAsSystem",
+                json!({"order": {"ops": [
             {"op": "unlink", "id": a, "end": "parent"},
             {"op": "link", "reference": "base:Room.parent", "from": a, "to": b},
             {"op": "create", "ref": "n", "room": home, "types": {"base:Room": {"name": "rn"}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "n", "to": a}]}})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": "n", "to": a}]}}),
+            )
+            .await;
         assert_eq!(code, 200, "the carrier moves rooms below its room: {v}");
         // above its room it has no rights: the whole order goes back
-        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+        let (code, v) = e
+            .op(
+                "orderAsSystem",
+                json!({"order": {"ops": [
             {"op": "unlink", "id": b, "end": "parent"},
-            {"op": "link", "reference": "base:Room.parent", "from": b, "to": root.to_string()}]}})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": b, "to": root.to_string()}]}}),
+            )
+            .await;
         assert_ne!(code, 200, "{v}");
         assert!(v.to_string().contains("rights.denied"), "{v}");
         let (_, path) = e.get(&format!("/v1/rooms/{b}/path")).await;
-        assert!(path.to_string().contains(&home), "b stays below the example room: {path}");
+        assert!(
+            path.to_string().contains(&home),
+            "b stays below the example room: {path}"
+        );
     });
 }
 
@@ -2853,10 +3379,6 @@ fn hook_only_operations_run_only_as_hooks() {
         assert!(v.to_string().contains("example.after_failed"), "the hook ran: {code} {v}");
     });
 }
-
-
-
-
 
 #[test]
 fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
@@ -2972,19 +3494,41 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
     WORKER_PACKAGES.get_or_init(|| {
         let root = root();
         let wdir = root.join("examples/worker-mdplain");
-        let st = Command::new("cargo").args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"]).arg(wdir.join("Cargo.toml")).status().expect("cargo");
+        let st = Command::new("cargo")
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--manifest-path",
+            ])
+            .arg(wdir.join("Cargo.toml"))
+            .status()
+            .expect("cargo");
         assert!(st.success(), "building the example worker failed");
         let wasm = wdir.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm");
         let work = std::env::temp_dir().join(format!("i3cm-worker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         let pack = root.join("tools/typecat/pack.mjs");
-        let out = Command::new("node").arg(&pack).arg("keygen").arg(&work).output().unwrap();
+        let out = Command::new("node")
+            .arg(&pack)
+            .arg("keygen")
+            .arg(&work)
+            .output()
+            .unwrap();
         assert!(out.status.success());
         let key = String::from_utf8(out.stdout).unwrap().trim().to_string();
         let run = |dir: &Path, out: &Path, signed: bool| {
             let mut c = Command::new("node");
-            c.arg(&pack).arg("worker").arg(dir).arg("--wasm").arg(&wasm).arg("--out").arg(out).env_remove("I3CM_SIGNING_KEY");
+            c.arg(&pack)
+                .arg("worker")
+                .arg(dir)
+                .arg("--wasm")
+                .arg(&wasm)
+                .arg("--out")
+                .arg(out)
+                .env_remove("I3CM_SIGNING_KEY");
             if signed {
                 c.arg("--key").arg(work.join("signing.pem"));
             }
@@ -2993,7 +3537,12 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
         };
         run(&wdir, &work.join("signed"), true);
         run(&wdir, &work.join("unsigned"), false);
-        (work.clone(), key, work.join("signed/mdplain-0.1.0.tar.gz"), work.join("unsigned/mdplain-0.1.0.tar.gz"))
+        (
+            work.clone(),
+            key,
+            work.join("signed/mdplain-0.1.0.tar.gz"),
+            work.join("unsigned/mdplain-0.1.0.tar.gz"),
+        )
     })
 }
 
@@ -3210,7 +3759,7 @@ fn unique_in_room_for_the_carriers_of_a_subtype() {
 /// a readable object neither answers differently (no oracle) nor takes the name.
 #[test]
 fn text_by_name_searches_only_readable_types() {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     rt().block_on(async {
         let (work, key, signed, _) = worker_packages().clone();
         let cat = catalog_variant("t", |cat| {
@@ -3253,7 +3802,7 @@ fn text_by_name_searches_only_readable_types() {
 
 #[test]
 fn workers_install_signed_and_preview_without_tools() {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     rt().block_on(async {
         let (work, key, signed, unsigned) = worker_packages().clone();
         // a fresh modules directory: the example module plus workers
@@ -3489,9 +4038,16 @@ fn filter_events_long_run_with_gone_loses_nothing() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    let secs: u64 = std::env::var("I3CM_SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    let secs: u64 = std::env::var("I3CM_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
     let red_mode = std::env::var("I3CM_SOAK_RED").unwrap_or_default();
-    let (red, drop, late) = (red_mode == "state", red_mode == "drop", red_mode == "resume");
+    let (red, drop, late) = (
+        red_mode == "state",
+        red_mode == "drop",
+        red_mode == "resume",
+    );
     // (sent, answered, object, kind)
     type Ledger = Arc<Mutex<Vec<(Instant, Instant, String, &'static str)>>>;
     /// What one subscriber saw: events in order, and its following segments
@@ -3866,9 +4422,16 @@ fn module_query_without_where_pages_and_equals_compares() {
     });
 }
 
-
 fn urlencode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// A signed package of the example module in `work/dist` (key in `work`); returns the package
@@ -3882,12 +4445,21 @@ fn example_package(work: &Path, version: &str) -> (PathBuf, String) {
 fn example_package_changed(work: &Path, version: &str) -> (PathBuf, String) {
     let src = work.join("example-module");
     std::fs::create_dir_all(&src).unwrap();
-    let st = Command::new("cp").arg("-r").arg(root().join("examples/example-module/i3cm")).arg(&src).status().unwrap();
+    let st = Command::new("cp")
+        .arg("-r")
+        .arg(root().join("examples/example-module/i3cm"))
+        .arg(&src)
+        .status()
+        .unwrap();
     assert!(st.success());
     let m = src.join("i3cm/module.ts");
     let text = std::fs::read_to_string(&m).unwrap();
     assert!(text.contains(r#"version: "1.1.0""#));
-    std::fs::write(&m, text.replace(r#"version: "1.1.0""#, &format!(r#"version: "{version}""#))).unwrap();
+    std::fs::write(
+        &m,
+        text.replace(r#"version: "1.1.0""#, &format!(r#"version: "{version}""#)),
+    )
+    .unwrap();
     example_package_from(work, version, &src)
 }
 
@@ -3895,7 +4467,12 @@ fn example_package_from(work: &Path, version: &str, repo: &Path) -> (PathBuf, St
     let root = root();
     let pack = root.join("tools/typecat/pack.mjs");
     std::fs::create_dir_all(work).unwrap();
-    let out = Command::new("node").arg(&pack).arg("keygen").arg(work).output().unwrap();
+    let out = Command::new("node")
+        .arg(&pack)
+        .arg("keygen")
+        .arg(work)
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let pubkey = String::from_utf8(out.stdout).unwrap().trim().to_string();
     let st = Command::new("node")
@@ -3903,7 +4480,9 @@ fn example_package_from(work: &Path, version: &str, repo: &Path) -> (PathBuf, St
         .arg(root.join("types"))
         .arg(repo)
         .arg("--wasm")
-        .arg(root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm"))
+        .arg(root.join(
+            "examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm",
+        ))
         .args(["--version", version, "--out"])
         .arg(work.join("dist"))
         .arg("--key")
@@ -3920,7 +4499,7 @@ fn example_package_from(work: &Path, version: &str, repo: &Path) -> (PathBuf, St
 /// safeguard.
 #[test]
 fn guardian_profiles_only_from_base() {
-    use i3cm_server::install::{install_with, load_model, Trust};
+    use i3cm_server::install::{Trust, install_with, load_model};
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("guard_test");
@@ -3975,27 +4554,81 @@ fn guardian_profiles_only_from_base() {
 /// module goes with that module when it is left out.
 #[test]
 fn page_checks_leave_one_module_out_not_the_start() {
-    use i3cm_server::install::{load_model_checked, Verdict};
+    use i3cm_server::install::{Verdict, load_model_checked};
     let mods = std::env::temp_dir().join(format!("i3cm-page-parts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&mods).unwrap();
-    let module = |name: &str, requires: &[&str], profiles: Value, pages: Value| {
-        json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": profiles, "i18n": {}, "pages": pages}], "types": [], "references": [], "textTypes": []})
-    };
+    let module = |name: &str, requires: &[&str], profiles: Value, pages: Value| json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": profiles, "i18n": {}, "pages": pages}], "types": [], "references": [], "textTypes": []});
     let w = |file: &str, v: Value| std::fs::write(mods.join(file), v.to_string()).unwrap();
     let needs_clerk = json!([{"name": "main", "level": "work", "title": "Main", "requires": {"profiles": ["pb:clerk"]}}]);
-    w("pb.json", module("pb", &["base"], json!([{"name": "pb:clerk", "rights": []}]), json!([])));
-    w("pa.json", module("pa", &["base", "pb"], json!([]), needs_clerk.clone()));
+    w(
+        "pb.json",
+        module(
+            "pb",
+            &["base"],
+            json!([{"name": "pb:clerk", "rights": []}]),
+            json!([]),
+        ),
+    );
+    w(
+        "pa.json",
+        module("pa", &["base", "pb"], json!([]), needs_clerk.clone()),
+    );
     w("pc.json", module("pc", &["base"], json!([]), needs_clerk));
-    w("pd.json", module("pd", &["base"], json!([]), json!([{"name": "Bad", "level": "work", "title": "Bad"}])));
-    w("pe.json", module("pe", &["base"], json!([]), json!([{"name": "main", "level": "work", "title": "Fine"}])));
+    w(
+        "pd.json",
+        module(
+            "pd",
+            &["base"],
+            json!([]),
+            json!([{"name": "Bad", "level": "work", "title": "Bad"}]),
+        ),
+    );
+    w(
+        "pe.json",
+        module(
+            "pe",
+            &["base"],
+            json!([]),
+            json!([{"name": "main", "level": "work", "title": "Fine"}]),
+        ),
+    );
     let base = i3cm_server::default_catalog();
     // pb loads: pa with it; pc and pd stay out on their own pages
     let model = load_model_checked(&base, Some(&mods), &|_, _, _| Verdict::Load).unwrap();
-    let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
-    assert!(names.contains(&"pa") && names.contains(&"pb") && names.contains(&"pe") && !names.contains(&"pc") && !names.contains(&"pd"), "{names:?}");
-    let gone: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
-    assert!(gone.contains(&("pc", "page.not_required")) && gone.contains(&("pd", "page.name")), "{gone:?}");
-    assert!(model.not_loaded.iter().find(|n| n.name == "pc").unwrap().hint.contains("pb:clerk"), "{:?}", model.not_loaded);
+    let names: Vec<&str> = model
+        .catalog
+        .modules
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"pa")
+            && names.contains(&"pb")
+            && names.contains(&"pe")
+            && !names.contains(&"pc")
+            && !names.contains(&"pd"),
+        "{names:?}"
+    );
+    let gone: Vec<(&str, &str)> = model
+        .not_loaded
+        .iter()
+        .map(|n| (n.name.as_str(), n.error_id.as_str()))
+        .collect();
+    assert!(
+        gone.contains(&("pc", "page.not_required")) && gone.contains(&("pd", "page.name")),
+        "{gone:?}"
+    );
+    assert!(
+        model
+            .not_loaded
+            .iter()
+            .find(|n| n.name == "pc")
+            .unwrap()
+            .hint
+            .contains("pb:clerk"),
+        "{:?}",
+        model.not_loaded
+    );
     // pb left out later (another check refuses it): pa goes with it, the server still starts
     let check = |p: &Path, _: &[u8], _: &i3cm_core::catalog::Catalog| {
         if p.file_stem().is_some_and(|s| s == "pb") {
@@ -4005,8 +4638,16 @@ fn page_checks_leave_one_module_out_not_the_start() {
         }
     };
     let model = load_model_checked(&base, Some(&mods), &check).unwrap();
-    let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
-    assert!(names.contains(&"pe") && !names.contains(&"pa") && !names.contains(&"pb"), "{names:?}");
+    let names: Vec<&str> = model
+        .catalog
+        .modules
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"pe") && !names.contains(&"pa") && !names.contains(&"pb"),
+        "{names:?}"
+    );
     let _ = std::fs::remove_dir_all(&mods);
 }
 
@@ -4102,17 +4743,23 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
 /// never installed, or one whose key is no longer trusted, stays out.
 #[test]
 fn a_container_keeps_an_earlier_installed_package() {
-    use i3cm_server::install::{install_with, installed_packages, load_model_checked, trust_check, Trust, Verdict};
+    use i3cm_server::install::{
+        Trust, Verdict, install_with, installed_packages, load_model_checked, trust_check,
+    };
     use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mhistory_test");
-        let work = std::env::temp_dir().join(format!("i3cm-mhistory-test-{}", uuid::Uuid::new_v4()));
+        let work =
+            std::env::temp_dir().join(format!("i3cm-mhistory-test-{}", uuid::Uuid::new_v4()));
         let (v1, key1) = example_package(&work.join("v1"), "0.9.0");
         // the later version (other contents) signed by another trusted key of the publisher
         let (v2, key2) = example_package_changed(&work.join("v2"), "1.0.1");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key1, key2], allow_unsigned: false };
+        let prod = Trust {
+            keys: vec![key1, key2],
+            allow_unsigned: false,
+        };
         // container A installs 0.9.0 on its own modules volume
         let mods_a = work.join("modules-a");
         std::fs::create_dir_all(&mods_a).unwrap();
@@ -4121,11 +4768,24 @@ fn a_container_keeps_an_earlier_installed_package() {
         let mods_b = work.join("modules-b");
         std::fs::create_dir_all(&mods_b).unwrap();
         install_with(&db, &base, &mods_b, &v2, &prod).await.unwrap();
-        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+            .await
+            .unwrap();
         tokio::spawn(conn);
-        let latest: String = c.query_one("SELECT version FROM module_install WHERE name='example'", &[]).await.unwrap().get(0);
+        let latest: String = c
+            .query_one(
+                "SELECT version FROM module_install WHERE name='example'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(latest, "1.0.1", "the catalog's latest");
-        assert_ne!(std::fs::read(&v1).unwrap(), std::fs::read(&v2).unwrap(), "two different packages");
+        assert_ne!(
+            std::fs::read(&v1).unwrap(),
+            std::fs::read(&v2).unwrap(),
+            "two different packages"
+        );
         // A restarts: its kept 0.9.0 is still accepted
         let installed = installed_packages(&db).await.unwrap();
         let check = |mods: &std::path::Path, trust: &Trust| {
@@ -4134,62 +4794,141 @@ fn a_container_keeps_an_earlier_installed_package() {
             let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
             trust_check(mods, None, trust, &installed)(&p, &bytes, &part)
         };
-        assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
-        assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
+        assert!(
+            matches!(check(&mods_a, &prod), Verdict::Verified(_)),
+            "A keeps its earlier package"
+        );
+        assert!(
+            matches!(check(&mods_b, &prod), Verdict::Verified(_)),
+            "B its later one"
+        );
         // the key no longer trusted: dropped all the same
-        let nokey = Trust { keys: vec![], allow_unsigned: false };
-        assert!(matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted"));
+        let nokey = Trust {
+            keys: vec![],
+            allow_unsigned: false,
+        };
+        assert!(
+            matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted")
+        );
         // A reports the package it loaded (version from the history), with the latest beside it
-        let sha = |p: &std::path::Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
+        let sha =
+            |p: &std::path::Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
         let served = |mods: std::path::PathBuf| {
-            let (db, base, prod, installed) = (db.clone(), base.clone(), prod.clone(), installed.clone());
+            let (db, base, prod, installed) =
+                (db.clone(), base.clone(), prod.clone(), installed.clone());
             async move {
-                let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &prod, &installed)).unwrap();
+                let model = load_model_checked(
+                    &base,
+                    Some(&mods),
+                    &trust_check(&mods, None, &prod, &installed),
+                )
+                .unwrap();
                 let store = Store::connect(&db, model, 2).await.unwrap();
-                let init = store.init_tenant(&format!("mh-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
-                let (addr, t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-                let v: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+                let init = store
+                    .init_tenant(&format!("mh-{}", uuid::Uuid::new_v4()), "admin")
+                    .await
+                    .unwrap();
+                let (addr, t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let v: Value = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/modules"))
+                    .bearer_auth(&init.token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 drop(t);
-                v.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap()
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["name"] == "example")
+                    .cloned()
+                    .unwrap()
             }
         };
         let a = served(mods_a.clone()).await;
-        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("0.9.0"), Some(sha(&v1).as_str())), "A reports v1: {a}");
-        assert_eq!(a["latest"], json!({"version": "1.0.1", "sha256": sha(&v2)}), "{a}");
+        assert_eq!(
+            (a["version"].as_str(), a["sha256"].as_str()),
+            (Some("0.9.0"), Some(sha(&v1).as_str())),
+            "A reports v1: {a}"
+        );
+        assert_eq!(
+            a["latest"],
+            json!({"version": "1.0.1", "sha256": sha(&v2)}),
+            "{a}"
+        );
         let b = served(mods_b.clone()).await;
-        assert_eq!((b["version"].as_str(), b["sha256"].as_str(), &b["latest"]), (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null), "{b}");
+        assert_eq!(
+            (b["version"].as_str(), b["sha256"].as_str(), &b["latest"]),
+            (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null),
+            "{b}"
+        );
         // the history row of A's package deleted by hand (A started before): the version the
         // loaded module declares, never an empty one
-        c.execute("DELETE FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha(&v1)]).await.unwrap();
+        c.execute(
+            "DELETE FROM module_install_history WHERE name='example' AND sha256=$1",
+            &[&sha(&v1)],
+        )
+        .await
+        .unwrap();
         let a = served(mods_a.clone()).await;
-        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("1.1.0"), Some(sha(&v1).as_str())), "declared version: {a}");
+        assert_eq!(
+            (a["version"].as_str(), a["sha256"].as_str()),
+            (Some("1.1.0"), Some(sha(&v1).as_str())),
+            "declared version: {a}"
+        );
     });
 }
 
 /// The same package installed again under another version name: the history takes the new name.
 #[test]
 fn a_reinstall_under_another_version_updates_the_history() {
-    use i3cm_server::install::{install_with, Trust};
+    use i3cm_server::install::{Trust, install_with};
     use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mhrename_test");
-        let work = std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
+        let work =
+            std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
         let (v1, key) = example_package(&work.join("v1"), "0.9.0");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key], allow_unsigned: false };
+        let prod = Trust {
+            keys: vec![key],
+            allow_unsigned: false,
+        };
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         install_with(&db, &base, &mods, &v1, &prod).await.unwrap();
         let renamed = work.join("v1/dist/example-0.9.0-r.tar.gz");
         std::fs::copy(&v1, &renamed).unwrap();
-        std::fs::copy(v1.with_extension("gz.sig"), renamed.with_extension("gz.sig")).unwrap();
-        install_with(&db, &base, &mods, &renamed, &prod).await.unwrap();
-        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        std::fs::copy(
+            v1.with_extension("gz.sig"),
+            renamed.with_extension("gz.sig"),
+        )
+        .unwrap();
+        install_with(&db, &base, &mods, &renamed, &prod)
+            .await
+            .unwrap();
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls)
+            .await
+            .unwrap();
         tokio::spawn(conn);
         let sha = hex::encode(sha2::Sha256::digest(std::fs::read(&v1).unwrap()));
-        let hv: String = c.query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha]).await.unwrap().get(0);
-        assert_eq!(hv, "0.9.0-r", "a reinstall under another version updates the history");
+        let hv: String = c
+            .query_one(
+                "SELECT version FROM module_install_history WHERE name='example' AND sha256=$1",
+                &[&sha],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            hv, "0.9.0-r",
+            "a reinstall under another version updates the history"
+        );
     });
 }
 
@@ -4199,7 +4938,10 @@ fn a_reinstall_under_another_version_updates_the_history() {
 /// key; packages missing after an update are fetched from the registry, the start not waiting.
 #[test]
 fn module_packages_are_checked_at_every_start() {
-    use i3cm_server::install::{fetch_missing_packages, install_with, installed_packages, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
+    use i3cm_server::install::{
+        FETCHING, Trust, Verdict, fetch_missing_packages, install_with, installed_packages,
+        kept_package, load_model_checked, trust_check,
+    };
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mtrust_test");
@@ -4363,14 +5105,33 @@ fn a_data_source_only_reads_and_what_it_calls_inherits_that() {
         let e = Env::new().await;
         e.activate().await;
         let (code, v) = e.op("noteData", json!({})).await;
-        assert_eq!((code, v["read"].as_bool()), (200, Some(true)), "reading works: {v}");
+        assert_eq!(
+            (code, v["read"].as_bool()),
+            (200, Some(true)),
+            "reading works: {v}"
+        );
         let (code, v) = e.op("noteData", json!({"write": true})).await;
-        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("module.read_only"), Some("data source")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str(), v["params"]["reason"].as_str()),
+            (400, Some("module.read_only"), Some("data source")),
+            "{v}"
+        );
         let (code, v) = e.op("sourceCallsWriter", json!({})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "the callee inherits the read-only handle: {v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.read_only")),
+            "the callee inherits the read-only handle: {v}"
+        );
         let (code, v) = e.op("callNoteData", json!({})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "called from a writing operation, it still only reads: {v}");
-        assert!(!e.notes().await.iter().any(|n| n.contains("data source")), "nothing written");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.read_only")),
+            "called from a writing operation, it still only reads: {v}"
+        );
+        assert!(
+            !e.notes().await.iter().any(|n| n.contains("data source")),
+            "nothing written"
+        );
         // an ordinary operation still writes
         let (code, v) = e.op("addNote", json!({"title": "plain"})).await;
         assert_eq!(code, 200, "{v}");
@@ -4438,26 +5199,58 @@ fn a_schedule_runs_on_demand_in_development_tenants_only() {
 fn an_activation_dry_run_keeps_nothing_and_the_module_list_names_versions() {
     rt().block_on(async {
         let e = Env::new().await;
-        let (code, dry) = e.post("/v1/modules/example/activate?dry_run=true", json!({})).await;
+        let (code, dry) = e
+            .post("/v1/modules/example/activate?dry_run=true", json!({}))
+            .await;
         assert_eq!((code, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
         let (_, list) = e.get("/v1/modules").await;
-        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        let ex = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "example")
+            .cloned()
+            .unwrap();
         assert_eq!(ex["active"], json!(false), "still inactive: {ex}");
-        assert!(e.store.account_by_login(e.tenant, "example:system").await.is_err(), "no carrier left");
+        assert!(
+            e.store
+                .account_by_login(e.tenant, "example:system")
+                .await
+                .is_err(),
+            "no carrier left"
+        );
         let (code, real) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{real}");
         for k in ["rooms", "profiles", "carriers", "rights", "imprinted"] {
-            assert_eq!(dry[k], real[k], "{k}: the dry run answers as the activation");
+            assert_eq!(
+                dry[k], real[k],
+                "{k}: the dry run answers as the activation"
+            );
         }
         assert!(real.get("dry_run").is_none(), "{real}");
         // the test modules come from the directory, not from an installed package
         let (_, list) = e.get("/v1/modules").await;
-        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap();
+        let ex = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "example")
+            .cloned()
+            .unwrap();
         assert_eq!(ex["active"], json!(true), "{ex}");
-        assert!(ex.get("version").is_some() && ex.get("sha256").is_some() && ex.get("bundled").is_some(), "{ex}");
+        assert!(
+            ex.get("version").is_some()
+                && ex.get("sha256").is_some()
+                && ex.get("bundled").is_some(),
+            "{ex}"
+        );
         // not installed as a package here: the version the module declares, not the kernel's;
         // loaded from a modules directory, not from the image's bundle
-        assert_eq!((ex["version"].as_str(), ex["bundled"].as_bool()), (Some("1.1.0"), Some(false)), "{ex}");
+        assert_eq!(
+            (ex["version"].as_str(), ex["bundled"].as_bool()),
+            (Some("1.1.0"), Some(false)),
+            "{ex}"
+        );
     });
 }
 
@@ -4470,26 +5263,60 @@ fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
         let e = Env::new().await;
         e.activate().await;
         let c = e.store.client().await.unwrap();
-        c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+        c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant])
+            .await
+            .unwrap();
         // the sync of the tenant waits for this lock: every request meets the tenant closed
         let hold = e.store.client().await.unwrap();
-        hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&e.tenant]).await.unwrap();
+        hold.execute(
+            "SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))",
+            &[&e.tenant],
+        )
+        .await
+        .unwrap();
         // a new container: same database and catalog, fresh process state
         let (model, dir) = example();
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(model).unwrap(), 8)
+            .await
+            .unwrap()
+            .with_files(&e.data)
+            .unwrap();
         let rt2 = i3cm_server::runtime(&store, dir).unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
-        let get = |path: &str| http.get(format!("http://{addr}{path}")).bearer_auth(&e.token).send();
+        let get = |path: &str| {
+            http.get(format!("http://{addr}{path}"))
+                .bearer_auth(&e.token)
+                .send()
+        };
         let r = get("/v1/types/example:Note/objects").await.unwrap();
         assert_eq!(r.status().as_u16(), 503);
-        assert_eq!(r.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+        assert_eq!(
+            r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error_id"], "tenant.syncing", "{v}");
         // writes and module operations wait as well
-        let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/modules/example/ops/greet"))
+            .bearer_auth(&e.token)
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 503);
-        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&e.token).json(&json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/orders"))
+            .bearer_auth(&e.token)
+            .json(
+                &json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]}),
+            )
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 503);
         // the self-description answers meanwhile
         for path in ["/v1/catalog", "/v1/types", "/v1/modules", "/v1/me"] {
@@ -4499,19 +5326,37 @@ fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
         // who the caller is, nothing read with rights not yet synced
         let me: Value = get("/v1/me").await.unwrap().json().await.unwrap();
         assert_eq!(me["_tenant"]["syncing"], json!(true), "{me}");
-        assert!(me.get("parts").is_none() && me.get("displayName").is_none(), "{me}");
-        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        assert!(
+            me.get("parts").is_none() && me.get("displayName").is_none(),
+            "{me}"
+        );
+        hold.execute("SELECT pg_advisory_unlock_all()", &[])
+            .await
+            .unwrap();
         // the priority sync opens the tenant
         let mut open = false;
         for _ in 0..300 {
-            if get("/v1/types/example:Note/objects").await.unwrap().status().as_u16() == 200 {
+            if get("/v1/types/example:Note/objects")
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+                == 200
+            {
                 open = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(open, "the first request synced the tenant");
-        let complete: bool = c.query_one("SELECT complete FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let complete: bool = c
+            .query_one(
+                "SELECT complete FROM tenant_sync WHERE tenant_id=$1",
+                &[&e.tenant],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert!(complete);
         // the start sync finds nothing left to do for it
         let all = store.sync_modules_all_with(false).await.unwrap();
@@ -4671,26 +5516,64 @@ fn a_module_whose_sync_failed_is_held_also_without_a_lifecycle_failure() {
         let e = Env::new().await;
         e.activate().await;
         let (model, dir) = example();
-        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let mut cat: Value =
+            serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == "example")
+            .unwrap();
         ex["requires"] = json!(["base", "fibu"]);
-        let writer = ex["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "example:writer").unwrap();
-        writer["rights"].as_array_mut().unwrap().push(json!({ "sign": "+", "art": ["read"], "types": ["example:Note"], "room": "fibu" }));
+        let writer = ex["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["name"] == "example:writer")
+            .unwrap();
+        writer["rights"].as_array_mut().unwrap().push(
+            json!({ "sign": "+", "art": ["read"], "types": ["example:Note"], "room": "fibu" }),
+        );
         let p = model.with_file_name("catalog-held.json");
         std::fs::write(&p, cat.to_string()).unwrap();
         // a new container with that catalog
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap().with_files(&e.data).unwrap();
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&p).unwrap(), 8)
+            .await
+            .unwrap()
+            .with_files(&e.data)
+            .unwrap();
         let rt2 = i3cm_server::runtime(&store, dir).unwrap();
         let s = store.sync_modules(e.tenant).await.unwrap();
-        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        let err = s
+            .failed
+            .iter()
+            .find(|x| x.params.get("module") == Some(&json!("example")))
+            .unwrap_or_else(|| panic!("{s:?}"));
         assert_eq!(err.error_id, "profile.foreign_room", "{err:?}");
-        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/modules/example/ops/greet"))
+            .bearer_auth(&e.token)
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("module.upgrade_pending")),
+            "{v}"
+        );
         // the tenant itself is open
-        let r = reqwest::Client::new().get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&e.token).send().await.unwrap();
+        let r = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/types/example:Note/objects"))
+            .bearer_auth(&e.token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200);
     });
 }
@@ -4761,23 +5644,53 @@ fn a_sync_of_another_catalog_makes_the_tenant_sync_again() {
     rt().block_on(async {
         let url = db_named("rollback_test");
         let (model, _) = example();
-        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
-        let t = x.init_tenant(&format!("rb-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        assert!(!x.sync_modules_all_with(false).await.unwrap().iter().any(|s| s.tenant == t), "synced for X");
-        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
-        cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap()["version"] = json!("1.2.0");
+        let x = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8)
+            .await
+            .unwrap();
+        let t = x
+            .init_tenant(&format!("rb-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap()
+            .tenant;
+        assert!(
+            !x.sync_modules_all_with(false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.tenant == t),
+            "synced for X"
+        );
+        let mut cat: Value =
+            serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == "example")
+            .unwrap()["version"] = json!("1.2.0");
         let p = model.with_file_name("catalog-rollback-y.json");
         std::fs::write(&p, cat.to_string()).unwrap();
-        let y = Store::connect(&url, i3cm_server::load_catalog(&p).unwrap(), 8).await.unwrap();
+        let y = Store::connect(&url, i3cm_server::load_catalog(&p).unwrap(), 8)
+            .await
+            .unwrap();
         y.sync_modules(t).await.unwrap();
         let again = x.sync_modules_all_with(false).await.unwrap();
-        assert!(again.iter().any(|s| s.tenant == t), "X syncs the tenant again: {again:?}");
+        assert!(
+            again.iter().any(|s| s.tenant == t),
+            "X syncs the tenant again: {again:?}"
+        );
     });
 }
 
 /// The arts of the example writer's first right in a tenant.
 async fn writer_arts(c: &tokio_postgres::Client, t: uuid::Uuid) -> Vec<String> {
-    c.query_one("SELECT arts FROM profile_right WHERE tenant_id=$1 AND profile='example:writer' AND idx=0", &[&t]).await.unwrap().get(0)
+    c.query_one(
+        "SELECT arts FROM profile_right WHERE tenant_id=$1 AND profile='example:writer' AND idx=0",
+        &[&t],
+    )
+    .await
+    .unwrap()
+    .get(0)
 }
 
 /// The advisory lock a tenant's sync holds from start to record.
@@ -4842,23 +5755,37 @@ fn a_requested_tenant_is_synced_ahead_of_the_background_pass() {
     rt().block_on(async {
         let url = db_named("queue_test");
         let (model, _) = example();
-        let first = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let first = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8)
+            .await
+            .unwrap();
         for _ in 0..8 {
-            first.init_tenant(&format!("queue-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+            first
+                .init_tenant(&format!("queue-{}", uuid::Uuid::new_v4()), "admin")
+                .await
+                .unwrap();
         }
         let order = first.tenant_ids().await.unwrap();
         let c = first.client().await.unwrap();
         c.execute("DELETE FROM tenant_sync", &[]).await.unwrap();
         // the single slot of the new process waits on the first tenant of the pass
         let hold = first.client().await.unwrap();
-        hold.execute(&format!("SELECT pg_advisory_lock({TENANT_SYNC_KEY})"), &[&order[0]]).await.unwrap();
-        let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 3).await.unwrap();
+        hold.execute(
+            &format!("SELECT pg_advisory_lock({TENANT_SYNC_KEY})"),
+            &[&order[0]],
+        )
+        .await
+        .unwrap();
+        let store = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 3)
+            .await
+            .unwrap();
         assert_eq!(store.sync_slots().0, 1);
         let bg = store.clone();
         let pass = tokio::spawn(async move { bg.sync_modules_all_with(false).await });
         let mut queued = 0;
         for _ in 0..300 {
-            queued = store.sync_status()["queuedBackground"].as_u64().unwrap_or(0);
+            queued = store.sync_status()["queuedBackground"]
+                .as_u64()
+                .unwrap_or(0);
             if queued as usize == order.len() - 1 {
                 break;
             }
@@ -4867,16 +5794,37 @@ fn a_requested_tenant_is_synced_ahead_of_the_background_pass() {
         assert_eq!(queued as usize, order.len() - 1, "{}", store.sync_status());
         let last = *order.last().unwrap();
         assert!(!store.tenant_open(last).await.unwrap());
-        assert_eq!(store.sync_status()["queuedRequested"], json!(1), "{}", store.sync_status());
-        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        assert_eq!(
+            store.sync_status()["queuedRequested"],
+            json!(1),
+            "{}",
+            store.sync_status()
+        );
+        hold.execute("SELECT pg_advisory_unlock_all()", &[])
+            .await
+            .unwrap();
         let all = pass.await.unwrap().unwrap();
-        assert_eq!(all.len(), order.len(), "the pass waited for its own tenants: {all:?}");
+        assert_eq!(
+            all.len(),
+            order.len(),
+            "the pass waited for its own tenants: {all:?}"
+        );
         // the order of the syncs (each records the start of its locked transaction): the first
         // tenant of the pass, held at the lock, then the requested one
-        let synced: Vec<uuid::Uuid> = c.query("SELECT tenant_id FROM tenant_sync ORDER BY synced_at", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let synced: Vec<uuid::Uuid> = c
+            .query("SELECT tenant_id FROM tenant_sync ORDER BY synced_at", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         assert_eq!(synced.len(), order.len());
         let at = synced.iter().position(|t| *t == last).unwrap();
-        assert_eq!((synced[0], at), (order[0], 1), "the requested tenant came right after the one under way");
+        assert_eq!(
+            (synced[0], at),
+            (order[0], 1),
+            "the requested tenant came right after the one under way"
+        );
     });
 }
 
@@ -5043,7 +5991,9 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
         let serving = |m: PathBuf| {
             let url = url.clone();
             async move {
-                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8)
+                    .await
+                    .unwrap();
                 s.set_instance_timing(1, 2);
                 s.set_instance_grace(4);
                 s.register_instance().await.unwrap();
@@ -5051,16 +6001,27 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
             }
         };
         let x = serving(example_catalog_variant("grace-x", |_| {})).await;
-        let t = x.init_tenant(&format!("grace-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
+        let t = x
+            .init_tenant(&format!("grace-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap()
+            .tenant;
         let gone_name = format!("grace-gone-{}", uuid::Uuid::new_v4());
         let gone = x.init_tenant(&gone_name, "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("grace-y", |ex| ex["version"] = json!("1.2.0"))).await;
+        let y = serving(example_catalog_variant("grace-y", |ex| {
+            ex["version"] = json!("1.2.0")
+        }))
+        .await;
         y.sync_modules(t).await.unwrap();
         y.sync_modules(gone).await.unwrap();
-        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1))
+            .await;
         let c = x.client().await.unwrap();
         let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
-        assert!(x.tenant_open(t).await.unwrap() && x.tenant_open(gone).await.unwrap(), "X serves both as Y left them");
+        assert!(
+            x.tenant_open(t).await.unwrap() && x.tenant_open(gone).await.unwrap(),
+            "X serves both as Y left them"
+        );
         // counted by X's heartbeat: give a slow host a few beats
         for _ in 0..20 {
             if x.sync_status()["supersededTenants"] == json!(2) {
@@ -5068,31 +6029,67 @@ fn an_older_instance_takes_tenants_back_after_the_grace_without_closing_them() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        assert_eq!(x.sync_status()["supersededTenants"], json!(2), "{}", x.sync_status());
+        assert_eq!(
+            x.sync_status()["supersededTenants"],
+            json!(2),
+            "{}",
+            x.sync_status()
+        );
         // Y crashes: its heartbeat stops, its row stays; one tenant is deleted meanwhile
         y.stop_heartbeat();
-        x.purge_tenant(&gone_name, Some(&gone_name), "test").await.unwrap();
+        x.purge_tenant(&gone_name, Some(&gone_name), "test")
+            .await
+            .unwrap();
         // past Y's liveness (2 s), within its grace (4 s more): X still serves t as Y left it
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        assert!(x.tenant_open(t).await.unwrap(), "within the grace the tenant stays open");
+        assert!(
+            x.tenant_open(t).await.unwrap(),
+            "within the grace the tenant stays open"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert_eq!(sync_state(&c, t, &cx).await.as_deref(), Some("stale"), "not synced back within the grace");
+        assert_eq!(
+            sync_state(&c, t, &cx).await.as_deref(),
+            Some("stale"),
+            "not synced back within the grace"
+        );
         // after the grace: open all the time, and synced back to X in the background
         let mut back = false;
         for _ in 0..400 {
-            assert!(x.tenant_open(t).await.unwrap(), "never closed while it is taken back");
-            if matches!(sync_state(&c, t, &cx).await.as_deref(), Some("complete" | "held_modules")) {
+            assert!(
+                x.tenant_open(t).await.unwrap(),
+                "never closed while it is taken back"
+            );
+            if matches!(
+                sync_state(&c, t, &cx).await.as_deref(),
+                Some("complete" | "held_modules")
+            ) {
                 back = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(back, "X synced the tenant back after the grace: {:?}", sync_state(&c, t, &cx).await);
+        assert!(
+            back,
+            "X synced the tenant back after the grace: {:?}",
+            sync_state(&c, t, &cx).await
+        );
         x.heartbeat_once().await;
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let rows: i64 = c.query_one("SELECT count(*) FROM tenant_sync WHERE tenant_id=$1", &[&gone]).await.unwrap().get(0);
+        let rows: i64 = c
+            .query_one(
+                "SELECT count(*) FROM tenant_sync WHERE tenant_id=$1",
+                &[&gone],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(rows, 0, "the deleted tenant is not synced");
-        assert_eq!(x.sync_status()["supersededTenants"], json!(0), "{}", x.sync_status());
+        assert_eq!(
+            x.sync_status()["supersededTenants"],
+            json!(0),
+            "{}",
+            x.sync_status()
+        );
         assert_eq!(x.sync_status()["failing"], json!([]), "{}", x.sync_status());
     });
 }
@@ -5107,7 +6104,9 @@ fn the_heartbeat_takes_a_tenant_back_when_the_grace_ends() {
         let serving = |m: PathBuf| {
             let url = url.clone();
             async move {
-                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8)
+                    .await
+                    .unwrap();
                 s.set_instance_timing(1, 5);
                 s.set_instance_grace(2);
                 s.register_instance().await.unwrap();
@@ -5115,13 +6114,24 @@ fn the_heartbeat_takes_a_tenant_back_when_the_grace_ends() {
             }
         };
         let x = serving(example_catalog_variant("grace-end-x", |_| {})).await;
-        let t = x.init_tenant(&format!("grace-end-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("grace-end-y", |ex| ex["version"] = json!("1.2.0"))).await;
+        let t = x
+            .init_tenant(&format!("grace-end-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap()
+            .tenant;
+        let y = serving(example_catalog_variant("grace-end-y", |ex| {
+            ex["version"] = json!("1.2.0")
+        }))
+        .await;
         y.sync_modules(t).await.unwrap();
-        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1))
+            .await;
         let c = x.client().await.unwrap();
         let cx = x.sync_status()["catalog"].as_str().unwrap().to_string();
-        assert!(x.tenant_open(t).await.unwrap(), "X serves the tenant as Y left it");
+        assert!(
+            x.tenant_open(t).await.unwrap(),
+            "X serves the tenant as Y left it"
+        );
         y.heartbeat_once().await;
         y.stop_heartbeat();
         let stopped = std::time::Instant::now();
@@ -5130,17 +6140,31 @@ fn the_heartbeat_takes_a_tenant_back_when_the_grace_ends() {
         // would only start at 12 s. No request touches the tenant meanwhile.
         let mut back = None;
         while stopped.elapsed() < std::time::Duration::from_secs(20) {
-            if matches!(sync_state(&c, t, &cx).await.as_deref(), Some("complete" | "held_modules")) {
+            if matches!(
+                sync_state(&c, t, &cx).await.as_deref(),
+                Some("complete" | "held_modules")
+            ) {
                 back = Some(stopped.elapsed());
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let back = back.expect("X took the tenant back");
-        assert!(back >= std::time::Duration::from_secs(6), "not within the grace: {back:?}");
-        assert!(back < std::time::Duration::from_secs(11), "taken back when the grace ended, not live+grace after noticing: {back:?}");
+        assert!(
+            back >= std::time::Duration::from_secs(6),
+            "not within the grace: {back:?}"
+        );
+        assert!(
+            back < std::time::Duration::from_secs(11),
+            "taken back when the grace ended, not live+grace after noticing: {back:?}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(x.sync_status()["reclaiming"], json!(0), "the take-back succeeded: {}", x.sync_status());
+        assert_eq!(
+            x.sync_status()["reclaiming"],
+            json!(0),
+            "the take-back succeeded: {}",
+            x.sync_status()
+        );
     });
 }
 
@@ -5153,7 +6177,9 @@ fn a_failing_take_back_is_counted_as_reclaiming() {
         let serving = |m: PathBuf| {
             let url = url.clone();
             async move {
-                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8).await.unwrap();
+                let s = Store::connect(&url, i3cm_server::load_catalog(&m).unwrap(), 8)
+                    .await
+                    .unwrap();
                 s.set_instance_timing(1, 2);
                 s.set_instance_grace(1);
                 s.register_instance().await.unwrap();
@@ -5161,21 +6187,34 @@ fn a_failing_take_back_is_counted_as_reclaiming() {
             }
         };
         let x = serving(example_catalog_variant("reclaiming-x", |_| {})).await;
-        let t = x.init_tenant(&format!("reclaiming-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = serving(example_catalog_variant("reclaiming-y", |ex| ex["version"] = json!("1.2.0"))).await;
+        let t = x
+            .init_tenant(&format!("reclaiming-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap()
+            .tenant;
+        let y = serving(example_catalog_variant("reclaiming-y", |ex| {
+            ex["version"] = json!("1.2.0")
+        }))
+        .await;
         y.sync_modules(t).await.unwrap();
-        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(i3cm_store::sync_gate::OPEN_TTL + std::time::Duration::from_secs(1))
+            .await;
         assert!(x.tenant_open(t).await.unwrap());
         // the tenant's sync lock is held elsewhere: every take-back waits and fails
         x.set_sync_lock_timeout(1);
         let mut hc = x.client().await.unwrap();
         let hold = hc.transaction().await.unwrap();
-        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t]).await.unwrap();
+        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t])
+            .await
+            .unwrap();
         y.stop_heartbeat();
         let mut seen = false;
         for _ in 0..200 {
             let st = x.sync_status();
-            let flagged = st["failing"].as_array().is_some_and(|f| f.iter().any(|e| e["tenant"] == json!(t) && e["reclaiming"] == json!(true)));
+            let flagged = st["failing"].as_array().is_some_and(|f| {
+                f.iter()
+                    .any(|e| e["tenant"] == json!(t) && e["reclaiming"] == json!(true))
+            });
             if st["reclaiming"] == json!(1) && flagged {
                 seen = true;
                 break;
@@ -5183,7 +6222,10 @@ fn a_failing_take_back_is_counted_as_reclaiming() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(seen, "a failing take-back is counted: {}", x.sync_status());
-        assert!(x.tenant_open(t).await.unwrap(), "the tenant stays open meanwhile");
+        assert!(
+            x.tenant_open(t).await.unwrap(),
+            "the tenant stays open meanwhile"
+        );
         hold.rollback().await.unwrap();
     });
 }
@@ -5236,9 +6278,25 @@ fn instances_register_with_distinct_generations_after_a_restored_sequence() {
 
 /// Upload a small file as the account of `token` in `e`; answers the ticket.
 async fn upload_as(e: &Env, token: &str, bytes: &[u8]) -> String {
-    let r = e.http.post(format!("{}/v1/upload-tokens", e.base)).bearer_auth(token).send().await.unwrap();
+    let r = e
+        .http
+        .post(format!("{}/v1/upload-tokens", e.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
     let t: Value = r.json().await.unwrap();
-    let r = e.http.post(format!("{}?single=1", t["url"].as_str().unwrap())).header("authorization", format!("Upload {}", t["token"].as_str().unwrap())).body(bytes.to_vec()).send().await.unwrap();
+    let r = e
+        .http
+        .post(format!("{}?single=1", t["url"].as_str().unwrap()))
+        .header(
+            "authorization",
+            format!("Upload {}", t["token"].as_str().unwrap()),
+        )
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
     v["ticket"].as_str().unwrap().to_string()
@@ -5261,14 +6319,28 @@ fn a_carrier_attaches_a_ticket_its_caller_passed_in() {
         let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
         assert_eq!(code, 200, "{v}");
         let doc = v["doc"].as_str().unwrap().to_string();
-        let r = e.http.get(format!("{}/v1/objects/{doc}/content", e.base)).bearer_auth(&e.token).send().await.unwrap();
+        let r = e
+            .http
+            .get(format!("{}/v1/objects/{doc}/content", e.base))
+            .bearer_auth(&e.token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.bytes().await.unwrap().as_ref(), b"%PDF-1.4 one");
         // once only
         let (code, v) = e.op("storeUpload", json!({"upload": h})).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("ticket.invalid")),
+            "{v}"
+        );
         // a ticket the code made up
         let (code, v) = e.op("storeUpload", json!({"suffix": "made-up"})).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("ticket.invalid")),
+            "{v}"
+        );
         // a ticket of another account of the tenant works: tickets are not bound to accounts
         let (_, tok) = person(&e, &format!("up{}", rand_u128() % 100000), &[]).await;
         let theirs = upload_as(&e, &tok, b"%PDF-1.4 theirs").await;
@@ -5278,38 +6350,57 @@ fn a_carrier_attaches_a_ticket_its_caller_passed_in() {
         let other = Env::new().await;
         let foreign = upload_small(&other, b"%PDF-1.4 foreign").await;
         let (code, v) = e.op("storeUpload", json!({"upload": foreign})).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("ticket.invalid")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("ticket.invalid")),
+            "{v}"
+        );
     });
 }
 
 /// A modules directory with the example module's code and the signed worker `mdplain`, plus an
 /// unsigned worker that runs tools (`ocr-probe`, development trust).
 fn modules_with_workers(tag: &str) -> PathBuf {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     let (work, key, signed, _) = worker_packages().clone();
     let (_, ex) = example().clone();
     let mods = work.join(format!("modules-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&mods).unwrap();
-    for f in std::fs::read_dir(&ex).unwrap().flatten().filter(|f| f.path().is_file()) {
+    for f in std::fs::read_dir(&ex)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.path().is_file())
+    {
         std::fs::copy(f.path(), mods.join(f.file_name())).unwrap();
     }
     install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
     let tooldir = work.join(format!("ocr-probe-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tooldir).unwrap();
     std::fs::write(tooldir.join("worker.json"), r#"{"name": "ocr-probe", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": ["ocrmypdf"]}"#).unwrap();
-    let o = Command::new("node")
-        .arg(root().join("tools/typecat/pack.mjs"))
-        .arg("worker")
-        .arg(&tooldir)
-        .arg("--wasm")
-        .arg(root().join("examples/worker-mdplain/target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm"))
-        .arg("--out")
-        .arg(&tooldir)
-        .env_remove("I3CM_SIGNING_KEY")
-        .output()
-        .unwrap();
+    let o =
+        Command::new("node")
+            .arg(root().join("tools/typecat/pack.mjs"))
+            .arg("worker")
+            .arg(&tooldir)
+            .arg("--wasm")
+            .arg(root().join(
+                "examples/worker-mdplain/target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm",
+            ))
+            .arg("--out")
+            .arg(&tooldir)
+            .env_remove("I3CM_SIGNING_KEY")
+            .output()
+            .unwrap();
     assert!(o.status.success());
-    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], allow_unsigned: true }).unwrap();
+    install_worker(
+        &mods,
+        &tooldir.join("ocr-probe-0.1.0.tar.gz"),
+        &Trust {
+            keys: vec![key.clone()],
+            allow_unsigned: true,
+        },
+    )
+    .unwrap();
     mods
 }
 
@@ -5318,7 +6409,11 @@ fn modules_with_workers(tag: &str) -> PathBuf {
 /// number of slots wait, and all 20 end.
 #[test]
 fn previews_leave_the_request_threads_free() {
-    let two = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let two = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     two.block_on(async {
         let mods = modules_with_workers("threads");
         let e = Env::with_dir(&example().0, &db_url(), &mods).await;
@@ -5390,18 +6485,44 @@ fn call_data_runs_only_data_sources() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.op("dataCall", json!({"op": "example:noteData", "params": {}})).await;
+        let (code, v) = e
+            .op("dataCall", json!({"op": "example:noteData", "params": {}}))
+            .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["read"], json!(true), "{v}");
         let before = e.notes().await.len();
-        let (code, v) = e.op("dataCall", json!({"op": "example:addNote", "params": {"title": "must not exist"}})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.not_data_source")), "{v}");
+        let (code, v) = e
+            .op(
+                "dataCall",
+                json!({"op": "example:addNote", "params": {"title": "must not exist"}}),
+            )
+            .await;
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.not_data_source")),
+            "{v}"
+        );
         assert_eq!(e.notes().await.len(), before, "the operation did not run");
-        let (code, v) = e.op("dataCall", json!({"op": "example:noteData", "params": {"write": true}})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "{v}");
+        let (code, v) = e
+            .op(
+                "dataCall",
+                json!({"op": "example:noteData", "params": {"write": true}}),
+            )
+            .await;
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.read_only")),
+            "{v}"
+        );
         assert_eq!(e.notes().await.len(), before);
-        let (code, v) = e.op("dataCall", json!({"op": "example:nothing", "params": {}})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("module.unknown_operation")), "{v}");
+        let (code, v) = e
+            .op("dataCall", json!({"op": "example:nothing", "params": {}}))
+            .await;
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (404, Some("module.unknown_operation")),
+            "{v}"
+        );
     });
 }
 
@@ -5464,7 +6585,6 @@ fn module_code_runs_a_worker_in_the_order() {
     });
 }
 
-
 /// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume with
 /// the instance's HMAC and taken from there at the next start; gone when the trust is withdrawn.
 /// A file with a wrong tag, a link, or a file others may write is not loaded (compiled again);
@@ -5479,15 +6599,31 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         w.cache_key = Some([7u8; 32]);
         w
     };
-    let trusted = Trust { keys: vec![key.clone()], allow_unsigned: true };
-    let load = |t: &i3cm_wasm::worker::WorkerTrust| i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap();
+    let trusted = Trust {
+        keys: vec![key.clone()],
+        allow_unsigned: true,
+    };
+    let load = |t: &i3cm_wasm::worker::WorkerTrust| {
+        i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap()
+    };
     let cache = mods.join("workers/.cache");
     let files = |d: &Path| {
-        let mut v: Vec<String> = std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .map(|r| {
+                r.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         v.sort();
         v
     };
-    let cwasm = || files(&cache).into_iter().filter(|f| f.ends_with(".cwasm") && !f.starts_with("other-")).collect::<Vec<_>>();
+    let cwasm = || {
+        files(&cache)
+            .into_iter()
+            .filter(|f| f.ends_with(".cwasm") && !f.starts_with("other-"))
+            .collect::<Vec<_>>()
+    };
     let started = std::time::Instant::now();
     let w = load(&with_key(&trusted));
     let first = started.elapsed();
@@ -5506,12 +6642,20 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     // package and the engine, not only the code)
     let names = cwasm();
     std::fs::copy(cache.join(&names[0]), cache.join(&names[1])).unwrap();
-    assert_eq!(load(&with_key(&trusted)).compiled(), 1, "the renamed file is compiled again");
+    assert_eq!(
+        load(&with_key(&trusted)).compiled(),
+        1,
+        "the renamed file is compiled again"
+    );
     assert_eq!(load(&with_key(&trusted)).compiled(), 0);
     // another instance's key: the tag does not match, both compile again (and are rewritten)
     let mut foreign = trusted.for_workers();
     foreign.cache_key = Some([8u8; 32]);
-    assert_eq!(load(&foreign).compiled(), 2, "a file signed with another key is not loaded");
+    assert_eq!(
+        load(&foreign).compiled(),
+        2,
+        "a file signed with another key is not loaded"
+    );
     assert_eq!(load(&foreign).compiled(), 0);
     // a forged file (code changed, tag kept) is not loaded
     let f = cwasm()[0].clone();
@@ -5519,12 +6663,23 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     let n = b.len();
     b[n - 1] ^= 0xff;
     std::fs::write(cache.join(&f), &b).unwrap();
-    assert_eq!(load(&foreign).compiled(), 1, "the changed file is compiled again");
+    assert_eq!(
+        load(&foreign).compiled(),
+        1,
+        "the changed file is compiled again"
+    );
     // a file shorter than the tag is refused and replaced
     let f = cwasm()[0].clone();
     std::fs::write(cache.join(&f), b"too short").unwrap();
-    assert_eq!(load(&foreign).compiled(), 1, "the short file is compiled again");
-    assert!(std::fs::metadata(cache.join(&f)).unwrap().len() > 32, "replaced by a full file");
+    assert_eq!(
+        load(&foreign).compiled(),
+        1,
+        "the short file is compiled again"
+    );
+    assert!(
+        std::fs::metadata(cache.join(&f)).unwrap().len() > 32,
+        "replaced by a full file"
+    );
     // a link in place of the file is not followed
     #[cfg(unix)]
     {
@@ -5533,7 +6688,13 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         std::fs::rename(cache.join(&f), &real).unwrap();
         std::os::unix::fs::symlink(&real, cache.join(&f)).unwrap();
         assert_eq!(load(&foreign).compiled(), 1, "a link is refused");
-        assert!(!std::fs::symlink_metadata(cache.join(&f)).unwrap().file_type().is_symlink(), "replaced by a file of its own");
+        assert!(
+            !std::fs::symlink_metadata(cache.join(&f))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "replaced by a file of its own"
+        );
     }
     // a file others may write is not used
     #[cfg(unix)]
@@ -5541,34 +6702,73 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         use std::os::unix::fs::PermissionsExt;
         let f = cwasm()[0].clone();
         std::fs::set_permissions(cache.join(&f), std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert_eq!(load(&foreign).compiled(), 1, "the writable file is compiled again");
+        assert_eq!(
+            load(&foreign).compiled(),
+            1,
+            "the writable file is compiled again"
+        );
     }
     let age = |f: &str, secs: u64| {
         let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
-        std::fs::File::options().write(true).open(cache.join(f)).unwrap().set_modified(t).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(cache.join(f))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
     };
     // a file of this engine that no worker of the process uses, but of a trusted package (another
     // live process may use it): stays while young, goes after an hour unchanged
-    let unused = format!("{}-{}", "ab".repeat(32), cwasm()[0].split_once('-').unwrap().1);
+    let unused = format!(
+        "{}-{}",
+        "ab".repeat(32),
+        cwasm()[0].split_once('-').unwrap().1
+    );
     std::fs::copy(cache.join(cwasm()[0].clone()), cache.join(&unused)).unwrap();
     drop(load(&with_key(&trusted)));
-    assert!(files(&cache).contains(&unused), "young unused file stays: {:?}", files(&cache));
+    assert!(
+        files(&cache).contains(&unused),
+        "young unused file stays: {:?}",
+        files(&cache)
+    );
     age(&unused, 2 * 3600);
     drop(load(&with_key(&trusted)));
-    assert!(!files(&cache).contains(&unused), "unused for an hour: removed: {:?}", files(&cache));
+    assert!(
+        !files(&cache).contains(&unused),
+        "unused for an hour: removed: {:?}",
+        files(&cache)
+    );
     let engine = cwasm()[0].split_once('-').unwrap().1.to_string();
-    let md_sha = serde_json::from_slice::<Value>(&std::fs::read(mods.join("workers/mdplain/installed.json")).unwrap()).unwrap()["sha256"].as_str().unwrap().to_string();
+    let md_sha = serde_json::from_slice::<Value>(
+        &std::fs::read(mods.join("workers/mdplain/installed.json")).unwrap(),
+    )
+    .unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let md_file = format!("{md_sha}-{engine}");
     // a hit marks the file as used: a file another live process loaded survives this process's
     // prune although this process does not use it (here: mdplain set aside for the second load)
     age(&md_file, 2 * 3600);
     assert_eq!(load(&with_key(&trusted)).compiled(), 0, "hit");
-    let fresh = std::fs::metadata(cache.join(&md_file)).unwrap().modified().unwrap().elapsed().unwrap();
-    assert!(fresh < std::time::Duration::from_secs(600), "the hit refreshed the file: {fresh:?}");
+    let fresh = std::fs::metadata(cache.join(&md_file))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(
+        fresh < std::time::Duration::from_secs(600),
+        "the hit refreshed the file: {fresh:?}"
+    );
     let aside = mods.join("mdplain-aside");
     std::fs::rename(mods.join("workers/mdplain"), &aside).unwrap();
     drop(load(&with_key(&trusted)));
-    assert!(files(&cache).contains(&md_file), "the file in use elsewhere survives the prune: {:?}", files(&cache));
+    assert!(
+        files(&cache).contains(&md_file),
+        "the file in use elsewhere survives the prune: {:?}",
+        files(&cache)
+    );
     std::fs::rename(&aside, mods.join("workers/mdplain")).unwrap();
     // `.cache` replaced by a link to another directory: neither the drop of an untrusted package
     // nor the prune reads or removes anything there
@@ -5576,16 +6776,28 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     {
         let real = mods.join("cache-elsewhere");
         std::fs::create_dir_all(&real).unwrap();
-        let victims = [format!("{md_sha}-x.cwasm"), format!("{}-{engine}", "cd".repeat(32)), ".tmp-old".to_string()];
+        let victims = [
+            format!("{md_sha}-x.cwasm"),
+            format!("{}-{engine}", "cd".repeat(32)),
+            ".tmp-old".to_string(),
+        ];
         for v in &victims {
             std::fs::write(real.join(v), b"not ours").unwrap();
             let t = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
-            std::fs::File::options().write(true).open(real.join(v)).unwrap().set_modified(t).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(real.join(v))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
         }
         let saved = mods.join("cache-saved");
         std::fs::rename(&cache, &saved).unwrap();
         std::os::unix::fs::symlink(&real, &cache).unwrap();
-        let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+        let prod = Trust {
+            keys: vec!["00".repeat(32)],
+            allow_unsigned: false,
+        };
         drop(load(&with_key(&prod)));
         drop(load(&with_key(&trusted)));
         for v in &victims {
@@ -5596,16 +6808,34 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     }
     // the key withdrawn on a production instance: the signed worker does not load and its file
     // goes at once (also the unsigned one's, which production refuses); the other engine's stays
-    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+    let prod = Trust {
+        keys: vec!["00".repeat(32)],
+        allow_unsigned: false,
+    };
     let w = load(&with_key(&prod));
-    assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
-    assert!(cwasm().is_empty(), "untrusted: removed at once: {:?}", files(&cache));
-    assert!(files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "the other engine's file stays");
+    assert!(
+        w.list().iter().all(|x| !x["loadError"].is_null()),
+        "{:?}",
+        w.list()
+    );
+    assert!(
+        cwasm().is_empty(),
+        "untrusted: removed at once: {:?}",
+        files(&cache)
+    );
+    assert!(
+        files(&cache).contains(&"other-0000000000000000.cwasm".to_string()),
+        "the other engine's file stays"
+    );
     drop(w);
     // another engine's file goes after 30 days unchanged
     age("other-0000000000000000.cwasm", 31 * 24 * 3600);
     drop(load(&with_key(&prod)));
-    assert!(!files(&cache).contains(&"other-0000000000000000.cwasm".to_string()), "{:?}", files(&cache));
+    assert!(
+        !files(&cache).contains(&"other-0000000000000000.cwasm".to_string()),
+        "{:?}",
+        files(&cache)
+    );
     // without a key (I3CM_WORKER_CACHE=off): nothing is written
     let w = load(&trusted.for_workers());
     assert_eq!(w.compiled(), 2);
@@ -5625,7 +6855,15 @@ fn modules_built_against_wit_0_6_keep_running() {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v06-target-{}", std::process::id()));
         let st = Command::new("cargo")
-            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v06", "--manifest-path"])
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--features",
+                "v06",
+                "--manifest-path",
+            ])
             .arg(ex.join("ops/Cargo.toml"))
             .arg("--target-dir")
             .arg(&target)
@@ -5635,7 +6873,12 @@ fn modules_built_against_wit_0_6_keep_running() {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         // the component imports the 0.6 interface
         let bytes = std::fs::read(&wasm).unwrap();
-        assert!(bytes.windows(b"i3cm:module/host@0.6.6".len()).any(|w| w == b"i3cm:module/host@0.6.6"), "built against 0.6.6");
+        assert!(
+            bytes
+                .windows(b"i3cm:module/host@0.6.6".len())
+                .any(|w| w == b"i3cm:module/host@0.6.6"),
+            "built against 0.6.6"
+        );
         let (cat, _) = example().clone();
         let dir = std::env::temp_dir().join(format!("i3cm-v06-mods-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -5659,7 +6902,15 @@ fn v09_component() -> &'static PathBuf {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
         let st = Command::new("cargo")
-            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v09", "--manifest-path"])
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--features",
+                "v09",
+                "--manifest-path",
+            ])
             .arg(ex.join("ops/Cargo.toml"))
             .arg("--target-dir")
             .arg(&target)
@@ -5668,7 +6919,12 @@ fn v09_component() -> &'static PathBuf {
         assert!(st.success());
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
-        assert!(bytes.windows(b"i3cm:module/host@0.9.0".len()).any(|w| w == b"i3cm:module/host@0.9.0"), "built against 0.9.0");
+        assert!(
+            bytes
+                .windows(b"i3cm:module/host@0.9.0".len())
+                .any(|w| w == b"i3cm:module/host@0.9.0"),
+            "built against 0.9.0"
+        );
         wasm
     })
 }
@@ -5689,7 +6945,9 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     rt().block_on(async {
         let e = v09_env().await;
         e.activate().await;
-        let (code, v) = e.op("searchAfterWrite", json!({"title": "zebrafinch"})).await;
+        let (code, v) = e
+            .op("searchAfterWrite", json!({"title": "zebrafinch"}))
+            .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["found"]["total"], 0, "not within the order: {v}");
         let id = v["id"].as_str().unwrap().to_string();
@@ -5698,7 +6956,10 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
         assert_eq!(v["total"], 1, "{v}");
         assert_eq!(v["hits"][0]["id"].as_str(), Some(id.as_str()), "{v}");
         let (code, v) = e.op("search", json!({"q": "zebrafinch", "limit": 0})).await;
-        assert!(code >= 400 && v.to_string().contains("value.out_of_range"), "{code} {v}");
+        assert!(
+            code >= 400 && v.to_string().contains("value.out_of_range"),
+            "{code} {v}"
+        );
     });
 }
 
@@ -5871,33 +7132,92 @@ fn writing_settings_is_one_transaction_and_takes_turns() {
         let (_, t1) = person(&e, &format!("put-a-{n}"), &[]).await;
         let room = |token: String| {
             let e = &e;
-            async move { call(e, Method::GET, &token, "/v1/settings/example", None).await.1["room"].clone() }
+            async move {
+                call(e, Method::GET, &token, "/v1/settings/example", None)
+                    .await
+                    .1["room"]
+                    .clone()
+            }
         };
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        let (code, v) = call(
+            &e,
+            Method::PUT,
+            &t1,
+            "/v1/settings/example",
+            Some(json!({"values": {"notify": "yes"}})),
+        )
+        .await;
         assert!((400..500).contains(&code), "{code} {v}");
-        assert!(room(t1.clone()).await.is_null(), "a refused first write leaves no room");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert!(
+            room(t1.clone()).await.is_null(),
+            "a refused first write leaves no room"
+        );
+        let (code, v) = call(
+            &e,
+            Method::PUT,
+            &t1,
+            "/v1/settings/example",
+            Some(json!({"values": {"notify": true}, "expectVersion": 5})),
+        )
+        .await;
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (409, Some("version.changed")),
+            "{v}"
+        );
         assert!(room(t1.clone()).await.is_null());
         // two first writes at once
         let put = |token: String, body: Value| {
             let e = &e;
             async move { call(e, Method::PUT, &token, "/v1/settings/example", Some(body)).await }
         };
-        let (a, b) = tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
+        let (a, b) = tokio::join!(
+            put(t1.clone(), json!({"values": {"notify": true}})),
+            put(t1.clone(), json!({"values": {"signature": "s"}}))
+        );
         assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
         assert_eq!(a.1["id"], b.1["id"], "one object");
         let (_, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
-        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("s")), "both writes kept: {v}");
+        assert_eq!(
+            (
+                v["values"]["notify"].as_bool(),
+                v["values"]["signature"]["content"].as_str()
+            ),
+            (Some(true), Some("s")),
+            "both writes kept: {v}"
+        );
         // null clears a value, the others stay
         let (code, v) = put(t1.clone(), json!({"values": {"signature": null}})).await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!((v["values"]["notify"].as_bool(), v["values"].get("signature").is_none_or(Value::is_null)), (Some(true), true), "{v}");
+        assert_eq!(
+            (
+                v["values"]["notify"].as_bool(),
+                v["values"].get("signature").is_none_or(Value::is_null)
+            ),
+            (Some(true), true),
+            "{v}"
+        );
         let (_, t2) = person(&e, &format!("put-b-{n}"), &[]).await;
-        let (a, b) = tokio::join!(put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})), put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0})));
-        let mut codes = [(a.0, a.1["error_id"].as_str().map(str::to_string)), (b.0, b.1["error_id"].as_str().map(str::to_string))];
+        let (a, b) = tokio::join!(
+            put(
+                t2.clone(),
+                json!({"values": {"notify": true}, "expectVersion": 0})
+            ),
+            put(
+                t2.clone(),
+                json!({"values": {"notify": false}, "expectVersion": 0})
+            )
+        );
+        let mut codes = [
+            (a.0, a.1["error_id"].as_str().map(str::to_string)),
+            (b.0, b.1["error_id"].as_str().map(str::to_string)),
+        ];
         codes.sort();
-        assert_eq!(codes, [(200, None), (409, Some("version.changed".to_string()))], "{a:?} {b:?}");
+        assert_eq!(
+            codes,
+            [(200, None), (409, Some("version.changed".to_string()))],
+            "{a:?} {b:?}"
+        );
     });
 }
 
@@ -5911,9 +7231,18 @@ fn settings_catalog() -> PathBuf {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
         cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
             "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false}));
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-        ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}));
-        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}));
+        let ex = cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == "example")
+            .unwrap();
+        ex["filters"].as_array_mut().unwrap().push(
+            json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}),
+        );
+        ex["hooks"].as_array_mut().unwrap().push(
+            json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}),
+        );
         ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
         let refs = cat["references"].as_array_mut().unwrap();
         refs.push(json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
@@ -6069,17 +7398,27 @@ fn the_module_configuration_is_one_object_per_tenant() {
 /// The server's checker refuses a module with two subtypes of the settings or the configuration.
 #[test]
 fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
-    for (base, id) in [("base:PersonSettings", "settings.multiple"), ("base:ModuleConfig", "config.multiple")] {
+    for (base, id) in [
+        ("base:PersonSettings", "settings.multiple"),
+        ("base:ModuleConfig", "config.multiple"),
+    ] {
         let p = catalog_variant(&format!("two-{id}"), |cat| {
             let types = cat["types"].as_array_mut().unwrap();
-            let mut t = types.iter().find(|t| t["name"] == "example:Note").unwrap().clone();
+            let mut t = types
+                .iter()
+                .find(|t| t["name"] == "example:Note")
+                .unwrap()
+                .clone();
             t["name"] = json!("example:Second");
             t["local"] = json!("Second");
             t["extends"] = json!(base);
             t["attributes"] = json!([]);
             types.push(t);
         });
-        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        let e = i3cm_server::load_catalog(&p)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(e.contains(id), "{base}: {e}");
     }
 }
@@ -6091,7 +7430,15 @@ fn v10_component() -> &'static PathBuf {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
         let st = Command::new("cargo")
-            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--features",
+                "v10",
+                "--manifest-path",
+            ])
             .arg(ex.join("ops/Cargo.toml"))
             .arg("--target-dir")
             .arg(&target)
@@ -6100,7 +7447,12 @@ fn v10_component() -> &'static PathBuf {
         assert!(st.success());
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
-        assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
+        assert!(
+            bytes
+                .windows(b"i3cm:module/host@0.10.0".len())
+                .any(|w| w == b"i3cm:module/host@0.10.0"),
+            "built against 0.10.0"
+        );
         wasm
     })
 }
@@ -6125,24 +7477,81 @@ fn module_code_reads_the_settings_of_the_person_who_asks() {
         e.activate().await;
         let n = rand_u128();
         let (_, t1) = person(&e, &format!("code-a-{n}"), &["example:writer"]).await;
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/modules/example/ops/mySettings",
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         let s = &v["settings"];
-        assert_eq!((s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()), (Some("example"), Some("example:Settings"), Some(0), true), "{v}");
+        assert_eq!(
+            (
+                s["module"].as_str(),
+                s["type"].as_str(),
+                s["version"].as_i64(),
+                s["id"].is_null()
+            ),
+            (Some("example"), Some("example:Settings"), Some(0), true),
+            "{v}"
+        );
         assert_eq!(s["values"], json!({}), "{v}");
         assert!(s.get("room").is_none(), "{v}");
-        assert_eq!(v["asSystem"], "settings.not_person", "the module's carrier: {v}");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(
+            v["asSystem"], "settings.not_person",
+            "the module's carrier: {v}"
+        );
+        let (code, v) = call(
+            &e,
+            Method::PUT,
+            &t1,
+            "/v1/settings/example",
+            Some(json!({"values": {"notify": true}})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         let (id, version) = (v["id"].clone(), v["version"].clone());
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/modules/example/ops/mySettings",
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!((&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]), (&id, &version, &json!(true)), "{v}");
-        let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(
+            (
+                &v["settings"]["id"],
+                &v["settings"]["version"],
+                &v["settings"]["values"]["notify"]
+            ),
+            (&id, &version, &json!(true)),
+            "{v}"
+        );
+        let (code, d) = e
+            .post(
+                "/v1/drones",
+                json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]}),
+            )
+            .await;
         assert_eq!(code, 200, "{d}");
-        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            d["token"]["token"].as_str().unwrap(),
+            "/v1/modules/example/ops/mySettings",
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+        assert_eq!(
+            (v["settings"].is_null(), v["error"].as_str()),
+            (true, Some("settings.not_person")),
+            "a drone: {v}"
+        );
     });
 }
 
@@ -6191,17 +7600,46 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
         // the server runs first: the catalog with its checked module code, a serving instance
         let mut model = i3cm_server::load_catalog(&v).unwrap();
         let wasm = std::fs::read(dir.join("example.wasm")).unwrap();
-        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default(), package: None });
+        model.code.insert(
+            "example".into(),
+            i3cm_core::catalog::ModuleCode {
+                wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))),
+                ui: Default::default(),
+                package: None,
+            },
+        );
         let server = Store::connect(&url, model, 8).await.unwrap();
         server.register_instance().await.unwrap();
         let rt = i3cm_server::runtime(&server, dir).unwrap();
-        let (addr, _t) = serve_with(server.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (addr, _t) = serve_with(server.clone(), Some(rt), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         // later, `init-tenant` on the command line: the catalog without module code
-        let cli = Store::connect(&url, i3cm_server::load_catalog(&v).unwrap(), 4).await.unwrap();
-        let init = cli.init_tenant(&format!("cli-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
-        assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
-        assert!(!server.tenant_synced(init.tenant).await.unwrap(), "the server does not take the command line's record as its own");
-        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        let cli = Store::connect(&url, i3cm_server::load_catalog(&v).unwrap(), 4)
+            .await
+            .unwrap();
+        let init = cli
+            .init_tenant(&format!("cli-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap();
+        assert!(
+            init.warnings
+                .iter()
+                .any(|w| w == "example: activate hooks wait for a server with module code"),
+            "{:?}",
+            init.warnings
+        );
+        assert!(
+            !server.tenant_synced(init.tenant).await.unwrap(),
+            "the server does not take the command line's record as its own"
+        );
+        let stamp = || {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/v1/modules/example/ops/stamp"))
+                .bearer_auth(&init.token)
+                .json(&json!({"title": "x"}))
+                .send()
+        };
         let mut code = 0;
         for _ in 0..300 {
             code = stamp().await.unwrap().status().as_u16();
@@ -6211,10 +7649,23 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
             assert!(code == 503 || code == 409, "{code}");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(code, 200, "the server synced the tenant and ran the lifecycle hooks");
+        assert_eq!(
+            code, 200,
+            "the server synced the tenant and ran the lifecycle hooks"
+        );
         let c = server.client().await.unwrap();
-        let version: Option<String> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&init.tenant]).await.unwrap().map(|r| r.get(0));
-        assert!(version.is_some(), "the activate hooks ran for the installed version");
+        let version: Option<String> = c
+            .query_opt(
+                "SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'",
+                &[&init.tenant],
+            )
+            .await
+            .unwrap()
+            .map(|r| r.get(0));
+        assert!(
+            version.is_some(),
+            "the activate hooks ran for the installed version"
+        );
     });
 }
 
@@ -6224,22 +7675,57 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
 fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
     rt().block_on(async {
         let url = db_named("locktimeout_test");
-        let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(), 8).await.unwrap();
-        let t = x.init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.2.0"))).unwrap(), 8).await.unwrap();
+        let x = Store::connect(
+            &url,
+            i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        let t = x
+            .init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin")
+            .await
+            .unwrap()
+            .tenant;
+        let y = Store::connect(
+            &url,
+            i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| {
+                ex["version"] = json!("1.2.0")
+            }))
+            .unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
         y.set_sync_lock_timeout(1);
         // another container's sync, hanging with the tenant's lock
         let mut hc = x.client().await.unwrap();
         let hold = hc.transaction().await.unwrap();
-        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t]).await.unwrap();
+        hold.execute(i3cm_store::sync_gate::SYNC_LOCK_SQL, &[&t])
+            .await
+            .unwrap();
         let started = std::time::Instant::now();
         let e = y.sync_modules(t).await.unwrap_err();
         assert_eq!(e.error_id, i3cm_store::sync_gate::LOCK_TIMEOUT_ID, "{e:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "it did not wait for ever");
-        assert!(!y.tenant_synced(t).await.unwrap(), "the tenant stays closed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "it did not wait for ever"
+        );
+        assert!(
+            !y.tenant_synced(t).await.unwrap(),
+            "the tenant stays closed"
+        );
         // waiting for another instance's sync is counted apart: no failure, no strike
         let st = y.sync_status();
-        assert_eq!((st["failing"][0]["failures"].clone(), st["failing"][0]["waits"].clone(), st["failing"][0]["module"].clone()), (json!(0), json!(1), Value::Null), "{st}");
+        assert_eq!(
+            (
+                st["failing"][0]["failures"].clone(),
+                st["failing"][0]["waits"].clone(),
+                st["failing"][0]["module"].clone()
+            ),
+            (json!(0), json!(1), Value::Null),
+            "{st}"
+        );
         hold.rollback().await.unwrap();
         y.sync_modules(t).await.unwrap();
         assert!(y.tenant_synced(t).await.unwrap());
@@ -6315,7 +7801,13 @@ fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes()
 
 /// The state of a tenant's sync record for a catalog (fingerprint).
 async fn sync_state(c: &tokio_postgres::Client, t: uuid::Uuid, catalog: &str) -> Option<String> {
-    c.query_opt("SELECT state FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2", &[&t, &catalog]).await.unwrap().map(|r| r.get(0))
+    c.query_opt(
+        "SELECT state FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2",
+        &[&t, &catalog],
+    )
+    .await
+    .unwrap()
+    .map(|r| r.get(0))
 }
 
 /// A tenant's sync holds its lock from the start to the record: a sync of another catalog that
@@ -6396,16 +7888,35 @@ fn syncs_of_two_catalogs_do_not_interleave_in_a_tenant() {
 /// start: it is left out with `module.conditions_unsupported`, the other modules load.
 #[test]
 fn a_package_with_conditions_is_left_out_at_start() {
-    use i3cm_server::install::{load_model_checked, Verdict};
+    use i3cm_server::install::{Verdict, load_model_checked};
     let dir = std::env::temp_dir().join(format!("i3cm-cond-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut part: Value = serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap()).unwrap();
+    let mut part: Value =
+        serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap())
+            .unwrap();
     part["modules"][0]["profiles"][0]["rights"][0]["when"] = json!("name = 'x'");
     std::fs::write(dir.join("dms.json"), serde_json::to_vec(&part).unwrap()).unwrap();
-    std::fs::copy(root().join("deploy/modules/office.json"), dir.join("office.json")).unwrap();
-    let model = load_model_checked(&i3cm_server::default_catalog(), Some(&dir), &|_, _, _| Verdict::Load).expect("the start goes on");
-    let left: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
-    assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
-    assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
+    std::fs::copy(
+        root().join("deploy/modules/office.json"),
+        dir.join("office.json"),
+    )
+    .unwrap();
+    let model = load_model_checked(&i3cm_server::default_catalog(), Some(&dir), &|_, _, _| {
+        Verdict::Load
+    })
+    .expect("the start goes on");
+    let left: Vec<(&str, &str)> = model
+        .not_loaded
+        .iter()
+        .map(|n| (n.name.as_str(), n.error_id.as_str()))
+        .collect();
+    assert!(
+        left.contains(&("dms", "module.conditions_unsupported")),
+        "{left:?}"
+    );
+    assert!(
+        model.catalog.modules.iter().any(|m| m.name == "office"),
+        "the other module loads"
+    );
     assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
 }

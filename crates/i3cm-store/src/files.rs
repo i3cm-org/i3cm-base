@@ -35,18 +35,31 @@ pub struct FileStore {
 }
 
 /// A source of bytes being written: an async reader of chunks.
-pub type Chunks<'a> = std::pin::Pin<Box<dyn futures_core::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>> + Send + 'a>>;
+pub type Chunks<'a> = std::pin::Pin<
+    Box<
+        dyn futures_core::Stream<Item = std::result::Result<bytes::Bytes, std::io::Error>>
+            + Send
+            + 'a,
+    >,
+>;
 
 impl FileStore {
     /// Open the store below `root`; creates the directories and checks that they are writable.
     pub fn open(root: &Path) -> Result<FileStore> {
         for d in ["blobs", "staging", "tmp"] {
-            std::fs::create_dir_all(root.join(d)).map_err(|e| io(&format!("create {}", root.join(d).display()), e))?;
+            std::fs::create_dir_all(root.join(d))
+                .map_err(|e| io(&format!("create {}", root.join(d).display()), e))?;
         }
-        let probe = root.join("tmp").join(format!(".probe-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&probe, b"").map_err(|e| io(&format!("{} is not writable", root.display()), e))?;
+        let probe = root
+            .join("tmp")
+            .join(format!(".probe-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&probe, b"")
+            .map_err(|e| io(&format!("{} is not writable", root.display()), e))?;
         let _ = std::fs::remove_file(&probe);
-        Ok(FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL })
+        Ok(FileStore {
+            root: root.to_path_buf(),
+            ttl: UPLOAD_TTL,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -66,7 +79,12 @@ impl FileStore {
     /// content in two tenants lies twice; purging a tenant removes `blobs/<tenant>/`.
     pub fn tenant_blob_path(&self, tenant: uuid::Uuid, sha: &str, size: i64) -> PathBuf {
         let (a, b) = (sha.get(0..2).unwrap_or("00"), sha.get(2..4).unwrap_or("00"));
-        self.root.join("blobs").join(tenant.to_string()).join(a).join(b).join(format!("{sha}-{size}"))
+        self.root
+            .join("blobs")
+            .join(tenant.to_string())
+            .join(a)
+            .join(b)
+            .join(format!("{sha}-{size}"))
     }
 
     /// The directory of a tenant's blobs.
@@ -75,13 +93,20 @@ impl FileStore {
     }
 
     /// Put a finished temporary file at the tenant blob of `sha` and `size` (kept if it exists).
-    pub fn settle_tenant(&self, tmp: &Path, tenant: uuid::Uuid, sha: &str, size: i64) -> Result<()> {
+    pub fn settle_tenant(
+        &self,
+        tmp: &Path,
+        tenant: uuid::Uuid,
+        sha: &str,
+        size: i64,
+    ) -> Result<()> {
         let dst = self.tenant_blob_path(tenant, sha, size);
         if dst.is_file() {
             let _ = std::fs::remove_file(tmp);
             return Ok(());
         }
-        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        std::fs::create_dir_all(dst.parent().expect("blob dir"))
+            .map_err(|e| io("create blob dir", e))?;
         std::fs::rename(tmp, &dst).map_err(|e| io("store blob", e))
     }
 
@@ -91,13 +116,16 @@ impl FileStore {
         if dst.is_file() {
             return Ok(());
         }
-        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        std::fs::create_dir_all(dst.parent().expect("blob dir"))
+            .map_err(|e| io("create blob dir", e))?;
         match std::fs::hard_link(src, &dst) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) => {
                 let tmp = self.tmp();
-                let res = std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res = std::fs::copy(src, &tmp)
+                    .and_then(|_| std::fs::File::open(&tmp)?.sync_all())
+                    .and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -107,7 +135,11 @@ impl FileStore {
     }
 
     /// Write a stream to a temporary file, at most `limit` bytes (upload endpoint).
-    pub async fn write_upload(&self, body: Chunks<'_>, limit: u64) -> Result<(PathBuf, String, u64)> {
+    pub async fn write_upload(
+        &self,
+        body: Chunks<'_>,
+        limit: u64,
+    ) -> Result<(PathBuf, String, u64)> {
         self.write_stream(body, limit, "upload.too_large").await
     }
 
@@ -118,16 +150,30 @@ impl FileStore {
 
     /// Concatenate the parts 1..=count of a session into a temporary file; returns path, SHA-256
     /// and size.
-    pub async fn assemble_session(&self, session: &str, count: i32) -> Result<(PathBuf, String, u64)> {
+    pub async fn assemble_session(
+        &self,
+        session: &str,
+        count: i32,
+    ) -> Result<(PathBuf, String, u64)> {
         let dir = self.session_dir(session);
         let tmp = self.tmp();
         let res: Result<(String, u64)> = async {
-            let mut out = tokio::fs::File::create(&tmp).await.map_err(|e| io("create", e))?;
+            let mut out = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| io("create", e))?;
             let mut h = Sha256::new();
             let mut size: u64 = 0;
             let mut buf = vec![0u8; 1 << 20];
             for n in 1..=count {
-                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string()))?;
+                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}")))
+                    .await
+                    .map_err(|_| {
+                        BaseError::invalid(
+                            "upload.part_missing",
+                            "a part of the session is missing",
+                        )
+                        .with("part", n.to_string())
+                    })?;
                 loop {
                     let k = f.read(&mut buf).await.map_err(|e| io("read part", e))?;
                     if k == 0 {
@@ -160,7 +206,9 @@ impl FileStore {
 
     /// Size of a kept part of a session, if any.
     pub fn session_part_size(&self, session: &str, n: i32) -> Option<u64> {
-        std::fs::metadata(self.session_dir(session).join(format!("part-{n}"))).ok().map(|m| m.len())
+        std::fs::metadata(self.session_dir(session).join(format!("part-{n}")))
+            .ok()
+            .map(|m| m.len())
     }
 
     /// Remove a session with its parts.
@@ -183,14 +231,18 @@ impl FileStore {
             let _ = std::fs::remove_file(tmp);
             return Ok(());
         }
-        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        std::fs::create_dir_all(dst.parent().expect("blob dir"))
+            .map_err(|e| io("create blob dir", e))?;
         std::fs::rename(tmp, &dst).map_err(|e| io("store blob", e))
     }
 
     /// Refresh the age of an existing blob, so `gc_blobs` keeps it while an order is about to
     /// refer to it.
     pub fn touch(&self, sha: &str) {
-        if let Ok(f) = std::fs::File::options().write(true).open(self.blob_path(sha)) {
+        if let Ok(f) = std::fs::File::options()
+            .write(true)
+            .open(self.blob_path(sha))
+        {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
@@ -203,7 +255,9 @@ impl FileStore {
             return Ok(sha);
         }
         let tmp = self.tmp();
-        let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| io("create", e))?;
+        let mut f = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| io("create", e))?;
         f.write_all(data).await.map_err(|e| io("write", e))?;
         f.sync_all().await.map_err(|e| io("sync", e))?;
         drop(f);
@@ -219,18 +273,29 @@ impl FileStore {
         let sha = hex::encode(Sha256::digest(data));
         let id = format!("inline-{}", uuid::Uuid::new_v4());
         let dir = self.staging(&id);
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| io("create staging", e))?;
-        let mut f = tokio::fs::File::create(dir.join("data")).await.map_err(|e| io("create", e))?;
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| io("create staging", e))?;
+        let mut f = tokio::fs::File::create(dir.join("data"))
+            .await
+            .map_err(|e| io("create", e))?;
         f.write_all(data).await.map_err(|e| io("write", e))?;
         f.sync_all().await.map_err(|e| io("sync", e))?;
         Ok((Some(id), sha))
     }
 
     /// Write a stream to a temporary file, at most `limit` bytes; returns path, SHA-256 and size.
-    async fn write_stream(&self, mut body: Chunks<'_>, limit: u64, too_large: &str) -> Result<(PathBuf, String, u64)> {
+    async fn write_stream(
+        &self,
+        mut body: Chunks<'_>,
+        limit: u64,
+        too_large: &str,
+    ) -> Result<(PathBuf, String, u64)> {
         use futures_util::StreamExt;
         let tmp = self.tmp();
-        let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| io("create", e))?;
+        let mut f = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| io("create", e))?;
         let mut h = Sha256::new();
         let mut size: u64 = 0;
         while let Some(chunk) = body.next().await {
@@ -238,7 +303,12 @@ impl FileStore {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(BaseError::invalid("upload.interrupted", "the body ended before it was complete").hint("send the same part again").with("detail", e.to_string()));
+                    return Err(BaseError::invalid(
+                        "upload.interrupted",
+                        "the body ended before it was complete",
+                    )
+                    .hint("send the same part again")
+                    .with("detail", e.to_string()));
                 }
             };
             size += chunk.len() as u64;
@@ -270,7 +340,8 @@ impl FileStore {
     /// Write a part of an upload to a temporary file; returns path, SHA-256 and size. The caller
     /// compares with an existing part before keeping it (see `Store::put_upload_part`).
     pub async fn write_part(&self, body: Chunks<'_>) -> Result<(PathBuf, String, u64)> {
-        self.write_stream(body, MAX_UPLOAD_PART, "upload.part_too_large").await
+        self.write_stream(body, MAX_UPLOAD_PART, "upload.part_too_large")
+            .await
     }
 
     /// Put a written part in place.
@@ -298,7 +369,8 @@ impl FileStore {
 
     /// Write a whole file (single-request upload) to a temporary file.
     pub async fn write_single(&self, body: Chunks<'_>) -> Result<(PathBuf, String, u64)> {
-        self.write_stream(body, MAX_UPLOAD_PART, "upload.part_too_large").await
+        self.write_stream(body, MAX_UPLOAD_PART, "upload.part_too_large")
+            .await
     }
 
     /// Concatenate parts 1..=count into the assembled file; returns SHA-256 and size. The parts
@@ -314,12 +386,16 @@ impl FileStore {
 
     async fn assemble_into(&self, upload: &str, count: i32, tmp: &Path) -> Result<(String, u64)> {
         let dir = self.staging(upload);
-        let mut out = tokio::fs::File::create(tmp).await.map_err(|e| io("create", e))?;
+        let mut out = tokio::fs::File::create(tmp)
+            .await
+            .map_err(|e| io("create", e))?;
         let mut h = Sha256::new();
         let mut size: u64 = 0;
         let mut buf = vec![0u8; 1 << 20];
         for n in 1..=count {
-            let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|e| io("open part", e))?;
+            let mut f = tokio::fs::File::open(dir.join(format!("part-{n}")))
+                .await
+                .map_err(|e| io("open part", e))?;
             loop {
                 let k = f.read(&mut buf).await.map_err(|e| io("read part", e))?;
                 if k == 0 {
@@ -358,7 +434,8 @@ impl FileStore {
             self.touch(sha);
             return Ok(());
         }
-        std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+        std::fs::create_dir_all(dst.parent().expect("blob dir"))
+            .map_err(|e| io("create blob dir", e))?;
         match std::fs::hard_link(&src, &dst) {
             // the link shares the staged file's age: refresh it, or the collector sees an old blob
             Ok(()) => {
@@ -370,7 +447,9 @@ impl FileStore {
             Err(_) => {
                 // other file system: copy, then rename into place
                 let tmp = self.tmp();
-                let res = std::fs::copy(&src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res = std::fs::copy(&src, &tmp)
+                    .and_then(|_| std::fs::File::open(&tmp)?.sync_all())
+                    .and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -391,13 +470,20 @@ impl FileStore {
 
     /// Age of the staging directory of an upload.
     pub fn staging_age(&self, upload: &str) -> Option<std::time::Duration> {
-        std::fs::metadata(self.staging(upload)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+        std::fs::metadata(self.staging(upload))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
     }
 
     /// Upload ids that have a staging directory.
     pub fn staged(&self) -> Vec<String> {
         std::fs::read_dir(self.root.join("staging"))
-            .map(|d| d.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).collect())
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -405,7 +491,13 @@ impl FileStore {
     pub fn clean_tmp(&self) {
         if let Ok(d) = std::fs::read_dir(self.root.join("tmp")) {
             for e in d.filter_map(|e| e.ok()) {
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 3600).unwrap_or(false);
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|a| a.as_secs() > 3600)
+                    .unwrap_or(false);
                 if old {
                     let _ = std::fs::remove_file(e.path());
                 }
@@ -415,6 +507,8 @@ impl FileStore {
 
     /// Read a whole blob.
     pub async fn read(&self, sha: &str) -> Result<Vec<u8>> {
-        tokio::fs::read(self.blob_path(sha)).await.map_err(|e| io("read blob", e))
+        tokio::fs::read(self.blob_path(sha))
+            .await
+            .map_err(|e| io("read blob", e))
     }
 }

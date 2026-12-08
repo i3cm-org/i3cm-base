@@ -6,8 +6,13 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
-pub mod blobs;
+pub mod agents;
 pub mod aspect;
+pub mod blobs;
+pub mod context;
+pub mod credentials;
+pub mod defaultview;
+pub mod drones;
 pub mod files;
 pub mod fs;
 pub mod generators;
@@ -15,19 +20,15 @@ pub mod hosts;
 pub mod installs;
 pub mod invitations;
 pub mod leases;
-pub mod context;
-pub mod credentials;
-pub mod defaultview;
-pub mod drones;
 pub mod operator;
 pub mod order;
+pub mod pages;
 pub mod pane;
 pub mod park;
-pub mod pages;
+pub mod purge;
 pub mod read;
 pub mod registry;
 pub mod rights;
-pub mod purge;
 pub mod rules_run;
 pub mod schema;
 pub mod search;
@@ -37,13 +38,13 @@ pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
 pub mod uploads;
-pub mod write;
 pub mod wopi;
+pub mod write;
 
-use i3cm_core::i18n::I18n;
-use i3cm_core::{BaseError, Model, Result};
 use context::db;
 use deadpool_postgres::{Config, Pool, Runtime};
+use i3cm_core::i18n::I18n;
+use i3cm_core::{BaseError, Model, Result};
 use std::sync::Arc;
 use tokio_postgres::NoTls;
 
@@ -55,18 +56,38 @@ pub use order::{Op, Order, OrderResult};
 /// every write path of the base (single-operation shortcuts, files of aspects, tools) runs the same
 /// hooks as `POST /v1/orders`.
 pub trait OrderRunner: Send + Sync {
-    fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
+    fn run<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
 
     /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
     /// of its activation or sync, as the module's carrier. The session comes back still open; on
     /// an error it is aborted and the activation or sync fails as a whole.
     /// Run an order with the hooks of module code inside an already open session (which it
     /// commits or aborts).
-    fn run_in<'a>(&'a self, store: &'a Store, session: session::Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
+    fn run_in<'a>(
+        &'a self,
+        store: &'a Store,
+        session: session::Session,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
         Box::pin(store.execute_plain_in(session, ctx, order))
     }
 
-    fn lifecycle<'a>(&'a self, store: &'a Store, session: session::Session, tenant: uuid::Uuid, module: &'a str, on: &'a str, params: serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
+    fn lifecycle<'a>(
+        &'a self,
+        store: &'a Store,
+        session: session::Session,
+        tenant: uuid::Uuid,
+        module: &'a str,
+        on: &'a str,
+        params: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>>
+    {
         let _ = (store, tenant, module, on, params);
         Box::pin(async move { Ok(session) })
     }
@@ -74,9 +95,22 @@ pub trait OrderRunner: Send + Sync {
     /// Run the view provider `op` (`ns:op`, a data source) of a default view in the caller's
     /// identity, read only, within `budget`; nothing it does is committed. The answer is the
     /// module's own JSON (checked by the caller).
-    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: serde_json::Value, budget: std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>> {
+    fn provide_view<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a Ctx,
+        op: &'a str,
+        params: serde_json::Value,
+        budget: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>>
+    {
         let _ = (store, ctx, params, budget);
-        Box::pin(async move { Err(BaseError::conflict("module.no_runtime", "no module code runs on this server").with("op", op)) })
+        Box::pin(async move {
+            Err(
+                BaseError::conflict("module.no_runtime", "no module code runs on this server")
+                    .with("op", op),
+            )
+        })
     }
 }
 
@@ -106,13 +140,24 @@ pub struct Store {
     pub files: Option<Arc<files::FileStore>>,
     /// One write turn per tenant inside this process: a writing transaction waits here before it
     /// takes a database connection, so writers of one tenant queue without holding connections.
-    turns: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    turns:
+        Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     /// Open event streams and long polls per tenant in this process.
     pub(crate) streams: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, usize>>>,
     /// Queue counts of the control panel per (tenant, drone, filter), kept for a short while.
     /// Installed workers as the runtime loaded them (for the control panel).
     pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
-    pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
+    pub(crate) queue_cache: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (uuid::Uuid, uuid::Uuid, String),
+                (
+                    std::time::Instant,
+                    std::result::Result<i64, (String, String)>,
+                ),
+            >,
+        >,
+    >,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
@@ -186,7 +231,18 @@ impl Store {
             return;
         }
         let pool = self.pool.clone();
-        let mut tables: Vec<String> = ["object", "object_state", "object_type", "object_room", "room_anc", "object_change", "txn"].iter().map(|s| s.to_string()).collect();
+        let mut tables: Vec<String> = [
+            "object",
+            "object_state",
+            "object_type",
+            "object_room",
+            "room_anc",
+            "object_change",
+            "txn",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         tables.extend(self.model.catalog.references.iter().map(schema::ref_table));
         tokio::spawn(async move {
             let Ok(c) = pool.get().await else { return };
@@ -216,7 +272,11 @@ impl Store {
 
     /// Now, or the clock set for a test.
     pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        self.clock.read().ok().and_then(|c| *c).unwrap_or_else(chrono::Utc::now)
+        self.clock
+            .read()
+            .ok()
+            .and_then(|c| *c)
+            .unwrap_or_else(chrono::Utc::now)
     }
 
     /// Set the clock `today()` is computed from (tests only, feature `test-hooks`); `None` goes
@@ -247,7 +307,10 @@ impl Store {
     }
 
     pub(crate) fn order_runner(&self) -> Option<Arc<dyn OrderRunner>> {
-        self.runner.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.runner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Connect and create or extend the schema for the catalog.
@@ -258,14 +321,24 @@ impl Store {
         // a request that cannot get a connection in time fails instead of waiting forever
         pc.timeouts.wait = Some(std::time::Duration::from_secs(POOL_WAIT_SECS));
         cfg.pool = Some(pc);
-        let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(|e| BaseError::internal(format!("pool: {e}")))?;
+        let pool = cfg
+            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .map_err(|e| BaseError::internal(format!("pool: {e}")))?;
         let i18n = I18n::new(&model)?;
         let name_vars = Arc::new(i18n.name_vars());
         // module syncs share slots; each holds up to three connections while it runs (the
         // tenant's sync lock, the module's transaction, one for module code), and a reserve of
         // the pool stays for requests
-        let slots = sync_gate::slots_for(pool_size, std::env::var("I3CM_MODULE_SYNC_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()));
-        let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
+        let slots = sync_gate::slots_for(
+            pool_size,
+            std::env::var("I3CM_MODULE_SYNC_SLOTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok()),
+        );
+        let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
         let gate = Arc::new(sync_gate::SyncGate::new(&model, slots, lock_secs));
         let mut store = Store {
             pool,
@@ -291,7 +364,9 @@ impl Store {
             blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
             upload_slots: Default::default(),
             view_cache: Default::default(),
-            provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
+            provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(
+                pool_size,
+            ))),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
@@ -317,11 +392,19 @@ impl Store {
     /// on first use.
     async fn instance_secret(&self, name: &str) -> Result<[u8; 32]> {
         let mut fresh = [0u8; 32];
-        getrandom::fill(&mut fresh).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
+        getrandom::fill(&mut fresh)
+            .map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
         let c = self.client().await?;
         c.execute("INSERT INTO instance_secret (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", &[&name, &fresh.as_slice()]).await.map_err(db)?;
-        let v: Vec<u8> = c.query_one("SELECT value FROM instance_secret WHERE name=$1", &[&name]).await.map_err(db)?.get(0);
-        v.try_into().map_err(|_| BaseError::internal("instance secret has the wrong length").with("name", name.to_string()))
+        let v: Vec<u8> = c
+            .query_one("SELECT value FROM instance_secret WHERE name=$1", &[&name])
+            .await
+            .map_err(db)?
+            .get(0);
+        v.try_into().map_err(|_| {
+            BaseError::internal("instance secret has the wrong length")
+                .with("name", name.to_string())
+        })
     }
 
     /// The HMAC key the runtime signs and checks precompiled workers with.
@@ -368,12 +451,21 @@ impl Store {
 
     /// Wait for the write turn of a tenant in this process (see `turns`); held until dropped.
     pub(crate) async fn write_turn(&self, tenant: uuid::Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-        let m = self.turns.lock().unwrap_or_else(|e| e.into_inner()).entry(tenant).or_default().clone();
+        let m = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(tenant)
+            .or_default()
+            .clone();
         m.lock_owned().await
     }
 
     pub async fn client(&self) -> Result<deadpool_postgres::Object> {
-        self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")))
+        self.pool
+            .get()
+            .await
+            .map_err(|e| BaseError::internal(format!("pool: {e}")))
     }
 
     /// Makes a missing index that keeps one live configuration per tenant; where a tenant holds two
@@ -381,7 +473,14 @@ impl Store {
     /// warning with the type, at every start until one of them is deleted.
     async fn check_config_indexes<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<()> {
         for (ty, tb, ix) in schema::config_indexes(&self.model) {
-            let have: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname=$1)", &[&ix]).await.map_err(db)?.get(0);
+            let have: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname=$1)",
+                    &[&ix],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
             if have {
                 continue;
             }
@@ -412,7 +511,9 @@ impl Store {
     /// the configuration `german_compound` are available.
     async fn migrate(&self) -> Result<(bool, bool, bool)> {
         let c = self.client().await?;
-        c.batch_execute("SELECT pg_advisory_lock(4711)").await.map_err(db)?;
+        c.batch_execute("SELECT pg_advisory_lock(4711)")
+            .await
+            .map_err(db)?;
         let res = async {
             // skip the DDL when this exact schema was applied before: DDL statements take table
             // locks even when nothing changes, which can deadlock with running orders
@@ -470,7 +571,9 @@ impl Store {
             Ok::<_, BaseError>((trigram, search, compound))
         }
         .await;
-        c.batch_execute("SELECT pg_advisory_unlock(4711)").await.map_err(db)?;
+        c.batch_execute("SELECT pg_advisory_unlock(4711)")
+            .await
+            .map_err(db)?;
         res
     }
 }
@@ -490,7 +593,8 @@ impl Store {
         use credentials::TOKENS;
         let hash = tenant::hash_token(token);
         let c = self.client().await?;
-        let unauth = |id: &str, d: &str| BaseError::new(i3cm_core::ErrorKind::Unauthenticated, id, d);
+        let unauth =
+            |id: &str, d: &str| BaseError::new(i3cm_core::ErrorKind::Unauthenticated, id, d);
         let row = c
             .query_opt(
                 &format!(
@@ -514,11 +618,17 @@ impl Store {
         }
         if row.get::<_, bool>(10) {
             // an operator session ends with the token it was opened with
-            return Err(unauth("auth.revoked_token", "the token this session was opened with was revoked or has expired"));
+            return Err(unauth(
+                "auth.revoked_token",
+                "the token this session was opened with was revoked or has expired",
+            ));
         }
         if row.get::<_, bool>(7) {
             // unused for 90 days: the token lapses
-            return Err(unauth("auth.unused_token", "the token was not used for 90 days"));
+            return Err(unauth(
+                "auth.unused_token",
+                "the token was not used for 90 days",
+            ));
         }
         let id: uuid::Uuid = row.get(2);
         let (tenant_id, account): (uuid::Uuid, uuid::Uuid) = (row.get(0), row.get(1));
@@ -536,14 +646,39 @@ impl Store {
             match self.ack_provisional(id).await {
                 Ok(()) => {}
                 // two requests with the same new token at once: the other one acknowledged it
-                Err(e) if e.error_id == "bridge.not_provisional" => tracing::debug!(token = %id, "provisional token acknowledged already"),
-                Err(e) => tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in"),
+                Err(e) if e.error_id == "bridge.not_provisional" => {
+                    tracing::debug!(token = %id, "provisional token acknowledged already")
+                }
+                Err(e) => {
+                    tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in")
+                }
             }
             let c = self.client().await?;
-            let expires = c.query_one(&format!("SELECT expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2"), &[&tenant_id, &id]).await.map_err(db)?.get(0);
-            return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
+            let expires = c
+                .query_one(
+                    &format!("SELECT expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2"),
+                    &[&tenant_id, &id],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            return Ok(Auth {
+                tenant: tenant_id,
+                account,
+                token: id,
+                expires_at: expires,
+                kind: row.get(8),
+                from_session: row.get(9),
+            });
         }
-        Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
+        Ok(Auth {
+            tenant: tenant_id,
+            account,
+            token: id,
+            expires_at: row.get(3),
+            kind: row.get(8),
+            from_session: row.get(9),
+        })
     }
 
     /// Load the request context for an account; a deactivated or deleted account cannot act
@@ -554,7 +689,12 @@ impl Store {
     }
 
     /// Like `ctx`, on a given connection (inside an open order: no second connection).
-    pub async fn ctx_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: uuid::Uuid, account: uuid::Uuid) -> Result<Ctx> {
+    pub async fn ctx_on<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: uuid::Uuid,
+        account: uuid::Uuid,
+    ) -> Result<Ctx> {
         if !self.account_active(c, tenant, account).await? {
             return Err(inactive());
         }
@@ -562,7 +702,12 @@ impl Store {
     }
 
     /// Whether the account exists, is not deleted and not deactivated.
-    pub(crate) async fn account_active<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: uuid::Uuid, account: uuid::Uuid) -> Result<bool> {
+    pub(crate) async fn account_active<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: uuid::Uuid,
+        account: uuid::Uuid,
+    ) -> Result<bool> {
         let acc = schema::type_table(self.model.require_type("base:Account")?);
         Ok(c.query_opt(
             &format!(

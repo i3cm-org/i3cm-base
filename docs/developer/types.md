@@ -335,7 +335,7 @@ carry a secret. When a token was last used is not a version either.
 | Type | Attributes |
 |---|---|
 | `base:Token` | `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
-| `base:Invitation` | `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator) |
+| `base:Invitation` | `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked and `attemptsAfterUse`, the redemption attempts after it was used) |
 
 Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
 both types in the park room of `base` through the object API.

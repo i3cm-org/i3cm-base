@@ -44,7 +44,11 @@ impl Mock {
     pub fn start() -> Mock {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let st = Arc::new(Mutex::new(State { fail_put_after: u32::MAX, token_url: format!("http://127.0.0.1:{port}/upload/t1"), ..Default::default() }));
+        let st = Arc::new(Mutex::new(State {
+            fail_put_after: u32::MAX,
+            token_url: format!("http://127.0.0.1:{port}/upload/t1"),
+            ..Default::default()
+        }));
         let s2 = st.clone();
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
@@ -65,29 +69,54 @@ impl Mock {
 
     /// Bodies of all requests to "METHOD /path" (query ignored), in order.
     pub fn bodies(&self, route: &str) -> Vec<Vec<u8>> {
-        self.st.lock().unwrap().bodies.iter().filter(|(r, _)| r == route).map(|(_, b)| b.clone()).collect()
+        self.st
+            .lock()
+            .unwrap()
+            .bodies
+            .iter()
+            .filter(|(r, _)| r == route)
+            .map(|(_, b)| b.clone())
+            .collect()
     }
 
     /// A fixed answer for every request to "METHOD /path" (query ignored).
     pub fn answer(&self, route: &str, status: u16, body: &str, replay: bool) {
-        self.st.lock().unwrap().canned.insert(route.to_string(), (status, body.to_string(), replay));
+        self.st
+            .lock()
+            .unwrap()
+            .canned
+            .insert(route.to_string(), (status, body.to_string(), replay));
     }
 
     /// A fixed answer of raw bytes (a download) for "METHOD /path".
     pub fn answer_bytes(&self, route: &str, status: u16, body: &[u8]) {
-        self.st.lock().unwrap().raw.insert(route.to_string(), (status, body.to_vec()));
+        self.st
+            .lock()
+            .unwrap()
+            .raw
+            .insert(route.to_string(), (status, body.to_vec()));
     }
 
     /// One answer for the next request to "METHOD /path", before any fixed
     /// one; queued answers are given in order, once each.
     pub fn queue(&self, route: &str, status: u16, body: &str) {
-        self.st.lock().unwrap().queued.entry(route.to_string()).or_default().push_back((status, body.to_string()));
+        self.st
+            .lock()
+            .unwrap()
+            .queued
+            .entry(route.to_string())
+            .or_default()
+            .push_back((status, body.to_string()));
     }
 
     /// Runs `f` once, before the next request to "METHOD /path" is answered
     /// (for example to swap a token while a call is in flight).
     pub fn before(&self, route: &str, f: impl FnOnce() + Send + 'static) {
-        self.st.lock().unwrap().before.insert(route.to_string(), Box::new(f));
+        self.st
+            .lock()
+            .unwrap()
+            .before
+            .insert(route.to_string(), Box::new(f));
     }
 
     /// The core does not know this bearer token: 401 `auth.invalid_token`
@@ -105,7 +134,13 @@ impl Mock {
 
     /// The content behind a ticket.
     pub fn assembled(&self, ticket: &str) -> Vec<u8> {
-        self.st.lock().unwrap().tickets.get(ticket).cloned().unwrap_or_default()
+        self.st
+            .lock()
+            .unwrap()
+            .tickets
+            .get(ticket)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Every token handed out so far is refused from now on as expired.
@@ -148,7 +183,10 @@ impl Mock {
 
 fn sha(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 fn serve(c: TcpStream, st: &Mutex<State>) {
@@ -158,7 +196,10 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         return;
     }
     let mut it = line.split_whitespace();
-    let (method, target) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+    let (method, target) = (
+        it.next().unwrap_or("").to_string(),
+        it.next().unwrap_or("").to_string(),
+    );
     let mut headers = BTreeMap::new();
     loop {
         let mut h = String::new();
@@ -169,7 +210,10 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).ok();
     let path = target.split('?').next().unwrap_or("").to_string();
@@ -182,7 +226,11 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         h("i3cm-lock-release"),
         h("x-filename")
     );
-    let hook = st.lock().unwrap().before.remove(&format!("{method} {path}"));
+    let hook = st
+        .lock()
+        .unwrap()
+        .before
+        .remove(&format!("{method} {path}"));
     if let Some(f) = hook {
         f();
     }
@@ -190,7 +238,10 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         let mut s = st.lock().unwrap();
         s.log.push(entry);
         s.bodies.push((format!("{method} {path}"), body.clone()));
-        let bearer = h("authorization").strip_prefix("Bearer ").map(str::to_string).unwrap_or_default();
+        let bearer = h("authorization")
+            .strip_prefix("Bearer ")
+            .map(str::to_string)
+            .unwrap_or_default();
         let refused = if s.revoked.contains(&bearer) {
             Some("auth.revoked_token")
         } else if s.expired.contains(&bearer) {
@@ -200,17 +251,27 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         } else {
             None
         };
-        match s.raw.get(&format!("{method} {path}")).filter(|_| refused.is_none()) {
+        match s
+            .raw
+            .get(&format!("{method} {path}"))
+            .filter(|_| refused.is_none())
+        {
             Some((st, b)) => (*st, b.clone(), false),
             None => {
-                let (st, b, rp) = handle(&mut s, &method, &target, &path, &body, &h("authorization"));
+                let (st, b, rp) =
+                    handle(&mut s, &method, &target, &path, &body, &h("authorization"));
                 (st, b.into_bytes(), rp)
             }
         }
     };
     let reason = if status < 400 { "OK" } else { "ERR" };
     let mut w = c;
-    let mut extra = if replay { "Idempotent-Replay: true\r\n" } else { "" }.to_string();
+    let mut extra = if replay {
+        "Idempotent-Replay: true\r\n"
+    } else {
+        ""
+    }
+    .to_string();
     // As the core after a start: a tenant still syncing asks to come back.
     if status == 503 && String::from_utf8_lossy(&out).contains("tenant.syncing") {
         extra.push_str("Retry-After: 1\r\n");
@@ -223,19 +284,42 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
     let _ = w.write_all(&out);
 }
 
-fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], auth: &str) -> (u16, String, bool) {
+fn handle(
+    s: &mut State,
+    method: &str,
+    target: &str,
+    path: &str,
+    body: &[u8],
+    auth: &str,
+) -> (u16, String, bool) {
     if let Some(t) = auth.strip_prefix("Bearer ") {
         if s.revoked.contains(t) {
-            return (401, r#"{"error_id":"auth.revoked_token","description":"the token was revoked"}"#.into(), false);
+            return (
+                401,
+                r#"{"error_id":"auth.revoked_token","description":"the token was revoked"}"#.into(),
+                false,
+            );
         }
         if s.expired.contains(t) {
-            return (401, r#"{"error_id":"auth.expired_token","description":"the token has expired"}"#.into(), false);
+            return (
+                401,
+                r#"{"error_id":"auth.expired_token","description":"the token has expired"}"#.into(),
+                false,
+            );
         }
         if s.unknown.contains(t) {
-            return (401, r#"{"error_id":"auth.invalid_token","description":"unknown token"}"#.into(), false);
+            return (
+                401,
+                r#"{"error_id":"auth.invalid_token","description":"unknown token"}"#.into(),
+                false,
+            );
         }
     }
-    if let Some((st, b)) = s.queued.get_mut(&format!("{method} {path}")).and_then(|q| q.pop_front()) {
+    if let Some((st, b)) = s
+        .queued
+        .get_mut(&format!("{method} {path}"))
+        .and_then(|q| q.pop_front())
+    {
         return (st, b, false);
     }
     if let Some((st, b, rp)) = s.canned.get(&format!("{method} {path}")) {
@@ -244,9 +328,22 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
     let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if method == "POST" && seg.len() == 5 && seg[..2] == ["v1", "modules"] && seg[3] == "ops" {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-        let texts_only = seg[4] == "render" && v.get("images").and_then(|i| i.as_array()).is_none_or(|i| i.is_empty());
-        if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|id| s.frozen.contains(*id) && !texts_only) {
-            return (409, format!(r#"{{"error_id":"object.frozen","description":"the object is frozen","params":{{"id":"{id}"}}}}"#), false);
+        let texts_only = seg[4] == "render"
+            && v.get("images")
+                .and_then(|i| i.as_array())
+                .is_none_or(|i| i.is_empty());
+        if let Some(id) = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .filter(|id| s.frozen.contains(*id) && !texts_only)
+        {
+            return (
+                409,
+                format!(
+                    r#"{{"error_id":"object.frozen","description":"the object is frozen","params":{{"id":"{id}"}}}}"#
+                ),
+                false,
+            );
         }
     }
     if seg.first() == Some(&"upload") {
@@ -264,7 +361,11 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
     let ticket = |s: &mut State, content: Vec<u8>| {
         s.next += 1;
         let t = format!("tk_{}", s.next);
-        let out = format!(r#"{{"sha256":"{}","size":{},"ticket":"{t}"}}"#, sha(&content), content.len());
+        let out = format!(
+            r#"{{"sha256":"{}","size":{},"ticket":"{t}"}}"#,
+            sha(&content),
+            content.len()
+        );
         s.tickets.insert(t, content);
         (200, out, false)
     };
@@ -273,7 +374,14 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
             s.next += 1;
             let t = format!("utok_{}", s.next);
             s.tokens.push(t.clone());
-            (200, format!(r#"{{"url":"{}","token":"{t}","expires":"2099-01-01T00:00:00Z"}}"#, s.token_url), false)
+            (
+                200,
+                format!(
+                    r#"{{"url":"{}","token":"{t}","expires":"2099-01-01T00:00:00Z"}}"#,
+                    s.token_url
+                ),
+                false,
+            )
         }
         ("POST", ["upload", _]) if target.contains("single=1") => ticket(s, body.to_vec()),
         ("POST", ["upload", _, "sessions"]) => {
@@ -293,31 +401,71 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
                     u.insert(n, body.to_vec());
                     (200, format!(r#"{{"part":{n}}}"#), false)
                 }
-                None => (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false),
+                None => (
+                    404,
+                    r#"{"error_id":"upload.session_not_found"}"#.into(),
+                    false,
+                ),
             }
         }
         ("GET", ["upload", _, "sessions", id]) => match s.sessions.get(*id) {
             Some(u) => {
                 let parts: Vec<String> = u.keys().map(|n| n.to_string()).collect();
-                (200, format!(r#"{{"session":"{id}","parts":[{}]}}"#, parts.join(",")), false)
+                (
+                    200,
+                    format!(r#"{{"session":"{id}","parts":[{}]}}"#, parts.join(",")),
+                    false,
+                )
             }
-            None => (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false),
+            None => (
+                404,
+                r#"{"error_id":"upload.session_not_found"}"#.into(),
+                false,
+            ),
         },
         ("POST", ["upload", _, "sessions", id, "complete"]) => {
-            let Some(u) = s.sessions.get(*id) else { return (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false) };
+            let Some(u) = s.sessions.get(*id) else {
+                return (
+                    404,
+                    r#"{"error_id":"upload.session_not_found"}"#.into(),
+                    false,
+                );
+            };
             let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-            let want = v.get("parts").and_then(|p| p.as_u64()).unwrap_or(u.len() as u64);
-            let missing: Vec<String> = (1..=want).filter(|n| !u.contains_key(n)).map(|n| n.to_string()).collect();
+            let want = v
+                .get("parts")
+                .and_then(|p| p.as_u64())
+                .unwrap_or(u.len() as u64);
+            let missing: Vec<String> = (1..=want)
+                .filter(|n| !u.contains_key(n))
+                .map(|n| n.to_string())
+                .collect();
             if !missing.is_empty() {
-                return (400, format!(r#"{{"error_id":"upload.incomplete","params":{{"missing":"{}"}}}}"#, missing.join(",")), false);
+                return (
+                    400,
+                    format!(
+                        r#"{{"error_id":"upload.incomplete","params":{{"missing":"{}"}}}}"#,
+                        missing.join(",")
+                    ),
+                    false,
+                );
             }
             let all: Vec<u8> = u.values().flatten().copied().collect();
             let id = id.to_string();
             s.sessions.remove(&id);
             ticket(s, all)
         }
-        ("GET", ["v1", "objects", id]) => (200, format!(r#"{{"id":"{id}","_version":1,"frozen":{}}}"#, s.frozen.contains(*id)), false),
-        ("POST", ["v1", "objects", id, "content", "ticket"]) => ticket(s, format!("content of {id}").into_bytes()),
+        ("GET", ["v1", "objects", id]) => (
+            200,
+            format!(
+                r#"{{"id":"{id}","_version":1,"frozen":{}}}"#,
+                s.frozen.contains(*id)
+            ),
+            false,
+        ),
+        ("POST", ["v1", "objects", id, "content", "ticket"]) => {
+            ticket(s, format!("content of {id}").into_bytes())
+        }
         _ => (404, r#"{"error_id":"route.not_found"}"#.into(), false),
     }
 }
