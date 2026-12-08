@@ -278,14 +278,19 @@ impl Store {
             // object is locked above)
             let used_agent = match found {
                 Some((tenant, _, id)) => tx
-                    .query_opt(&format!("SELECT attempts_after_use FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND used_at IS NOT NULL"), &[&tenant, &id])
+                    .query_opt(&format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND used_at IS NOT NULL"), &[&tenant, &id])
                     .await
                     .map_err(db)?
-                    .map(|r| (id, r.get::<_, i32>(0))),
+                    .map(|_| (tenant, id)),
                 None => None,
             };
-            if let Some((id, n)) = used_agent {
-                w.set(&*tx, &self.model, INVITATION, id, cr::values([("attemptsAfterUse", json!(n + 1))])).await?;
+            if let Some((tenant, id)) = used_agent {
+                tx.execute(
+                    "INSERT INTO invitation_attempt (tenant_id, object_id, attempts) VALUES ($1,$2,1) ON CONFLICT (tenant_id, object_id) DO UPDATE SET attempts = invitation_attempt.attempts + 1",
+                    &[&tenant, &id],
+                )
+                .await
+                .map_err(db)?;
                 tx.commit().await.map_err(db)?;
                 return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.used", "this invitation was already redeemed"));
             }

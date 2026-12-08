@@ -330,12 +330,13 @@ by the kernel through the routes for tokens, devices, invitations, drones, hosts
 sessions ([api](api.md#tokens)). Any other write is `409 base.managed`; modules cannot derive types
 from them. Account and token ids are id-valued text attributes. The hash of the secret is not an
 attribute: the kernel keeps it in a table of its own, so neither the objects nor their versions
-carry a secret. When a token was last used is not a version either.
+carry a secret. When a token was last used, and how often a used agent invitation was tried again,
+are not versions either.
 
 | Type | Attributes |
 |---|---|
 | `base:Token` | `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
-| `base:Invitation` | `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked and `attemptsAfterUse`, the redemption attempts after it was used) |
+| `base:Invitation` | `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked) |
 
 Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
 both types in the park room of `base` through the object API.

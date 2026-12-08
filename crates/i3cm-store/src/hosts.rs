@@ -1392,7 +1392,12 @@ impl Store {
             if !open {
                 return Err(not_open());
             }
-            let full: DateTime<Utc> = c.query_one("UPDATE bridge_token SET acked_at=now() WHERE token=$1 RETURNING expires_at", &[&token]).await.map_err(db)?.get(0);
+            let full: DateTime<Utc> = c
+                .query_opt("UPDATE bridge_token SET acked_at=now() WHERE token=$1 AND acked_at IS NULL AND ended_at IS NULL RETURNING expires_at", &[&token])
+                .await
+                .map_err(db)?
+                .ok_or_else(not_open)?
+                .get(0);
             let mut v = Map::new();
             if d.state == "approved" {
                 v.insert("state".into(), json!("running"));
@@ -1415,6 +1420,15 @@ impl Store {
                 .map(|r| r.get(0))
                 .collect();
             cw.lock(c, &[others.as_slice(), &[token]].concat()).await?;
+            // still open under the lock (a stop or move may have revoked it meanwhile)
+            let still = c
+                .query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.id=$2 AND t.revoked_at IS NULL AND t.expires_at > now()"), &[&tenant, &token])
+                .await
+                .map_err(db)?
+                .is_some();
+            if !still {
+                return Err(not_open());
+            }
             cw.set(c, &self.model, cr::TOKEN, token, cr::values([("provisional", json!(false)), ("expiresAt", cr::ts(full))])).await?;
             cw.revoke_tokens(c, &self.model, &others).await?;
             let how = if by.is_some() { "ack" } else { "sign-in" };

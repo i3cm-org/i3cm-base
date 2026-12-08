@@ -164,6 +164,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS token_hash_object ON token_hash (tenant_id, ob
 CREATE INDEX IF NOT EXISTS token_hash_account ON token_hash (tenant_id, account);
 -- when a token was last used: fleeting, not part of the object
 CREATE TABLE IF NOT EXISTS token_use (tenant_id uuid NOT NULL, object_id uuid NOT NULL, last_used timestamptz NOT NULL, PRIMARY KEY (tenant_id, object_id));
+-- redemption attempts after an agent invitation was used (shown to its sponsor): a counter, not a
+-- version of the object, so that repeating a used secret writes no history
+CREATE TABLE IF NOT EXISTS invitation_attempt (tenant_id uuid NOT NULL, object_id uuid NOT NULL, attempts int NOT NULL, PRIMARY KEY (tenant_id, object_id));
 -- hosts of the operator tenant: the controller's lock and its last report (never secrets)
 CREATE TABLE IF NOT EXISTS host_state (host uuid PRIMARY KEY, lock_holder text, lock_until timestamptz, report jsonb, reported_at timestamptz);
 -- the generation of the desired state of the hosts: rises with every change, never falls

@@ -9,7 +9,8 @@
 //!   sign-in and a redemption know only the hash, not the tenant). The objects, and so a backup of
 //!   them, carry no secret. The row stays when a token or invitation is revoked, used or expired:
 //!   the sign-in tells a revoked token from an unknown one, and the hash exists nowhere else.
-//! - When a token was last used is fleeting and stays in `token_use`.
+//! - When a token was last used is fleeting and stays in `token_use`; the redemption attempts after
+//!   an agent invitation was used are a counter in `invitation_attempt`.
 //!
 //! The kernel reads both through [`TOKENS`] and [`INVITATIONS`]: the current version of every
 //! object with the columns of the former tables `token` and `invitation`. It writes them with
@@ -17,7 +18,7 @@
 
 use crate::context::db;
 use crate::schema::type_table;
-use crate::session::{commit_seq, Session};
+use crate::session::{Session, clock};
 use chrono::{DateTime, SecondsFormat, Utc};
 use i3cm_core::catalog::Model;
 use i3cm_core::{BaseError, Result};
@@ -51,9 +52,10 @@ pub(crate) const TOKENS: &str = "(SELECT h.hash, x.tenant_id, x.object_id AS id,
 pub(crate) const INVITATIONS: &str = "(SELECT x.object_id AS id, x.tenant_id, x.\"account\"::uuid AS account, h.hash, x.\"createdBy\"::uuid AS created_by, o.created_at, \
      x.\"expiresAt\" AS expires_at, x.\"usedAt\" AS used_at, x.\"revokedAt\" AS revoked_at, x.\"device\"::uuid AS device, \
      x.\"deviceExpiresAt\" AS device_expires_at, coalesce(x.\"claim\", false) AS claim, coalesce(x.\"kind\", 'device') AS kind, x.\"label\" AS label, \
-     x.\"mode\" AS mode, coalesce(x.\"attemptsAfterUse\", 0)::int AS attempts_after_use, x.\"tokenDays\"::int AS token_days \
+     x.\"mode\" AS mode, coalesce(a.attempts, 0) AS attempts_after_use, x.\"tokenDays\"::int AS token_days \
      FROM t_base_invitation x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
      LEFT JOIN token_hash h ON h.tenant_id=x.tenant_id AND h.object_id=x.object_id \
+     LEFT JOIN invitation_attempt a ON a.tenant_id=x.tenant_id AND a.object_id=x.object_id \
      WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
 
 /// A value of a date-time attribute.
@@ -147,9 +149,10 @@ impl CredWrite {
         if let Some(t) = self.txn {
             return Ok(t);
         }
-        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-        c.execute("INSERT INTO txn (tenant_id, id, account, function) VALUES ($1,$2,$3,$4)", &[&self.tenant, &txn, &self.by, &self.function]).await.map_err(db)?;
-        commit_seq(c, self.tenant, txn).await?;
+        // the tenant's write turn first, then the number: numbers rise in commit order within the
+        // tenant (a turn held too long by another writer is `tenant.busy`)
+        let (txn, seq) = clock(c, self.tenant).await?;
+        c.execute("INSERT INTO txn (tenant_id, id, account, function, seq) VALUES ($1,$2,$3,$4,$5)", &[&self.tenant, &txn, &self.by, &self.function, &seq]).await.map_err(db)?;
         self.txn = Some(txn);
         Ok(txn)
     }
@@ -360,9 +363,15 @@ impl crate::Store {
                     c.batch_execute("COMMIT").await.map_err(db)?;
                     tracing::info!(tenant = %tenant, moved = n, "tokens and invitations became objects");
                 }
-                Err(e) => {
+                // one tenant's failure does not stop the others or the start; its rows stay and
+                // are tried again at the next start or module sync
+                Err(e) if e.params.get("sqlstate").and_then(Value::as_str) == Some("42P01") => {
                     let _ = c.batch_execute("ROLLBACK").await;
                     return Err(e);
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK").await;
+                    tracing::warn!(tenant = %tenant, error = %e, "tokens and invitations of the tenant could not be moved");
                 }
             }
         }
@@ -419,8 +428,12 @@ impl crate::Store {
         for (hash, v) in &tokens {
             // tables of early versions had no id column
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
-            let Some(account) = uuid_of(v, "account") else { continue };
+            let Some(account) = uuid_of(v, "account") else {
+                tracing::warn!(tenant = %tenant, token = %id, "a token without an account is not moved");
+                continue;
+            };
             if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
+                tracing::warn!(tenant = %tenant, token = %id, "a token whose id an object has already is not moved");
                 continue;
             }
             let vals = values([
@@ -444,8 +457,12 @@ impl crate::Store {
         }
         for (hash, v) in &invitations {
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
-            let Some(account) = uuid_of(v, "account") else { continue };
+            let Some(account) = uuid_of(v, "account") else {
+                tracing::warn!(tenant = %tenant, invitation = %id, "an invitation without an account is not moved");
+                continue;
+            };
             if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
+                tracing::warn!(tenant = %tenant, invitation = %id, "an invitation whose id an object has already is not moved");
                 continue;
             }
             let vals = values([
@@ -460,10 +477,14 @@ impl crate::Store {
                 ("kind", Value::String(text(v, "kind").unwrap_or_else(|| "device".into()))),
                 ("label", keep(v, "label")),
                 ("mode", keep(v, "mode")),
-                ("attemptsAfterUse", keep(v, "attempts_after_use")),
                 ("tokenDays", keep(v, "token_days")),
             ]);
             w.create_with(c, m, INVITATION, id, hash, vals).await?;
+            if v.get("attempts_after_use").and_then(Value::as_i64).is_some_and(|n| n > 0) {
+                c.execute("INSERT INTO invitation_attempt (tenant_id, object_id, attempts) VALUES ($1,$2,(($3::jsonb)->>'attempts_after_use')::int) ON CONFLICT DO NOTHING", &[&tenant, &id, v])
+                    .await
+                    .map_err(db)?;
+            }
             c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
             n += 1;
         }
