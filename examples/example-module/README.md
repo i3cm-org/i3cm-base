@@ -9,7 +9,7 @@ ops/           Rust crate, built with: cargo build --release --target wasm32-was
 wit/           the 0.7.0 world (default build)
 wit-0.6/       the 0.6.6 world, for `--features v06` (the kernel's test that 0.6 components keep running)
 wit-0.9/       the 0.9.0 world, for `--features v09` (`search`)
-wit-0.10/      the 0.10.0 world, for `--features v10` (`may` with a fallback room)
+wit-0.10/      the 0.10.0 world, for `--features v10` (`search`, `qr`, `may` with a fallback room)
 ```
 
 Releases: a tag `v*` builds and signs `example-<version>.tar.gz` (see

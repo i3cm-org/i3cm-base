@@ -62,7 +62,7 @@ mod v08 {
 }
 
 /// The world `i3cm:module@0.7.0` (`wit/compat`): components built against 0.7 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.9 implementation
+/// Their `connection` is the same host resource; every function goes to the 0.10 implementation
 /// (the strings `put-upload` and `run-worker` answer are tickets there too).
 mod v07 {
     wasmtime::component::bindgen!({
@@ -75,7 +75,7 @@ mod v07 {
 }
 
 /// The world `i3cm:module@0.6.6` (`wit/compat`): components built against 0.6 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.9 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
 mod v06 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.6.6.wit",
@@ -1790,6 +1790,12 @@ impl HostConnection for HostState {
             .map_err(err))
     }
 
+    async fn qr(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        self.conn(&s)?;
+        // no order, no rights: the code is computed from the request alone
+        Ok(i3cm_core::qr::parse_request(&request).and_then(|r| i3cm_core::qr::render(&r)).map(|q| q.svg).map_err(err))
+    }
+
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())
@@ -1983,7 +1989,7 @@ impl v08::i3cm::module::host::HostConnection for HostState {
 
 impl v09::i3cm::module::host::Host for HostState {}
 
-/// 0.9 components: the same functions as 0.10; `may` without a fallback room.
+/// 0.9 components: the same functions as 0.10, without `qr`; `may` with the meaning of 0.9.
 impl v09::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await

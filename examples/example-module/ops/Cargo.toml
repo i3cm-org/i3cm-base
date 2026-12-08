@@ -13,8 +13,8 @@ crate-type = ["cdylib"]
 v06 = []
 # build against i3cm:module@0.9.0 (wit-0.9), with `search`
 v09 = []
-# build against i3cm:module@0.10.0 (wit-0.10): `may` with a fallback room
-v10 = ["v09"]
+# build against i3cm:module@0.10.0 (wit-0.10), with `search`, `qr` and `may` with a fallback room
+v10 = []
 
 [dependencies]
 wit-bindgen = "0.63"

@@ -423,6 +423,8 @@ fn base_router(store: Store) -> Router {
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
         .route("/v1/aspects/{a}/drop", post(aspect_drop))
         .route("/v1/aspects/{a}/files", post(aspect_files))
+        // a QR request is small: a larger body is refused (413) before it is read
+        .route("/v1/qr", post(qr).layer(axum::extract::DefaultBodyLimit::max(i3cm_core::qr::MAX_QR_REQUEST_BYTES)))
         .route("/v1/tools/exec", post(tool_exec))
         .route("/v1/tools/{tool}", post(tool_call))
         .route("/v1/aspects", get(aspects))
@@ -1553,6 +1555,18 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
     if let Some(n) = res.next.and_then(|n| axum::http::HeaderValue::from_str(&n).ok()) {
         resp.headers_mut().insert("i3cm-next", n);
     }
+    Ok(resp)
+}
+
+/// A QR code as SVG for a text or a SEPA credit transfer (`{"girocode": {...}}`, EPC069-12).
+/// Any signed-in caller; nothing of the tenant is read or written, so it answers while the
+/// tenant still syncs. The SVG holds only paths drawn by the encoder, never text of the caller.
+async fn qr(State(s): State<Store>, h: HeaderMap, body: Bytes) -> R<Response> {
+    auth_describe(&s, &h).await?;
+    let body = std::str::from_utf8(&body).map_err(|_| BaseError::invalid("qr.bad_request", "the body is not UTF-8"))?;
+    let q = i3cm_core::qr::render(&i3cm_core::qr::parse_request(body)?)?;
+    let mut resp = ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], q.svg).into_response();
+    files::untrusted(resp.headers_mut());
     Ok(resp)
 }
 

@@ -5502,10 +5502,11 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     });
 }
 
-/// Components built against WIT `i3cm:module@0.10.0` pass a fallback room to `may`: an id, or
-/// the path of a room of the module.
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
+/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
+/// room of the module.
 #[test]
-fn modules_built_against_wit_0_10_pass_a_fallback_to_may() {
+fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
     rt().block_on(async {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
@@ -5526,6 +5527,15 @@ fn modules_built_against_wit_0_10_pass_a_fallback_to_may() {
         std::fs::copy(&wasm, dir.join("example.wasm")).unwrap();
         let e = Env::with_dir(&cat, &db_url(), &dir).await;
         e.activate().await;
+        let giro = json!({"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "bic": "BPOTBEB1", "amount": "1.00", "purpose": "CHAR", "remittance": "Urgency fund"}});
+        let (code, v) = e.op("qr", giro.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let expected = i3cm_core::qr::render(&serde_json::from_value(giro).unwrap()).unwrap().svg;
+        assert_eq!(v["svg"].as_str(), Some(expected.as_str()), "{v}");
+        let (code, v) = e.op("qr", json!({"girocode": {"name": "X", "iban": "BE72000000001617"}})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_iban"), "{code} {v}");
+        let (code, v) = e.op("qr", json!({"text": "hello", "ecLevel": "Z"})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_ec_level"), "{code} {v}");
         let (code, v) = e.op("addNote", json!({"title": "model"})).await;
         assert_eq!(code, 200, "{v}");
         let id = v["id"].as_str().unwrap().to_string();

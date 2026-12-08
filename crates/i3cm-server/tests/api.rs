@@ -625,6 +625,66 @@ async fn tenants_are_isolated() {
     assert_eq!(env1.admin.order(&o).await.unwrap_err().error_id(), Some("value.not_unique"));
 }
 
+/// `POST /v1/qr`: any signed-in caller gets SVG for a text or a transfer (GiroCode); bad input
+/// answers 400 with the field's error id; no token, no code; nothing is written.
+#[tokio::test]
+async fn qr_codes_as_svg() {
+    let env = env().await;
+    let (_, lea) = env.person("qrlea", &[]).await;
+    let url = format!("{}/v1/qr", env.admin.base_url());
+    let token = lea.token().to_string();
+    let post = |body: Value, token: Option<String>| {
+        let url = url.clone();
+        async move {
+            let mut r = reqwest::Client::new().post(url).json(&body);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            let r = r.send().await.unwrap();
+            let status = r.status().as_u16();
+            let headers = r.headers().clone();
+            (status, headers, r.text().await.unwrap())
+        }
+    };
+    let before = env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len();
+    let giro = json!({"girocode": {"bic": "BHBLDEHHXXX", "name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "amount": "12.30", "purpose": "GDDS", "reference": "RF18539007547034"}});
+    let (code, h, body) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(h["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-security-policy"], "sandbox");
+    assert!(body.contains("<svg") && body.ends_with("</svg>"), "{body}");
+    assert_eq!(body, i3cm_core::qr::render(&serde_json::from_value(giro.clone()).unwrap()).unwrap().svg, "the kernel's encoder");
+    let (code, _, again) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!((code, again), (200, body), "the same request, the same code");
+    let (code, _, text) = post(json!({"text": "https://example.org/invoice/4711", "ecLevel": "Q"}), Some(token.clone())).await;
+    assert_eq!(code, 200, "{text}");
+    for (req, id) in [
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456788"}}), "qr.bad_iban"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "amount": "0.001"}}), "qr.bad_amount"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "reference": "RF19539007547034"}}), "qr.bad_reference"),
+        (json!({"girocode": {"name": "", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+        (json!({"text": "a", "girocode": {"name": "Franz", "iban": "DE71110220330123456789"}}), "qr.bad_request"),
+        (json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_TEXT_BYTES + 1)}), "qr.too_large"),
+        (json!({"text": "x".repeat(1300), "ecLevel": "H"}), "qr.too_large"),
+        (json!({"girocode": {"name": "Franz\u{202E}", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+    ] {
+        let (code, _, body) = post(req.clone(), Some(token.clone())).await;
+        assert_eq!(code, 400, "{req}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_id"], id, "{req}: {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
+    }
+    let (code, _, body) = post(giro, None).await;
+    assert_eq!(code, 401, "{body}");
+    // a body over the request limit is refused before it is read
+    let huge = json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_REQUEST_BYTES)});
+    let (code, _, body) = post(huge, Some(token.clone())).await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_id"], "request.too_large", "{body}");
+    assert_eq!(env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len(), before, "nothing written");
+}
+
 /// `GET /v1/ui/pages` as one caller in one language: status, ETag and the list.
 async fn ui_pages(env: &Env, token: &str, lang: &str, etag: Option<&str>) -> (u16, String, Value) {
     let mut r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).bearer_auth(token).header("accept-language", lang);

@@ -6,6 +6,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.2 (unreleased)
 
+- **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
+  SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
+  version 002, known as EPC QR code or GiroCode): IBAN and RF creditor reference with checked check digits, amount
+  in euros with at most two decimals, at most 331 bytes, level M; bad fields answer `qr.bad_iban`,
+  `qr.bad_amount`, `qr.bad_reference`, … Any signed-in account, no side effects. Module code calls
+  `qr(request)` in WIT `i3cm:module@0.10.0`; components built against 0.9.0 and older keep running
+  (`wit/compat/module-0.9.0.wit`). The QR symbol is drawn by the crate `qrcode`
+  ([0027](docs/decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md)).
 - **Create like another object:** `create` (in orders, module code and `POST /v1/objects`) takes
   `sameRoomsAs` (`"<id>"` or `{"of", "fallback"}`) and `sameWholeAs`: the new object lies in the
   rooms the model object lies in of its own (`create` checked in each, else the fallback room,

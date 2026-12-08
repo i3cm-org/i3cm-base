@@ -2,9 +2,9 @@
 
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
 // the kernel tests that such components keep running. `--features v09` builds it against
-// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, where `may`
-// takes a fallback room.
-#[cfg(not(any(feature = "v06", feature = "v09")))]
+// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
+// `qr` and `may` with a fallback room.
+#[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
@@ -80,9 +80,9 @@ impl Guest for Example {
                         a.iter()
                             .map(|i| {
                                 let ticket = s(&i["upload"]).or_else(|| s(&i["ticket"]));
-                                #[cfg(not(feature = "v09"))]
+                                #[cfg(not(any(feature = "v09", feature = "v10")))]
                                 let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: ticket, media_type: s(&i["mediaType"]) };
-                                #[cfg(feature = "v09")]
+                                #[cfg(any(feature = "v09", feature = "v10"))]
                                 let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), ticket, media_type: s(&i["mediaType"]) };
                                 w
                             })
@@ -102,7 +102,7 @@ impl Guest for Example {
             }
             // 0.9: a note written in this order, then a search for its title: the index holds
             // committed writes only, so the order does not find its own note
-            #[cfg(feature = "v09")]
+            #[cfg(any(feature = "v09", feature = "v10"))]
             "searchAfterWrite" => {
                 let title = args["title"].as_str().unwrap_or("untitled");
                 let id = note(conn, title)?;
@@ -110,8 +110,11 @@ impl Guest for Example {
                 Ok(json!({ "id": id, "found": found }).to_string())
             }
             // 0.9: a search with the rights of the handle
-            #[cfg(feature = "v09")]
+            #[cfg(any(feature = "v09", feature = "v10"))]
             "search" => conn.search(&args.to_string()),
+            // 0.10: a QR code as SVG (the request passed on as it came)
+            #[cfg(feature = "v10")]
+            "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),
