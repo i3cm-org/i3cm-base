@@ -90,7 +90,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
     ("get", "/v1/rooms/{id}/children", "Sub rooms"),
-    ("get", "/v1/rooms/{id}/objects", "Objects in a room"),
+    ("get", "/v1/rooms/{id}/objects", "Objects in a room: limit, offset (next page in I3cm-Next)"),
     ("get", "/v1/rooms/{id}/path", "Path of a room"),
     ("get", "/v1/park/{module}/objects", "Objects in a module's park room (tenant administrators; recorded, limited per minute)"),
     ("get", "/v1/park/{module}/objects/{id}", "One object in a module's park room (tenant administrators; recorded)"),

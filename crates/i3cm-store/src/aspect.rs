@@ -31,6 +31,9 @@ pub const MAX_GROUP_TAB_SORT: i64 = 5_000;
 /// Objects read at the same time for the rows of a tab.
 const TAB_READ_PARALLEL: usize = 8;
 
+/// Entries of a directory up to which `pathName` is computed (the complete listing is needed).
+pub const MAX_PATH_NAMED: usize = 10_000;
+
 /// Built-in view: every object by its id (the stable address; the root lists nothing).
 pub const VIEW_ID: &str = "_id";
 /// Built-in view: objects by type (type, then objects; sub-nodes are files and named ends).
@@ -223,6 +226,10 @@ pub struct NodeOut {
     /// used instead of `name` when names in a directory collide.
     #[serde(rename = "fallbackName", skip_serializing_if = "Option::is_none")]
     pub fallback_name: Option<String>,
+    /// Name in paths with collisions in its directory resolved, exactly as FUSE and the tools show
+    /// the entry (`Plan ~2`); absent for a directory of more than [`MAX_PATH_NAMED`] entries.
+    #[serde(rename = "pathName", skip_serializing_if = "Option::is_none", default)]
+    pub path_name: Option<String>,
     /// Display name by the fallback rule (not serialized; source of `fallback_name`).
     #[serde(skip)]
     pub fallback_display: Option<String>,
@@ -786,27 +793,73 @@ impl Store {
         self.aspect_children_paged(ctx, aspect, node, lang, Page::default()).await
     }
 
-    /// Children of a node, one page; every entry carries name, size, change time and inode.
+    /// Children of a node, one page; every entry carries name, path name, size, change time and
+    /// inode.
     pub async fn aspect_children_paged(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str, page: Page) -> Result<Vec<NodeOut>> {
+        self.children_page(ctx, aspect, node, lang, page, true).await
+    }
+
+    /// Children of a node, one page, with `pathName` only if `path_names` (a caller that lays out
+    /// the complete listing itself does without).
+    pub(crate) async fn children_page(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str, page: Page, path_names: bool) -> Result<Vec<NodeOut>> {
         Self::visible(ctx, aspect)?;
         self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let (offset, limit, after) = (page.offset, page.limit, page.after.clone());
         let (mut out, paged) = if is_builtin(aspect) { self.builtin_children(ctx, &nav, aspect, node, lang, page).await? } else { self.children_raw(ctx, &nav, aspect, node, lang, page).await? };
+        // a short listing is complete before it is cut to the page: its names come from it
+        let mut names: Option<Option<HashMap<String, String>>> = None;
         if !paged {
+            if path_names {
+                Self::set_names(&mut out);
+                names = Some((out.len() <= MAX_PATH_NAMED).then(|| Self::path_names_of(&out)));
+            }
             // short listings: keyset by position of the given node, else offset
             let skip = match after.as_deref().and_then(|a| out.iter().position(|n| n.node == a)) {
                 Some(i) => i + 1,
                 None => offset.max(0) as usize,
             };
             out = out.into_iter().skip(skip).take(limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize).collect();
+        } else if path_names && offset <= 0 && after.is_none() && (out.len() as i64) < limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) {
+            // the first page holds the whole listing: no second read for the names
+            Self::set_names(&mut out);
+            names = Some(Some(Self::path_names_of(&out)));
         }
+        Self::set_names(&mut out);
+        if path_names {
+            let names = match names {
+                Some(n) => n,
+                None => self.path_names_below(ctx, &nav, aspect, node, lang, MAX_PATH_NAMED).await?,
+            };
+            if let Some(names) = names {
+                for n in out.iter_mut() {
+                    n.path_name = names.get(&entry_key(n)).cloned();
+                }
+            }
+        }
+        self.decorate(ctx, &nav, aspect, lang, &mut out).await?;
+        Ok(out)
+    }
+
+    /// `name` and `fallback_name` of entries from their display names.
+    fn set_names(out: &mut [NodeOut]) {
         for n in out.iter_mut() {
             n.name = fixed_name(&n.node).unwrap_or_else(|| fs_name(&n.display_name));
             n.fallback_name = n.fallback_display.as_deref().map(fs_name);
         }
-        self.decorate(ctx, &nav, aspect, lang, &mut out).await?;
-        Ok(out)
+    }
+
+    /// Names in paths of the entries of a complete listing (names set), collisions resolved by
+    /// [`project`]: nodes by their directory name, files by their file name; key: [`entry_key`].
+    fn path_names_of(all: &[NodeOut]) -> HashMap<String, String> {
+        let named: Vec<Named> = all.iter().map(|c| Named { name: &c.name, file: c.file, fallback: c.fallback_name.as_deref(), key: &c.node }).collect();
+        project(&named)
+            .into_iter()
+            .filter_map(|(name, slot)| match slot {
+                Slot::Dir(i) | Slot::File(i) => Some((entry_key(&all[i]), name)),
+                Slot::Index(_) => None,
+            })
+            .collect()
     }
 
     /// Children of a module aspect node, and whether `page` was applied already.
@@ -1467,7 +1520,8 @@ impl Store {
                     _ => {}
                 }
             } else {
-                let name = n.name.clone();
+                // the index as read under the entry's name in paths (collisions resolved), if known
+                let name = n.path_name.clone().unwrap_or_else(|| n.name.clone());
                 n.size = Some(self.index_for(ctx, nav, aspect, n, &name, lang).await?.len() as u64);
                 n.ino = Some(match (n.id, n.node.starts_with("o:")) {
                     (Some(id), true) => ino(&["i", aspect, &id.to_string()]),
@@ -1479,8 +1533,14 @@ impl Store {
     }
 
     /// Directory names of the node entries below `node`, as FUSE and the tools show them (complete
-    /// listing, collisions resolved by [`project`]); key: node id.
+    /// listing, collisions resolved by [`project`]); key: node id (files: see [`entry_key`]).
     async fn dir_names_below(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str) -> Result<HashMap<String, String>> {
+        Ok(self.path_names_below(ctx, nav, aspect, node, lang, usize::MAX).await?.unwrap_or_default())
+    }
+
+    /// Names in paths of the entries below `node` from its complete listing (see
+    /// [`Self::path_names_of`]); `None` when it has more than `max` entries.
+    async fn path_names_below(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str, max: usize) -> Result<Option<HashMap<String, String>>> {
         let mut all: Vec<NodeOut> = vec![];
         let mut offset = 0;
         loop {
@@ -1488,18 +1548,32 @@ impl Store {
             let (mut out, paged) = if is_builtin(aspect) { self.builtin_children(ctx, nav, aspect, node, lang, page).await? } else { self.children_raw(ctx, nav, aspect, node, lang, page).await? };
             let n = out.len() as i64;
             all.append(&mut out);
+            if all.len() > max {
+                return Ok(None);
+            }
             if !paged || n < MAX_LIST {
                 break;
             }
             offset += n;
         }
-        for c in all.iter_mut() {
-            c.name = fixed_name(&c.node).unwrap_or_else(|| fs_name(&c.display_name));
-            c.fallback_name = c.fallback_display.as_deref().map(fs_name);
+        Self::set_names(&mut all);
+        Ok(Some(Self::path_names_of(&all)))
+    }
+
+    /// The name in paths of a node in the directory of its parent node (`None` for the top of the
+    /// view, or when the parent has more than [`MAX_PATH_NAMED`] entries).
+    async fn path_name_in_parent(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, n: &NodeOut, lang: &str) -> Result<Option<String>> {
+        if n.node.is_empty() {
+            return Ok(None);
         }
-        let named: Vec<Named> = all.iter().map(|c| Named { name: &c.name, file: c.file, fallback: c.fallback_name.as_deref(), key: &c.node }).collect();
-        let entries = project(&named);
-        Ok(entries.iter().filter_map(|(name, slot)| match slot { Slot::Dir(i) => Some((all[*i].node.clone(), name.clone())), _ => None }).collect())
+        let chain = self.aspect_path(ctx, aspect, &n.node, lang).await?;
+        // the chain ends with the node itself; its parent is the entry before it, else the top
+        let parent = match chain.len() {
+            0 => return Ok(None),
+            1 => String::new(),
+            l => chain[l - 2].node.clone(),
+        };
+        Ok(self.path_names_below(ctx, nav, aspect, &parent, lang, MAX_PATH_NAMED).await?.and_then(|m| m.get(&entry_key(n)).cloned()))
     }
 
     /// The index of a node as Markdown. Objects: front matter with the reserved fields and the
@@ -1520,6 +1594,8 @@ impl Store {
             s.push_str(&format!("_room: {}\n", j(&Value::String(r.to_string()))));
         }
         s.push_str(&format!("_version: {}\n", v.version));
+        // the directory name the links below start from (the name in paths in the listing)
+        s.push_str(&format!("_pathName: {}\n", j(&Value::String(dir.to_string()))));
         for (k, x) in StoreNav::attrs(&v) {
             if !x.is_null() {
                 s.push_str(&format!("{k}: {}\n", j(&x)));
@@ -1608,22 +1684,37 @@ impl Store {
         })
     }
 
-    /// One entry with metadata as in a listing; `name` overrides the directory name.
+    /// One entry with metadata as in a listing; `name` overrides the directory name. `pathName`
+    /// is the name of the entry in the listing of its parent.
     pub async fn aspect_entry(&self, ctx: &Ctx, aspect: &str, node: &str, name: Option<&str>, lang: &str) -> Result<NodeOut> {
         self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let mut n = self.node_out_for(&nav, aspect, node, lang).await?;
         n.name = name.map(String::from).or_else(|| fixed_name(&n.node)).unwrap_or_else(|| fs_name(&n.display_name));
+        let path_name = self.path_name_in_parent(ctx, &nav, aspect, &n, lang).await?;
+        // the size is that of the index read under the name asked for, else under `pathName`
+        if name.is_none() {
+            n.path_name = path_name.clone();
+        }
         self.decorate(ctx, &nav, aspect, lang, std::slice::from_mut(&mut n)).await?;
+        n.path_name = path_name;
         Ok(n)
     }
 
-    /// The index of a node (FUSE: `<name>.md` beside the directory `<name>/`).
+    /// The index of a node (FUSE: `<name>.md` beside the directory `<name>/`). Without `name`
+    /// the links start from the node's name in the listing of its parent (`pathName`), which the
+    /// front matter names as `_pathName` as well.
     pub async fn aspect_index(&self, ctx: &Ctx, aspect: &str, node: &str, name: Option<&str>, lang: &str) -> Result<String> {
         self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let n = self.node_out_for(&nav, aspect, node, lang).await?;
-        let dir = name.map(String::from).or_else(|| fixed_name(&n.node)).unwrap_or_else(|| fs_name(&n.display_name));
+        let dir = match name {
+            Some(x) => x.to_string(),
+            None => match self.path_name_in_parent(ctx, &nav, aspect, &n, lang).await? {
+                Some(p) => p,
+                None => fixed_name(&n.node).unwrap_or_else(|| fs_name(&n.display_name)),
+            },
+        };
         self.index_for(ctx, &nav, aspect, &n, &dir, lang).await
     }
 
@@ -1640,6 +1731,12 @@ impl Store {
             .map_err(db)?;
         Ok(rows.iter().map(|r| format!("t:{}:{}", r.get::<_, Uuid>(0), r.get::<_, String>(1))).collect())
     }
+}
+
+/// Key of an entry in a listing: a node by its id, a file by its node and name (the files of
+/// one node share the node id).
+fn entry_key(n: &NodeOut) -> String {
+    if n.file { format!("{}\0{}", n.node, n.display_name) } else { n.node.clone() }
 }
 
 /// Folders have a fixed technical name in paths (the label key of their definition); the

@@ -2,13 +2,13 @@
 
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
 // the kernel tests that such components keep running. `--features v09` builds it against
-// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`
-// and `qr`.
+// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
+// `qr` and `may` with a fallback room.
 #[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
-#[cfg(feature = "v09")]
+#[cfg(all(feature = "v09", not(feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
 #[cfg(feature = "v10")]
 wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
@@ -428,7 +428,11 @@ impl Guest for Example {
             }
             // may this identity do `art` on object `id`?
             "may" => {
+                #[cfg(not(feature = "v10"))]
                 let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"))?;
+                // 0.10: with the fallback room of create@ns:Type on a model object
+                #[cfg(feature = "v10")]
+                let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"), args["fallback"].as_str())?;
                 Ok(json!({ "may": ok }).to_string())
             }
             // reading and writing bytes from module code: content, text, upload by handle, a new

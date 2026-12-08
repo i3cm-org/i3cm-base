@@ -5595,10 +5595,11 @@ fn modules_built_against_wit_0_9_search_committed_objects() {
     });
 }
 
-/// Components built against WIT `i3cm:module@0.10.0` render QR codes: the same SVG as
-/// `POST /v1/qr`, the same errors.
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
+/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
+/// room of the module.
 #[test]
-fn modules_built_against_wit_0_10_render_qr_codes() {
+fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
     rt().block_on(async {
         let ex = root().join("examples/example-module");
         let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
@@ -5628,6 +5629,18 @@ fn modules_built_against_wit_0_10_render_qr_codes() {
         assert!(code >= 400 && v.to_string().contains("qr.bad_iban"), "{code} {v}");
         let (code, v) = e.op("qr", json!({"text": "hello", "ecLevel": "Z"})).await;
         assert!(code >= 400 && v.to_string().contains("qr.bad_ec_level"), "{code} {v}");
+        let (code, v) = e.op("addNote", json!({"title": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "beside the model: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "example"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "a room of the module as fallback: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "no/such/room"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        // the search of 0.9 is still there
+        let (code, v) = e.op("search", json!({"q": "model"})).await;
+        assert_eq!(code, 200, "{v}");
     });
 }
 

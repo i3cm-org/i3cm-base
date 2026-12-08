@@ -324,6 +324,45 @@ impl Store {
         Ok(out)
     }
 
+    /// Would linking `part` (`None`: an object created in this order, with no parts yet) as a
+    /// part of `whole` over `def` keep parts of the same type within [`INHERIT_DEPTH`] levels
+    /// below the topmost whole of that type? Only references from a type to itself count (a task
+    /// as part of a task); chains through other types are limited by the catalog check.
+    ///
+    /// [`INHERIT_DEPTH`]: i3cm_core::catalog::INHERIT_DEPTH
+    pub(crate) async fn part_depth_ok<C: GenericClient>(&self, c: &C, tenant: Uuid, def: &i3cm_core::catalog::RefDef, part: Option<Uuid>, whole: Uuid) -> Result<bool> {
+        if !def.part_of || def.holder.type_name != def.target.type_name {
+            return Ok(true);
+        }
+        let t = &def.holder.type_name;
+        let tables: Vec<String> = self.model.catalog.references.iter().filter(|r| r.part_of && &r.holder.type_name == t && &r.target.type_name == t).map(ref_table).collect();
+        let max = i3cm_core::catalog::INHERIT_DEPTH as i32;
+        // levels above the whole, and below the part; one past the limit is enough to know
+        let step = |from: &str, to: &str, at: &str| {
+            tables
+                .iter()
+                .map(|tb| format!("SELECT {to} AS nxt FROM {tb} WHERE tenant_id=$1 AND {from}={at} AND valid_to IS NULL"))
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ")
+        };
+        let up = format!(
+            "WITH RECURSIVE w(id, d) AS (SELECT $2::uuid, 0 UNION ALL SELECT l.nxt, w.d + 1 FROM w CROSS JOIN LATERAL ({}) l WHERE w.d <= $3) SELECT max(d) FROM w",
+            step("a_id", "b_id", "w.id")
+        );
+        let above: i32 = c.query_one(&up, &[&tenant, &whole, &max]).await.map_err(db)?.get::<_, Option<i32>>(0).unwrap_or(0);
+        let below: i32 = match part {
+            None => 0,
+            Some(p) => {
+                let down = format!(
+                    "WITH RECURSIVE w(id, d) AS (SELECT $2::uuid, 0 UNION ALL SELECT l.nxt, w.d + 1 FROM w CROSS JOIN LATERAL ({}) l WHERE w.d <= $3) SELECT max(d) FROM w",
+                    step("b_id", "a_id", "w.id")
+                );
+                c.query_one(&down, &[&tenant, &p, &max]).await.map_err(db)?.get::<_, Option<i32>>(0).unwrap_or(0)
+            }
+        };
+        Ok(above + 1 + below <= max)
+    }
+
     /// Does object `id` match filter `f` on entry type `t`, in the state the transaction of `c`
     /// sees (false when the object lacks the type or is deleted)? For bindable filters (hooks,
     /// events): no caller, time or paths involved.
