@@ -48,7 +48,8 @@ fn db_url() -> String {
 
 /// The kernel catalog plus a module `s`: wiki pages (display name from the title, a searchable
 /// status, a code that is not searchable; a text, a derived text and a text left out of the
-/// search), notes as parts of a page, and memos attached to pages.
+/// search), sub-pages extending pages (a searchable attribute of their own), notes as parts of a
+/// page, and memos attached to pages.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -66,6 +67,9 @@ fn model() -> Model {
         .unwrap()
     };
     c.types.push(ty("s:Page", json!([at("title", None), at("status", Some("B")), at("code", None)]), &[], &["s:body", "s:render", "s:secret"]));
+    let mut sub: i3cm_core::catalog::TypeDef = ty("s:SubPage", json!([at("sub", Some("B"))]), &[], &[]);
+    sub.extends = Some("s:Page".into());
+    c.types.push(sub);
     c.types.push(ty("s:Note", json!([at("title", Some("A"))]), &[], &[]));
     c.types.push(ty("s:Memo", json!([at("memo", Some("B"))]), &["s:Page"], &["s:memotext"]));
     for (name, owner, derived, search) in [("s:body", "s:Page", false, true), ("s:render", "s:Page", true, true), ("s:secret", "s:Page", false, false), ("s:memotext", "s:Memo", false, true)] {
@@ -88,7 +92,8 @@ fn model() -> Model {
             "aspects": [{"name": "s:pages", "entry": {"type": "s:Page", "groupBy": []},
                 "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
-                {"name": "s:reader", "rights": [plus(&["read"], &["s:Page", "s:Note", "s:Memo"], "root")]},
+                {"name": "s:reader", "rights": [plus(&["read"], &["s:Page", "s:SubPage", "s:Note", "s:Memo"], "root")]},
+                {"name": "s:subpage-reader", "rights": [plus(&["read"], &["s:SubPage"], "root")]},
                 {"name": "s:page-reader", "rights": [plus(&["read"], &["s:Page"], "root")]},
                 {"name": "s:sa-reader", "rights": [plus(&["read"], &["s:Page"], "sa")]},
                 {"name": "s:notes-blocked", "rights": [plus(&["read"], &["s:Page", "s:Note"], "root"), block(&["read"], &["s:Note"])]}
@@ -122,6 +127,25 @@ async fn sql() -> tokio_postgres::Client {
     let (c, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     c
+}
+
+/// Run open rebuilds until those of the tenant are done (but `poisoned`): another test may run a
+/// batch of them at the same moment.
+async fn rebuilt(e: &Env) {
+    let c = sql().await;
+    for _ in 0..200 {
+        e.store.reindex_all().await.unwrap();
+        let open: bool = c
+            .query_one("SELECT EXISTS (SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope <> 'poisoned' AND finished_at IS NULL)", &[&e.tenant])
+            .await
+            .unwrap()
+            .get(0);
+        if !open {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the rebuilds of the tenant did not finish");
 }
 
 fn q(text: &str) -> SearchQuery {
@@ -377,7 +401,7 @@ async fn a_rebuild_resumes_and_keeps_concurrent_writes() {
     let mut o = Order::new();
     o.update(pages[3], json!({"s:Page": {"status": "fresh"}}));
     e.admin.order(&o).await.unwrap();
-    e.store.reindex_all().await.unwrap();
+    rebuilt(&e).await;
     let page = e.admin.search(&q("kestrel")).await.unwrap();
     assert_eq!(page.body["complete"], true, "{}", page.body);
     let mut got = ids(&e.admin, q("kestrel")).await;
@@ -450,7 +474,9 @@ async fn grep_word_uses_the_index_and_answers_the_same() {
             }
         }
     }
-    for w in ["lark", "Lark", "LARK", "larks", "Lärche", "lark1", "song"] {
+    // `²` and `₂` are no word characters for grep: `m` and `CO` are words here
+    e.page(None, json!({"title": "area"}), Some("100 m² area, CO₂-output")).await;
+    for w in ["lark", "Lark", "LARK", "larks", "Lärche", "lark1", "song", "m", "CO"] {
         for icase in [false, true] {
             let mut opts = json!({"recursive": true, "word": true, "filesWithMatches": true, "ignoreCase": icase, "patterns": [w]});
             let with = e.admin.tool("grep", &json!({"paths": ["/s:pages"], "options": opts})).await.unwrap();
@@ -459,6 +485,102 @@ async fn grep_word_uses_the_index_and_answers_the_same() {
             let without = e.admin.tool("grep", &json!({"paths": ["/s:pages"], "options": opts})).await.unwrap();
             assert_ne!(without["prefilter"], "search");
             assert_eq!(with["records"], without["records"], "{w} icase={icase}");
+            if w == "m" || (w == "CO" && !icase) {
+                assert!(with["records"].as_array().is_some_and(|r| !r.is_empty()), "{w}: {with}");
+            }
         }
     }
+}
+
+/// `where` reads the attributes of the one type named only where the caller may read that type
+/// part of the object: a reader of a sub-type part learns nothing about the attributes of its
+/// supertype through it.
+#[tokio::test]
+async fn where_reads_only_a_readable_type_part() {
+    let e = env().await;
+    let mut o = Order::new();
+    o.create("p", None, json!({"s:SubPage": {"title": "t", "code": "k1", "sub": "pelican"}}));
+    let p = e.admin.order(&o).await.unwrap().created["p"];
+    let by = |t: &str, w: &str| SearchQuery { types: Some(t.into()), where_: Some(w.into()), ..q("pelican") };
+    let sub = e.user("s:subpage-reader", None).await;
+    assert_eq!(ids(&sub, q("pelican")).await, vec![p], "the sub-type part is readable");
+    for code in ["k1", "k2"] {
+        let w = format!("code = '{code}'");
+        assert_eq!(ids(&sub, by("s:Page", &w)).await, Vec::<Uuid>::new(), "{w} on the supertype");
+        assert_eq!(ids(&sub, by("s:SubPage", &w)).await, Vec::<Uuid>::new(), "{w} through the sub-type");
+        let page = sub.search(&by("s:Page", &w)).await.unwrap();
+        assert_eq!(page.body["total"], 0, "{}", page.body);
+    }
+    assert_eq!(ids(&sub, by("s:SubPage", "sub = 'pelican'")).await, vec![p], "its own attributes");
+    let full = e.user("s:reader", None).await;
+    assert_eq!(ids(&full, by("s:Page", "code = 'k1'")).await, vec![p]);
+    assert_eq!(ids(&full, by("s:Page", "code = 'k2'")).await, Vec::<Uuid>::new());
+}
+
+/// A long query and one with too many terms, also when they are joined by punctuation, are
+/// refused.
+#[tokio::test]
+async fn long_queries_are_refused() {
+    let e = env().await;
+    let err = e.admin.search(&q(&"a".repeat(2000))).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.query_too_long"));
+    let err = e.admin.search(&q(&vec!["w"; 40].join("/"))).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.too_many_terms"));
+    e.admin.search(&q(&vec!["w"; 30].join("/"))).await.unwrap();
+}
+
+/// A rebuild whose batches fail waits and does not hold up the others; it is recorded.
+#[tokio::test]
+async fn a_failing_rebuild_does_not_block_the_others() {
+    let e = env().await;
+    let p = e.page(None, json!({"title": "grebe"}), None).await;
+    let c = sql().await;
+    // a rebuild that cannot write (its configuration does not exist), taken before the others
+    c.execute("INSERT INTO search_state (tenant_id, scope, types, configs, first) VALUES ($1, 'poisoned', ARRAY['s:Page'], ARRAY['no_such_config'], true)", &[&e.tenant])
+        .await
+        .unwrap();
+    c.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+    e.store.queue_reindex(e.tenant, Some(vec!["s:Page".into()]), false, true).await.unwrap();
+    rebuilt(&e).await;
+    let mut recorded = false;
+    for _ in 0..100 {
+        let r = c
+            .query_one("SELECT failures, last_error IS NOT NULL, retry_at IS NOT NULL, finished_at IS NULL FROM search_state WHERE tenant_id=$1 AND scope='poisoned'", &[&e.tenant])
+            .await
+            .unwrap();
+        assert!(r.get::<_, bool>(3), "the failing rebuild stays open");
+        if r.get::<_, i32>(0) >= 1 {
+            assert!(r.get::<_, bool>(1) && r.get::<_, bool>(2));
+            recorded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(recorded, "the failure is recorded");
+    c.execute("DELETE FROM search_state WHERE tenant_id=$1 AND scope='poisoned'", &[&e.tenant]).await.unwrap();
+    assert_eq!(ids(&e.admin, q("grebe")).await, vec![p]);
+}
+
+/// While a rebuild of some types is open, the search says so and `grep -w` still finds the
+/// texts of their objects the rebuild has not reached.
+#[tokio::test]
+async fn an_open_rebuild_of_some_types_is_visible() {
+    let e = env().await;
+    e.page(None, json!({"title": "stale"}), Some("one bittern two")).await;
+    let c = sql().await;
+    // the rows are missing until the rebuild reaches them
+    c.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
+    e.store.queue_reindex(e.tenant, Some(vec!["s:Page".into()]), false, true).await.unwrap();
+    let page = e.admin.search(&q("anything")).await.unwrap();
+    let still_open: bool = c.query_one("SELECT finished_at IS NULL FROM search_state WHERE tenant_id=$1 AND scope='s:Page'", &[&e.tenant]).await.unwrap().get(0);
+    if still_open {
+        assert_eq!(page.body["rebuilding"], true, "{}", page.body);
+    }
+    let opts = json!({"recursive": true, "word": true, "filesWithMatches": true, "patterns": ["bittern"]});
+    let got = e.admin.tool("grep", &json!({"paths": ["/s:pages"], "options": opts})).await.unwrap();
+    assert_eq!(got["records"].as_array().map(|r| r.len()), Some(1), "{got}");
+    rebuilt(&e).await;
+    let page = e.admin.search(&q("bittern")).await.unwrap();
+    assert!(page.body.get("rebuilding").is_none(), "{}", page.body);
+    assert_eq!(page.body["hits"].as_array().unwrap().len(), 1);
 }

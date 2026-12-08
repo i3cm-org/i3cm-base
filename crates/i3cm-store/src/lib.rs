@@ -69,6 +69,9 @@ pub struct Store {
     pub search_ok: bool,
     /// The configuration `german_compound` exists (its dictionary is installed).
     pub compound: bool,
+    /// The text search configurations PostgreSQL knows (read at the start; empty: unknown, every
+    /// name is taken as it is).
+    pub ts_configs: Arc<std::collections::BTreeSet<String>>,
     /// Attributes some display name uses (a change of one rewrites the object's index rows).
     pub(crate) name_vars: Arc<std::collections::BTreeSet<String>>,
     /// Hooks of module code for every order, when a module runtime is loaded.
@@ -229,6 +232,7 @@ impl Store {
             trigram: false,
             search_ok: false,
             compound: false,
+            ts_configs: Default::default(),
             name_vars,
             runner: Default::default(),
             files: None,
@@ -251,6 +255,7 @@ impl Store {
                 .hint("set an IANA name such as Europe/Berlin or a fixed offset such as +01:00")
         })?;
         (store.trigram, store.search_ok, store.compound) = store.migrate().await?;
+        store.ts_configs = Arc::new(store.known_ts_configs().await);
         store.worker_cache_key = store.instance_secret("worker_cache").await?;
         store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {

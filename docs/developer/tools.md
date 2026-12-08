@@ -104,8 +104,11 @@ excluded with the class decorator `@noGrep("ocr.txt")`). A file named on the com
 searched. A trigram index (PostgreSQL extension `pg_trgm`) prefilters literal patterns; without
 the extension the prefilter scans the texts. `grep -w` with a single word of letters and digits
 (`grep -rw invoice`) takes its files from the full-text index instead (the word as a whole word, in
-any case), as long as the tenant's index is complete and searches with `simple`; otherwise the
-trigram prefilter. A prefilter only narrows the files that are read, it never drops a match: the
+any case), as long as the tenant's index is complete, no rebuild of the whole tenant is open and
+it searches with `simple`; otherwise the trigram prefilter. While a rebuild of some types is open,
+the texts of their objects it has not reached are read as well. The index splits words exactly
+where `-w` sees word boundaries or more often (`100 m²` holds the word `m`, as `grep -w m`
+matches it). A prefilter only narrows the files that are read, it never drops a match: the
 answer is the same either way. The JSON answer of `POST /v1/tools/grep` names the path taken in
 `prefilter`: `search`, `trigram` or `scan`. `find -exec` runs our tools on the server (`;`
 per file, `+` once); another program runs locally per file through the mount. Standard input

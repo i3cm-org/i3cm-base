@@ -10,7 +10,7 @@ mod engine;
 mod parse;
 mod render;
 
-pub use engine::{run, run_limited, Fut, Limits, Node, Tree};
+pub use engine::{is_word, run, run_limited, Fut, Limits, Node, Tree};
 pub use parse::{check, parse, supported};
 pub use render::render;
 

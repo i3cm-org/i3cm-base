@@ -781,7 +781,7 @@ fn grep_regex(patterns: &[String], fixed: bool, extended: bool, word: bool, icas
 }
 
 /// One word of letters and ASCII digits (what the word index answers for `grep -w`).
-fn is_word(p: &str) -> bool {
+pub fn is_word(p: &str) -> bool {
     !p.is_empty() && p.len() < 2000 && p.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
 }
 
@@ -800,6 +800,24 @@ mod tests {
     use super::*;
     use crate::{render, Options, Request};
     use std::collections::BTreeMap;
+
+    /// The word index keeps letters and ASCII digits together and splits at everything else: each
+    /// of those characters must be a word character of `-w`, else a word `grep -w` finds next to
+    /// it would be missing from the index; `²`, `₂`, `½` are none and split both.
+    #[test]
+    fn word_index_characters_are_word_characters() {
+        let w = Regex::new(r"^\w$").unwrap();
+        for c in "azAZ09äßẞΣσſK\u{212A}ⅫЖ漢あ한ء".chars() {
+            assert!(c.is_alphabetic() || c.is_ascii_digit(), "{c:?}");
+            assert!(w.is_match(c.encode_utf8(&mut [0; 4]).as_bytes()), "{c:?}");
+        }
+        for c in "²₂½-_ .\u{0301}".chars() {
+            assert!(!(c.is_alphabetic() || c.is_ascii_digit()), "{c:?}");
+        }
+        let re = grep_regex(&["m".to_string()], true, false, true, false).unwrap();
+        assert!(re.is_match("100 m² area".as_bytes()), "m before ² is a word for grep -w");
+        assert!(is_word("m") && is_word("Straße") && !is_word("m²") && !is_word("a_b"));
+    }
 
     /// A tree from a map path -> content (directories end with `/`).
     struct MapTree(BTreeMap<String, Option<Vec<u8>>>);

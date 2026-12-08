@@ -262,6 +262,11 @@ CREATE TABLE IF NOT EXISTS search_doc (tenant_id uuid NOT NULL, object_id uuid N
 -- rebuilds of the search index per tenant: the whole tenant (`scope` '') or the objects of some
 -- types; `first`: the first build of the tenant (the search answers `complete: false` meanwhile)
 CREATE TABLE IF NOT EXISTS search_state (tenant_id uuid NOT NULL, scope text NOT NULL, types text[], configs text[] NOT NULL, first boolean NOT NULL DEFAULT false, cursor uuid, done bigint NOT NULL DEFAULT 0, total bigint NOT NULL DEFAULT 0, started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz, PRIMARY KEY (tenant_id, scope));
+-- a batch that failed: the rebuild waits until `retry_at` (longer after each failure), the
+-- other rebuilds go on meanwhile
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS retry_at timestamptz;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS last_error text;
 -- the text search configurations of a tenant (NULL: the server's default)
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS search_configs text[];
 -- the tsvector of a row from texts by weight; on `string is too long for tsvector` the texts of

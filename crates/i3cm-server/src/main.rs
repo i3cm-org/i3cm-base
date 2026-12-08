@@ -301,6 +301,11 @@ async fn spawn_search_builds(store: &i3cm_store::Store) {
     if !store.compound {
         tracing::warn!("the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)");
     }
+    for w in store.default_config_warnings() {
+        if w["id"] == "config.unknown" {
+            tracing::warn!(config = %w["config"], "I3CM_SEARCH_CONFIGS names a text search configuration PostgreSQL does not know: it is left out (simple when no other is left)");
+        }
+    }
     match store.schedule_search_builds().await {
         Ok(0) => {}
         Ok(n) => tracing::info!(tenants = n, "search index builds queued; searches answer complete: false until a tenant's first build is done"),
@@ -517,7 +522,11 @@ async fn main() -> Result<()> {
             let started = std::time::Instant::now();
             let batches = store.reindex_all().await.map_err(err)?;
             let size = store.index_size().await.map_err(err)?;
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size}))?);
+            let failed = store.failed_rebuilds().await.map_err(err)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size, "failed": failed}))?
+            );
         }
         Cmd::GcBlobs { tenant, files } => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;

@@ -38,16 +38,29 @@ pub const REINDEX_BATCH: i64 = 500;
 /// otherwise.
 pub const DEFAULT_CONFIGS: &str = "simple,german_compound";
 
-/// The server's default list of configurations (`I3CM_SEARCH_CONFIGS`, comma separated).
+/// The longest query text (`q`) in bytes.
+pub const MAX_QUERY_BYTES: usize = 1024;
+/// The longest filter (`where`) in bytes.
+pub const MAX_WHERE_BYTES: usize = 4096;
+
+/// The server's default list of configurations (`I3CM_SEARCH_CONFIGS`, comma separated; a list
+/// without any name counts as unset).
 pub fn default_configs() -> Vec<String> {
-    let raw = std::env::var("I3CM_SEARCH_CONFIGS").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_CONFIGS.to_string());
-    let mut out: Vec<String> = vec![];
-    for c in raw.split(',').map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty()) {
-        if !out.contains(&c) {
-            out.push(c);
+    let parse = |raw: &str| {
+        let mut out: Vec<String> = vec![];
+        for c in raw.split(',').map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty()) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
         }
+        out
+    };
+    let out = std::env::var("I3CM_SEARCH_CONFIGS").map(|v| parse(&v)).unwrap_or_default();
+    if out.is_empty() {
+        parse(DEFAULT_CONFIGS)
+    } else {
+        out
     }
-    out
 }
 
 /// A configuration name as PostgreSQL knows it: letters, digits and `_`.
@@ -93,13 +106,16 @@ fn fold_char(c: char, out: &mut String) {
     }
 }
 
-/// The text a `simple` row is built from: every character that is not a letter or digit becomes
-/// a space, the rest is case-folded. Its words are then exactly the runs of letters and digits,
-/// so a word `grep -w` finds is a word of the index (addresses, paths and `foo-bar` included).
+/// The text a `simple` row is built from: every character that is not a letter or an ASCII digit
+/// becomes a space, the rest is case-folded. Its words are then exactly the runs of letters and
+/// ASCII digits. Every such character is a word character of `grep -w` (`\w`) as well, so a word
+/// `grep -w` finds between two non-word characters is a word of the index (addresses, paths,
+/// `foo-bar`, `m²` and `CO₂` included); characters such as `²` or `½`, which are not word
+/// characters for `grep`, split words here too.
 pub fn simple_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_alphanumeric() {
+        if c.is_alphabetic() || c.is_ascii_digit() {
             fold_char(c, &mut out);
         } else {
             out.push(' ');
@@ -108,18 +124,16 @@ pub fn simple_text(s: &str) -> String {
     out
 }
 
-/// Whether `grep -w` with this pattern may ask the index: one word of letters and ASCII digits.
+/// Whether `grep -w` with this pattern may ask the index: one word of letters and ASCII digits
+/// (the same test as `grep`'s).
 pub fn index_word(p: &str) -> bool {
-    !p.is_empty() && p.len() < 2000 && p.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
+    i3cm_tools::is_word(p)
 }
 
-/// The terms of a query as `websearch_to_tsquery` reads it (words, quoted phrases, `-word`,
-/// `or`): for the term limit.
+/// The terms of a query for the term limit: its words as the rows split them (`a/b/c` is three,
+/// a quoted phrase one per word), without `or`.
 pub fn count_terms(q: &str) -> usize {
-    q.split(|c: char| c.is_whitespace() || c == '"')
-        .map(|w| w.trim_start_matches('-'))
-        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("or"))
-        .count()
+    simple_text(q).split_whitespace().filter(|w| *w != "or").count()
 }
 
 /// A query in web search syntax rewritten for `simple` rows: words inside a term are split as the
@@ -217,11 +231,14 @@ struct Row {
     txn: i64,
 }
 
-/// The state of the index of a tenant: complete, or the first build is running (with progress).
+/// The state of the index of a tenant: complete, or the first build is running (with progress);
+/// `rebuilding` while another rebuild is open (after a module upgrade or changed configurations),
+/// whose objects may not be found as they are until it is done.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexState {
     pub complete: bool,
     pub progress: Option<f64>,
+    pub rebuilding: bool,
 }
 
 impl Store {
@@ -232,13 +249,21 @@ impl Store {
     }
 
     /// The configurations a tenant's rows are built with: its list (or the default) with
-    /// `german_compound` replaced by `german` while the dictionary is missing; plus a warning
-    /// for each replacement.
+    /// `german_compound` replaced by `german` while the dictionary is missing, and without names
+    /// PostgreSQL does not know (`simple` when none is left); plus a warning for each
+    /// replacement. So a wrong name in `I3CM_SEARCH_CONFIGS` or a configuration dropped from the
+    /// database never makes writes fail.
     pub fn effective_configs(&self, list: &[String]) -> (Vec<String>, Vec<Value>) {
         let mut out: Vec<String> = vec![];
         let mut warnings = vec![];
         for c in list {
             let e = if c == "german_compound" && !self.compound { "german".to_string() } else { c.clone() };
+            if !valid_cfg_name(&e) || (!self.ts_configs.is_empty() && !self.ts_configs.contains(&e)) {
+                warnings.push(json!({"id": "config.unknown", "config": c,
+                    "description": "PostgreSQL does not know this text search configuration; it is left out",
+                    "hint": "correct I3CM_SEARCH_CONFIGS or the tenant's list (PUT /v1/tenant/search-configs)"}));
+                continue;
+            }
             if e != *c {
                 warnings.push(json!({"id": "config.fallback", "config": c, "used": e,
                     "description": "the dictionary for splitting compound words is not installed; the configuration german is used instead",
@@ -248,7 +273,28 @@ impl Store {
                 out.push(e);
             }
         }
+        if out.is_empty() {
+            out.push("simple".to_string());
+        }
         (out, warnings)
+    }
+
+    /// The text search configurations PostgreSQL knows (empty when they cannot be read).
+    pub(crate) async fn known_ts_configs(&self) -> BTreeSet<String> {
+        let rows = match self.client().await {
+            Ok(c) => c.query("SELECT cfgname::text FROM pg_ts_config", &[]).await.map(|r| r.iter().map(|r| r.get::<_, String>(0)).collect()),
+            Err(_) => return BTreeSet::new(),
+        };
+        rows.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the text search configurations of PostgreSQL could not be read");
+            BTreeSet::new()
+        })
+    }
+
+    /// At the start: the warnings for the server's default list (`I3CM_SEARCH_CONFIGS`), such as
+    /// a name PostgreSQL does not know; the index is built without it.
+    pub fn default_config_warnings(&self) -> Vec<Value> {
+        self.effective_configs(&default_configs()).1
     }
 
     /// The tenant's list of configurations (from the context, else from the database).
@@ -502,7 +548,7 @@ impl Store {
              cursor=CASE WHEN $6 OR search_state.finished_at IS NOT NULL OR search_state.configs <> EXCLUDED.configs THEN NULL ELSE search_state.cursor END, \
              done=CASE WHEN $6 OR search_state.finished_at IS NOT NULL OR search_state.configs <> EXCLUDED.configs THEN 0 ELSE search_state.done END, \
              total=CASE WHEN $6 OR search_state.finished_at IS NOT NULL OR search_state.configs <> EXCLUDED.configs THEN 0 ELSE search_state.total END, \
-             started_at=now(), finished_at=NULL",
+             started_at=now(), finished_at=NULL, failures=0, retry_at=NULL, last_error=NULL",
             &[&tenant, &scope, &types, &cfgs, &first, &restart],
         )
         .await
@@ -538,10 +584,12 @@ impl Store {
         Ok(n)
     }
 
-    /// A new tenant starts with a complete index (its objects are indexed as they are written).
-    pub(crate) async fn mark_index_built<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<()> {
+    /// A new tenant starts with a complete index: its root room (written directly, version `txn`)
+    /// is indexed here, its other objects as they are written.
+    pub(crate) async fn mark_index_built<C: GenericClient>(&self, c: &C, tenant: Uuid, root: Uuid, txn: i64) -> Result<()> {
         let list = self.tenant_configs(c, tenant).await?;
         let (cfgs, _) = self.effective_configs(&list);
+        self.index_objects(c, tenant, &cfgs, &[root], &HashMap::from([(root, txn)]), &[]).await?;
         c.execute(
             "INSERT INTO search_state (tenant_id, scope, configs, finished_at) VALUES ($1, '', $2, now()) ON CONFLICT DO NOTHING",
             &[&tenant, &cfgs],
@@ -553,13 +601,17 @@ impl Store {
 
     /// One batch of an open rebuild (any tenant; another container takes another one). Returns
     /// whether there was one; the cursor moves in the same transaction as the rows, so a rebuild
-    /// stopped anywhere goes on from its last batch.
+    /// stopped anywhere goes on from its last batch. A batch that fails is rolled back, logged and
+    /// recorded on its rebuild (`failures`, `last_error`), which then waits (5 s, doubled with
+    /// each failure, at most 10 minutes) while the others go on, so one rebuild that keeps
+    /// failing does not hold up the rest; the step counts as run.
     pub async fn reindex_step(&self) -> Result<bool> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let Some(job) = tx
             .query_opt(
-                "SELECT tenant_id, scope, types, configs, cursor, total FROM search_state WHERE finished_at IS NULL ORDER BY first DESC, started_at FOR UPDATE SKIP LOCKED LIMIT 1",
+                "SELECT tenant_id, scope, types, configs, cursor, total FROM search_state WHERE finished_at IS NULL AND (retry_at IS NULL OR retry_at <= now()) \
+                 ORDER BY first DESC, failures, started_at FOR UPDATE SKIP LOCKED LIMIT 1",
                 &[],
             )
             .await
@@ -569,22 +621,53 @@ impl Store {
         };
         let (tenant, scope, types, cfgs, cursor, total): (Uuid, String, Option<Vec<String>>, Vec<String>, Option<Uuid>, i64) =
             (job.get(0), job.get(1), job.get(2), job.get(3), job.get(4), job.get(5));
+        let res = self.reindex_batch(&*tx, tenant, &scope, types.as_deref(), &cfgs, cursor, total).await;
+        match res {
+            Ok(finished) => {
+                tx.commit().await.map_err(db)?;
+                if finished {
+                    tracing::info!(tenant = %tenant, scope = %scope, "search index rebuilt");
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                let recorded = c
+                    .execute(
+                        "UPDATE search_state SET failures=failures+1, retry_at=now() + make_interval(secs => least(600, 5 * power(2, least(failures, 10)))), last_error=$3 \
+                         WHERE tenant_id=$1 AND scope=$2",
+                        &[&tenant, &scope, &e.description],
+                    )
+                    .await;
+                if let Err(x) = recorded {
+                    tracing::warn!(error = %x, "recording a failed search index batch failed");
+                }
+                tracing::warn!(tenant = %tenant, scope = %scope, error = %e.description, id = %e.error_id, "a batch of a search index rebuild failed; it is retried later, other rebuilds go on");
+                Ok(true)
+            }
+        }
+    }
+
+    /// One batch of the rebuild of `tenant` and `scope`, in `tx`; returns whether the rebuild is
+    /// finished.
+    #[allow(clippy::too_many_arguments)]
+    async fn reindex_batch<C: GenericClient>(&self, tx: &C, tenant: Uuid, scope: &str, types: Option<&[String]>, cfgs: &[String], cursor: Option<Uuid>, total: i64) -> Result<bool> {
         let from = cursor.unwrap_or(Uuid::nil());
         if cursor.is_none() && total == 0 {
-            let n: i64 = match &types {
+            let n: i64 = match types {
                 None => tx.query_one("SELECT count(*) FROM object WHERE tenant_id=$1", &[&tenant]).await,
-                Some(t) => tx.query_one("SELECT count(DISTINCT object_id) FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL", &[&tenant, t]).await,
+                Some(t) => tx.query_one("SELECT count(DISTINCT object_id) FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL", &[&tenant, &t]).await,
             }
             .map_err(db)?
             .get(0);
             tx.execute("UPDATE search_state SET total=$3 WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &n]).await.map_err(db)?;
         }
-        let ids: Vec<Uuid> = match &types {
+        let ids: Vec<Uuid> = match types {
             None => tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id > $2 ORDER BY id LIMIT $3", &[&tenant, &from, &REINDEX_BATCH]).await,
             Some(t) => {
                 tx.query(
                     "SELECT DISTINCT object_id FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL AND object_id > $3 ORDER BY object_id LIMIT $4",
-                    &[&tenant, t, &from, &REINDEX_BATCH],
+                    &[&tenant, &t, &from, &REINDEX_BATCH],
                 )
                 .await
             }
@@ -594,9 +677,7 @@ impl Store {
         .map(|r| r.get(0))
         .collect();
         if ids.is_empty() {
-            tx.execute("UPDATE search_state SET finished_at=now() WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope]).await.map_err(db)?;
-            tx.commit().await.map_err(db)?;
-            tracing::info!(tenant = %tenant, scope = %scope, "search index rebuilt");
+            tx.execute("UPDATE search_state SET finished_at=now(), failures=0, retry_at=NULL, last_error=NULL WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope]).await.map_err(db)?;
             return Ok(true);
         }
         // the version of each object (and of its rows) before its data is read: a row is
@@ -613,14 +694,16 @@ impl Store {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        self.index_objects(&*tx, tenant, &cfgs, &ids, &versions, &ids).await?;
+        self.index_objects(tx, tenant, cfgs, &ids, &versions, &ids).await?;
         let last = *ids.last().expect("not empty");
-        tx.execute("UPDATE search_state SET cursor=$3, done=done+$4 WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &last, &(ids.len() as i64)]).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(true)
+        tx.execute("UPDATE search_state SET cursor=$3, done=done+$4, failures=0, retry_at=NULL, last_error=NULL WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &last, &(ids.len() as i64)])
+            .await
+            .map_err(db)?;
+        Ok(false)
     }
 
-    /// Run open rebuilds until none is left.
+    /// Run open rebuilds until none is left that may run now (a failing one waits, see
+    /// [`Store::reindex_step`]).
     pub async fn reindex_all(&self) -> Result<u64> {
         let mut n = 0;
         while self.reindex_step().await? {
@@ -644,20 +727,22 @@ impl Store {
         })
     }
 
-    /// Whether the first build of a tenant's index has finished, else how far it is.
+    /// Whether the first build of a tenant's index has finished, else how far it is; whether
+    /// another rebuild is open.
     pub async fn index_state<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<IndexState> {
-        let row = c
-            .query_opt("SELECT done, total FROM search_state WHERE tenant_id=$1 AND first AND finished_at IS NULL", &[&tenant])
-            .await
-            .map_err(db)?;
-        Ok(match row {
-            None => IndexState { complete: true, progress: None },
-            Some(r) => {
-                let (done, total): (i64, i64) = (r.get(0), r.get(1));
+        let rows = c.query("SELECT first, done, total FROM search_state WHERE tenant_id=$1 AND finished_at IS NULL", &[&tenant]).await.map_err(db)?;
+        let mut st = IndexState { complete: true, progress: None, rebuilding: false };
+        for r in rows {
+            let (first, done, total): (bool, i64, i64) = (r.get(0), r.get(1), r.get(2));
+            if first {
                 let p = if total > 0 { (done as f64 * 100.0 / total as f64).min(99.9) } else { 0.0 };
-                IndexState { complete: false, progress: Some((p * 10.0).round() / 10.0) }
+                st.complete = false;
+                st.progress = Some((p * 10.0).round() / 10.0);
+            } else {
+                st.rebuilding = true;
             }
-        })
+        }
+        Ok(st)
     }
 
     /// Set the configurations of the caller's tenant (`null`: the server's default); queues a
@@ -725,6 +810,12 @@ impl Store {
         if text.is_empty() {
             return Err(BaseError::invalid("search.missing_query", "the search needs words in `q`").hint("for example q=invoice"));
         }
+        if text.len() > MAX_QUERY_BYTES {
+            return Err(BaseError::invalid("search.query_too_long", "the query is too long").with("bytes", text.len() as i64).with("limit", MAX_QUERY_BYTES as i64).hint("search with fewer words"));
+        }
+        if q.where_.as_deref().is_some_and(|w| w.len() > MAX_WHERE_BYTES) {
+            return Err(BaseError::invalid("search.where_too_long", "the filter is too long").with("limit", MAX_WHERE_BYTES as i64).hint("filter with fewer conditions"));
+        }
         let terms = count_terms(text);
         if terms > MAX_TERMS {
             return Err(BaseError::invalid("search.too_many_terms", "the query has too many terms").with("terms", terms as i64).with("limit", MAX_TERMS as i64).hint("search with fewer words"));
@@ -735,10 +826,10 @@ impl Store {
         let cfgs: Vec<String> = match &q.cfg {
             None => all,
             Some(want) => {
-                if !list.contains(want) && !all.contains(want) {
+                let (e, w) = self.effective_configs(std::slice::from_ref(want));
+                if (!list.contains(want) && !all.contains(want)) || w.iter().any(|x| x["id"] == "config.unknown") {
                     return Err(BaseError::invalid("search.unknown_config", "the tenant does not search with this configuration").with("config", want.clone()).with("configs", list.clone()));
                 }
-                let (e, _) = self.effective_configs(std::slice::from_ref(want));
                 warnings.retain(|w| w.get("config").and_then(Value::as_str) == Some(want.as_str()));
                 e
             }
@@ -766,10 +857,14 @@ impl Store {
             };
             let f = i3cm_core::paths::filter_in(&self.model, t, w, i3cm_core::paths::Origin::Query, i3cm_core::Model::module_of(t), &ctx.inactive)?;
             let cond = self.query_filter_sql(&f, t, ctx, &mut params)?;
+            // the filter reads the attributes of type part `t`: only where the caller may read
+            // that part of the object (a hit through a readable subtype says nothing about them)
+            let ta = self.access(ctx, Art::Read, t)?;
+            let readable = if ta.is_empty() { "false".to_string() } else { self.rights_clause(&ta, ctx, &mut params)? };
             let tb = type_table(self.model.require_type(t)?);
             extra.push_str(&format!(
                 " AND x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {cond})"
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {readable} AND {cond})"
             ));
         }
         if let Some(room) = q.room {
@@ -996,7 +1091,9 @@ impl Store {
     /// Keys (`t:<object>:<text type>`) of the texts that may contain the word `word` for
     /// `grep -w`: the objects the index (configuration `simple`) finds, narrowed to text types by
     /// the trigram prefilter, plus every text the index does not hold in full (`@noSearch`,
-    /// truncated rows). `None` when the index cannot answer (not complete, no `simple` rows).
+    /// truncated rows) or not yet as it is (objects an open rebuild of some types has not reached
+    /// yet). `None` when the index cannot answer (not complete, a rebuild of the whole tenant
+    /// open, no `simple` rows).
     pub async fn word_candidates(&self, ctx: &Ctx, word: &str, icase: bool) -> Result<Option<HashSet<String>>> {
         if !self.search_ok || !index_word(word) {
             return Ok(None);
@@ -1007,9 +1104,9 @@ impl Store {
             return Ok(None);
         }
         // a rebuild of the whole tenant with other configurations may not have reached every
-        // object yet
+        // object yet; a rebuild of some types (below) only its objects
         let open: bool = c
-            .query_one("SELECT EXISTS (SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope='' AND finished_at IS NULL)", &[&ctx.tenant])
+            .query_one("SELECT EXISTS (SELECT 1 FROM search_state WHERE tenant_id=$1 AND (scope='' OR types IS NULL) AND finished_at IS NULL)", &[&ctx.tenant])
             .await
             .map_err(db)?
             .get(0);
@@ -1026,13 +1123,32 @@ impl Store {
                     "SELECT t.object_id, t.text_type FROM text_part t WHERE t.tenant_id=$1 AND t.valid_to IS NULL AND t.content {op} $2 AND ( \
                        t.object_id IN (SELECT d.object_id FROM search_doc d WHERE d.tenant_id=$1 AND d.cfg='simple' AND d.tsv @@ plainto_tsquery('simple', $3)) \
                        OR t.text_type = ANY($4) \
-                       OR t.object_id IN (SELECT d.object_id FROM search_doc d WHERE d.tenant_id=$1 AND d.cfg='simple' AND d.truncated))"
+                       OR t.object_id IN (SELECT d.object_id FROM search_doc d WHERE d.tenant_id=$1 AND d.cfg='simple' AND d.truncated) \
+                       OR t.object_id IN (SELECT ot.object_id FROM search_state st JOIN object_type ot ON ot.tenant_id=st.tenant_id AND ot.type_name = ANY(st.types) AND ot.valid_to IS NULL \
+                         WHERE st.tenant_id=$1 AND st.finished_at IS NULL AND ot.object_id > coalesce(st.cursor, '00000000-0000-0000-0000-000000000000'::uuid)))"
                 ),
                 &[&ctx.tenant, &format!("%{esc}%"), &folded, &outside],
             )
             .await
             .map_err(db)?;
         Ok(Some(rows.iter().map(|r| format!("t:{}:{}", r.get::<_, Uuid>(0), r.get::<_, String>(1))).collect()))
+    }
+
+    /// Open rebuilds whose last batch failed (operators: `reindex-search` reports them).
+    pub async fn failed_rebuilds(&self) -> Result<Value> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT t.name, s.scope, s.failures, s.last_error FROM search_state s JOIN tenant t ON t.id=s.tenant_id WHERE s.finished_at IS NULL AND s.failures > 0 ORDER BY t.name, s.scope",
+                &[],
+            )
+            .await
+            .map_err(db)?;
+        Ok(Value::Array(
+            rows.iter()
+                .map(|r| json!({"tenant": r.get::<_, String>(0), "scope": r.get::<_, String>(1), "failures": r.get::<_, i32>(2), "error": r.get::<_, Option<String>>(3)}))
+                .collect(),
+        ))
     }
 
     /// Index size and rows (operators: `reindex-search` reports it).
@@ -1053,6 +1169,9 @@ fn finish_body(body: &mut Map<String, Value>, state: IndexState, warnings: Vec<V
     body.insert("complete".into(), json!(state.complete));
     if let Some(p) = state.progress {
         body.insert("progress".into(), json!(p));
+    }
+    if state.rebuilding {
+        body.insert("rebuilding".into(), json!(true));
     }
     if !warnings.is_empty() {
         body.insert("warnings".into(), Value::Array(warnings));
@@ -1114,6 +1233,8 @@ mod tests {
         assert_eq!(simple_text("STRASSE Straße ẞ"), "strasse straße ß");
         // Kelvin sign and long s meet their ASCII letters, as with grep -i
         assert_eq!(simple_text("\u{212A}elvin \u{17F}un ΣΑΣ"), "kelvin sun σασ");
+        // characters that are no word characters for grep -w split words here as well
+        assert_eq!(simple_text("100 m² CO₂ ½x").split_whitespace().collect::<Vec<_>>(), ["100", "m", "co", "x"]);
     }
 
     #[test]
@@ -1128,6 +1249,9 @@ mod tests {
     fn terms_are_counted_as_the_parser_reads_them() {
         assert_eq!(count_terms("a b \"c d\" -e or f"), 6);
         assert_eq!(count_terms(&vec!["w"; 33].join(" ")), 33);
+        // punctuation splits terms as it splits the words of the rows
+        assert_eq!(count_terms("a/b/c.d"), 4);
+        assert_eq!(count_terms(&vec!["w"; 40].join("/")), 40);
     }
 
     #[test]

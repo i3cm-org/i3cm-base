@@ -16,9 +16,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   server's check is left out at the start, the others load.
 - **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
   `@searchable` and the texts (not those marked `@noSearch`) of every object the caller may read,
-  ranked, with snippets, a filter on one type, a room filter (the room and the rooms below) and
-  paging (`I3cm-Next`). Counts include only what the caller may read. The index is written with
-  each order and rebuilt in the background at the first start (`"complete": false` until then).
+  ranked, with snippets, a filter on one type (`where`, only where the caller may read that type
+  part), a room filter (the room and the rooms below) and paging (`I3cm-Next`). Counts include only
+  what the caller may read. Queries are limited to 1 KiB and 32 words (`where` to 4 KiB). The index
+  is written with each order and rebuilt in the background at the first start (`"complete": false`
+  until then; `"rebuilding": true` during later rebuilds). A rebuild whose batches fail waits and
+  retries without holding up the others. Configuration names PostgreSQL does not know are left out
+  with the warning `config.unknown` instead of failing writes.
   Configurations per tenant (`PUT /v1/tenant/search-configs`, default `I3CM_SEARCH_CONFIGS`,
   `simple,german_compound`); `german_compound` needs a German Hunspell dictionary on the database
   server, without it `german` stands in with the warning `config.fallback`.
@@ -27,8 +31,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `deploy/compose.yaml` builds the database from `deploy/postgres/Dockerfile` (postgres:17 with
   the dictionary). Dumps may leave out the data of `search_doc`; run `reindex-search` after a
   restore without it.
-- **`grep -w`** with one word takes its files from the full-text index; the answer of
-  `POST /v1/tools/grep` names the prefilter taken (`prefilter`).
+- **`grep -w`** with one word takes its files from the full-text index (it splits words wherever
+  `-w` sees a boundary, `m²` included); the answer of `POST /v1/tools/grep` names the prefilter
+  taken (`prefilter`).
 - **WIT `i3cm:module@0.9.0`:** `search` for module code, with the rights of the handle; components
   built against 0.8.0 and older keep running.
 

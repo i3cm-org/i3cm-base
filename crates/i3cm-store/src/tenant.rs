@@ -95,7 +95,7 @@ impl Store {
                 .map_err(db)?;
             // a new tenant's index is complete from the start: its objects are indexed as they
             // are written
-            self.mark_index_built(&*tx, tenant).await?;
+            self.mark_index_built(&*tx, tenant, root, txn).await?;
             tx.commit().await.map_err(db)?;
         }
         let mut ctx = Ctx {

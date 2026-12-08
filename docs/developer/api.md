@@ -36,7 +36,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
-| terms of a search query (`MAX_TERMS`) | 32 | bounds the cost of a query | `search.too_many_terms` |
+| terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
+| length of a search query `q` / its `where` | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
@@ -722,10 +723,10 @@ in the transaction of their order: what is committed is found, what an open orde
 
 | Parameter | Meaning |
 |---|---|
-| `q` | the words, in web search syntax: `rechnung mai`, `"exact phrase"`, `-excluded`, `a or b`; at most 32 terms (`search.too_many_terms`); empty is `search.missing_query` |
+| `q` | the words, in web search syntax: `rechnung mai`, `"exact phrase"`, `-excluded`, `a or b`; at most 32 words, counted as the index splits them (punctuation separates words: `a/b/c` is three, a phrase counts each word; `search.too_many_terms`), at most 1 KiB (`search.query_too_long`); empty is `search.missing_query` |
 | `types` | comma separated; a supertype stands for its subtypes; default: all types of the active modules |
 | `room` | only objects placed in this room or a room below it |
-| `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type` |
+| `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). It holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
 | `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
 | `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
 | `limit` | 1 to 100, default 20 (`value.out_of_range`) |
@@ -748,8 +749,13 @@ The answer:
   positions); words of its end may not be found.
 * `complete` is `false` while the first build of the tenant's index runs, with `progress` in
   percent; until then hits may be missing.
+* `rebuilding: true` (else absent) while another rebuild of the tenant's index is open: after a
+  module was activated, upgraded or synced, or the configurations changed. Objects it has not
+  reached yet may be found as they were indexed before, or not at all.
 * `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
-  stands in (`german_compound` without its dictionary: `german`).
+  stands in (`german_compound` without its dictionary: `german`); `config.unknown` when PostgreSQL
+  does not know a configuration of the list: it is left out (`simple` stands in when none is
+  left).
 * The marker in `I3cm-Next` belongs to its query: with other parameters it is
   `search.bad_cursor`. Paging has no snapshot: objects written between pages may move.
 
@@ -763,7 +769,8 @@ words (`Rechnung` finds `Eingangsrechnung`) and needs a dictionary on the databa
 the operator documentation); without it `german` stands in with the warning `config.fallback`.
 Exact words rank before stems. `PUT /v1/tenant/search-configs` sets a tenant's list (one to four
 names PostgreSQL knows, `search.bad_configs`, `search.unknown_config`; `null`: the server's
-default); the index of the tenant is rebuilt in the background, `complete` stays `true` meanwhile.
+default); the index of the tenant is rebuilt in the background, `complete` stays `true` and
+`rebuilding` is `true` meanwhile.
 
 Without the PostgreSQL extension `btree_gin` the route answers `503 search.unavailable`.
 

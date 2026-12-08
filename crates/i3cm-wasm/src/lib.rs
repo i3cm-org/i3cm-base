@@ -50,7 +50,7 @@ mod v08 {
 }
 
 /// The world `i3cm:module@0.7.0` (`wit/compat`): components built against 0.7 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.8 implementation
+/// Their `connection` is the same host resource; every function goes to the 0.9 implementation
 /// (the strings `put-upload` and `run-worker` answer are tickets there too).
 mod v07 {
     wasmtime::component::bindgen!({
@@ -63,7 +63,7 @@ mod v07 {
 }
 
 /// The world `i3cm:module@0.6.6` (`wit/compat`): components built against 0.6 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.8 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.9 implementation.
 mod v06 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.6.6.wit",

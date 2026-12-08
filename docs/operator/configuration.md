@@ -60,8 +60,19 @@ where it stopped):
 * when a tenant's configurations change, or the dictionary comes or goes;
 * after a module is activated, upgraded or synced, for its types.
 
+While a rebuild other than the first is open, answers carry `"rebuilding": true`. A batch that
+fails (logged with the error) is rolled back and its rebuild waits, 5 seconds after the first
+failure, twice as long after each further one, at most 10 minutes; the other rebuilds go on
+meanwhile. The table `search_state` shows `failures` and `last_error` per open rebuild.
+
 `i3cm-server reindex-search [--tenant NAME] [--type ns:Type,...] [--restart]` queues a rebuild
-and runs it to the end in the foreground, then prints the size of the index.
+and runs it to the end in the foreground, then prints the size of the index and the open rebuilds
+whose last batch failed (`failed`).
+
+**Unknown configurations.** A name in `I3CM_SEARCH_CONFIGS` that PostgreSQL does not know is
+logged at the start and left out (`simple` stands in when no name is left; an empty list counts as
+unset); answers carry the warning `config.unknown`. Writes never fail because of it. A tenant's own
+list is checked when it is set.
 
 ## Server (`i3cm-server`)
 
@@ -105,7 +116,7 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_INSTANCE_GRACE` | `300` | seconds a container that stopped counting as live still decides for the tenants it synced |
 | — | `I3CM_WORKER_SLOTS` | `4` | workers computing at the same time in this container (previews and module code together); a value that is no number above 0 keeps the default |
 | — | `I3CM_WORKER_CACHE` | on | `off`: precompiled workers are neither read from nor written to the modules volume (every start compiles) |
-| — | `I3CM_SEARCH_CONFIGS` | `simple,german_compound` | text search configurations of tenants that have not set their own (`PUT /v1/tenant/search-configs`), comma separated; see [Full-text search](#full-text-search) |
+| — | `I3CM_SEARCH_CONFIGS` | `simple,german_compound` | text search configurations of tenants that have not set their own (`PUT /v1/tenant/search-configs`), comma separated; names PostgreSQL does not know are left out with a warning; see [Full-text search](#full-text-search) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that
