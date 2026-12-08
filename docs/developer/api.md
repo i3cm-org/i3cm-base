@@ -39,7 +39,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
-| size of an icon of a default view | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
+| size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
@@ -740,7 +740,7 @@ in the transaction of their order: what is committed is found, what an open orde
 | `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). It holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
 | `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
 | `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
-| `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view |
+| `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
 | `limit` | 1 to 100, default 20 (`value.out_of_range`) |
 | `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
 
@@ -770,7 +770,8 @@ The answer:
 * `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
   stands in (`german_compound` without its dictionary: `german`); `config.unknown` when PostgreSQL
   does not know a configuration of the list: it is left out (`simple` stands in when none is
-  left).
+  left); `search.no_default_view` (with `types`) when `types` names only types without a default
+  view and `all` is not set: their rows do not count, so there are no hits.
 * The marker in `I3cm-Next` belongs to its query: with other parameters it is
   `search.bad_cursor`. Paging has no snapshot: objects written between pages may move.
 
@@ -809,13 +810,14 @@ caller may read none of its types (or it is deleted or unknown).
 
 `POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` for at
 most 200 objects (`objects.too_many`): `{"objects": [{"id", "entries"}], "missing": [ids]}` in the
-order asked. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
+order asked, each id once. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
 `openapi.json`).
 
 * One entry per **carried** type (not per supertype; types brought by `@brings` or `@imprintsOn`
-  have `implied: true`), only for types the caller may read (as in `GET /v1/objects/{id}`), highest
-  `iconWeight` first, then by type name. A type the caller may not read has no entry, also with
-  `all`: the answer does not tell that the object carries it.
+  have `implied: true`), only for types whose own part the caller may read, highest `iconWeight`
+  first, then by type name. A type the caller may not read has no entry, also with `all`: the
+  answer does not tell that the object carries it. Where the caller may read only a supertype's
+  part, the entry is the supertype's (its default view, `implied: false`), once per supertype.
 * `missing` lists ids of objects the caller may read no type of, deleted and unknown ones alike. A
   readable object without a type with a default view has `entries: []`.
 * `all=true` adds the other readable types in the **general view** (`general: true`): `icon: null`
@@ -827,15 +829,19 @@ order asked. The route only reads: no `Idempotency-Key` (it is marked `x-read-on
   `entry.where` holds, readable, not deleted), with the view's display name as `label`; `href` is the
   frame's link, `aspect` and `node` the same for agents. The stable link `#a=_id&n=o:<id>` is not
   listed: any object has it.
-* `aspect` gives a view as context: its texts (`<aspect>--<Type>-name`,
-  `<aspect>--<Type>--view-description`) and its icon for a type apply; an unknown aspect or one of
+* `aspect` gives a view as context: its texts (`<ns>-<aspect>--<ns>-<Type>-name`,
+  `<ns>-<aspect>--<ns>-<Type>--view-description`) and its icon for a type apply; an unknown aspect or one of
   an inactive module is `404 aspect.unknown`.
 * The language follows `Accept-Language` (as `displayName`); a message missing in it comes in
   English. `Content-Language` names the language picked.
 * Types and views of modules that are not active in the tenant do not exist here, not even with
   `all`. Frozen objects show as others.
-* The number of queries does not depend on the number of objects (one for the types, one per type
-  part, one per view named); no module code runs and nothing is written.
+* The number of queries does not depend on the number of objects: one for the types, one per type
+  part and one per view named, so it grows with the kinds of objects in the list; no module code
+  runs and nothing is written.
+* The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
+  `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
+  modules' UI.
 
 The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints the answer,
 `i3cm search <words>… [--all] [--limit N]` the hits with their entries.

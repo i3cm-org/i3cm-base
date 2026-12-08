@@ -6,6 +6,7 @@ pub const REVISION: &str = env!("I3CM_REV");
 
 pub mod describe;
 pub mod dev;
+mod icons;
 mod files;
 pub mod pages;
 pub mod session;
@@ -440,7 +441,7 @@ fn base_router(store: Store) -> Router {
 /// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
 /// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
 /// a token (`import()` sends no Authorization header).
-async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) -> Response {
+async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h: HeaderMap) -> Response {
     let ok = !path.is_empty()
         && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
@@ -455,21 +456,27 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
     if !ok || ctype.is_empty() {
         return not_found();
     }
-    // icons (`<ns>/icons/<file>.svg`) as typecat checked them, from the catalog of the loaded
-    // modules (the base's too); as images that cannot run anything even when opened on their own
+    // icons (`<ns>/icons/<file>.svg`) only from the catalog of the loaded modules (the base's
+    // too), checked once more here; never from the disk. A strong ETag over the content.
     if let [module, "icons", file] = path.split('/').collect::<Vec<_>>()[..] {
-        if let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)) {
-            return (
-                [
-                    (header::CONTENT_TYPE, "image/svg+xml"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                    (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox"),
-                ],
-                svg.clone(),
-            )
-                .into_response();
+        let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)).filter(|svg| icons::icon_is_safe(svg)) else {
+            return not_found();
+        };
+        let etag = {
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(svg.as_bytes());
+            format!("\"{}\"", d.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|x| x.trim() == etag || x.trim() == "*")) {
+            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
         }
+        let mut resp = (
+            [(header::CONTENT_TYPE, "image/svg+xml".to_string()), (header::CACHE_CONTROL, "no-cache".to_string()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()), (header::ETAG, etag)],
+            svg.clone(),
+        )
+            .into_response();
+        svg_policy(&mut resp);
+        return resp;
     }
     // the resolved file must stay inside the UI directory (no link pointing out of it)
     let base = dev::modules_dir().join("ui");
@@ -478,9 +485,21 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
         return not_found();
     }
     match tokio::fs::read(&file).await {
-        Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        Ok(data) if ui_file_allowed(&store.model, &path, &data) => {
+            let mut resp = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response();
+            // an SVG never runs anything, also when opened on its own
+            if ctype == "image/svg+xml" {
+                svg_policy(&mut resp);
+            }
+            resp
+        }
         _ => not_found(),
     }
+}
+
+/// The policy of every SVG served: nothing loads, nothing runs (sandbox).
+fn svg_policy(resp: &mut Response) {
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("default-src 'none'; sandbox"));
 }
 
 /// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
@@ -931,9 +950,19 @@ fn content_language(resp: &mut Response, lang: &str) {
 
 #[derive(Deserialize, Default)]
 struct DefaultViewQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flag")]
     all: bool,
     aspect: Option<String>,
+}
+
+/// A switch in a query string: `true`/`1` on, `false`/`0` or empty (`all=`) off.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = String::deserialize(d)?;
+    match v.trim() {
+        "true" | "1" => Ok(true),
+        "" | "false" | "0" => Ok(false),
+        other => Err(serde::de::Error::custom(format!("{other} is not true or false"))),
+    }
 }
 
 /// `GET /v1/objects/{id}/default-views?all=&aspect=`: the default views of one object; an object

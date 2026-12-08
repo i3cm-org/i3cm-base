@@ -738,7 +738,7 @@ test("pages: declared in module.ts, checked, with their templates", () => {
 });
 
 // ---- default views and icons ----
-import { checkSvg } from "../icons.mjs";
+import { checkSvg, readIcons } from "../icons.mjs";
 const SVG = (body = '<path d="M1 1h2"/>') => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor">${body}</svg>\n`;
 const dvModule = (n, extra = "") => `export const module = { name: "${n}", requires: [] as string[] ${extra} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`;
 // a module m with a type A (enum status), its subtype B, icons a.svg and b.svg, an aspect m:list over A
@@ -787,12 +787,30 @@ test("icons: a missing file, script, handlers, outside references and foreign fi
   // a file with an error is left out of the catalog, and the type naming it misses its icon
   assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<script>alert(1)</script>') } })), ["icon.element", "icon.missing"]);
   assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/c.svg": SVG('<foreignObject/>'), "modules/m/ui/icons/notes.txt": "x" } })).sort(), ["icon.element", "icon.not_svg"]);
+  // a link in ui/icons/ is refused, even to a valid icon
+  {
+    const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "icon-link-")), "x.svg");
+    fs.writeFileSync(outside, SVG());
+    const { icons, issues } = readIcons(null);
+    assert.deepEqual([icons, issues], [{}, []]);
+    const ui = fs.mkdtempSync(path.join(os.tmpdir(), "icon-ui-"));
+    fs.mkdirSync(path.join(ui, "icons"));
+    fs.symlinkSync(outside, path.join(ui, "icons", "x.svg"));
+    const r = readIcons(ui);
+    assert.deepEqual([Object.keys(r.icons), r.issues.map((i) => i.error_id)], [[], ["icon.not_svg"]]);
+  }
   const one = (body) => checkSvg(SVG(body)).map((i) => [i.severity, i.error_id]);
   assert.deepEqual(one('<path onload="x()" d="M0 0"/>'), [["error", "icon.attribute"]]);
   assert.deepEqual(one('<path style="fill:red" d="M0 0"/>'), [["error", "icon.attribute"]]);
   assert.deepEqual(one('<use href="https://example.org/a.svg#x"/>'), [["error", "icon.external"]]);
   assert.deepEqual(one('<rect fill="url(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
   assert.deepEqual(one('<use href="#x"/><rect fill="url(#g)" width="1" height="1"/>'), []);
+  // entities are decoded before the check: a hidden url() is refused, in any attribute
+  assert.deepEqual(one('<rect fill="u&#114;l(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<rect mask="&#x75;rl(//example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<use href="&#x23;x"/><title>A &amp; B</title>'), []);
+  assert.deepEqual(one('<rect fill="&nbsp;" width="1" height="1"/>'), [["error", "icon.element"]]);
+  assert.deepEqual(checkSvg('<svg xmlns="http://www.w3.org/1999/xhtml"/>').map((i) => i.error_id), ["icon.external"]);
   assert.deepEqual(one('<rect fill="#ff0000" width="1" height="1"/>'), [["warning", "icon.color"]]);
   assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
   assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);

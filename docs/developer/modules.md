@@ -532,7 +532,7 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 
 | File | Content |
 |---|---|
-| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; any other file there stops the packing with `icon.not_svg`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
+| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
 

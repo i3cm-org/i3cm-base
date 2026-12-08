@@ -516,7 +516,9 @@ async fn wiki(args: &Args, admin: &Client, store: Option<&i3cm_server::i3cm_stor
     };
     let prefix = corpus.words[10][..3].to_string();
     let grep_word = corpus.words[200].clone();
-    let sq = |q: String| SearchQuery { q, ..Default::default() };
+    // `all`: the rows of every type count, as before default views (comparable with older runs);
+    // `search_default_views` is the default (rows of types with a default view, hits with them)
+    let sq = |q: String| SearchQuery { q, all: true, ..Default::default() };
     let cases: Vec<(&str, Client, SearchQuery)> = vec![
         ("search_rare", admin.clone(), sq(rare.clone())),
         ("search_common", admin.clone(), sq(common.clone())),
@@ -524,6 +526,7 @@ async fn wiki(args: &Args, admin: &Client, store: Option<&i3cm_server::i3cm_stor
         ("search_prefix", admin.clone(), SearchQuery { prefix: true, ..sq(prefix) }),
         ("search_filtered", admin.clone(), SearchQuery { types: Some("sample:Mail".into()), ..sq(rare.clone()) }),
         ("search_restricted", reader.clone(), sq(common.clone())),
+        ("search_default_views", admin.clone(), SearchQuery { all: false, ..sq(common.clone()) }),
     ];
     let mut reads = serde_json::Map::new();
     let reqs = args.read_requests.max(1);

@@ -18,9 +18,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   with the number of objects. The base brings default views for rooms, persons, companies, groups,
   accounts and memberships. `i3cm default-views` and `i3cm search` on the command line;
   `renderDescription` in the UI library.
-- **Search hits carry `defaultViews`**, and **the search counts only types with a default view**
-  unless asked with `all=true`: a word found only in a type without a default view is not found by
-  default. Module authors: give the types whose content should be found a default view.
+- **Behaviour change of `GET /v1/search`:** without `all=true` the search counts only the index
+  rows of types with a default view (or of their supertype parts carried by such a type). A word
+  found only in a type without a default view is no longer found, `total` drops accordingly, and
+  `types=` naming only types without one finds nothing, with the warning
+  `search.no_default_view`. Pass `all=true` for the earlier behaviour. Module code (`search` in the
+  host interface) keeps it: there `all` defaults to `true`. Module authors: give every type whose
+  content should be found a default view. Hits now carry `defaultViews`.
+- **SVG files of the modules' UI** are served with `Content-Security-Policy: default-src 'none';
+  sandbox`; icons only from the catalog, checked by the server too, with an `ETag`.
 - **Published image:** a release tag builds the server image and publishes it as
   `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
   with a GitHub release.

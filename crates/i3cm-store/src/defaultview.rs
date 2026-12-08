@@ -155,13 +155,21 @@ impl Store {
             let parts = readable.get(id).unwrap_or(&empty);
             let mut list: Vec<Pending> = vec![];
             let mut any = false;
-            for (t, implied) in set {
-                // as when reading the object: shown where its own part or a supertype part is readable
-                let chain = self.model.ancestors(t);
-                if !chain.iter().any(|a| parts.contains_key(&a.name)) {
+            let mut shown: HashSet<String> = HashSet::new();
+            for (carried_type, carried_implied) in set {
+                // an entry only for a type whose own part the caller may read: where only a
+                // supertype part is readable, the entry is the supertype's, so the answer does not
+                // tell that the object carries the subtype (nor that it was brought along)
+                let Some(t) = self.model.ancestors(carried_type).iter().map(|a| a.name.clone()).find(|a| parts.contains_key(a)) else {
+                    continue;
+                };
+                any = true;
+                if !shown.insert(t.clone()) {
                     continue;
                 }
-                any = true;
+                let implied = &(*carried_implied && &t == carried_type);
+                let t = &t;
+                let chain = self.model.ancestors(t);
                 let dv = self.model.default_view(t);
                 if dv.is_none() && !all {
                     continue;

@@ -869,6 +869,15 @@ impl Store {
                 }
             }
             types.retain(|t| dv_parts.contains(t));
+            // types named, none with a default view: no hits, and the answer says why
+            if !q.types.is_empty() && types.is_empty() {
+                warnings.push(json!({
+                    "id": "search.no_default_view",
+                    "types": q.types,
+                    "description": "none of the types named has a default view: without all=true their rows do not count",
+                    "hint": "search with all=true, or give the type a default view (@defaultView)",
+                }));
+            }
         }
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         // `where`: a filter over the one type named

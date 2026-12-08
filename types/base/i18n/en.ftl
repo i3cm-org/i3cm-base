@@ -16,7 +16,7 @@ base-Room-name = Room { $name }
 base-Room-description = Room
 
 ## Default views (descriptions in Markdown; values are inserted as text)
-base-Person--view-description = Person **{ $firstName } { $lastName }**
+base-Person--view-description = Person { $firstName } **{ $lastName }**
 base-Company--view-description = Company **{ $name }**
 base-Group--view-description = Group of rights carriers **{ $name }**
 base-PersonAccount--view-description = Login of a person

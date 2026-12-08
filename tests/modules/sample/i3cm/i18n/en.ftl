@@ -25,5 +25,5 @@ sample-recipients--sample-Mail-name = { $sender } - { $subject }
     .fallback = { $sender } - { $subject } ({ TIME($receivedAt) })
 sample-recipients--label-attachments = Attachments
 sample-Mail--view-description = From **{ $sender }**, received { $receivedAt }
-sample-mailbox--sample-Mail--view-description = In the mailbox since { $receivedAt }
+sample-mailbox--sample-Mail--view-description = In the mailbox since { TIME($receivedAt) }
 sample-Task--view-description = Task *{ $status }*

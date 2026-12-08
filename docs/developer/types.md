@@ -116,20 +116,28 @@ mail-Mail-name = { $subject }
 mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
 ```
 
-* `icon` (required) names an SVG file of the module's `i3cm/ui/icons/`. `iconRule` picks another
-  file by the value of an enumeration of the type or a supertype (not of a part or a reference
-  target); a value without an entry in `map` shows `icon`. The server serves the files without a
-  token under `/v1/ui/modules/{path}` as `<ns>/icons/<file>.svg` (the base's under `base`).
+* `icon` (required; `icon.missing` without it) names an SVG file of the module's `i3cm/ui/icons/`.
+  Any other field than `icon`, `iconRule` and `views`, or one of the wrong shape, is
+  `defaultView.bad_definition`. `iconRule` picks another file by the value of a single-valued
+  enumeration of the type or a supertype (not of a part, a reference target or a list); every key
+  of `map` is a value of that enumeration (`defaultView.icon_rule` otherwise); a value without an
+  entry in `map` shows `icon`. The server serves the files without a token under
+  `/v1/ui/modules/{path}` as `<ns>/icons/<file>.svg` (the base's under `base`), only those in the
+  catalog, after checking them against the same allowlist once more.
 * `typecat` checks every file of `ui/icons/` against an allowlist and refuses it otherwise: only
-  `.svg` files (`icon.not_svg`), at most 32 KiB (`icon.too_large`), the elements of plain vector
-  icons (`svg`, `g`, `path`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `rect`, `title`,
-  `desc`, `defs`, `symbol`, `use`, `clipPath`, `mask`, gradients and `stop`; no `script`, `style`,
-  `image`, `foreignObject`, text, DOCTYPE or CDATA: `icon.element`), presentation and geometry
-  attributes only (no `style`, no event handlers: `icon.attribute`), references only inside the file
-  (`#id`, `url(#id)`: `icon.external`). A colour other than `currentColor` or `none` is the warning
-  `icon.color`: the frame gives the colour. A file named in `icon`, `iconRule` or an aspect's
-  `icons` that is not a checked file of the module is `icon.missing`. The checked files travel in
-  the catalog (`icons` of the module).
+  `.svg` files with names of letters, digits, `-`, `_` and `.`, no directories or links
+  (`icon.not_svg`), at most 32 KiB (`MAX_ICON_BYTES`, `icon.too_large`), well-formed SVG with
+  `svg` as its root and the elements of plain vector icons (`svg`, `g`, `path`, `circle`,
+  `ellipse`, `line`, `polyline`, `polygon`, `rect`, `title`, `desc`, `defs`, `symbol`, `use`,
+  `clipPath`, `mask`, gradients and `stop`; no `script`, `style`, `image`, `foreignObject`, `a`,
+  animations, text outside `title`/`desc`, DOCTYPE or CDATA: `icon.element`), presentation and
+  geometry attributes only (no `style`, no event handlers: `icon.attribute`), references only
+  inside the file (`#id`, `url(#id)`, checked after character references are decoded; `xmlns`
+  only the SVG and XLink namespaces: `icon.external`). A colour other than `currentColor`, `none`,
+  `inherit`, `transparent` or `url(#id)` is the warning `icon.color`: the frame decides the colour
+  (see [ui.md](ui.md)). A file named in `icon`, `iconRule` or an aspect's `icons` that is not a
+  checked file of the module is `icon.missing`. The checked files travel in the catalog (`icons`
+  of the module).
 * `@iconWeight(n)`, 0 to 1000 (default 0, else `defaultView.icon_weight`), orders the entries of
   an object (and with them its icons), highest first, then by type name.
 * `views` names aspects of the module or of a module in its `requires` (`defaultView.view_unknown`)
@@ -142,17 +150,24 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
   `<ns>-<Type>--view-description` with the attributes of the type and its supertypes as variables
   (as `-name`), else that of the nearest supertype, else empty; `-description` stays plain text
   for trees and type lists. It is Markdown (paragraphs, lists, emphasis, code; no images, tables,
-  HTML or links to objects). Every attribute value is inserted as text: a backslash goes before
-  each ASCII punctuation character and white space becomes one space, so a value cannot emphasise,
-  link or start a block; the mark-up comes from the message alone. A language that names the type
-  needs the description too (`defaultView.text_missing`); a language without it shows the English
-  one. An aspect overrides it as the name: `<ns>-<aspect>--<ns>-<Type>--view-description`.
-* An aspect may give its own icon per type (`icons: { "ns:Type": "file.svg" }`, a file of the
-  aspect's module, also for types of other modules). Asked in that aspect, it replaces the type's
-  icon and `iconRule`; each type keeps one icon, the icons of an object's types stand side by side.
-* A subtype without its own `@defaultView` (and `@iconWeight`) has the one of its nearest
-  supertype; its own replaces it completely. Types brought along (`@brings`, `@imprintsOn`) have
-  entries of their own.
+  HTML or links to objects). Every placeable comes out as text: a backslash goes before each ASCII
+  punctuation character of its output and any run of white space (line breaks included) becomes
+  one space, so a value cannot emphasise, link or start a block; the mark-up comes from the message
+  alone. Functions (`TIME($receivedAt)`) and selectors (`{ $status -> [in_progress] … }`) see the
+  value as it is; only what they put out is masked. A language that names the type needs the
+  description too (`defaultView.text_missing`). An aspect overrides it as the name:
+  `<ns>-<aspect>--<ns>-<Type>--view-description`. The description is looked up in the language
+  asked, first for the type, then for each supertype (nearest first), with an aspect's override
+  before each; only if none is found there, the same in English; else it is empty. A placeable
+  that may be empty does not belong inside emphasis (`**{ $a } { $b }**` shows the asterisks when
+  `$a` is empty): emphasise each value on its own.
+* An aspect may give its own icon per type (`icons`, see [Aspects](#aspects-views)). Asked in that
+  aspect, it replaces the type's icon and `iconRule`, for the type and its subtypes; each type
+  keeps one icon, the icons of an object's types stand side by side.
+* A subtype without its own `@defaultView` has the one of its nearest supertype; its own replaces
+  it completely (icon, `iconRule`, `views`). `@iconWeight` is inherited on its own: a subtype
+  without one has the weight of its nearest supertype that names one, else 0. Types brought along
+  (`@brings`, `@imprintsOn`) have entries of their own.
 * Types without a default view are left out of the lists and do not count in the search unless the
   caller asks for `all=true` (they then show in the general view: no icon, the name, no
   description, no views). A type whose content should be found needs a default view.
@@ -211,6 +226,12 @@ export const mailbox = aspect("mailbox", {
 });
 ```
 
+`icons: { "ns:Type": "file.svg" }` (top level of the aspect, beside `entry` and `nodes`) gives a
+type, also one of another module, its own icon in this aspect, for its subtypes too (see
+[Default views](#default-views)): the file is one of the aspect's module's `ui/icons/`
+(`icon.missing`), the key a type of the build (`typecat.unknown_type`); anything else than such
+an object is `aspect.bad_icons`.
+
 A function names exactly one of `url` and `op`. With `url` it opens a page of the module. With
 `op: "ns:op"` the kernel runs an operation of the aspect's own module on the node
 (`POST /v1/aspects/{aspect}/function`, see [api.md](api.md#functions-of-a-node)); the operation
@@ -252,8 +273,8 @@ A file may name a list of sources, `"mail.md": ["_texts.md", "_texts.txt"]`: the
 is read; writing the file always writes the first source, never a fallback (a missing first source is
 created; content takes its media type from the file name).
 
-Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description` override the
-global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
+Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description`/
+`--view-description` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
 Folders keep their key as their name in paths (FUSE, tools, links in Markdown), whatever the
 language; the translated label is only their display name.
 A name rule may carry a fallback as the Fluent attribute `.fallback`; it applies when names in one

@@ -1,15 +1,17 @@
 // Icons of a module (i3cm/ui/icons/*.svg): read, checked against an allowlist and carried in the
-// catalog, so the kernel serves exactly what typecat checked. An icon shows next to data in the
-// frame, which embeds it into the page; it must not run code, load anything or carry its own
-// colours (the frame colours it with `currentColor`). Checks:
-// - icon.not_svg     a file in ui/icons/ that is no .svg file (or a directory)
+// catalog, so the kernel serves exactly what typecat checked (and checks once more). An icon shows
+// next to data in the frame, as a mask in the colour of the text; it must not run code, load
+// anything or carry its own colours (the frame decides the colour). Checks:
+// - icon.not_svg     a file in ui/icons/ that is no .svg file (or a directory or a link)
 // - icon.too_large   more than 32 KiB
 // - icon.element     an element outside the allowlist (script, style, foreignObject, image, a,
 //                    animations, text outside title/desc), a DOCTYPE or CDATA section, or a file
 //                    that is no well-formed SVG with <svg> as its root
 // - icon.attribute   an attribute outside the allowlist (event handlers, style)
-// - icon.external    a reference out of the file (href other than #id, url() other than url(#id))
-// - icon.color       (warning) a colour other than currentColor, none or url(#id)
+// - icon.external    a reference out of the file (href other than #id, url() other than url(#id),
+//                    entities decoded first; xmlns other than the SVG and XLink namespaces)
+// - icon.color       (warning) a colour other than currentColor, none, inherit, transparent or
+//                    url(#id)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -30,6 +32,26 @@ export const ICON_ATTRIBUTES = new Set([
   "spreadMethod", "href", "xlink:href", "vector-effect", "shape-rendering", "aria-hidden", "aria-label",
   "role", "focusable", "display", "visibility",
 ]);
+
+const NAMESPACES = { "xmlns": "http://www.w3.org/2000/svg", "xmlns:xlink": "http://www.w3.org/1999/xlink" };
+
+/** An attribute value as the browser reads it: character references and the five predefined
+ *  entities decoded; `null` for any other entity (not well-formed without a DOCTYPE). */
+function decodeEntities(v) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  let bad = false;
+  const out = v.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);|&/g, (m, ref) => {
+    if (!ref) { bad = true; return m; }
+    if (ref[0] === "#") {
+      const n = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      if (!(n > 0 && n <= 0x10ffff)) { bad = true; return m; }
+      return String.fromCodePoint(n);
+    }
+    if (!(ref in named)) { bad = true; return m; }
+    return named[ref];
+  });
+  return bad ? null : out;
+}
 
 const COLOR_ATTRIBUTES = new Set(["fill", "stroke", "stop-color", "color"]);
 const COLOR_OK = /^(currentcolor|none|inherit|transparent|url\(\s*#[^)]*\))$/i;
@@ -92,11 +114,18 @@ export function checkSvg(text) {
     for (;;) {
       const a = attr.exec(text.slice(j));
       if (!a) break;
-      const [an, value] = [a[1], a[2] ?? a[3]];
+      const an = a[1];
+      const value = decodeEntities(a[2] ?? a[3]);
       const low = an.toLowerCase();
+      if (value === null) {
+        malformed(j, `an entity in attribute ${an}`);
+        return issues;
+      }
       if (low.startsWith("on") || low === "style" || !ICON_ATTRIBUTES.has(an))
         add("icon.attribute", `attribute ${an} is not allowed in an icon`, j, { element: name, attribute: an });
-      if ((low === "href" || low === "xlink:href") && !value.trim().startsWith("#"))
+      if (an in NAMESPACES && value !== NAMESPACES[an])
+        add("icon.external", `${an} names only ${NAMESPACES[an]}`, j, { element: name, attribute: an });
+      else if ((low === "href" || low === "xlink:href") && !value.trim().startsWith("#"))
         add("icon.external", "an icon refers only to its own elements (#id)", j, { element: name, attribute: an });
       else if (/url\(\s*(?!#)/i.test(value) || /javascript:|data:/i.test(value))
         add("icon.external", "an icon refers only to its own elements (url(#id))", j, { element: name, attribute: an });
@@ -122,7 +151,7 @@ export function readIcons(uiDir) {
   if (!dir || !fs.existsSync(dir)) return { icons, issues };
   for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const file = path.join(dir, e.name);
-    if (e.isDirectory() || !/^[A-Za-z0-9][A-Za-z0-9_.-]*\.svg$/.test(e.name)) {
+    if (!e.isFile() || !/^[A-Za-z0-9][A-Za-z0-9_.-]*\.svg$/.test(e.name)) {
       issues.push({ severity: "error", source: "typecat", error_id: "icon.not_svg", description: "ui/icons/ holds only .svg files (names of letters, digits, -, _ and .)", params: { icon: e.name }, file, line: 1 });
       continue;
     }

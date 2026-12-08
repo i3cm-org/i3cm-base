@@ -76,7 +76,7 @@ fn model() -> Model {
         "defaultView": {"icon": "card.svg", "iconRule": {"attr": "state", "map": {"open": "card-open.svg", "closed": "card-closed.svg"}}, "views": ["d:all", "d:open", "d:titled", "x:cards"]}})));
     c.types.push(ty("d:SubCard", json!([s("sub")]), json!({"extends": "d:Card"})));
     c.types.push(ty("d:Tag", json!([s("label")]), json!({"iconWeight": 700, "defaultView": {"icon": "tag.svg", "views": []}})));
-    c.types.push(ty("d:Ticket", json!([s("title")]), json!({"brings": ["d:Stamp"], "defaultView": {"icon": "ticket.svg"}})));
+    c.types.push(ty("d:Ticket", json!([s("title"), s("due")]), json!({"brings": ["d:Stamp"], "defaultView": {"icon": "ticket.svg"}})));
     c.types.push(ty("d:Stamp", json!([]), json!({"iconWeight": 10, "defaultView": {"icon": "stamp.svg"}})));
     c.types.push(ty("d:Secret", json!([code.clone()]), json!({})));
     c.types.push(ty("d:Plain", json!([code]), json!({})));
@@ -92,7 +92,9 @@ fn model() -> Model {
     };
     let mut all = aspect("d:all", "d:Card", None);
     all["icons"] = json!({"d:Card": "card-all.svg"});
-    let icons: serde_json::Map<String, Value> = ["card.svg", "card-open.svg", "card-closed.svg", "card-all.svg", "tag.svg", "ticket.svg", "stamp.svg"].iter().map(|f| (f.to_string(), json!(SVG))).collect();
+    let mut icons: serde_json::Map<String, Value> = ["card.svg", "card-open.svg", "card-closed.svg", "card-all.svg", "tag.svg", "ticket.svg", "stamp.svg"].iter().map(|f| (f.to_string(), json!(SVG))).collect();
+    // an icon the server refuses to serve, whatever the catalog says
+    icons.insert("bad.svg".into(), json!("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"));
     let en = "d-Card-name = { $title }\n\
               d-Card--view-description =\n    Card **{ $title }**\n\n    - state: { $state }\n\
               d-all--d-Card--view-description = In all cards: *{ $title }*\n\
@@ -102,7 +104,7 @@ fn model() -> Model {
               d-Tag-name = Tag { $label }\n\
               d-Tag--view-description = Tag `{ $label }`\n\
               d-Ticket-name = Ticket { $title }\n\
-              d-Ticket--view-description = A ticket\n\
+              d-Ticket--view-description = { $title ->\n        [on_hold] Paused\n       *[other] Ticket { $title }\n    } at { TIME($due) }\n\
               d-Stamp-name = Stamp\n\
               d-Stamp--view-description = A stamp\n\
               d-Secret-name = Secret { $code }\n";
@@ -115,7 +117,8 @@ fn model() -> Model {
             "aspects": [all, aspect("d:open", "d:Card", Some("state = 'open'")), aspect("d:titled", "d:Card", None)],
             "profiles": [
                 {"name": "d:reader", "rights": [plus(&["read"], &["d:Card", "d:SubCard", "d:Tag", "d:Ticket", "d:Stamp", "d:Plain"])]},
-                {"name": "d:subcard-reader", "rights": [plus(&["read"], &["d:SubCard"])]}
+                {"name": "d:subcard-reader", "rights": [plus(&["read"], &["d:SubCard"])]},
+                {"name": "d:card-reader", "rights": [plus(&["read"], &["d:Card", "d:Ticket"])]}
             ]}))
         .unwrap(),
     );
@@ -308,6 +311,25 @@ async fn rights_decide_entries_views_and_missing() {
     assert_eq!(e.admin.default_views(&many, false, None).await.unwrap_err().error_id(), Some("objects.too_many"));
 }
 
+/// A right on a supertype shows the supertype's entry, not the subtype the object carries; a
+/// brought type whose part is not readable is not told.
+#[tokio::test]
+async fn a_readable_supertype_does_not_reveal_the_subtype() {
+    let e = env().await;
+    let (_, reader) = e.user("d:card-reader").await;
+    let sc = e.create(json!({"d:SubCard": {"title": "S", "state": "open", "sub": "hidden"}})).await;
+    let v = reader.default_views(&[sc], true, None).await.unwrap();
+    let es = entries(&v["objects"][0]);
+    assert_eq!(types(&v["objects"][0]), ["d:Card"], "{v}");
+    assert_eq!(es[0]["implied"], false);
+    assert_eq!(es[0]["description"], "Card **S**\n\n- state: open");
+    assert!(!v.to_string().contains("SubCard") && !v.to_string().contains("hidden"), "{v}");
+    let t = e.create(json!({"d:Ticket": {"title": "T", "due": "2026-12-01T10:00:00Z"}})).await;
+    let v = reader.default_views(&[t], true, None).await.unwrap();
+    assert_eq!(types(&v["objects"][0]), ["d:Ticket"], "the stamp it brought is not named: {v}");
+    assert!(!v.to_string().contains("Stamp"));
+}
+
 /// A subtype without its own default view shows its supertype's (icon, description, views); a
 /// brought type has an entry of its own.
 #[tokio::test]
@@ -320,8 +342,12 @@ async fn inherited_and_brought_types() {
     assert_eq!(entry["icon"], "/v1/ui/modules/d/icons/card-closed.svg");
     assert_eq!(entry["iconWeight"], 300);
     assert_eq!(entry["description"], "Card **I**\n\n- state: closed");
-    let t = e.create(json!({"d:Ticket": {"title": "J"}})).await;
+    let t = e.create(json!({"d:Ticket": {"title": "J", "due": "2026-12-01T10:00:00Z"}})).await;
     let v = e.admin.default_views(&[t], false, None).await.unwrap();
+    assert_eq!(entries(&v["objects"][0])[1]["description"], "Ticket J at 10\\:00", "TIME gets the value unmasked, its output is masked");
+    let held = e.create(json!({"d:Ticket": {"title": "on_hold", "due": "2026-12-01T11:30:00Z"}})).await;
+    let w = e.admin.default_views(&[held], false, None).await.unwrap();
+    assert_eq!(entries(&w["objects"][0])[1]["description"], "Paused at 11\\:30", "the selector sees the raw value");
     assert_eq!(types(&v["objects"][0]), ["d:Stamp", "d:Ticket"], "weight 10 before 0");
     let stamp = &entries(&v["objects"][0])[0];
     assert_eq!(stamp["implied"], true);
@@ -414,7 +440,7 @@ async fn a_view_as_context() {
     let (_, _, v) = e.get(&e.token, mail, "?aspect=sample:mailbox", None).await;
     let es = entries(&v);
     assert_eq!(es[1]["icon"], "/v1/ui/modules/sample/icons/mailbox.svg");
-    assert_eq!(es[1]["description"], "In the mailbox since 2026\\-12\\-01T10\\:00\\:00\\+00\\:00");
+    assert_eq!(es[1]["description"], "In the mailbox since 10\\:00", "TIME() works in a description");
     assert_eq!(es[0]["icon"], "/v1/ui/modules/d/icons/tag.svg");
     let (status, _, body) = e.get(&e.token, mail, "?aspect=d:nope", None).await;
     assert_eq!((status, body["error_id"].as_str()), (404, Some("aspect.unknown")));
@@ -437,7 +463,12 @@ async fn icons_are_served() {
             assert_eq!(body, w);
         }
     }
-    for path in ["d/icons/nope.svg", "base/icons/../d.html", "nope/icons/tag.svg"] {
+    // a strong ETag: unchanged icons are not sent again
+    let r = http.get(format!("{}/v1/ui/modules/d/icons/tag.svg", e.base)).send().await.unwrap();
+    let etag = r.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    let r = http.get(format!("{}/v1/ui/modules/d/icons/tag.svg", e.base)).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 304);
+    for path in ["d/icons/nope.svg", "d/icons/bad.svg", "base/icons/../d.html", "nope/icons/tag.svg"] {
         let r = http.get(format!("{}/v1/ui/modules/{path}", e.base)).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404, "{path}");
     }
@@ -445,6 +476,13 @@ async fn icons_are_served() {
     let v = e.admin.default_views(&[e.admin_account], false, None).await.unwrap();
     assert_eq!(types(&v["objects"][0]), ["base:Person", "base:PersonAccount"], "{v}");
     assert_eq!(entries(&v["objects"][0])[0]["icon"], "/v1/ui/modules/base/icons/person.svg");
+    // a person without a first name: the emphasis stays mark-up
+    let p = e.create(json!({"base:Person": {"lastName": "Müller"}})).await;
+    let v = e.admin.default_views(&[p], false, None).await.unwrap();
+    assert_eq!(entries(&v["objects"][0])[0]["description"], "Person  **Müller**");
+    // an empty switch is off (?all=)
+    let (status, _, _) = e.get(&e.token, p, "?all=&aspect=", None).await;
+    assert_eq!(status, 200);
 }
 
 /// The search: hits carry their default views; rows of types without one count only with
@@ -464,6 +502,12 @@ async fn search_hits_carry_default_views() {
     // the word is only in types without a default view: found with all=true only
     let none = e.admin.search(&q("quokka", false)).await.unwrap();
     assert_eq!(none.body["hits"], json!([]), "{}", none.body);
+    // naming only types without a default view: no hits, and a warning says why
+    let named = e.admin.search(&SearchQuery { types: Some("d:Plain,d:Secret".into()), ..q("quokka", false) }).await.unwrap();
+    assert_eq!(named.body["hits"], json!([]));
+    assert!(named.body["warnings"].as_array().unwrap().iter().any(|w| w["id"] == "search.no_default_view"), "{}", named.body);
+    let named = e.admin.search(&SearchQuery { types: Some("d:Card".into()), ..q("nightjar", false) }).await.unwrap();
+    assert!(!named.body.get("warnings").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| w["id"] == "search.no_default_view")), "{}", named.body);
     let found = e.admin.search(&q("quokka", true)).await.unwrap();
     let mut got: Vec<Value> = found.body["hits"].as_array().unwrap().iter().map(|h| h["id"].clone()).collect();
     got.sort_by_key(|v| v.to_string());
