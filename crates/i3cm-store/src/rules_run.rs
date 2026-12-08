@@ -58,8 +58,10 @@ pub(crate) async fn recorded_hash<C: GenericClient>(
 }
 
 impl Store {
-    /// Whether a module's placement rules wait for their run in a tenant (active there, rules
-    /// recorded for another hash).
+    /// Whether a module's placement rules wait for their run in a tenant: the tenant has synced
+    /// the module and recorded the hash of other rules (none recorded counts as no rules). A
+    /// module whose new version has no rules left waits too, until its rules' placements are
+    /// taken back.
     pub async fn rules_pending_on<C: GenericClient>(
         &self,
         c: &C,
@@ -69,12 +71,9 @@ impl Store {
         let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == module) else {
             return Ok(false);
         };
-        if m.placements.is_empty() && m.assurances.is_empty() {
-            return Ok(false);
-        }
         match recorded_hash(c, tenant, module).await? {
             Some(h) => Ok(!crate::order::recorded_is_current(m, h.as_deref())),
-            // nothing recorded: the module's activation or first sync runs the rules
+            // the module was never synced into the tenant
             None => Ok(false),
         }
     }
@@ -82,13 +81,36 @@ impl Store {
     /// The modules active in a tenant whose rules wait for their run.
     pub async fn pending_rules(&self, tenant: Uuid) -> Result<Vec<String>> {
         let c = self.client().await?;
-        let inactive = self.inactive_modules(&**c, tenant).await?;
+        self.pending_rules_on(&**c, tenant).await
+    }
+
+    /// [`Store::pending_rules`] on a given connection.
+    pub(crate) async fn pending_rules_on<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+    ) -> Result<Vec<String>> {
+        let inactive = self.inactive_modules(c, tenant).await?;
+        let rows = c
+            .query(
+                "SELECT name, rules_hash FROM module_version WHERE tenant_id=$1",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
         let mut out = vec![];
-        for m in self.model.rules().modules() {
-            if !inactive.contains(m) && self.rules_pending_on(&**c, tenant, m).await? {
-                out.push(m.to_string());
+        for r in rows {
+            let (name, hash): (String, Option<String>) = (r.get(0), r.get(1));
+            let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == name) else {
+                continue;
+            };
+            if !inactive.contains(&name)
+                && !crate::order::recorded_is_current(m, hash.as_deref())
+            {
+                out.push(name);
             }
         }
+        out.sort();
         Ok(out)
     }
 
@@ -126,7 +148,13 @@ impl Store {
                 BaseError::not_found("module.not_found", "no such module").with("module", module)
             })?;
         let hash = crate::order::rules_hash(m);
-        let mut ctx = self.carrier_of(tenant, module).await?;
+        // a version without rules only takes back what its rules placed: as the kernel (the
+        // module may have no carrier left)
+        let mut ctx = if hash.is_empty() {
+            self.kernel_ctx(tenant).await?
+        } else {
+            self.carrier_of(tenant, module).await?
+        };
         let rules: Vec<_> = self
             .model
             .rules()
@@ -136,9 +164,9 @@ impl Store {
             .collect();
         let mut seen = 0u64;
         // 1. placements of the module's rules: those that no longer hold are taken back
-        let like = format!("rule:{module}:%");
+        let prefix = format!("rule:{module}:");
         seen += self
-            .rules_sweep(&mut ctx, module, "SELECT DISTINCT object_id FROM object_room WHERE tenant_id=$1 AND origin LIKE $2 AND valid_to IS NULL AND object_id > $3 ORDER BY object_id LIMIT $4", Some(&like), RulesMode::Withdraw)
+            .rules_sweep(&mut ctx, module, "SELECT DISTINCT object_id FROM object_room WHERE tenant_id=$1 AND starts_with(origin, $2) AND valid_to IS NULL AND object_id > $3 ORDER BY object_id LIMIT $4", Some(&prefix), RulesMode::Withdraw)
             .await?;
         // 2. every object of a rule's type
         let types: Vec<String> = self
@@ -217,7 +245,9 @@ impl Store {
         })?;
         let account = self.module_carrier(tenant, module, &c.name).await?;
         let client = self.client().await?;
-        self.ctx_on(&**client, tenant, account).await
+        let mut ctx = self.ctx_on(&**client, tenant, account).await?;
+        ctx.order.as_module = true;
+        Ok(ctx)
     }
 
     /// Objects of `types` in batches, each batch one order applying the module's rules.
@@ -361,6 +391,134 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The room a repair links: a live room, not the root, on the object's side of the park
+    /// boundary, and not above the target or the fallback of a `reparent` rule that hangs it
+    /// (the rule would hang a room under itself).
+    async fn repair_target_ok<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        object: Uuid,
+        reference: &str,
+        from_holder: bool,
+        room: Uuid,
+    ) -> Result<()> {
+        let bad = |why: &str| {
+            BaseError::invalid("repair.bad_room", "the room cannot be this room end")
+                .with("room", room.to_string())
+                .with("reason", why.to_string())
+        };
+        let live = c
+            .query_opt(
+                "SELECT 1 FROM object_state s JOIN object_type t ON t.tenant_id=s.tenant_id AND t.object_id=s.object_id AND t.type_name='base:Room' AND t.valid_to IS NULL AND t.deleted_at IS NULL \
+                 WHERE s.tenant_id=$1 AND s.object_id=$2 AND s.valid_to IS NULL AND s.deleted_at IS NULL",
+                &[&tenant, &room],
+            )
+            .await
+            .map_err(db)?
+            .is_some();
+        if !live {
+            return Err(bad("not a room"));
+        }
+        let root: Uuid = c
+            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
+        if room == root {
+            return Err(bad("root"));
+        }
+        let parks = |sql: &'static str, id: Uuid| async move {
+            let mut v: Vec<String> = c
+                .query(sql, &[&tenant, &id])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            v.sort();
+            Ok::<_, BaseError>(v)
+        };
+        let of_room = parks("SELECT DISTINCT r.name FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id AND r.name LIKE '%:park' WHERE a.tenant_id=$1 AND a.room_id=$2", room).await?;
+        let of_object = parks("SELECT DISTINCT r.name FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id AND r.name LIKE '%:park' \
+             WHERE a.tenant_id=$1 AND a.room_id IN (SELECT p.room_id FROM object_room p WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL UNION SELECT $2)", object).await?;
+        if of_room != of_object {
+            return Err(BaseError::conflict(
+                "room.park_boundary",
+                "an object does not cross between the tree and a park room",
+            )
+            .with("id", object.to_string())
+            .with("room", room.to_string()));
+        }
+        for rule in self.model.rules().rules.iter().filter(|r| {
+            r.reparent
+                && r.room.as_ref().is_some_and(|e| {
+                    e.reference == reference
+                        && (e.side == i3cm_core::catalog::Side::Holder) == from_holder
+                })
+        }) {
+            let mut paths: Vec<&String> = rule.fallback.iter().collect();
+            if let i3cm_core::placement::RoomExpr::Room(p) = &rule.target {
+                paths.push(p);
+            }
+            for p in paths {
+                let key = crate::tenant::room_key(&rule.module, p);
+                let above = c
+                    .query_opt(
+                        "SELECT 1 FROM module_room m JOIN room_anc x ON x.tenant_id=m.tenant_id AND x.room_id=m.room_id AND x.anc_id=$3 WHERE m.tenant_id=$1 AND m.name=$2",
+                        &[&tenant, &key, &room],
+                    )
+                    .await
+                    .map_err(db)?
+                    .is_some();
+                if above {
+                    return Err(BaseError::invalid("room.cycle", "rooms must form a tree")
+                        .with("room", room.to_string())
+                        .with("rule", rule.qualified()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The kernel's own context in a tenant (rules runs without rules, repairs).
+    pub(crate) async fn kernel_ctx(&self, tenant: Uuid) -> Result<Ctx> {
+        let c = self.client().await?;
+        let root: Uuid = c
+            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
+        let inactive = self.inactive_modules(&**c, tenant).await?;
+        let development: bool = c
+            .query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0))
+            .unwrap_or(false);
+        Ok(Ctx {
+            tenant,
+            subject: i3cm_core::rights::Subject {
+                account: Uuid::nil(),
+                carriers: vec![],
+                rights: Default::default(),
+                assigned_rooms: vec![],
+                profiles: Default::default(),
+                guardian: true,
+                drone: false,
+                root: Uuid::nil(),
+            },
+            root,
+            inactive,
+            development,
+            time_zone: None,
+            search_configs: None,
+            order: Default::default(),
+        })
+    }
+}
+
 /// What `repair room-end` did.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RoomEndRepair {
@@ -396,39 +554,7 @@ impl Store {
             .hint("give --who and --reason"));
         }
         let tenant = self.tenant_by_name(tenant).await?;
-        let c = self.client().await?;
-        let root: Uuid = c
-            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .get(0);
-        let inactive = self.inactive_modules(&**c, tenant).await?;
-        let development: bool = c
-            .query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .map(|r| r.get(0))
-            .unwrap_or(false);
-        drop(c);
-        let mut ctx = Ctx {
-            tenant,
-            subject: i3cm_core::rights::Subject {
-                account: Uuid::nil(),
-                carriers: vec![],
-                rights: Default::default(),
-                assigned_rooms: vec![],
-                profiles: Default::default(),
-                guardian: true,
-                drone: false,
-                root: Uuid::nil(),
-            },
-            root,
-            inactive,
-            development,
-            time_zone: None,
-            search_configs: None,
-            order: Default::default(),
-        };
+        let mut ctx = self.kernel_ctx(tenant).await?;
         let mut sess = self
             .begin(
                 &ctx,
@@ -458,6 +584,9 @@ impl Store {
                 .iter()
                 .map(|r| r.get(0))
                 .collect();
+            if let Some(r) = room {
+                self.repair_target_ok(sess.client(), tenant, object, &st.reference, st.from_holder, r).await?;
+            }
             let detail = serde_json::json!({ "object": object, "end": end, "before": before, "room": room, "who": who, "reason": reason }).to_string();
             sess.audit(&ctx, 0, None, Some("repair"), "repair.room_end", Some(&detail)).await?;
             if !before.is_empty() {

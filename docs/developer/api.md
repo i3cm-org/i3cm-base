@@ -837,17 +837,22 @@ what the order wrote and checks the assurances; both are part of the order:
 * The answer counts in `movements` the placements the kernel wrote or ended for the order: by
   placement rules, and parts following their wholes (left out when none). `GET /v1/metrics`
   counts them since the start as `placementMovements`.
-* A rule that cannot do its work fails the order: `placement.denied` (the module's carrier lacks a
-  right: `rule`, `art`, `room`), `placement.no_target` (the rule holds but names no room),
-  `placement.last_room` (the rule's placement would be the object's last one, without a fallback).
+* A rule that cannot do its work fails the order (409): `placement.denied` (the module's carrier
+  lacks a right: `rule`, `art`, `room`), `placement.no_target` (the rule holds but names no room:
+  `rule`, `id`), `placement.last_room` (the rule's placement would be the object's last one,
+  without a fallback: `rule`, `id`). A `room` or `id` the caller may not read is left out.
 * `assurance.violated` (409; `assurance`, `room`, `id`, `reason` `requires` or `excludes`): the
   order breaks an assurance of a module, also when it only changes an assignment, a membership or
-  a room's parent.
+  a room's parent. A `room` or `id` the caller may not read is left out.
 * `placement.end_reserved` (409; `rule` or `assurance`, `end`): the order links or unlinks a room
   end of a rule or assurance, or deletes the room one points at. Only the declaring module sets
-  these ends, through its own operations; an administrator included, nobody else does.
-* `module.upgrade_pending` (409; `module`): the module's rules changed and are being applied in
-  this tenant, or its stock breaks an assurance; writes of the module's types wait until then.
+  these ends, through its own operations; nobody else does, an administrator included, also not
+  with a token of the module's carrier account (`POST /v1/tokens` issues none for a carrier:
+  `token.carrier_account`, 400).
+* `module.upgrade_pending` (409; `module`): the module does not take part in this tenant yet: its
+  changed rules are being applied, its stock breaks an assurance, its last sync failed, or its
+  lifecycle hooks have not run (or still have sections left). Its operations, and writes of
+  objects of its types and of the types its rules look at, are refused until then; reads go on.
 
 ### Moving a room
 
@@ -1011,7 +1016,8 @@ the server as one order over all files.
 
 A token belongs to an account; the server stores only its hash. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
-request. A token for another account needs the right to grant rights. `ttl` is in days
+request. A token for another account needs the right to grant rights; a module's carrier account
+gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days
 (default 90, at most 365). Tokens created on the command line expire as well:
 `i3cm-server create-token <tenant> <login> [--ttl <days>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the

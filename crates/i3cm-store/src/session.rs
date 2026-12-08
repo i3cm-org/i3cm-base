@@ -386,7 +386,9 @@ impl Session {
         ids: &[Uuid],
     ) -> Result<()> {
         self.run_exec(store, ctx, ExecTask::Assure(module, ids))
-            .await
+            .await?;
+        self.state.rules_dirty = false;
+        Ok(())
     }
 
     /// Run `f` on an executor of this session's state (outside a single operation).
@@ -428,21 +430,7 @@ impl Session {
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
-            ExecTask::Assure(module, ids) => {
-                async {
-                    let m = ex.m;
-                    for a in m.rules().assurances.iter().filter(|a| a.module == module) {
-                        for id in ids {
-                            let ts = crate::read::types_of(ex.tx, ex.ctx.tenant, *id, None).await?;
-                            if m.set_is_a(ts.keys(), &a.def.per) {
-                                ex.check_assurance(a, *id).await?;
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                .await
-            }
+            ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);

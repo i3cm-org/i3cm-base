@@ -616,6 +616,9 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 /// Sections a lifecycle hook may ask for (`{"more": true, "state": …}`), per hook and run.
 const MAX_SECTIONS: u64 = 10_000;
 
+/// Bytes of `state` (as JSON) a lifecycle hook may hand on to its next section.
+const MAX_SECTION_STATE: usize = 1 << 20;
+
 /// The hooks of module code for orders that reach the base by other ways than `POST /v1/orders`.
 struct HookRunner {
     inner: Arc<Inner>,
@@ -648,26 +651,36 @@ impl i3cm_store::OrderRunner for HookRunner {
                 store.ctx_on(session.client(), tenant, account).await
             }
             .await;
-            let ctx = match ctx {
+            let mut ctx = match ctx {
                 Ok(c) => c,
                 Err(e) => {
                     session.abort().await;
                     return Err(e);
                 }
             };
+            ctx.order.as_module = true;
             let mut session = session;
             session.mark_lifecycle();
-            // resumed after a restart: from the hook that answered `more` last
-            let resume = params.get("resume").and_then(Value::as_str).map(str::to_string);
+            // resumed after a restart: from the hook that answered `more` last, with its state;
+            // the hooks after it start afresh
+            let given = params;
+            let resume = given.get("resume").and_then(Value::as_str).map(str::to_string);
+            let mut fresh = given.clone();
+            if let Some(o) = fresh.as_object_mut() {
+                o.remove("state");
+                o.remove("section");
+                o.remove("resume");
+            }
             let mut skipping = resume.is_some();
             for h in hooks {
+                let mut params = fresh.clone();
                 if skipping {
                     if Some(&h.op) != resume.as_ref() {
                         continue;
                     }
                     skipping = false;
+                    params = given.clone();
                 }
-                let mut params = params.clone();
                 let mut section: u64 = params.get("section").and_then(Value::as_u64).unwrap_or(0);
                 loop {
                     // the audit names the carrier the hook runs as, beside the order's own identity
@@ -691,6 +704,16 @@ impl i3cm_store::OrderRunner for HookRunner {
                             .with("max", MAX_SECTIONS));
                     }
                     let state = answer.get("state").cloned().unwrap_or(Value::Null);
+                    let size = state.to_string().len();
+                    if size > MAX_SECTION_STATE {
+                        session.abort().await;
+                        return Err(BaseError::invalid("module.section_state_too_large", "a lifecycle hook handed on more state than a section may carry")
+                            .with("module", module)
+                            .with("op", h.op.clone())
+                            .with("bytes", size)
+                            .with("max", MAX_SECTION_STATE)
+                            .hint("hand on a cursor (the last id done), not the data"));
+                    }
                     let mut base = params.clone();
                     if let Some(o) = base.as_object_mut() {
                         o.remove("state");
@@ -718,6 +741,14 @@ impl i3cm_store::OrderRunner for HookRunner {
                         o.remove("resume");
                     }
                 }
+            }
+            if skipping {
+                // the hook that asked for more sections is gone from the module's new code
+                session.abort().await;
+                return Err(BaseError::invalid("module.section_hook_gone", "the lifecycle hook to continue in sections is no longer declared")
+                    .with("module", module)
+                    .with("op", resume.unwrap_or_default())
+                    .with("on", on));
             }
             Ok(session)
         })
@@ -1651,6 +1682,7 @@ impl HostConnection for HostState {
         // the carrier writes in the caller's order: with the locks the caller presented
         ctx.order.locks = from.order.locks.clone();
         ctx.order.holder = Some(from.order.holder.unwrap_or(from.me()));
+        ctx.order.as_module = true;
         ctx.order.expect = from.order.expect.clone();
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;

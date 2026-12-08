@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -221,6 +221,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("placement.trigger_not_datum", "trigger the rule by an attribute or a data end of its type"),
     ("repair.not_a_room_end", "name an end a placement rule or assurance reads its rooms from (see the module's declarations)"),
     ("repair.reason_required", "give --who and --reason"),
+    ("repair.bad_room", "name a live room other than the root, on the object's side of the park boundary"),
+    ("module.section_state_too_large", "hand on a cursor (the last id done), not the data"),
+    ("module.section_hook_gone", "keep the hook declared until its sections end, or let the operator run the sync again after a fix"),
+    ("token.carrier_account", "a module's carrier acts only through the module's operations; issue tokens for persons or agents"),
     ("park.write_reserved", "a park room is written only by its module (its carrier with impersonate, or the module sync)"),
     ("park.type_not_allowed", "keep only the types the module names in `park.types` in its park room"),
     ("park.rate", "wait a minute before looking again"),
@@ -256,7 +260,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("object.not_in_room", "read the object's `rooms` and name one of them"),
     ("object.frozen", "a frozen object keeps its data: write a new object that refers to it; derived texts are written with the right `derive`"),
     ("object.no_freeze", "objects of this type cannot be frozen; freeze the objects that hold its data instead"),
-    ("placement.owned", "the placement comes with the object's whole; take the whole out of the room or detach the part"),
+    ("placement.owned", "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule"),
     ("room.not_empty", "move or delete the room's objects first"),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),

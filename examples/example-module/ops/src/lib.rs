@@ -39,7 +39,6 @@ impl Guest for Example {
                 let id = note(&sys, args["title"].as_str().unwrap_or("stamped"))?;
                 Ok(json!({ "id": id, "as": sys.me(), "caller": conn.me() }).to_string())
             }
-            // a hook handler acting as the carrier its operation lists (named without namespace)
             // a hook handler (tests): runs the order in the written value `hookOps` in the identity
             // of the order, and the one in `hookOpsSystem` as the module's carrier
             "scriptHook" => {
@@ -52,6 +51,7 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // a hook handler acting as the carrier its operation lists (named without namespace)
             "stampHook" => {
                 let sys = conn.impersonate("system")?;
                 let id = args["id"].as_str().unwrap_or_default();

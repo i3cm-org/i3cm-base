@@ -145,7 +145,8 @@ struct Env {
     tenant: Uuid,
     name: String,
     http: reqwest::Client,
-    /// Token of the rules module's carrier (`rules:system`).
+    /// A token of the rules module's carrier account (`rules:system`), made past the API (which
+    /// issues none for carriers).
     carrier: String,
     carrier_id: Uuid,
     _rt: Option<i3cm_wasm::Runtime>,
@@ -260,10 +261,17 @@ impl Env {
         self.post("/v1/orders", json!({ "ops": ops })).await
     }
 
-    /// An order as the module's carrier (a handle that impersonates it).
+    /// An order as the module's carrier: module code that impersonates it (the operation
+    /// `orderAsSystem`); the created objects under `created`.
     async fn carrier_order(&self, ops: Value) -> (u16, Value) {
-        self.post_as(&self.carrier, "/v1/orders", json!({ "ops": ops }))
-            .await
+        let (code, v) = self
+            .post("/v1/modules/rules/ops/orderAsSystem", json!({ "order": ops }))
+            .await;
+        if code != 200 {
+            return (code, v);
+        }
+        let out = v.get("result").cloned().unwrap_or(v);
+        (code, json!({ "created": out }))
     }
 
     /// The current placements of an object: (room, origin).
@@ -337,7 +345,7 @@ fn refused(code: u16, v: &Value, error: &str) {
     assert_eq!((code, v["error_id"].as_str()), (409, Some(error)), "{v}");
 }
 
-/// 114, 116: a rule places while its trigger holds and takes back exactly its placement; two rules
+/// A rule places while its trigger holds and takes back exactly its placement; two rules
 /// into one room keep it while one holds; `remove` on a rule's placement is refused; without the
 /// carrier's right the order fails naming the rule; the last placement falls back, or, without a
 /// fallback, is refused.
@@ -399,7 +407,7 @@ fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
     v
 }
 
-/// 115: `reparent` hangs a project's room under the archive and back to the fallback; a changed
+/// `reparent` hangs a project's room under the archive and back to the fallback; a changed
 /// far end moves every document reaching it, and `movements` counts them.
 #[test]
 fn reparent_and_reevaluation_move_rooms_and_documents() {
@@ -428,13 +436,8 @@ fn reparent_and_reevaluation_move_rooms_and_documents() {
             assert_eq!(e.rooms(d).await, sorted(vec![(root, String::new()), (r[0], "rule:rules:docsAtProject".into())]));
         }
         // the far end changes: both documents move along
-        let (code, v) = e.carrier_order(json!([
-            {"op": "unlink", "id": p, "end": "room"},
-            {"op": "link", "reference": "rules:Project.room", "from": p, "to": r[1]}
-        ]))
-        .await;
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(v["movements"], json!(4), "two placements written, two ended: {v}");
+        let moved = e.store.repair_room_end(&e.name, p, "room", Some(r[1]), "test", "move the project").await.unwrap();
+        assert_eq!(moved.movements, 4, "two placements written, two ended: {moved:?}");
         for d in docs {
             assert_eq!(e.rooms(d).await, sorted(vec![(root, String::new()), (r[1], "rule:rules:docsAtProject".into())]));
         }
@@ -454,8 +457,8 @@ fn reparent_and_reevaluation_move_rooms_and_documents() {
     });
 }
 
-/// 138, 211: only the carrier of the declaring module sets or ends a room end: not a user, not the
-/// admin, not for a room of the same order, not by deleting the room, not a hook or an operation
+/// Only the declaring module's code, acting as its carrier, sets or ends a room end: not a user,
+/// not the admin, not a token of the carrier's account, not for a room of the same order, not by deleting the room, not a hook or an operation
 /// of the module without `impersonate`, not the carrier of another module. The operator repairs it
 /// with `repair room-end`.
 #[test]
@@ -476,6 +479,11 @@ fn room_ends_belong_to_the_carrier() {
         refused(code, &v, "placement.end_reserved");
         assert_eq!(v["params"]["end"], json!("room"), "{v}");
         assert!(v["params"]["rule"].is_string() || v["params"]["assurance"].is_string(), "{v}");
+        // a token of the carrier's account: the API issues none, and one made anyway is no module code
+        let (code, v) = e.post("/v1/tokens", json!({"account": e.carrier_id})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("token.carrier_account")), "{v}");
+        let (code, v) = e.post_as(&e.carrier, "/v1/orders", json!({"ops": link(r[1])})).await;
+        refused(code, &v, "placement.end_reserved");
         // on creation, and for a room of the same order
         let (code, v) = e.order(json!([
             {"op": "create", "ref": "n", "types": {"base:Room": {"name": "new"}}},
@@ -539,6 +547,25 @@ fn room_ends_belong_to_the_carrier() {
         assert_eq!(code, 200, "{v}");
         let err = e.store.repair_room_end(&e.name, q, "room", Some(e.module_room("rules/archive").await), "operator", "cycle").await.unwrap_err();
         assert_eq!(err.error_id, "room.cycle", "{err:?}");
+        // the repair checks the room itself, also while no rule moves anything: not the root, not
+        // across the park boundary, not above where a `reparent` rule hangs the room
+        let (code, v) = e.carrier_order(json!([{"op": "create", "ref": "q", "types": {"rules:Project": {"title": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let open = id(&v["created"]["q"]);
+        let err = e.store.repair_room_end(&e.name, open, "room", Some(e.root().await), "operator", "root").await.unwrap_err();
+        assert_eq!(err.error_id, "repair.bad_room", "{err:?}");
+        for target in ["rules", "rules/archive"] {
+            let err = e.store.repair_room_end(&e.name, open, "room", Some(e.module_room(target).await), "operator", "above").await.unwrap_err();
+            assert_eq!(err.error_id, "room.cycle", "{target}: {err:?}");
+        }
+        let park = e.rooms_new(&[("a park", None)]).await[0];
+        let c = e.store.client().await.unwrap();
+        c.execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1, 'zz:park', $2)", &[&e.tenant, &park]).await.unwrap();
+        let err = e.store.repair_room_end(&e.name, open, "room", Some(park), "operator", "park").await.unwrap_err();
+        assert_eq!(err.error_id, "room.park_boundary", "{err:?}");
+        c.execute("DELETE FROM module_room WHERE tenant_id=$1 AND name='zz:park'", &[&e.tenant]).await.unwrap();
+        let fine = e.store.repair_room_end(&e.name, open, "room", Some(r[1]), "operator", "fine").await.unwrap();
+        assert_eq!(fine.room, Some(r[1]));
         // clear: the end is empty afterwards
         let cleared = e.store.repair_room_end(&e.name, p, "room", None, "operator", "cleanup").await;
         assert_eq!(cleared.as_ref().map_err(|e| e.error_id.clone()).err().as_deref(), Some("placement.no_target"), "a document of the project needs its room: {cleared:?}");
@@ -551,7 +578,7 @@ fn room_ends_belong_to_the_carrier() {
     });
 }
 
-/// 117: assurances refuse orders that break them, over a second membership and over
+/// Assurances refuse orders that break them, over a second membership and over
 /// `POST /v1/assignments`; of two orders that only together break one, at most one commits.
 #[test]
 fn assurances_refuse_what_breaks_them() {
@@ -624,7 +651,7 @@ fn assurances_refuse_what_breaks_them() {
     });
 }
 
-/// 118: changed rules are applied to the stock of each tenant: placements of the old rule are taken
+/// Changed rules are applied to the stock of each tenant: placements of the old rule are taken
 /// back, those of the new one written; a tenant whose stock breaks a changed assurance is held
 /// (`module.assurance_failed`, its writers get `module.upgrade_pending`) and does not hold up the
 /// next one.
@@ -678,10 +705,76 @@ fn a_module_update_applies_its_rules_to_the_stock() {
         assert_eq!(code, 200, "{v}");
         assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
         assert_eq!(two2.store.pending_rules(two.tenant).await.unwrap(), vec!["rules".to_string()]);
+        // a version without any rule takes back what the rules placed
+        let none = variant("none", |m| {
+            m["placements"] = json!([]);
+            m["assurances"] = json!([]);
+        });
+        let one3 = one.other(&none, &url).await;
+        assert_eq!(one3.store.pending_rules(one.tenant).await.unwrap(), vec!["rules".to_string()]);
+        let s = one3.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        let rooms = one.rooms(card).await;
+        assert!(!rooms.is_empty() && rooms.iter().all(|(_, o)| o.is_empty()), "only ordinary placements left: {rooms:?}");
+        assert!(one3.store.pending_rules(one.tenant).await.unwrap().is_empty());
     });
 }
 
-/// 138: a lifecycle hook that answers `more` runs again in an order of its own, with the `state`
+/// The state of a tenant's latest sync record.
+async fn sync_state(store: &Store, tenant: Uuid) -> String {
+    let c = store.client().await.unwrap();
+    c.query_one("SELECT state FROM tenant_sync WHERE tenant_id=$1 ORDER BY synced_at DESC LIMIT 1", &[&tenant])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// A rules run that breaks off leaves the tenant's sync record incomplete: the next start (or
+/// retry) runs it again and completes it.
+#[test]
+fn an_interrupted_rules_run_is_taken_up_again() {
+    rt().block_on(async {
+        let url = db_named("rules_resume");
+        let one = Env::new(&build().0, &url).await;
+        let (active, archive) = (one.module_room("rules/active").await, one.module_room("rules/archive").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        assert!(one.rooms(card).await.contains(&(active, "rule:rules:openCard".into())));
+        let changed = variant("resume", |m| {
+            for p in m["placements"].as_array_mut().unwrap() {
+                if p["name"] == "openCard" {
+                    p["target"] = json!("@rules/archive");
+                }
+            }
+        });
+        let one2 = one.other(&changed, &url).await;
+        // the run breaks off in the middle: the database refuses the rule's new placements
+        let c = one.store.client().await.unwrap();
+        c.batch_execute(
+            "CREATE FUNCTION rules_test_break() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.origin = 'rule:rules:openCard' THEN RAISE EXCEPTION 'interrupted'; END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER rules_test_break BEFORE INSERT ON object_room FOR EACH ROW EXECUTE FUNCTION rules_test_break();",
+        )
+        .await
+        .unwrap();
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.iter().any(|e| e.params.get("module") == Some(&json!("rules"))), "{s:?}");
+        assert_ne!(sync_state(&one.store, one.tenant).await, "complete", "the record waits for the run");
+        assert_eq!(one2.store.pending_rules(one.tenant).await.unwrap(), vec!["rules".to_string()]);
+        // the start after the cause is gone takes up every tenant whose record is incomplete
+        c.batch_execute("DROP TRIGGER rules_test_break ON object_room").await.unwrap();
+        let all = one2.store.sync_modules_all_with(false).await.unwrap();
+        let s = all.iter().find(|s| s.tenant == one.tenant).unwrap_or_else(|| panic!("not taken up: {all:?}"));
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(s.changes.iter().any(|x| x.starts_with("rules: placement rules applied")), "{s:?}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        assert!(one.rooms(card).await.contains(&(archive, "rule:rules:openCard".into())));
+        assert_eq!(sync_state(&one.store, one.tenant).await, "complete");
+    });
+}
+
+/// A lifecycle hook that answers `more` runs again in an order of its own, with the `state`
 /// it handed on, until it ends.
 #[test]
 fn upgrade_hooks_run_in_sections() {

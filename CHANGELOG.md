@@ -9,32 +9,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Placement rules and assurances:** a module declares `placements` (put objects into rooms, or
   hang a room under another one, while an attribute has given values or a data end is linked) and
   `assurances` (`requires`: a room end lies inside the object's room; `profile` with `excludes`:
-  nobody holding the profile in the object's room reaches a room) in `module.ts`. The kernel
-  evaluates the rules at the end of every order, as the module's first carrier, after the hooks and
-  before the `commit` hooks, and re-evaluates objects reaching a changed far end (`end.end2`);
-  then it checks the assurances of what the order touched, under the tenant's room tree lock.
-  Errors `placement.denied`, `placement.no_target`, `placement.last_room`, `placement.owned`
-  (`remove` on a rule's placement), `assurance.violated`. The order's result counts placements of
-  rules and parts in `movements`; `GET /v1/metrics` in `placementMovements`.
+  nobody who holds the profile in the object's room or below it holds a profile of the module at
+  the excluded room, below it or above it up to the module's room) in `module.ts`. A module with
+  rules needs a carrier. The kernel evaluates the rules at the end of every order, as the module's
+  first carrier, after the hooks and before the `commit` hooks, and re-evaluates the objects
+  reaching a far object whose second end (`end.end2`) the order changed; then it checks the
+  assurances of what the order touched, under the tenant's room tree lock. Errors
+  `placement.denied`, `placement.no_target`, `placement.last_room`, `placement.owned` (`remove` on
+  a rule's placement), `assurance.violated`; they leave out ids the caller may not read. The
+  order's result counts placements of rules and parts in `movements`; `GET /v1/metrics` in
+  `placementMovements`.
 - **Room ends belong to the module:** the ends a rule or assurance reads rooms from are linked,
-  unlinked, or their room deleted, only through a handle that impersonates the declaring module's
-  carrier; everyone else, a tenant administrator included, gets `placement.end_reserved`.
-  Operators repair a wrong end with `i3cm-server repair room-end` (an order with `function`
-  `repair` and an audit line).
-- **Changed rules are applied to the stock:** each tenant records the hash of the rules it applied.
-  On activation, and in the module sync after an update, the kernel runs a module's rules over the
-  tenant's objects in batches of 1,000 (each its own order, each under the sync lock): placements
-  of old rules first, then the new ones, then the assurances. Until then the module's operations and
-  writers of its types answer `module.upgrade_pending`; a tenant whose stock breaks an assurance
-  stays held (`module.assurance_failed`) without holding up others.
+  unlinked, or their room deleted, only by the declaring module's code acting as its carrier
+  (`impersonate`); everyone else, a tenant administrator and a token of the carrier's account
+  included, gets `placement.end_reserved`. `POST /v1/tokens` issues no token for a module's
+  carrier (`token.carrier_account`). Operators repair a wrong end with
+  `i3cm-server repair room-end` (an order with `function` `repair` and an audit line; it checks
+  the room, the park boundary and the room tree itself).
+- **Changed rules are applied to the stock:** each tenant records a hash of the rules, assurances
+  and rooms it applied. On activation, and in the module sync after an update (also one that drops
+  all rules), the kernel runs a module's rules over the tenant's objects in batches of 1,000 (each
+  its own order, each under the sync lock): placements of old rules first, then the new ones, then
+  the assurances. Until then the module's operations and writers of its types and of the types its
+  rules look at answer `module.upgrade_pending`, and the tenant's sync record stays incomplete, so
+  an interrupted run starts over at the next start or retry; while a tenant's stock breaks an
+  assurance, the module stays held there (`module.assurance_failed`) without holding up other
+  tenants.
 - **Lifecycle hooks in sections:** an `activate` or `upgrade` hook may answer
   `{"more": true, "state": …}`; the kernel commits and calls it again in an order of its own with
-  `state` and `section`, until it ends (at most 10,000 sections). A restart continues from the last
-  state.
-- **typecat** checks placement rules and assurances (`placement.trigger_not_datum`,
-  `placement.bad_target`, `placement.no_fallback`, `assurance.bad_reference`,
-  `assurance.broken_by_profile`, `assurance.broken_by_rule`) and warns about `placement.into_block`,
-  `placement.no_carrier_right` and `profile.user_moves`.
+  `state` (at most 1 MiB) and `section` (1 for the second call), until it ends (at most 10,000
+  calls). A restart continues from the last state; a hook no longer declared fails with
+  `module.section_hook_gone`, a newer version starts its hooks afresh.
+- **typecat** checks placement rules and assurances (`placement.bad_name`,
+  `placement.trigger_not_datum`, `placement.bad_target`, `placement.no_fallback`,
+  `assurance.bad_reference`, `assurance.broken_by_profile`, `assurance.broken_by_rule`) and warns
+  about `placement.into_block`, `placement.no_carrier_right` and `profile.user_moves`.
+- **Operators:** a module version that adds or changes rules runs them over each tenant's stock at
+  its first sync; until then the module answers `module.upgrade_pending` in that tenant. Schema:
+  new columns on `module_version`, migrated at start.
 
 ## 0.12.1 (2026-12-08)
 
