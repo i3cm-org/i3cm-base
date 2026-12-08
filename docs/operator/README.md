@@ -382,6 +382,12 @@ tables wait meanwhile; nothing is to be run by hand. The database must be Postgr
 Content files written before 0.12 stay where they were (the shared `blobs/` of the data directory)
 and are still read from there; the collector and `purge-object` do not remove them yet.
 
+A warning `two or more live configurations of one type in a tenant` at the start (with the tenant
+and the type, logged at every start until it is resolved): the tenant holds two configurations of
+a module from before the server kept one per tenant. Delete all but one of them; the next start
+makes the index, and from then on the server refuses a second one (`config.exists`). Until then a
+second configuration can be created in every tenant for that type.
+
 ## Removing data for good
 
 These commands bypass versioning; they record who removed what and when in `purge_log`, never content.
@@ -394,7 +400,9 @@ These commands bypass versioning; they record who removed what and when in `purg
 * `i3cm-server purge-object <tenant> <id>` removes one object with all versions, its parts (also
   former ones), references, content and texts. Outside development tenants only with
   `--confirm <tenant name>`. A purged account takes its tokens, locks, uploads, drone errors and
-  idempotent answers with it. Refused: the root room and module rooms, a room that still holds
+  idempotent answers with it, and its personal room with everything that ever lay there (its
+  settings of every module, with their versions). Refused: the root room, module rooms and the
+  personal room of a person on its own (it goes with the account), a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first

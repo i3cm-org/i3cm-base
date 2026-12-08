@@ -159,7 +159,7 @@ Objects a caller may not read do not exist for them: the API answers `not found`
 ## Park rooms
 
 Every active module has a park room: a room outside the tree under the root, for what the module
-keeps for itself (templates, settings). Neither rights at the root nor a tenant administrator reach
+keeps for itself (templates, data of its own). Neither rights at the root nor a tenant administrator reach
 it through the object API; a block at the root does. Only the module writes there: its carrier
 (with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
 `park.write_reserved`. Objects do not cross between a park room and the tree (`room.park_boundary`);
@@ -179,17 +179,24 @@ runs several containers, an account gets up to sixty looks a minute from each of
 
 ## Settings of people
 
-Each person has an own room, made at the first time the person saves settings: a room outside the
+Each person has a personal room, made the first time the person saves settings: a room outside the
 tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
 (read, write, create and history on the settings of every module). It holds the person's settings
-only, one object per module. A tenant administrator does not reach it: not as a guardian, not
-with rights or a block at the root, not through the look into park rooms. Assigning a profile there, or
-`base:self` anywhere, is `grant.reserved`; nothing is placed into or out of the room
-(`room.park_boundary`). Deleting a person's account deletes the room and the settings with it;
-deactivating the account keeps them. Agents and drones have no settings.
+only, one object per module. Settings are a person's own choices (a signature, notifications, a
+favourite color scheme), not data of the tenant: the kernel keeps them out of administration, so a
+person can trust that what they set for themselves stays theirs.
 
-Settings are not secret from the operator: they are in the database and its backups. Credentials do
-not belong in them.
+A tenant administrator does not reach the personal room: not as a guardian, not with rights at the
+root, not through the look into park rooms. Nor can they take it away from the person: unlike park
+rooms, the room is not covered by a block at the root. Assigning a profile there gives
+`rights.denied` (the room is not yours), `base:self` anywhere else `grant.reserved`; nothing is
+placed or linked as a part into or out of the room (`room.park_boundary`). Deleting a person's
+account deletes the room and the settings with it, also when the account goes as a part of another
+object; deactivating the account keeps them. Agents and drones have no settings.
+
+Settings are not secret from the operator: they are in the database and its backups until the
+account is purged. Credentials do not belong in them.
 
 A module's configuration in the tenant (its subtype of `base:ModuleConfig`, at most one object) is
-an ordinary object in a room of the module; the module's profiles say who changes it.
+an ordinary object in a room of the module: you read and change it like any other object, and the
+module's profiles say who else may.

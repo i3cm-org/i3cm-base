@@ -59,7 +59,7 @@ module name given twice stops with `typecat.duplicate_module`.
 rooms, parents first.
 
 Every module also gets a park room, a room outside the tree under the root, for what the module
-keeps for itself (templates, settings). Rooms below it are declared with the prefix `park/`
+keeps for itself (templates, data of its own). Rooms below it are declared with the prefix `park/`
 (`"park/templates"`). `park` names the types that may lie there besides rooms, groups,
 memberships and assignments; they belong to the module itself or to a module in `requires`
 (`park.bad_type`):
@@ -80,18 +80,36 @@ A right in a profile names its room as `"root"`, a declared path, `"park"` (or a
 a room of a module in `requires`. A right without `room` has no fixed room: it acts only at the
 room where its profile is assigned. `assign` says who a profile is meant for: `"person"` (the
 default), `"account"` (drones, workers, carriers) or `"data"` (assigned by module code from data,
-not by hand); the generic user administration offers only `person` profiles
-(`profile.bad_assign` for another value).
+not by hand); any other value is `profile.bad_assign`. It is a hint for user interfaces (the
+generic user administration is to offer only `person` profiles); the kernel does not check it
+when a profile is assigned. A module's profile does not include `base:self`, the person's own
+profile, and its carriers do not hold it (`profile.reserved`).
 
 ### Settings, configuration and color
 
 A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
 module, `settings.multiple` for a second) and at most one of `base:ModuleConfig` (the module's
 configuration in the tenant, `config.multiple`); see [types](types.md#settings-and-configuration)
-and the [API](api.md#settings-of-a-person). The configuration lies in a room the module declares
-under the root (not in its park room, where only the module's carrier writes), and the module's
-profiles say who writes it; an `activate` hook may create it. A color scheme the module brings
-checks the target of `colorScheme` in a hook of its own.
+and the [API](api.md#settings-of-a-person).
+
+Module code cannot read a person's settings through a function of its own yet: the interface
+(`module.wit`) has none. Its handles read them like any object, and only those of its own module:
+in an order of the person (an operation the person runs, a hook in the person's order) a handle
+reads the person's settings of its module, never those of other modules, and hooks of a module do
+not run on other modules' settings. A carrier's handle (after `impersonate`, in schedules) does
+not reach the personal room. A hook on the settings type sees the values of the order it runs in
+(`PUT /v1/settings/{module}` runs the module's hooks).
+
+The configuration lies in a room the module declares under the root (not in its park room, where
+only the module's carrier writes); an `activate` hook may create it. It is an ordinary object:
+tenant administrators and rights at the root reach it, and the module's profiles say who else
+reads or writes it. Name both types in such a profile, the module's subtype and
+`base:ModuleConfig` (`types: ["demo:Config", "base:ModuleConfig"]`): a right covers only the part
+of the type it names, and `colorScheme` belongs to the `base:ModuleConfig` part. Module code reads
+the configuration like any other object, with the rights of its handle. The kernel does not check
+what `colorScheme` points to. A module that wants a particular kind of target checks it in a
+`before` hook on linking `colorScheme` of its configuration type, as the example module does
+(`{ type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" }`).
 
 ```ts
 export const color = { start: 7 };

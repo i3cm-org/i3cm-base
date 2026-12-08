@@ -7,26 +7,37 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## 0.12.2 (unreleased)
 
 - **Settings per person and module:** a module declares one subtype of `base:PersonSettings`; each
-  person's settings are an object of it in the person's own room, a room outside the tree made at
-  the first write, where the kernel assigns `base:self`. `GET /v1/settings`,
-  `GET`/`PUT /v1/settings/{module}` are shorthands; the object API, lists, views and the mount work
-  as for any object. Nobody else reaches the room: not the tenant administrator, the guardian role,
-  rights or blocks at the root or the park routes. Only settings lie there, one per module
-  (`personal.type_not_allowed`, `settings.exists`); assignments there are reserved
-  (`grant.reserved`); nothing crosses its boundary (`room.park_boundary`). Agents and drones have
-  none (`settings.not_person`). The room and the settings end with the account.
+  person's settings are an object of it in the person's personal room, a room outside the tree
+  made by the first `PUT /v1/settings/{module}`, where the kernel assigns `base:self`.
+  `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` are shorthands (`PUT` updates the named
+  values, `null` clears one, in one transaction that leaves nothing behind when refused; writes of
+  one person take turns); the object API, lists, views and the mount work as for any object, for
+  tenant administrators too. Nobody else reaches the room: not the tenant administrator, the
+  guardian role, rights at the root or the park routes; a block at the root does not cover it.
+  Module code sees a person's settings only of its own module, and hooks of a module do not run
+  on other modules' settings. Only settings lie there, one per module
+  (`personal.type_not_allowed`, `settings.exists`); assignments there are reserved; nothing is
+  placed or linked as a part across its boundary (`room.park_boundary`); others writing there get
+  `rights.denied`. A module profile or carrier does not hold `base:self` (`profile.reserved`).
+  Agents and drones have none (`settings.not_person`). The room and the settings end with the
+  account, also when it goes as a part of another object; `purge-object` on the account removes
+  them for good.
+- **Deleting an object whose part is an account** ends that account's assignments as well (they
+  were left without their holder).
 - **Configuration of a module:** a module declares one subtype of `base:ModuleConfig`; the tenant
   holds at most one live object of it (`config.exists`, also for two orders at once), read with
   `GET /v1/modules/{module}/config`. `colorScheme` links the chosen color scheme; deleting the
   target ends the link. typecat and the server refuse a second subtype in one module
-  (`settings.multiple`, `config.multiple`).
+  (`settings.multiple`, `config.multiple`). Where a tenant already holds two configurations of a
+  type, the server starts, does not enforce one per tenant for that type, and warns at every start
+  with the tenant and the type until all but one are deleted.
 - **Start color:** `export const color = { start: 7 }` in `module.ts` (an integer from 0,
   `color.bad_start`); the catalog carries it, `GET /v1/modules` reports `color.start` (0 when not
   given) with `settingsType` and `configType`.
 - **Profiles say who they are for:** `assign` (`person` by default, `account`, `data`) in
   `module.ts`, checked (`profile.bad_assign`), reported by `GET /v1/profiles`.
 - **Example module:** a settings type, a configuration type with a hook on its color scheme, the
-  profile `configurator` and `color.start` 7.
+  profile `configurator`, `color.start` 7 and the operation `peekSettings`.
 
 ## 0.12.1 (2026-12-08)
 

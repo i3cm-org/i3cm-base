@@ -537,13 +537,19 @@ export function buildCatalog(typesDir, opts = {}) {
     for (const m of modules) {
       if (m.name === "base") continue;
       for (const p of m.profiles)
-        for (const i of p.includes)
+        for (const i of p.includes) {
+          if (i === "base:self")
+            throw new CatError("profile.reserved", "a module's profile may not include the person's own profile", { module: m.name, profile: p.name, includes: i });
           if (reaches(i))
             throw new CatError("profile.guardian_not_allowed", "a module's profile may not include a guardian profile (only the module base brings them)", { module: m.name, profile: p.name, includes: i });
+        }
       for (const c of m.carriers)
-        for (const p of c.profiles)
+        for (const p of c.profiles) {
+          if (p === "base:self")
+            throw new CatError("profile.reserved", "a module's carrier may not hold the person's own profile", { module: m.name, carrier: c.name, profile: p });
           if (reaches(p))
             throw new CatError("profile.guardian_not_allowed", "a module's carrier may not hold a guardian profile (only the module base brings them)", { module: m.name, carrier: c.name, profile: p });
+        }
     }
   }
   // profiles and types a page requires exist somewhere in the build, in the page's module, in

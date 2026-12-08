@@ -823,15 +823,9 @@ async fn put_settings(State(m): State<Mods>, h: HeaderMap, Path(module): Path<St
     let r = auth(&m.store, &h).await?;
     // an unknown module answers before a room is made
     m.store.settings_one(&r.ctx, &module, &r.lang).await?;
-    let (room, _) = m.store.ensure_personal_room(&r.ctx).await?;
-    // the rights at the room made just now come with a fresh context
-    let mut ctx = r.ctx.clone();
-    if ctx.subject.personal != room {
-        ctx = m.store.ctx(ctx.tenant, ctx.me()).await?;
-        ctx.requested = true;
-    }
-    let order = m.store.settings_order(&ctx, &module, room, b.values, b.expect_version).await?;
-    exec_retry(&m.store, m.rt.as_ref(), &ctx, &order).await?;
+    m.store.put_settings(&r.ctx, &module, b.values, b.expect_version).await?;
+    // the rights at a room made just now come with a fresh context
+    let ctx = m.store.ctx(r.ctx.tenant, r.ctx.me()).await?;
     Ok(Json(m.store.settings_one(&ctx, &module, &r.lang).await?))
 }
 

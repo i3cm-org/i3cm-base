@@ -618,6 +618,16 @@ impl i3cm_store::OrderRunner for HookRunner {
         Box::pin(execute_with(&self.inner, store, ctx, order))
     }
 
+    fn run_in<'a>(&'a self, store: &'a Store, session: Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
+        Box::pin(async move {
+            if order.ops.is_empty() {
+                session.abort().await;
+                return Err(BaseError::invalid("order.empty", "order without operations"));
+            }
+            execute_session(&self.inner, store, session, ctx, order).await
+        })
+    }
+
     fn lifecycle<'a>(&'a self, store: &'a Store, session: Session, tenant: Uuid, module: &'a str, on: &'a str, params: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
         Box::pin(async move {
             let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
@@ -796,7 +806,7 @@ fn hooks_for_link<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, p
             if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) {
+            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -827,12 +837,18 @@ fn hooks_for<'a>(model: &'a Model, inactive: &BTreeSet<String>, on: &str, phase:
             {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) {
+            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
                 out.push((m.name.as_str(), h));
             }
         }
     }
     out
+}
+
+/// Whether an object of `types` is the settings of a module other than `module`: its hooks do not
+/// run on them (a person's settings reach module code only of their own module).
+fn foreign_settings(model: &Model, types: &[String], module: &str) -> bool {
+    types.iter().any(|t| model.is_settings(t) && t != i3cm_core::catalog::PERSON_SETTINGS && Model::module_of(t) != module)
 }
 
 /// The object an operation changes, if it already exists (for filter transitions).
@@ -966,7 +982,14 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         sess.push_event(e);
                     }
                 }
-                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m)).collect();
+                let types: Vec<String> = {
+                    let g = shared.session.lock().await;
+                    match g.as_ref() {
+                        Some(sess) => shared.store.types_in(sess.client(), ctx.tenant, id).await?,
+                        None => vec![],
+                    }
+                };
+                let run: Vec<&(String, HookDef)> = b.hooks.iter().filter(|(m, h)| h.on == on && !ctx.inactive.contains(m) && !foreign_settings(&rt.model, &types, m)).collect();
                 for (module, h) in run {
                     fired = true;
                     ran = true;
@@ -1141,6 +1164,9 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     let writable = writable && !source;
     // tickets need no grant: whoever holds one may attach it, the rights on the object decide
     let _ = grant;
+    // the person's settings reach module code only for its own module
+    let mut ctx = ctx;
+    ctx.subject = ctx.subject.for_module(&module);
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }

@@ -189,9 +189,16 @@ pub fn check(m: &Model) -> Result<()> {
                 return Err(err(id, "a module declares at most one subtype of this type").with("module", module.name.clone()).with("type", base).with("types", own.join(", ")));
             }
         }
+        if module.name != "base" && module.carriers.iter().any(|c| c.profiles.iter().any(|p| p == crate::catalog::SELF_PROFILE)) {
+            return Err(err("profile.reserved", "a module's carrier may not hold the person's own profile").with("module", module.name.clone()).with("profile", crate::catalog::SELF_PROFILE));
+        }
         for r in &module.profiles {
             if !profile_names.insert(r.name.clone()) {
                 return Err(err("profile.duplicate", "profile defined twice").with("profile", r.name.clone()));
+            }
+            // the person's own profile is the kernel's, at the person's own room only
+            if module.name != "base" && r.includes.iter().any(|i| i == crate::catalog::SELF_PROFILE) {
+                return Err(err("profile.reserved", "a module's profile may not include the person's own profile").with("profile", r.name.clone()).with("include", crate::catalog::SELF_PROFILE));
             }
             if r.assign.as_deref().is_some_and(|a| !crate::catalog::PROFILE_ASSIGN.contains(&a)) {
                 return Err(err("profile.bad_assign", "assign is person, account or data").with("profile", r.name.clone()).with("assign", r.assign.clone().unwrap_or_default()));

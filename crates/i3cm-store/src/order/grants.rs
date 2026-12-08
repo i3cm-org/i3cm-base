@@ -9,7 +9,7 @@
 
 use super::{denied, Exec, GROUP_MEMBERSHIP};
 use crate::context::db;
-use crate::read::{anc_path, state_of, types_of};
+use crate::read::{anc_path, types_of};
 use crate::schema::{ref_table, type_table};
 use crate::Store;
 use i3cm_core::catalog::{Art, Model, Sign, PERSON_SETTINGS, SELF_PROFILE};
@@ -237,6 +237,10 @@ impl Exec<'_> {
         let reason = if !self.parks_of_rooms(&[room]).await?.is_empty() {
             "park"
         } else if !self.personal_of_rooms(&[room]).await?.is_empty() {
+            // someone else learns nothing about the room
+            if self.ctx.subject.personal != room {
+                return Err(denied(Art::Grant, ASSIGNMENT));
+            }
             "personal"
         } else {
             return Ok(());
@@ -244,27 +248,39 @@ impl Exec<'_> {
         Err(BaseError::not_found("grant.reserved", "the assignment is reserved").with("room", room.to_string()).with("reason", reason))
     }
 
-    /// What ends with account `id`: its own room and every live object lying there (its
-    /// settings, the assignment of `base:self`), the room last; empty for an account without one.
-    pub(super) async fn personal_cascade(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        let Some(room) = self.tx.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&self.tenant(), &id]).await.map_err(db)?.map(|r| r.get::<_, Uuid>(0)) else {
+    /// The live own rooms of the accounts among `ids` (sorted).
+    pub(super) async fn personal_rooms_of(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows = self
+            .tx
+            .query(
+                "SELECT r.room_id FROM person_room r JOIN object_state s ON s.tenant_id=r.tenant_id AND s.object_id=r.room_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE r.tenant_id=$1 AND r.account = ANY($2) ORDER BY 1",
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// What ends with the own rooms `rooms`: every live object lying there (the settings, the
+    /// assignment of `base:self`), then the rooms.
+    pub(super) async fn personal_cascade(&self, rooms: &[Uuid]) -> Result<Vec<Uuid>> {
+        if rooms.is_empty() {
             return Ok(vec![]);
-        };
+        }
         let mut out: Vec<Uuid> = self
             .tx
             .query(
                 "SELECT DISTINCT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL ORDER BY 1",
-                &[&self.tenant(), &room],
+                 WHERE p.tenant_id=$1 AND p.room_id = ANY($2) AND p.valid_to IS NULL AND NOT (p.object_id = ANY($2)) ORDER BY 1",
+                &[&self.tenant(), &rooms],
             )
             .await
             .map_err(db)?
             .iter()
             .map(|r| r.get(0))
             .collect();
-        if state_of(self.tx, self.tenant(), room, None).await?.is_some_and(|s| s.deleted.is_none()) {
-            out.push(room);
-        }
+        out.extend(rooms.iter().copied());
         Ok(out)
     }
 
@@ -318,6 +334,10 @@ impl Exec<'_> {
     /// (`settings.exists`). Checks of the same room and type wait for each other.
     pub(super) async fn check_personal<'a>(&self, room: Uuid, types: impl IntoIterator<Item = &'a String>, id: Uuid) -> Result<()> {
         for t in types {
+            // someone else learns nothing about the room (as for any room without rights there)
+            if !self.kernel() && self.ctx.subject.personal != room {
+                return Err(denied(Art::Create, t));
+            }
             // the kernel puts the assignment of `base:self` there
             if self.kernel() && !self.m.is_settings(t) {
                 continue;

@@ -197,6 +197,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("path.unknown_step", "use a reference end or attribute of the type at this step"),
     ("path.unknown_text", "use a text type the catalog defines"),
     ("precondition.bad_if_match", "send If-Match with the ETag of the object read earlier"),
+    ("profile.reserved", "base:self is assigned by the kernel at a person's own room only; give the profile the rights it needs instead"),
     ("profile.guardian_not_allowed", "only the module base brings guardian profiles; give the profile the rights it needs instead"),
     ("profile.foreign_room", "name only rooms of modules the module requires"),
     ("assignment.alone", "create a base:Assignment in an order of its own: the assignment and the link of its holder"),

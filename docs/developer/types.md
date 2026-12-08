@@ -108,7 +108,8 @@ a profile contains. A right acts at its room and on everything that lies below i
 conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
 that moves rooms names them on `base:Room`. `assign` (`"person"` by default, `"account"` or
-`"data"`) says who the profile is meant for; `GET /v1/profiles` reports it.
+`"data"`) says who the profile is meant for, a hint for user interfaces the kernel does not check
+when the profile is assigned; `GET /v1/profiles` reports it.
 
 ## Settings and configuration
 
@@ -116,9 +117,10 @@ The base brings two abstract types (`@noFreeze`) for modules to derive from, eac
 module (`settings.multiple`, `config.multiple`):
 
 ```ts
+import { ns, Text } from "@i3cm/lib";
 import { PersonSettings, ModuleConfig } from "@i3cm/base";
 
-/** What each person sets for the module: one object per person, in the person's own room. */
+/** What each person sets for the module: one object per person, in the person's personal room. */
 @ns("demo")
 export class Settings extends PersonSettings {
   signature?: Text<"MD">;
@@ -134,10 +136,13 @@ export class Config extends ModuleConfig {
 
 * `base:PersonSettings` has no attributes of its own and the reference `person`
   (`Ref<PersonAccount, "settings">`), which `PUT /v1/settings/{module}` links. Its objects lie in
-  the person's own room; only the person reaches them ([API](api.md#settings-of-a-person)).
+  the person's personal room; only the person reaches them, and module code only those of its own
+  module ([API](api.md#settings-of-a-person)).
 * `base:ModuleConfig` has the reference `colorScheme` (`Ref<AnyObject, "colorSchemeOf">`, at most
-  one target): the color scheme chosen for the module. The tenant holds at most one live object
-  of each subtype (`config.exists`).
+  one target): the color scheme chosen for the module. The kernel does not check what it points
+  to; a module checks it in a hook ([modules](modules.md#settings-configuration-and-color)). The
+  tenant holds at most one live object of each subtype (`config.exists`). A profile that writes
+  the configuration names the subtype and `base:ModuleConfig`.
 * A person's choice of a color scheme is a reference in the settings of the color scheme module;
   the kernel knows it as nothing more.
 * Types declare no default values: settings before the first write are `{}`.

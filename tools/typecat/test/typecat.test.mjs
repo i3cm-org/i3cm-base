@@ -772,6 +772,8 @@ test("settings, configuration, color start and profile assign", () => {
   // a negative number is no literal to typecat
   fails(head(`export const color = { start: -1 };\n`), "typecat.literal_expected");
   fails(head().replace(`assign: "account"`, `assign: "robot"`), "profile.bad_assign");
+  fails(head().replace(`assign: "account", rights: []`, `assign: "account", rights: [], includes: ["base:self"]`), "profile.reserved");
+  fails(head(`export const carriers = [{ name: "system", profiles: ["base:self"] }];\n`), "profile.reserved");
   fails(head(), "settings.multiple", types + `@ns("x") export class More extends Settings { more?: string; }\n`);
   fails(head(), "settings.multiple", types + `@ns("x") export class Other extends PersonSettings { other?: string; }\n`);
   fails(head(), "config.multiple", types + `@ns("x") export class Config2 extends ModuleConfig { other?: string; }\n`);

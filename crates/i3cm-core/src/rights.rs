@@ -108,7 +108,8 @@ impl Decision {
 /// of its placements has an ancestor in `grant` and none has an ancestor in `block`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomSets {
-    /// Everything (guardian): `grant` and `block` are empty then.
+    /// Everything (guardian): `block` is empty then, `grant` holds only the person's own room when
+    /// a right of the person reaches it (it lies outside the root).
     pub all: bool,
     pub grant: Vec<Uuid>,
     pub block: Vec<Uuid>,
@@ -156,6 +157,19 @@ impl Subject {
         self.account.is_nil() || self.root.is_nil() || places.is_empty() || places.iter().any(|p| p.contains(&self.root))
     }
 
+    /// The subject as module code of `module` acts with it: the person's own profile covers
+    /// only that module's settings, never those of other modules.
+    pub fn for_module(&self, module: &str) -> Subject {
+        let mut s = self.clone();
+        for rights in s.rights.values_mut() {
+            for r in rights.iter_mut().filter(|r| r.profile == crate::catalog::SELF_PROFILE) {
+                r.types.retain(|t| crate::catalog::Model::module_of(t) == module);
+            }
+            rights.retain(|r| r.profile != crate::catalog::SELF_PROFILE || !r.types.is_empty());
+        }
+        s
+    }
+
     /// The kernel itself (module sync, tenant setup): a guardian without an account.
     pub fn kernel(&self) -> bool {
         self.guardian && self.account.is_nil()
@@ -168,7 +182,15 @@ impl Subject {
     /// The rooms at which `art` on `type_name` is granted and blocked (see [`RoomSets`]).
     pub fn room_sets(&self, art: Art, type_name: &str) -> RoomSets {
         if self.guardian {
-            return RoomSets { all: true, ..Default::default() };
+            // the guardian role reaches what lies under the root; the person's own room lies
+            // outside it and is reached through the person's own rights there
+            let mut out = RoomSets { all: true, ..Default::default() };
+            let own = !self.personal.is_nil()
+                && self.carriers.iter().any(|c| self.rights.get(c).into_iter().flatten().any(|r| r.sign == Sign::Plus && r.room == self.personal && r.covers(art, type_name)));
+            if own {
+                out.grant.push(self.personal);
+            }
+            return out;
         }
         let mut out = RoomSets::default();
         for c in &self.carriers {

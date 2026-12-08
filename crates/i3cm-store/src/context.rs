@@ -96,7 +96,7 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
             return BaseError::conflict("order.retry", "another order is changing the same objects").hint("repeat the order (with the same Idempotency-Key)");
         }
         // a second live configuration of a module in the tenant (the index of `catalog_ddl`)
-        if dbe.code().code() == "23505" && dbe.constraint().is_some_and(|c| c.ends_with("_config_one")) {
+        if dbe.code().code() == "23505" && dbe.constraint().is_some_and(|c| c.starts_with(crate::schema::CONFIG_INDEX_PREFIX)) {
             return BaseError::conflict("config.exists", "the module's configuration exists already in this tenant").hint("update the existing configuration object (GET /v1/modules/{module}/config)");
         }
         if dbe.code().code() == "23505" {

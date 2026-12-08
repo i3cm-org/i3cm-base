@@ -1141,41 +1141,59 @@ their status.
 
 A module may declare settings each person makes for themselves: one subtype of
 `base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
-ordinary object of that type, one per module, in the person's own room: a room outside the tree
-under the root, made at the first write, where the kernel assigns the person `base:self` (`read`,
-`write`, `create`, `history` on the settings of every module). The person reads and writes the
-object like any other (`GET /v1/objects/{id}`, orders, `GET /v1/types/{type}/objects`, views,
-`grep`, the mount); the routes below are shorthands.
+ordinary object of that type, one per module, in the person's personal room: a room outside the
+tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
+assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
+module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+`GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
+order creates settings only in a personal room that exists already (its id is `room` in
+`GET /v1/settings`).
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/settings` | the caller's settings of every active module that declares some: `[{"module", "type", "id", "version", "values", "room"?}]`; before the first write `id` is null, `version` 0 and `values` the defaults of the type (types declare none: `{}`); `room` once the caller's room exists |
+| `GET /v1/settings` | the caller's settings of every active module that declares some: `[{"module", "type", "id", "version", "values", "room"?}]`; before the first write `id` is null, `version` 0 and `values` the defaults of the type (types declare none: `{}`); `room` once the caller's personal room exists |
 | `GET /v1/settings/{module}` | one of them |
-| `PUT /v1/settings/{module}` | `{"values": {…}, "expectVersion"?: n}`: makes the caller's room and the object when they are missing, or writes a new version of the object; an order of the caller, checked like an `update` against the type, with the module's hooks; answers like `GET`. `expectVersion` is the `version` read (0 before the first write) |
+| `PUT /v1/settings/{module}` | `{"values": {…}, "expectVersion"?: n}`: one order of the caller, with the module's hooks, in one transaction. It makes the personal room and the object when they are missing, or updates the object; answers like `GET`. `values` are checked like an `update` against the type: attributes not named keep their values, `null` clears one. There is no delete: the object lasts as long as the account. `expectVersion` is the `version` read (0 before the first write) |
+
+A refused `PUT` leaves nothing behind, a personal room it would have made included. The writes of
+one person's settings take turns: of two first writes at once, the second updates the object the
+first made, or answers `version.changed` when it gave `expectVersion: 0`.
 
 Errors: `settings.no_type` (404: the module is unknown, not active or declares no settings),
 `settings.not_person` (409: the caller is an agent or a drone; they have no settings),
 `version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
-not fit the type, a hook refusing). In orders: a second object of the same type in the room is
-`settings.exists` (409), any other type there `personal.type_not_allowed` (409), an assignment
-there `grant.reserved`, and `place`, `move` or a room `move` across the room's boundary
-`room.park_boundary`.
+not fit the type, a hook refusing). In orders of the person: a second object of the same type in
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
+nothing about the room.
 
 Nobody else reaches the settings through the kernel: not another person, not the tenant
-administrator or the guardian role, not a right or a block at the root, not the look into park rooms (`GET /v1/park/{module}/objects`),
-not module code acting as its carrier. They end with the account (deleting it deletes the
-room and the settings); when a module is deactivated or drops its type, the objects stay. The
-operator reads them in the database; secrets do not belong in settings.
+administrator or the guardian role, not a right at the root, not the look into park rooms
+(`GET /v1/park/{module}/objects`), not module code acting as its carrier. Nor does a block at the
+root take them from the person: unlike park rooms, the personal room is not covered by it. Module
+code sees a person's settings only of its own module: a handle of module code reads the settings
+of the person whose order it runs in for its own module only, and hooks of a module do not run on
+the settings of other modules (neither type hooks nor filter hooks).
+
+Values follow the limits of any attribute of the type; there is one settings object per person
+and module. The settings end with the account: deleting it (also as a part of another object)
+deletes the personal room and the settings; purging the account removes them for good (see the
+[operator](../operator/tokens-backup-fuse.md#backups)). When a module is deactivated or drops its
+type, the objects stay. The operator reads them in the database; secrets do not belong in
+settings.
 
 ### Configuration of a module
 
 A module may declare its configuration in the tenant: one subtype of `base:ModuleConfig`. The
 tenant holds at most one live object of it: a second one is `config.exists` (409), also when two
 orders create one at the same time (one of them gets through). The module decides where the object
-lies (a room it declares under the root, not its park room) and who writes it (its profiles); it is
-created by the module (an `activate` hook) or at the first write, never by the kernel.
-`colorScheme` links the color scheme chosen for the module; the kernel does not check the target's
-type (the color scheme module does, in a hook), and deleting the target ends the link.
+lies (a room it declares under the root, not its park room); it is created by the module (an
+`activate` hook) or at the first write, never by the kernel. As it lies in the tree, tenant
+administrators (the guardian role) and rights at the root reach it as well; the module's profiles
+add who else reads or writes it. `colorScheme` links the color scheme chosen for the module; the
+kernel does not check what it points to (a module checks it in a hook), and deleting the target
+ends the link.
 
 `GET /v1/modules/{module}/config` answers the object (as `GET /v1/objects/{id}`) for a caller who
 may read it, `404 object.not_found` for everyone else and when there is none, and

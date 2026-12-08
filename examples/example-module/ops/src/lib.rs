@@ -109,6 +109,15 @@ impl Guest for Example {
             // 0.9: a search with the rights of the handle
             #[cfg(feature = "v09")]
             "search" => conn.search(&args.to_string()),
+            // an object by id; as a hook: refuse, saying whether the object could be read
+            "peekSettings" => {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                let read = conn.get(&id);
+                if args["phase"].is_string() {
+                    return Err(json!({ "error_id": "example.hook_ran", "description": "a hook ran", "params": { "id": id, "read": read.is_ok() } }).to_string());
+                }
+                read
+            }
             // before linking the configuration's color scheme: only a label will do
             "checkScheme" => {
                 let other = args["other"].as_str().unwrap_or_default();

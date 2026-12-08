@@ -218,7 +218,11 @@ impl Store {
             // room, may be taken as if)
             out.push("true".to_string());
         } else if a.sets.all {
-            params.push(Box::new(vec![a.root]));
+            // under the root, and the rooms outside it a right of the caller's own reaches (the
+            // person's own room)
+            let mut rooms = vec![a.root];
+            rooms.extend(a.sets.grant.iter().copied().filter(|r| *r != a.root));
+            params.push(Box::new(rooms));
             out.push(placed_below(params.len()));
         } else if !a.sets.grant.is_empty() {
             params.push(Box::new(a.sets.grant.clone()));

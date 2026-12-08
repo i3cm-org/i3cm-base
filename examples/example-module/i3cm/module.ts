@@ -82,6 +82,8 @@ export const operations: OperationDef[] = [
   { name: "stampMe" },
   /** Two orders in one operation, answering what each returned (`conflicts`). */
   { name: "uniqueProbe" },
+  /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
+  { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */
   { name: "checkScheme", hookOnly: true },
 ];

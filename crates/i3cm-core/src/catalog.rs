@@ -570,6 +570,8 @@ pub struct Model {
     pub bundled: Vec<String>,
     /// Per type part, the placements a part has through its wholes (see [`Model::whole_plan`]).
     whole_plans: std::sync::Mutex<HashMap<String, std::sync::Arc<Vec<WholeOrigin>>>>,
+    /// Per module, its subtypes of `base:PersonSettings` and `base:ModuleConfig` (filled once).
+    module_subtypes: HashMap<(String, &'static str), String>,
     /// The checked code of the modules loaded from a trusted package or from the image's bundle:
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
@@ -702,8 +704,15 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), module_subtypes: HashMap::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
         crate::checker::check(&m)?;
+        let mut subtypes = HashMap::new();
+        for base in [PERSON_SETTINGS, MODULE_CONFIG] {
+            for t in m.catalog.types.iter().filter(|t| t.name != base && m.is_a(&t.name, base)) {
+                subtypes.entry((t.ns.clone(), base)).or_insert_with(|| t.name.clone());
+            }
+        }
+        m.module_subtypes = subtypes;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
             for r in &p.rights {
@@ -853,7 +862,12 @@ impl Model {
     /// The subtype of `base` (`base:PersonSettings`, `base:ModuleConfig`) that `module` declares,
     /// if any (typecat and the checker allow at most one).
     pub fn module_subtype(&self, module: &str, base: &str) -> Option<&str> {
-        self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str())
+        let base: &'static str = match base {
+            PERSON_SETTINGS => PERSON_SETTINGS,
+            MODULE_CONFIG => MODULE_CONFIG,
+            _ => return self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str()),
+        };
+        self.module_subtypes.get(&(module.to_string(), base)).map(String::as_str)
     }
 
     /// The type of the person settings `module` declares, if any.

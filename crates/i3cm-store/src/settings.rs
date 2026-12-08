@@ -128,9 +128,9 @@ impl Store {
         self.settings_entry_on(&**c, ctx, module, &t, lang).await
     }
 
-    /// The settings module code may read (on the order's connection): those
-    /// of the handle's account for `module`, only when the account is a person who made the
-    /// request itself; otherwise none.
+    /// The settings module code of `module` reads (on the order's connection): those of the
+    /// handle's account for its own module only, when the account is a person who made the
+    /// request itself; otherwise none. The handle's rights decide as for any read.
     pub async fn settings_for_code<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<Option<Value>> {
         if !ctx.requested || ctx.subject.account.is_nil() || ctx.inactive.contains(module) {
             return Ok(None);
@@ -146,50 +146,79 @@ impl Store {
         Ok(Some(v))
     }
 
-    /// The person's own room, made with the assignment of `base:self` there when it is missing
-    /// (one transaction of the kernel; two first uses at once make one room). Returns the room
-    /// and whether it was made now.
-    pub async fn ensure_personal_room(&self, ctx: &Ctx) -> Result<(Uuid, bool)> {
-        let (tenant, account) = (ctx.tenant, ctx.me());
+    /// `PUT /v1/settings/{module}`: one order of the caller, with the module's hooks. In the same
+    /// transaction it makes the caller's own room (with the assignment of `base:self` there) when
+    /// it is missing, so a refused order leaves nothing behind. The writes of one person's
+    /// settings take turns: of two first writes at once, the second updates the object the first
+    /// made (or answers `version.changed` when it expected version 0).
+    pub async fn put_settings(&self, ctx: &Ctx, module: &str, values: Map<String, Value>, expect: Option<i64>) -> Result<()> {
+        let t = self.settings_type_for(ctx, module)?;
         {
             let c = self.client().await?;
-            if !self.is_person_on(&**c, tenant, account).await? {
+            if !self.is_person_on(&**c, ctx.tenant, ctx.me()).await? {
                 return Err(not_person());
             }
-            if let Some(r) = self.personal_room_on(&**c, tenant, account).await? {
-                return Ok((r, false));
+        }
+        let mut tries = 0;
+        loop {
+            match self.put_settings_once(ctx, &t, values.clone(), expect).await {
+                Err(e) if e.error_id == "order.retry" && tries == 0 => tries += 1,
+                other => return other,
             }
         }
-        let mut kctx = Ctx {
-            tenant,
-            subject: Subject { guardian: true, ..Default::default() },
-            root: ctx.root,
-            inactive: ctx.inactive.clone(),
-            development: ctx.development,
-            time_zone: ctx.time_zone.clone(),
-            search_configs: None,
-            order: Default::default(),
-            requested: false,
-        };
-        let mut sess = self.begin(&kctx, &crate::session::Audit { module: None, function: Some("settings".into()), tool: None }).await?;
-        let res: Result<(Uuid, bool)> = async {
+    }
+
+    async fn put_settings_once(&self, ctx: &Ctx, t: &str, values: Map<String, Value>, expect: Option<i64>) -> Result<()> {
+        let (tenant, account) = (ctx.tenant, ctx.me());
+        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("settings".into()), tool: None }).await?;
+        let prepared: Result<(Ctx, crate::order::Order)> = async {
             sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")]).await.map_err(db)?;
-            if let Some(r) = self.personal_room_on(sess.client(), tenant, account).await? {
-                return Ok((r, false));
+            let room = match self.personal_room_on(sess.client(), tenant, account).await? {
+                Some(r) => r,
+                None => {
+                    let mut kctx = Ctx {
+                        tenant,
+                        subject: Subject { guardian: true, ..Default::default() },
+                        root: ctx.root,
+                        inactive: ctx.inactive.clone(),
+                        development: ctx.development,
+                        time_zone: ctx.time_zone.clone(),
+                        search_configs: None,
+                        order: Default::default(),
+                        requested: false,
+                    };
+                    let room = self.create_outside_room(&mut sess, tenant, "self").await?;
+                    sess.client().execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room]).await.map_err(db)?;
+                    for op in crate::order::assignment_ops("self", SELF_PROFILE, account, Some(room)) {
+                        sess.apply(self, &mut kctx, &op).await?;
+                    }
+                    room
+                }
+            };
+            // the caller's rights as they stand in this transaction (with the room made now)
+            let mut pctx = ctx.clone();
+            pctx.subject = self.ctx_on(sess.client(), tenant, account).await?.subject;
+            let mut order = crate::order::Order { ops: vec![], ..Default::default() };
+            match self.settings_object_on(sess.client(), tenant, room, t).await? {
+                Some(id) => {
+                    if let Some(v) = expect {
+                        pctx.order.expect.insert(id, v);
+                    }
+                    order.ops.push(Op::Update { id: id.to_string(), types: BTreeMap::from([(t.to_string(), values)]) });
+                }
+                None => {
+                    if let Some(v) = expect.filter(|v| *v != 0) {
+                        return Err(BaseError::conflict("version.changed", "the object was changed since it was read").with("expected", v.to_string()).with("current", "0"));
+                    }
+                    order.ops.push(Op::Create { local: Some("settings".into()), room: Some(room.to_string()), types: BTreeMap::from([(t.to_string(), values)]) });
+                    order.ops.push(Op::Link { reference: SETTINGS_PERSON.into(), from: "settings".into(), to: account.to_string(), rank: None });
+                }
             }
-            let room = self.create_outside_room(&mut sess, tenant, "self").await?;
-            sess.client().execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room]).await.map_err(db)?;
-            for op in crate::order::assignment_ops("self", SELF_PROFILE, account, Some(room)) {
-                sess.apply(self, &mut kctx, &op).await?;
-            }
-            Ok((room, true))
+            Ok((pctx, order))
         }
         .await;
-        match res {
-            Ok((room, made)) => {
-                sess.finish(self, &mut kctx, made).await?;
-                Ok((room, made))
-            }
+        match prepared {
+            Ok((mut pctx, order)) => self.execute_in_session(sess, &mut pctx, &order).await.map(|_| ()),
             Err(e) => {
                 sess.abort().await;
                 Err(e)
@@ -213,32 +242,6 @@ impl Store {
         Ok(id)
     }
 
-    /// The order `PUT /v1/settings/{module}` runs as the caller: an update of the existing object
-    /// (with the expected version), or the creation of one in the caller's room `room`, linked to
-    /// the caller. `expect` names the version the caller read (0: none yet); it must match.
-    pub async fn settings_order(&self, ctx: &Ctx, module: &str, room: Uuid, values: Map<String, Value>, expect: Option<i64>) -> Result<crate::order::Order> {
-        let t = self.settings_type_for(ctx, module)?;
-        let c = self.client().await?;
-        let existing = self.settings_object_on(&**c, ctx.tenant, room, &t).await?;
-        let mut order = crate::order::Order { ops: vec![], ..Default::default() };
-        match existing {
-            Some(id) => {
-                if let Some(v) = expect {
-                    order.expect.insert(id.to_string(), v);
-                }
-                order.ops.push(Op::Update { id: id.to_string(), types: BTreeMap::from([(t, values)]) });
-            }
-            None => {
-                if let Some(v) = expect.filter(|v| *v != 0) {
-                    return Err(BaseError::conflict("version.changed", "the object was changed since it was read").with("expected", v.to_string()).with("current", "0"));
-                }
-                order.ops.push(Op::Create { local: Some("settings".into()), room: Some(room.to_string()), types: BTreeMap::from([(t, values)]) });
-                order.ops.push(Op::Link { reference: SETTINGS_PERSON.into(), from: "settings".into(), to: ctx.me().to_string(), rank: None });
-            }
-        }
-        Ok(order)
-    }
-
     /// `GET /v1/modules/{module}/config`: the module's configuration in the tenant, if the
     /// caller may read it (`object.not_found` otherwise, also when there is none);
     /// `config.no_type` for a module that is unknown, not active or declares none.
@@ -248,22 +251,28 @@ impl Store {
         };
         let c = self.client().await?;
         let tb = type_table(self.model.require_type(t)?);
-        let found: Option<Uuid> = c
-            .query_opt(
+        // one live object per tenant; where an earlier state left several, the first readable
+        let found: Vec<Uuid> = c
+            .query(
                 &format!(
                     "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL ORDER BY x.object_id LIMIT 1"
+                     WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL ORDER BY x.object_id LIMIT 20"
                 ),
                 &[&ctx.tenant],
             )
             .await
             .map_err(db)?
-            .map(|r| r.get(0));
-        let missing = || BaseError::not_found("object.not_found", "object not found").with("module", module.to_string());
-        let Some(id) = found else { return Err(missing()) };
-        if !self.readable_on(&**c, ctx, id).await? {
-            return Err(missing());
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let mut readable = None;
+        for id in found {
+            if self.readable_on(&**c, ctx, id).await? {
+                readable = Some(id);
+                break;
+            }
         }
+        let Some(id) = readable else { return Err(BaseError::not_found("object.not_found", "object not found").with("module", module.to_string())) };
         self.view(&**c, ctx, id, None, lang).await
     }
 }

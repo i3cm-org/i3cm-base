@@ -5591,9 +5591,30 @@ fn settings_are_the_persons_own_objects() {
         }
         let (code, v) = e.get("/v1/park/base/objects").await;
         assert!(code != 200 || !v.to_string().contains(&id), "{v}");
+        // the administrator (a guardian) finds their own settings like anyone else: by id, in
+        // lists of the type, with a filter and in the mount
+        let ls = |token: String| {
+            let e = &e;
+            async move { call(e, Method::POST, &token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", "/_type/example:Settings"]}))).await }
+        };
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["stdout"].as_str().map(str::trim), Some(""), "none yet: {v}");
+        let (code, v) = call(&e, Method::PUT, &e.token, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/types/example:Settings/objects").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own) && !v.to_string().contains(&id), "{v}");
+        let (code, v) = e.get("/v1/types/example:Settings/objects?where=notify%20%3D%20true").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own), "{v}");
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["stdout"].as_str().unwrap_or_default().trim().is_empty(), "{v}");
         // assignments there are the kernel's; nothing crosses the boundary
         let (code, v) = e.post("/v1/assignments", json!({"profile": "example:writer", "carrier": p1, "room": room})).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "someone else learns nothing of the room: {v}");
         let (code, v) = e.post("/v1/assignments", json!({"profile": "base:self", "carrier": p1})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "outside"}}}]})).await;
@@ -5624,7 +5645,7 @@ fn settings_are_the_persons_own_objects() {
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p1}]})).await;
         assert_eq!(code, 200, "{v}");
         let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
-        assert_eq!(rooms, 0);
+        assert_eq!(rooms, 1, "kept until the account is purged");
         for gone in [&id, &room] {
             let live: i64 = c
                 .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
@@ -5636,6 +5657,153 @@ fn settings_are_the_persons_own_objects() {
         let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
         assert_eq!(grants, 0, "the assignment of base:self ended too");
         assert!(e.store.room_grant_mismatches(e.tenant).await.unwrap().is_empty());
+        // purging the account takes the room and everything that lay there along
+        let tname: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let r = e.store.purge_object(&tname, uuid::Uuid::parse_str(&p1).unwrap(), Some(&tname), "test").await.unwrap();
+        let ids = r["purged"]["ids"].to_string();
+        assert!(ids.contains(&id) && ids.contains(&room), "{r}");
+        for gone in [&p1, &id, &room] {
+            let n: i64 = c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()]).await.unwrap().get(0);
+            assert_eq!(n, 0, "{gone} purged");
+        }
+        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        assert_eq!(rooms, 0);
+    });
+}
+
+/// `PUT /v1/settings/{module}` is one transaction: a refused write leaves no room behind. Two
+/// first writes at once make one object (the second updates it, or answers `version.changed`
+/// when it expected version 0). Named values change, the others stay; `null` clears one.
+#[test]
+fn writing_settings_is_one_transaction_and_takes_turns() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("put-a-{n}"), &[]).await;
+        let room = |token: String| {
+            let e = &e;
+            async move { call(e, Method::GET, &token, "/v1/settings/example", None).await.1["room"].clone() }
+        };
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        assert!(room(t1.clone()).await.is_null(), "a refused first write leaves no room");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert!(room(t1.clone()).await.is_null());
+        // two first writes at once
+        let put = |token: String, body: Value| {
+            let e = &e;
+            async move { call(e, Method::PUT, &token, "/v1/settings/example", Some(body)).await }
+        };
+        let (a, b) = tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
+        assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
+        assert_eq!(a.1["id"], b.1["id"], "one object");
+        let (_, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("s")), "both writes kept: {v}");
+        // null clears a value, the others stay
+        let (code, v) = put(t1.clone(), json!({"values": {"signature": null}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"].get("signature").is_none_or(Value::is_null)), (Some(true), true), "{v}");
+        let (_, t2) = person(&e, &format!("put-b-{n}"), &[]).await;
+        let (a, b) = tokio::join!(put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})), put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0})));
+        let mut codes = [(a.0, a.1["error_id"].as_str().map(str::to_string)), (b.0, b.1["error_id"].as_str().map(str::to_string))];
+        codes.sort();
+        assert_eq!(codes, [(200, None), (409, Some("version.changed".to_string()))], "{a:?} {b:?}");
+    });
+}
+
+/// Catalog with a second module that has settings and no code, hooks of the example module on
+/// settings (a filter on the second module's type, a type hook on every module's settings), an
+/// account that can be a part of a label, and settings and notes that can be parts of each other.
+fn settings_catalog() -> PathBuf {
+    catalog_variant("settings", |cat| {
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
+            "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
+            "target": {"type": "example:Label", "end": "unitMembers", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Settings.whole", "holder": {"type": "example:Settings", "end": "whole", "min": 0, "max": 1},
+            "target": {"type": "example:Note", "end": "settingsParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Note.ofSettings", "holder": {"type": "example:Note", "end": "ofSettings", "min": 0, "max": 1},
+            "target": {"type": "example:Settings", "end": "noteParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+    })
+}
+
+fn settings_db() -> String {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| db_named("settings_test")).clone()
+}
+
+/// Module code sees a person's settings only of its own module: hooks of other modules do not run
+/// on them, and a handle of another module cannot read them, not even in the person's own request.
+/// Parts do not carry settings out of the person's room nor objects into it. Deleting an account
+/// that is a part of something ends its room and settings as well.
+#[test]
+fn settings_stay_with_their_module_their_room_and_their_account() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::with_catalog(&settings_catalog(), &settings_db()).await;
+        e.activate().await;
+        let n = rand_u128();
+        let (p1, t1) = person(&e, &format!("iso-a-{n}"), &["example:writer"]).await;
+        // the second module's settings: the example module's hooks do not run on them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": true}}))).await;
+        assert_eq!(code, 200, "the filter hook of another module did not run: {v}");
+        let second = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": false}}))).await;
+        assert_eq!(code, 200, "the type hook of another module did not run: {v}");
+        // the example module's own: its hook runs and reads them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["read"].as_bool()), (400, Some("example.hook_ran"), Some(true)), "{v}");
+        // an operation of the example module, in the person's own request
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": own}))).await;
+        assert_eq!(code, 200, "its own module's settings: {v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": second}))).await;
+        assert!((400..500).contains(&code), "another module's settings: {code} {v}");
+        // parts cross no boundary: settings into the tree, a note into the person's room
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "a whole"}}}]}))).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Settings.whole", "from": own, "to": note}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Note.ofSettings", "from": note, "to": own}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [
+            {"op": "create", "ref": "m", "types": {"example:Note": {"title": "new part"}}},
+            {"op": "link", "reference": "example:Note.ofSettings", "from": "m", "to": own}]}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        // an account that is a part of a label ends with it, its room and settings too
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("unit-{n}")}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let label = v["created"]["l"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:PersonAccount.unit", "from": p1, "to": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = call(&e, Method::GET, &t1, "/v1/settings/example", None).await.1["room"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        for gone in [&p1, &own, &second, &room] {
+            let live: i64 = c
+                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(live, 0, "{gone} ended with the label");
+        }
+        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        assert_eq!(grants, 0);
     });
 }
 
