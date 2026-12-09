@@ -419,8 +419,12 @@ impl Store {
     /// Create or extend the schema; returns whether the trigram index, the full-text index and
     /// the configuration `german_compound` are available.
     async fn migrate(&self) -> Result<(bool, bool, bool)> {
-        let c = self.client().await?;
-        c.execute("SELECT pg_advisory_lock($1)", &[&schema_ensure::MIGRATION_LOCK]).await.map_err(db)?;
+        // the advisory lock of migrations is a session lock (the one-time migrations below run
+        // transactions of their own); the guard closes the connection instead of returning it to
+        // the pool on any exit that did not release it, cancellation included
+        let mut guard = SessionGuard(Some(self.client().await?));
+        let c = guard.0.as_deref().expect("connection");
+        schema_ensure::lock_session(&**c).await?;
         let res = async {
             // only the statements not applied before run (see `schema_ensure`): DDL takes table
             // locks even when it changes nothing, which deadlocks with a running server's orders
@@ -428,16 +432,16 @@ impl Store {
             let ddl = schema::catalog_ddl(&self.model);
             let mut stmts = schema::statements(schema::SYSTEM);
             stmts.extend(ddl.iter().cloned());
-            // a database set up by an earlier version recorded the whole schema under one
-            // fingerprint: when that is this very schema, its statements count as applied
-            let mut h = <sha2::Sha256 as sha2::Digest>::new();
-            sha2::Digest::update(&mut h, schema::SYSTEM.as_bytes());
-            for stmt in &ddl {
-                sha2::Digest::update(&mut h, stmt.as_bytes());
-            }
             // boxed: keeps the future of `connect` small (callers run it on test threads)
-            Box::pin(schema_ensure::adopt(&**c, &hex::encode(sha2::Digest::finalize(h)), &stmts)).await?;
-            Box::pin(schema_ensure::ensure(&**c, &stmts, schema_ensure::Mode::Locked)).await?;
+            if Box::pin(schema_ensure::due(&**c, &stmts)).await? {
+                // a database set up by an earlier version recorded the whole schema under one
+                // fingerprint: when that is this very schema, its statements count as applied
+                Box::pin(schema_ensure::adopt(&**c, &schema_ensure::whole_hash(schema::SYSTEM, &ddl), &stmts)).await?;
+                Box::pin(schema_ensure::ensure(&**c, &stmts, schema_ensure::Mode::Locked)).await?;
+            }
+            // backfills, at every start: a server of an earlier version may still write rows
+            // without the values they fill in
+            c.batch_execute(schema::BACKFILLS).await.map_err(db)?;
             // the configuration indexes, at every start: one left out because a tenant held two
             // live configurations is made once that is resolved
             self.check_config_indexes(&**c).await?;
@@ -481,8 +485,24 @@ impl Store {
             Ok::<_, BaseError>((trigram, search, compound))
         }
         .await;
-        c.execute("SELECT pg_advisory_unlock($1)", &[&schema_ensure::MIGRATION_LOCK]).await.map_err(db)?;
+        if c.execute("SELECT pg_advisory_unlock($1)", &[&schema_ensure::MIGRATION_LOCK]).await.is_ok() {
+            // released: the connection goes back to the pool
+            guard.0 = None;
+        }
         res
+    }
+}
+
+/// A pooled connection holding the session lock of migrations: dropped while it still holds it
+/// (an error, a cancelled future), it is closed rather than returned to the pool, which releases
+/// the lock and drops every session setting.
+struct SessionGuard(Option<deadpool_postgres::Object>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            drop(deadpool_postgres::Object::take(c));
+        }
     }
 }
 
@@ -491,7 +511,10 @@ async fn extension_index<C: tokio_postgres::GenericClient>(c: &C, ext: &str, ix:
     c.query_one("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname=$1) AND to_regclass($2) IS NOT NULL", &[&ext, &ix])
         .await
         .map(|r| r.get::<_, bool>(0))
-        .unwrap_or(false)
+        .unwrap_or_else(|e| {
+            tracing::warn!(extension = ext, index = ix, error = %e, "could not check whether the extension index exists; making it");
+            false
+        })
 }
 
 /// The error for a deactivated or deleted account.

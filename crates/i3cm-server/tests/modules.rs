@@ -6975,4 +6975,3 @@ fn operator_route_and_module_install_follow_both_switches() {
         assert!(r.warnings.iter().any(|w| w.contains("does not match any trusted key")), "{:?}", r.warnings);
     });
 }
-

@@ -392,14 +392,21 @@ the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI tem
 the modules directory. The module is in force after the next start of the main containers; then tenants
 can activate it.
 
-Installing next to running servers is safe. The installer and every server start run only the schema
-statements the database has not applied yet (each applied statement is recorded by its fingerprint), so
-a current schema takes no table locks and the installer does not wait for, or deadlock with, a
-running server's orders or search index build. When statements are to run (a new module's tables, or a
-kernel upgrade), they hold one advisory lock, so several installers and starting containers apply them
-one after the other, and each statement waits at most 5 seconds for its table lock. It is tried three
-times; then the command or start fails with `database.schema_busy` (exit code 6) and changes nothing
-that it did not finish. Repeat it when the servers are idle, or stop them for the upgrade.
+**Installing next to running servers.** The installer and every server start run only the schema
+statements the database has not applied yet; each applied statement is recorded by its fingerprint in
+the table `schema_state`. Once the servers run the installer's kernel version, an install runs only the
+new module's statements, which create its own tables, so it neither waits for nor deadlocks with a
+running server's orders or search index build. When statements of existing tables are due (a kernel
+upgrade, a module update that adds attributes), they hold one advisory lock, so installers and starting
+containers apply them one after the other, and each statement waits at most 5 seconds for its table
+lock. An install is tried three times in all (about 18 seconds per due statement); then it fails with
+`database.schema_busy` (exit code 6) and installs nothing. Waiting more than 60 seconds for another
+installer or container that is changing the schema ends the same way. Repeat it when the servers are
+idle, or stop them for the upgrade.
+
+A statement is not run again once it is recorded. If a table, column or index of the schema was
+dropped by hand, delete the records (`DELETE FROM schema_state;`) and start a server: every statement
+then runs once more and puts back what is missing.
 
 **Updates reach existing tenants after a start.** A started server brings every tenant to the
 installed version of each module that is active there (mandatory or activated): missing module rooms,

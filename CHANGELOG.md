@@ -11,10 +11,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   every server start) ran its DDL even when the schema was current, and `ALTER TABLE … ADD COLUMN
   IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` take table locks even when they change nothing.
   Now each applied statement is recorded by its fingerprint and only new ones run, under the
-  advisory lock of migrations; a current schema takes no table locks. A statement that cannot get
-  its table lock within 5 seconds is tried three times, then the command or start fails with
-  `database.schema_busy` (exit code 6 on the command line) instead of hanging. A database whose
-  schema an earlier version set up for the same catalog is taken over as it is, without DDL.
+  advisory lock of migrations: a current schema runs no DDL, and installing a module runs only that
+  module's statements. A due statement waits at most 5 seconds for its table lock; after three
+  tries (about 18 seconds per statement) the start or command fails with `database.schema_busy`
+  (exit code 6 on the command line) instead of hanging, and an install installs nothing. Waiting
+  for another opener's schema change ends the same way after 60 seconds. A database an earlier
+  version set up for the same catalog is taken over as it is, without DDL.
 
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
