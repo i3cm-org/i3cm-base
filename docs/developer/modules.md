@@ -782,7 +782,11 @@ export const filters: Record<string, FilterDef> = {
   (an operation of this module, running as the handle's identity: the user the code runs for, or a
   carrier after `impersonate`), `update` (`id`, `rrule`, `target`, `state`), `remove`, `list`. Use it
   for series a user started: each run has that user's rights at the time. A module offers a carrier
-  for tenant generators with `forTenantGenerators: true`.
+  for tenant generators with `forTenantGenerators: true`. Generators and their templates are
+  objects only the kernel writes (`base:Generator`, `base:GeneratorTemplate`): a change through
+  `generator` is a version under the order's transaction, and an order that writes either type
+  directly is `base.managed`. The tenant's time zone is in `base:TenantSettings`, which only
+  `base:admin` reads; module code keeps taking it from its context or `today()`.
 
 Build and run:
 
