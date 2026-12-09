@@ -90,7 +90,9 @@ fn model() -> Model {
     );
     c.modules.push(
         serde_json::from_value(json!({"name": "f", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": [
-            {"name": "f:writer", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["f:File", LONG], "room": "root"}]}
+            {"name": "f:writer", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["f:File", LONG], "room": "root"}]},
+            {"name": "f:sneaky", "rights": [{"sign": "+", "art": ["backup"], "types": [], "room": "root"}]},
+            {"name": "f:wrapper", "includes": ["base:backupReader"], "rights": []}
         ]}))
         .unwrap(),
     );
@@ -1001,6 +1003,14 @@ async fn the_right_backup_is_reserved() {
         let (st, v) = call(&base, "GET", "/v1/backup/tenants", None, tok).await;
         assert_eq!((st, v["error_id"].as_str()), (403, Some("backup.right_required")), "{v}");
     }
+    // the art `backup` in a module's profile, or a profile that includes base:backupReader,
+    // gives nothing
+    let (_, sneaky) = ops_drone(&store, &base, &["f:sneaky"], None).await;
+    let (_, wrapped) = ops_drone(&store, &base, &["f:wrapper"], None).await;
+    for tok in [&sneaky, &wrapped] {
+        let (st, v) = call(&base, "GET", "/v1/backup/tenants", None, tok).await;
+        assert_eq!((st, v["error_id"].as_str()), (403, Some("backup.right_required")), "{v}");
+    }
     // a reader with another profile beside it: both work, each where it counts
     let (id, token) = ops_drone(&store, &base, &["base:backupReader", "f:writer"], None).await;
     let (st, v) = set_scope(&store, &base, id, json!({"tenants": [t.id]})).await;
@@ -1046,6 +1056,9 @@ async fn scopes_tokens_and_running_answers() {
     let (st, v) = call(&base, "GET", &format!("/v1/operator/backup-scopes/{id}"), None, &o.token).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["tenants"], json!([t.id]), "{v}");
+    // the id in any spelling names the same scope
+    let (st, v) = call(&base, "GET", &format!("/v1/operator/backup-scopes/{}", id.to_string().to_uppercase()), None, &o.token).await;
+    assert_eq!((st, &v["tenants"]), (200, &json!([t.id])), "{v}");
     let (st, list) = call(&base, "GET", "/v1/operator/backup-scopes", None, &o.token).await;
     assert_eq!(st, 200, "{list}");
     assert!(list.as_array().unwrap().iter().any(|x| x["drone"] == json!(id)), "{list}");

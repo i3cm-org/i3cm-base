@@ -107,14 +107,19 @@ of the operator tenant with the profile `base:backupReader`; the API it uses is 
    routes (`base.managed` for orders). `allTenants` takes in tenants made later, each with an audit
    line. Each change is audited in the operator tenant and in every tenant the drone gains or
    loses. A tenant id the instance does not have is refused (`backup.tenant_unknown`), a body
-   with neither or both of `tenants` and `allTenants` too (`backup.bad_scope`), an account that is
+   with no tenants and without `allTenants`, or with tenants beside `allTenants: true`, too
+   (`backup.bad_scope`), an account that is
    no drone of the operator tenant too (`backup.not_a_drone`); an audit line that cannot be
    written in a tenant is a warning in the answer, the scope is changed. An ended scope stays as
    an object without tenants; setting a new one changes it.
 
 A reader in scope reads every row and every content of its tenants, also of objects nobody else may
-read, and the history up to the last transaction. Treat its token and what it writes like a dump of
-those tenants: keep both as protected as the server. Revoke the token, deactivate the drone, end
+read, persons' settings and the hashes of tokens and invitations, and the history up to the last
+transaction. Giving a reader a tenant is trust in the operator, which the tenant sees in its audit
+(the lines of the scope). Treat its token and what it writes like a dump of those tenants: keep the
+token in a file only the reader's process can read, and both as protected as the server. The right
+comes only from `base:backupReader` itself: a module profile that names the art `backup`, or one
+that includes the profile, gives nothing. Revoke the token, deactivate the drone, end
 its assignment or end the scope to stop it: the next request is refused, and a download or a
 `changes` answer that is running breaks off within 60 seconds (it checks the reader again at that
 interval).
@@ -133,11 +138,13 @@ blobs/<aa>/<bb>/<sha256>             contents, by the first two pairs of hex dig
 It holds every transaction with its audit lines, every object, every version of attributes, types,
 placements, references, contents and texts, assignments of profiles, the tenant's module records,
 and its tokens, devices and invitations (as hashes of their secrets, as the instance stores them).
-It does not hold profiles (the module sync writes them again), what the instance derives (the index
+It does not hold profiles (the module sync writes them again), generators (their state starts anew
+after a restore), what the instance derives (the index
 of token hashes, the grants of assignments, own rooms, hidden objects: a restore derives them
 again; the reason given for hiding is lost), leases, uploads in flight and the instance's own
 secrets. Keep the directory as protected as the server: with it, a
-restore under the same id brings back working tokens.
+restore under the same id brings back working tokens, also a token revoked after the last
+transaction the directory holds. Revoke such tokens again after the restore.
 
 ### Restoring
 
@@ -232,7 +239,11 @@ when the object is redacted with a replacement content or removed for good
 (`i3cm-server purge-object`).
 
 The modules the tenant used must be installed in the same or a newer version
-(`restore.module_missing`, `restore.module_older`). Redactions up to `--until` are applied: their
+(`restore.module_missing`, `restore.module_older`). Before anything is written, the restore also
+refuses rows with a table or a column this instance does not know (`restore.unknown_table`,
+`restore.unknown_column`), a directory with a gap in the transaction numbers (`restore.gap`),
+unreadable lines (`restore.bad_input`) and an `--until` beyond the directory or for more than one
+tenant (`restore.until_invalid`). Redactions up to `--until` are applied: their
 values replace those of the earlier versions, and a replaced content points to its replacement, so
 only that is loaded. Later redactions are listed in the report, not applied.
 

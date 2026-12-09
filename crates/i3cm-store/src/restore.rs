@@ -452,6 +452,10 @@ impl Store {
         let restored: i64 = tx.query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1"), &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         drop(c);
+        // readable now by every backup reader with allTenants: a line in the tenant's audit
+        if let Err(e) = self.note_backup_scopes(tenant).await {
+            tracing::warn!(%tenant, error = %e.description, "audit lines for backup scopes not written");
+        }
         // the ordinary module sync brings the tenant to the modules of this instance and opens
         // it (its sync record); a failure is repeated at the next start of the server
         let sync = match self.sync_modules_named(name).await {

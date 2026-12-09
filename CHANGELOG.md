@@ -9,15 +9,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Application backup:** backup readers read a tenant's transactions as rows
   (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents
   (`GET /v1/objects/{id}/content?tenant=`). A backup reader is a drone account of the operator
-  tenant with the profile `base:backupReader`, assigned at the root by a holder of
+  tenant with the profile `base:backupReader`, assigned to it at the root by a holder of
   `base:operator` (`grant.reserved` otherwise), whose tokens expire within 90 days
   (`token.ttl_required`); the right `backup` counts only at these three routes, and `*` does not
   include it. Which tenants it reads is a `base:BackupScope` object in the operator tenant, set
-  through `GET`/`PUT`/`DELETE /v1/operator/backup-scopes/{drone}` (`tenants` or `allTenants`,
+  through `GET /v1/operator/backup-scopes` and `GET`/`PUT`/`DELETE
+  /v1/operator/backup-scopes/{drone}` (`tenants` or `allTenants`,
   `backup.bad_scope`, `backup.tenant_unknown`, `backup.not_a_drone`), with audit lines in the
   operator tenant and in each tenant gained or lost. A running answer checks the caller again
   every 60 seconds and breaks off once the right or the tenant is gone. The reader's tokens
-  renew through the bridge like any drone's. Rows of kind `txn` carry `onBehalfOf`.
+  renew through the bridge like any drone's. The head of each transaction carries `onBehalfOf`.
   `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`),
   up to a transaction (`--until`) and in two phases (`--phase rows|contents|all`); it rebuilds
   `token_hash`, the grants, the own rooms and the hidden objects, and revokes the tokens of

@@ -337,6 +337,8 @@ pub(crate) async fn check_backup_ttl<C: GenericClient>(c: &C, tenant: Uuid, acco
     if expires.is_some_and(|e| e <= limit) {
         return Ok(());
     }
+    // a new token and the assignment of the profile take turns per account (each checks the other)
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account]).await.map_err(db)?;
     if holds_backup(c, tenant, account).await? {
         return Err(ttl_required());
     }
@@ -350,6 +352,8 @@ fn ttl_required() -> BaseError {
 /// Refuse the right `backup` for an account that holds a valid token without expiry or with a
 /// longer lifetime than [`TOKEN_DAYS`].
 pub(crate) async fn check_backup_tokens<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
+    // a new token and the assignment of the profile take turns per account (each checks the other)
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account]).await.map_err(db)?;
     let n: i64 = c
         .query_one(
             &format!(
@@ -405,6 +409,16 @@ impl Store {
             return Err(right_required());
         }
         let c = self.client().await?;
+        // the right counts only from base:backupReader itself, assigned at the root: a module
+        // profile naming the art `backup`, or one that includes the profile, gives nothing
+        let from_profile = c
+            .query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND room_id=$4 LIMIT 1", &[&ctx.tenant, &ctx.me(), &BACKUP_PROFILE, &ctx.root])
+            .await
+            .map_err(db)?
+            .is_some();
+        if !from_profile {
+            return Err(right_required());
+        }
         let rows = self.live_rows(&**c, ctx.tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&ctx.me().to_string()]).await?;
         Ok(rows.first().map(|(_, v)| scope_of(v)).unwrap_or_default())
     }
@@ -421,7 +435,9 @@ impl Store {
     pub async fn operator_backup_scope(&self, drone: &str) -> Result<Value> {
         let (tenant, _) = self.op_tenant().await?;
         let c = self.client().await?;
-        self.live_rows(&**c, tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&drone]).await?.first().filter(|(_, v)| !scope_of(v).is_empty()).map(|(id, v)| scope_view(*id, v)).ok_or_else(|| no_scope(drone))
+        // stored as the canonical form of the id
+        let key = Uuid::parse_str(drone).map(|d| d.to_string()).unwrap_or_else(|_| drone.to_string());
+        self.live_rows(&**c, tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&key]).await?.first().filter(|(_, v)| !scope_of(v).is_empty()).map(|(id, v)| scope_view(*id, v)).ok_or_else(|| no_scope(drone))
     }
 
     /// Set (`Some`: the body `{"tenants": [...]}` or `{"allTenants": true}`) or end (`None`) the
@@ -467,7 +483,7 @@ impl Store {
         }
         // an ended scope stays as an object without tenants (the drone is unique among the
         // objects, deleted ones included), and a new scope changes it
-        let old = self.live_rows(w.sess.client(), tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&drone]).await?.into_iter().next();
+        let old = self.live_rows(w.sess.client(), tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&drone_id.to_string()]).await?.into_iter().next();
         if scope.is_none() && old.as_ref().is_none_or(|(_, v)| scope_of(v).is_empty()) {
             return Err(no_scope(drone));
         }
@@ -529,7 +545,9 @@ impl Store {
         let line = format!("drone {drone_id} of the operator tenant ({who})");
         let mut warnings = vec![];
         for (list, act) in [(&granted, "backup.scope_granted"), (&ended, "backup.scope_ended")] {
-            for t in list.iter().filter(|t| **t != tenant) {
+            // tenants purged meanwhile get no line (they reach nothing)
+            let live: Vec<Uuid> = self.client().await?.query_one("SELECT array(SELECT id FROM tenant WHERE id = ANY($1))", &[list]).await.map_err(db)?.get(0);
+            for t in list.iter().filter(|t| **t != tenant && live.contains(t)) {
                 if let Err(e) = self.audit_line(*t, "backup-scope", act, &line, &who).await {
                     warnings.push(json!({"tenant": t, "action": act, "error": e}));
                 }
