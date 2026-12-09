@@ -6,6 +6,32 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Application backup:** backup readers read a tenant's transactions as rows
+  (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents
+  (`GET /v1/objects/{id}/content?tenant=`). A backup reader is a drone account of the operator
+  tenant with the profile `base:backupReader`, assigned to it at the root by a holder of
+  `base:operator` (`grant.reserved` otherwise), whose tokens expire within 90 days
+  (`token.ttl_required`); the right `backup` counts only at these three routes, and `*` does not
+  include it. Which tenants it reads is a `base:BackupScope` object in the operator tenant, set
+  through `GET /v1/operator/backup-scopes` and `GET`/`PUT`/`DELETE
+  /v1/operator/backup-scopes/{drone}` (`tenants` or `allTenants`,
+  `backup.bad_scope`, `backup.tenant_unknown`, `backup.not_a_drone`), with audit lines in the
+  operator tenant and in each tenant gained or lost. A running answer checks the caller again
+  before a piece once 60 seconds have passed and breaks off once the right or the tenant is
+  gone. At most 8 downloads and 8 `changes` answers per reader and process
+  (`429 backup.too_many` with `Retry-After`). The reader's tokens
+  renew through the bridge like any drone's. The head of each transaction carries `onBehalfOf`.
+  `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`),
+  up to a transaction (`--until`) and in two phases (`--phase rows|contents|all`); it rebuilds
+  `token_hash`, the grants, the own rooms and the hidden objects, and revokes the tokens of
+  backup readers (all tokens under `--as`, `--until`, a directory that ends early or
+  `--revoke-credentials`), reports who can act in each restored tenant, refuses content rows whose
+  hash could name a path, and keeps development mode on; exit codes
+  7 (contents lost) and 8 (the report could not be written). Rows written before they named
+  their transaction are stamped at every start. New errors `content.not_restored` (503),
+  `content.lost` (404), `backup.*`, `restore.*`, `grant.reserved`, `token.ttl_required`; new
+  setting `I3CM_BACKUP_DOWNLOADS`
+  ([0042](docs/decisions/0042-backup-reads-transactions-restore-in-two-phases.md)).
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with

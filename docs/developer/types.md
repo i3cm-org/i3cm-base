@@ -345,6 +345,16 @@ both types in the park room of `base` through the object API, with accounts, lab
 hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
 too.
 
+## Backup scopes
+
+Which tenants a backup reader reads is an object `base:BackupScope` in the park room of `base` of
+the operator tenant, written only through `/v1/operator/backup-scopes`
+([api](api.md#backup-readers)); any other write is `409 base.managed`, and modules cannot derive
+types from it. `drone` (`@unique`, an id-valued text attribute like `base:Token.account`) is the
+drone account; `tenants` the tenant ids it reads, or `allTenants: true` for every tenant, those
+made later included. An ended scope keeps its object without tenants. The type has no frozen
+versions (`@noFreeze`).
+
 `base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
 sets it, and it never changes (`409 base.managed`). Such an account also carries

@@ -767,6 +767,7 @@ operator session. The routes for people, marked below, are also open to a person
 | `DELETE /v1/operator/registry/{source}` | reset a source: forget its list version, withdraw its entries ([above](#installs-requested-by-tenants)) | yes |
 | `GET /v1/operator/installs` | every tenant's installs, `?state=` to filter ([above](#installs-requested-by-tenants)) | yes |
 | `PATCH /v1/operator/installs/{id}` | `{"confirmRestart": true}`: allow the restart for one install for 24 hours ([above](#installs-requested-by-tenants)) | yes |
+| `GET /v1/operator/backup-scopes`, `PUT`, `DELETE /v1/operator/backup-scopes/{drone}` | the tenants a backup reader reads, as `base:BackupScope` objects of the operator tenant ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) | yes |
 | `/v1/operator/hosts/me/…` | the controller of a host with its account's token: lock, desired state, report, the bridge ([api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens)) | controller |
 | `PUT /v1/operator/registry/{source}`, `PATCH /v1/operator/installs/{id}` with `state` | the controller writes the catalog and moves installs on ([api.md](../developer/api.md#catalog-and-installs)) | controller |
 | `POST /v1/operator/session` | open an operator session; not with the secret (below) | only |

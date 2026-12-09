@@ -120,7 +120,7 @@ export type Sign = "+" | "-" | "block";
 /** `*` names every art. */
 /** `hide`: hide objects, show them again and see hidden ones (a hidden object is unreadable for
  *  everyone else; its parts are hidden with it). */
-export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "hide" | "*";
+export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "hide" | "backup" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
 /** `room`: "root", a room the module declares (its path, such as "tpl/active"), "park" or a path

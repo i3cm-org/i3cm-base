@@ -255,6 +255,10 @@ impl Store {
                 Ok(w) => warnings.extend(w.into_iter().filter(|w| !operator || !w.starts_with("operator.no_tenant"))),
                 Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the mandatory modules: {}", e.error_id, e.description)),
             }
+            // drones that read the backup of every tenant read this one too: its audit says so
+            if let Err(e) = self.note_backup_scopes(tenant).await {
+                warnings.push(format!("backup scopes not recorded in the new tenant: {} {}", e.error_id, e.description));
+            }
             Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), token_id: Uuid::nil(), warnings })
         }
         .await;
@@ -682,7 +686,7 @@ impl Store {
                     .await?
                     .ok_or_else(|| BaseError::internal("carrier not created"))?;
                 sess.client()
-                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                     .await
                     .map_err(db)?;
                 // the carrier's profiles come from the package: assigned by the kernel, as the
@@ -758,7 +762,7 @@ impl Store {
             sess.mark_wrote();
             sess.client().execute("INSERT INTO module_active (tenant_id, name, txn) VALUES ($1,$2,$3)", &[&tenant, &name, &sess.txn]).await.map_err(db)?;
             sess.client()
-                .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                 .await
                 .map_err(db)?;
             // the module, its profiles and what it registered, as objects
@@ -957,7 +961,7 @@ impl Store {
         let park_key = room_key(&m.name, "park");
         if !have.contains_key(&park_key) {
             let id = self.create_park_room(sess, tenant).await?;
-            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &park_key, &id]).await.map_err(db)?;
+            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, &park_key, &id, &sess.txn]).await.map_err(db)?;
             have.insert(park_key, id);
             made.push("park".to_string());
         }
@@ -979,7 +983,7 @@ impl Store {
                 .apply(self, kctx, &Op::Create { local: Some(format!("room:{key}")), room: Some(parent.to_string()), types: [("base:Room".into(), attrs(json!({"name": name})))].into(), same_rooms_as: None, same_whole_as: None })
                 .await?
                 .ok_or_else(|| BaseError::internal("room not created"))?;
-            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &key, &id]).await.map_err(db)?;
+            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, &key, &id, &sess.txn]).await.map_err(db)?;
             have.insert(key, id);
             made.push(p.clone());
         }
@@ -1331,7 +1335,7 @@ impl Store {
                             .await?
                             .ok_or_else(|| BaseError::internal("carrier not created"))?;
                         sess.client()
-                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                             .await
                             .map_err(db)?;
                         changes.push(format!("{name}: carrier {} created", cr.name));
@@ -1416,7 +1420,7 @@ impl Store {
                 }
                 Some(l) => {
                     sess.client()
-                        .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                        .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                         .await
                         .map_err(db)?;
                     changes.push(match &had {

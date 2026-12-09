@@ -60,6 +60,7 @@ pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS time_zone text;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS life_id uuid NOT NULL DEFAULT gen_random_uuid();
 -- since when a tenant is a development tenant (its creation, or the one-way switch)
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS development_since timestamptz;
 UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;
@@ -260,6 +261,21 @@ DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_sche
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
+-- backup: the reader finds the changes of a transaction through these indexes (objects changed,
+-- objects created, purges), and the tables a module sync writes name the transaction that wrote
+-- their row
+CREATE INDEX IF NOT EXISTS object_change_txn ON object_change (tenant_id, txn);
+CREATE INDEX IF NOT EXISTS object_created ON object (tenant_id, created_txn);
+ALTER TABLE purge_log ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS purge_log_txn ON purge_log (tenant_id, txn) WHERE txn IS NOT NULL;
+ALTER TABLE module_room ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_carrier ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_version ADD COLUMN IF NOT EXISTS txn bigint;
+-- a tenant restored without its contents yet (phase rows done, phase contents to come)
+CREATE TABLE IF NOT EXISTS restore_pending (tenant_id uuid PRIMARY KEY, until bigint NOT NULL, started_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin_tenant uuid;
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin text;
+CREATE INDEX IF NOT EXISTS restore_pending_origin ON restore_pending (origin);
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
@@ -308,6 +324,13 @@ CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- rows of module tables without their transaction (written before
+-- they named it, or by an older process during an upgrade): stamped at every start, see
+-- `Store::stamp_unnumbered`; these indexes keep the search cheap when there are none
+CREATE INDEX IF NOT EXISTS module_room_unstamped ON module_room (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
 -- so every row is counted exactly once (the triggers count from here on)
 DO $$ BEGIN
@@ -491,6 +514,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(add_column(&tb, "seq", "bigserial"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_a ON {tb} (tenant_id, a_id) WHERE valid_to IS NULL"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_b ON {tb} (tenant_id, b_id) WHERE valid_to IS NULL"));
+        // links opened and closed by a transaction (backup)
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_from ON {tb} (tenant_id, valid_from)"));
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));

@@ -300,6 +300,8 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
             i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            i3cm_core::ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            i3cm_core::ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))

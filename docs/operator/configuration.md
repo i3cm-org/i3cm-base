@@ -11,6 +11,7 @@ Changeable by the operator:
 | a pickup ticket not yet attached expires | 24 hours | `I3CM_TICKET_TTL` (seconds) |
 | an upload token is accepted after it was issued | 1 hour | `I3CM_UPLOAD_TOKEN_MAX_AGE` (seconds) |
 | uploads one token runs at the same time: running requests, completing a session included (counted per process), plus its open sessions for a single file or a new session | 8 | `I3CM_UPLOADS_PER_TOKEN` |
+| contents one backup reader downloads at the same time, and `changes` answers it reads at the same time, each counted on its own (per process); a value that is no whole number above 0 stops the start | 8 | `I3CM_BACKUP_DOWNLOADS` |
 | bytes uploaded but not attached, per account / per tenant | 8 GiB / 64 GiB | `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT` (bytes) |
 | content no row names any more stays before the collector removes it | 1 hour | `I3CM_BLOB_GC_GRACE` (seconds) |
 | time the collector spends per tenant in a run (the rest of that tenant waits for the next run; the run goes on with the next tenant) | 60 seconds | `I3CM_BLOB_GC_BUDGET` (seconds) |

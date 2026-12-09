@@ -6,3 +6,4 @@ export * from "./settings";
 export * from "./registry";
 export * from "./hosts";
 export * from "./credentials";
+export * from "./backup";

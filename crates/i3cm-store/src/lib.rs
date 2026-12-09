@@ -6,6 +6,7 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
+pub mod backup;
 pub mod agents;
 pub mod blobs;
 pub mod aspect;
@@ -31,6 +32,7 @@ pub mod read;
 pub mod registry;
 pub mod rights;
 pub mod purge;
+pub mod restore;
 pub mod rules_run;
 pub mod schema;
 pub mod search;
@@ -481,7 +483,37 @@ impl Store {
         }
         .await;
         c.batch_execute("SELECT pg_advisory_unlock(4711)").await.map_err(db)?;
-        res
+        let trgm = res?;
+        self.stamp_unnumbered().await?;
+        Ok(trgm)
+    }
+
+    /// Rows of module tables that name no transaction (written before
+    /// they did, or by an older process during an upgrade) never reach a backup. At every start
+    /// they get a transaction of the kernel of their tenant, the next one in its order, so a
+    /// backup reader finds them after what it read already. Cheap when there are none.
+    pub async fn stamp_unnumbered(&self) -> Result<u64> {
+        const TABLES: [&str; 4] = ["module_room", "module_carrier", "module_version", "module_active"];
+        let tenants: Vec<uuid::Uuid> = {
+            let c = self.client().await?;
+            let union = TABLES.iter().map(|t| format!("SELECT tenant_id FROM {t} WHERE txn IS NULL")).collect::<Vec<_>>().join(" UNION ");
+            c.query(&format!("SELECT x.tenant_id FROM ({union}) x JOIN tenant t ON t.id=x.tenant_id"), &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+        };
+        let mut stamped = 0;
+        for tenant in tenants {
+            let _turn = self.write_turn(tenant).await;
+            let mut c = self.client().await?;
+            let tx = c.transaction().await.map_err(db)?;
+            let txn = backup::kernel_txn(&*tx, tenant, None, "stamp").await?;
+            for t in TABLES {
+                stamped += tx.execute(&format!("UPDATE {t} SET txn=$2 WHERE tenant_id=$1 AND txn IS NULL"), &[&tenant, &txn]).await.map_err(db)?;
+            }
+            tx.commit().await.map_err(db)?;
+        }
+        if stamped > 0 {
+            tracing::info!(rows = stamped, "rows without their transaction stamped for the backup");
+        }
+        Ok(stamped)
     }
 }
 

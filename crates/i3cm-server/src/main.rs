@@ -216,6 +216,42 @@ enum Cmd {
         #[arg(long)]
         files: bool,
     },
+    /// Restore tenants from a backup directory (tenants.json, changes/<tenant id>/*.ndjson,
+    /// blobs/<aa>/<bb>/<sha256>); prints a report as JSON, exit 1 when a tenant failed, 7 when
+    /// contents were lost, 8 when the --report file could not be written
+    Restore {
+        /// Tenant to restore, by id or name in tenants.json (repeatable; default: every tenant)
+        #[arg(long)]
+        tenant: Vec<String>,
+        /// Restore the tenant OLD (id or name) under the name NEW with a new id (repeatable)
+        #[arg(long = "as", value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// The backup directory
+        #[arg(long)]
+        from: PathBuf,
+        /// Restore up to this seq only (later purges are listed, not applied)
+        #[arg(long)]
+        until: Option<i64>,
+        /// rows (every row, the tenant usable), contents (the files), or all
+        #[arg(long, default_value = "all")]
+        phase: String,
+        /// Write the report (the JSON printed, with the hashes of missing contents) to this
+        /// file as well, mode 0600
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// With --phase contents: the last contents run; afterwards contents still missing are
+        /// lost (content.lost) instead of pending
+        #[arg(long)]
+        complete: bool,
+        /// The export the waiting tenants came from, when --from is a replacement directory
+        /// whose export.json names another id
+        #[arg(long)]
+        export_id: Option<uuid::Uuid>,
+        /// Revoke every token and open invitation of the restored tenants, not only those of
+        /// backup readers (phases rows and all)
+        #[arg(long)]
+        revoke_credentials: bool,
+    },
     /// Print the public key upload tokens are checked with (hex, Ed25519)
     UploadKey,
     /// Catalog: check a catalog.json with the server's checker, without a database
@@ -566,6 +602,10 @@ mod exit {
     /// Refused: a package without a trusted signature, a setting of the instance that does not
     /// allow it, a conflict with the state.
     pub const REFUSED: i32 = 6;
+    /// `restore`: done, but contents were missing in the directory and are lost.
+    pub const RESTORE_LOST: i32 = 7;
+    /// `restore`: done, but the `--report` file could not be written (the report was printed).
+    pub const RESTORE_REPORT: i32 = 8;
 
     /// A failure with its exit code and error id, made by the command itself.
     #[derive(Debug)]
@@ -686,6 +726,7 @@ async fn run(cli: Cli) -> Result<()> {
             if unsigned {
                 tracing::warn!("I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance");
             }
+            i3cm_api::backup::downloads_limit().map_err(|e| anyhow::anyhow!("{}", e.description))?;
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
@@ -901,6 +942,59 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let r = store.gc_blobs(t, files).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::Restore { tenant, rename, from, until, phase, report, complete, export_id, revoke_credentials } => {
+            let usage = |d: String| be(i3cm_core::BaseError::invalid("restore.option_invalid", d));
+            let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| usage("--phase: rows, contents or all".into()))?;
+            let mut renames = vec![];
+            for r in rename {
+                let (old, new) = r.split_once('=').filter(|(o, n)| !o.is_empty() && !n.is_empty()).ok_or_else(|| usage(format!("--as {r}: give OLD=NEW")))?;
+                renames.push((old.to_string(), new.to_string()));
+            }
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id, revoke_credentials };
+            let r = store.restore(&opt).await.map_err(be)?;
+            // the report first: a failure to write the file must not hide what was restored
+            let mut shown = r.clone();
+            for t in shown["tenants"].as_array_mut().into_iter().flatten() {
+                for p in t["contents"]["problems"].as_array_mut().into_iter().flatten() {
+                    p.as_object_mut().map(|o| o.remove("sha256"));
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&shown)?);
+            // who can act in each restored tenant, to compare with what is expected
+            for t in r["tenants"].as_array().into_iter().flatten().filter(|t| t.get("access").is_some()) {
+                let a = &t["access"];
+                let n = |p: &str| a[p].as_array().map_or(0, Vec::len);
+                eprintln!(
+                    "restored {} ({}): {} usable tokens; base:operator {}, base:admin {}, base:backupReader {} holders; tokens revoked: {}",
+                    t["as"]["name"].as_str().or(t["tenant"].as_str()).unwrap_or("?"),
+                    t["as"]["id"].as_str().or(t["id"].as_str()).unwrap_or("?"),
+                    a["usableTokens"],
+                    n("base:operator"),
+                    n("base:admin"),
+                    n("base:backupReader"),
+                    t["tokens"]["revoked"]
+                );
+            }
+            // the hashes of missing contents only in the report file, readable by its owner only
+            if let Some(p) = report
+                && let Err(e) = write_private(&p, &format!("{}\n", serde_json::to_string_pretty(&r)?))
+            {
+                eprintln!("--report {}: {e}", p.display());
+                std::process::exit(exit::RESTORE_REPORT);
+            }
+            // 1: a tenant failed; 7: contents were lost (not in the directory); 8: the report
+            // file could not be written
+            if r["failed"].as_u64().unwrap_or(0) > 0 {
+                std::process::exit(exit::OTHER);
+            }
+            if r["lost"].as_i64().unwrap_or(0) > 0 {
+                std::process::exit(exit::RESTORE_LOST);
+            }
         }
         Cmd::UploadKey => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
@@ -1157,6 +1251,25 @@ fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
             tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
         }
     }
+}
+
+/// Write a file only its owner can read (mode 0600), replacing an earlier one.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 /// Source revision the binaries were built from (`I3CM_REV` or git).
 pub const REVISION: &str = env!("I3CM_REV");
 
+pub mod backup;
 mod agents;
 pub mod describe;
 pub mod dev;
@@ -61,7 +62,12 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        let retry = (status == StatusCode::SERVICE_UNAVAILABLE).then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let retry = match status {
+            StatusCode::SERVICE_UNAVAILABLE => Some(e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS)),
+            // a limit that says when to try again
+            StatusCode::TOO_MANY_REQUESTS => e.params.get("retryAfter").and_then(Value::as_u64),
+            _ => None,
+        };
         let mut r = (status, Json(e)).into_response();
         if let Some(secs) = retry {
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
@@ -299,9 +305,11 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .with_state(store.clone())
         .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
         .layer(axum::middleware::from_fn(wopi::refuse_too_large));
+    let bk = backup::router(store.clone(), operator_secret.clone());
     let ops = operator::router(store.clone(), operator_secret);
     base_router(store.clone())
         .merge(mods)
+        .merge(bk)
         .merge(wopi_files)
         .merge(ops)
         .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
@@ -1271,8 +1279,25 @@ async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid,
     Ok(resp)
 }
 
-async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
+/// `?tenant=` on the content route: the caller's own tenant, or one in the scope of a caller with
+/// the right `backup`.
+#[derive(Deserialize, Default)]
+struct TenantQuery {
+    tenant: Option<String>,
+}
+
+async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>, Query(tq): Query<TenantQuery>) -> R<Response> {
     let r = auth(&s, &h).await?;
+    if let Some(t) = tq.tenant.as_deref() {
+        let not_found = || ApiError::from(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        let t = Uuid::parse_str(t).map_err(|_| not_found())?;
+        if let Some(resp) = backup::content(&s, &h, &r.ctx, id, t, at.at).await? {
+            return Ok(resp);
+        }
+        if t != r.ctx.tenant {
+            return Err(not_found());
+        }
+    }
     let info = s.content_info_at(&r.ctx, id, at.at, at.via()?).await?;
     files::stream(&h, info, true).await
 }
