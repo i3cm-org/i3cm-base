@@ -244,10 +244,24 @@ ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
 -- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- what the last sync for the catalog reported beyond its changes (`frozenSkipped`,
+-- `partsWidened`), kept for `upgrade-012`; NULL when it reported neither
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS report jsonb;
+-- profiles a module sync replaced whose rows of an earlier package carried a condition, a minus
+-- right or a block the new package lacks (their assignments act without it from then on), for
+-- `upgrade-012`
+CREATE TABLE IF NOT EXISTS profile_replaced (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, blocks boolean NOT NULL, replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
+-- profiles whose assignments give less or more since 0.12 (a condition, a minus right, a removed
+-- block, a module not loaded), accepted per tenant by the operator with
+-- `upgrade-012 --accept-dropped`
+CREATE TABLE IF NOT EXISTS upgrade_accept (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, accepted_by text NOT NULL, accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
 -- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
 -- they run, a heartbeat
 CREATE SEQUENCE IF NOT EXISTS server_generation;
 CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catalog text NOT NULL, host text, started_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now());
+-- the liveness the instance counts with (its `I3CM_INSTANCE_ALIVE`), so that others judge its
+-- heartbeat by it
+ALTER TABLE server_instance ADD COLUMN IF NOT EXISTS alive_secs integer;
 -- secrets of the instance, created on first use (`worker_cache`: HMAC key of precompiled workers)
 CREATE TABLE IF NOT EXISTS instance_secret (name text PRIMARY KEY, value bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));

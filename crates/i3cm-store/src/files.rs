@@ -49,6 +49,11 @@ impl FileStore {
         Ok(FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL })
     }
 
+    /// The store below `root` for naming its paths only: nothing is created, checked or written.
+    pub fn at(root: &Path) -> FileStore {
+        FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -193,6 +198,24 @@ impl FileStore {
         if let Ok(f) = std::fs::File::options().write(true).open(self.blob_path(sha)) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
+    }
+
+    /// SHA-256 and size of a file, read once.
+    pub fn file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut n = 0u64;
+        loop {
+            let k = f.read(&mut buf)?;
+            if k == 0 {
+                break;
+            }
+            h.update(&buf[..k]);
+            n += k as u64;
+        }
+        Ok((hex::encode(h.finalize()), n))
     }
 
     /// Store bytes; returns their SHA-256.

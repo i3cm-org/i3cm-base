@@ -41,6 +41,7 @@ pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
 pub mod tenant_settings;
+pub mod upgrade;
 pub mod uploads;
 pub mod write;
 pub mod wopi;
