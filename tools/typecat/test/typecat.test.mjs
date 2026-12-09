@@ -1253,3 +1253,19 @@ test("pack warns about foreign git dependencies of ops/ and packs all the same",
   const all = pack({ typesDir, repo, version: "0.1.3", out }).warnings.map((w) => `${w.file}:${w.params.dependency}`).sort();
   assert.deepEqual(all, [".cargo/config.toml:s", "Cargo.toml:w", "ops/.cargo/config.toml:p", "ops/linked/Cargo.toml:l"]);
 });
+
+test("an operation that acts as a granting carrier and is not humanOnly is warned about", async () => {
+  const { checkGrantsWithoutHuman } = await import("../typecat.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-grants-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+    `export const module = { name: "gr", requires: ["base"] };\n` +
+    `export const profiles = [{ name: "granter", rights: [{ sign: "+", art: ["grant"], types: ["base:Assignment"] }] }, { name: "deputy", includes: ["gr:granter"], rights: [] }, { name: "plain", rights: [{ sign: "+", art: ["read"], types: ["gr:Doc"] }] }];\n` +
+    `export const carriers = [{ name: "boss", profiles: ["deputy"] }, { name: "clerk", profiles: ["plain"] }];\n` +
+    `export const operations = [{ name: "promote", impersonates: ["boss"] }, { name: "safe", impersonates: ["boss"], humanOnly: true }, { name: "file", impersonates: ["clerk"] }, { name: "own" }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("gr") export class Doc { title?: string; }\n`);
+  const cat = buildCatalog(typesDir, { modules: [repo] });
+  const w = checkGrantsWithoutHuman(cat);
+  assert.deepEqual(w.map((i) => [i.error_id, i.severity, i.params.operation]), [["operation.grants_without_human", "warning", "promote"]], JSON.stringify(w));
+  assert.deepEqual(checkGrantsWithoutHuman(buildCatalog(typesDir)), [], "base and the bundled types are clean");
+});

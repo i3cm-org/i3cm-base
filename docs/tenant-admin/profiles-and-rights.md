@@ -104,7 +104,32 @@ carrier does the same in an ordinary order with `impersonate`:
 - Deleting a room ends the groups, memberships and assignments in it; deleting a group or an
   account ends its memberships and assignments. Each of them is checked like a deletion of its own.
 
-`GET /v1/assignments` lists assignments with their `room` and `profileRooms`.
+`GET /v1/assignments` lists assignments with their `room`, `profileRooms`, `mask` (`read` or null)
+and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty).
+
+### Agents people invite
+
+`base:agentInviter` lets a person invite agents of their own with a copy of their rights. It is
+assigned at the root to person accounts only (`grant.reserved` otherwise) and gives no rights on
+objects. The copy is a set of direct assignments of the agent account with `origin` `agentCopy`,
+taken when the person invites: what acts for the person through their own assignments and their
+groups, each pair of profile and room once. It does not follow the person later: a right the person
+gains does not reach the agent, and a right the person loses stays with the agent until someone
+ends that assignment (the person's list, and a tenant administrator's
+`GET /v1/agent-invitations?person=<id>`, then say `copyWider`). Not copied are memberships, park
+rooms, the person's own room, profiles meant for people (`assign: "person"`, also through a profile
+they include), assignments module code or a rule made, and the exclusions. Everything else goes
+over, in mode `own` also `delete`, `freeze`, `place` and `remove`.
+
+The exclusions apply to every assignment of such an agent, however it came about: it never acts
+with `grant`, the guardian role, `base:admin`, `base:operator`, `base:installer`,
+`base:agentInviter`, `base:backupReader`, or any profile that carries `grant` (also through a
+profile it includes). Such an assignment gives it nothing. A block that acts for the person acts for
+the agent too. An agent invited read only (`mode: "read"`) holds assignments with the mask `read`:
+only the `read` of the profile acts, and an assignment without the mask is refused
+(`agent.read_only`). Only the person, a tenant administrator and the kernel make or end assignments
+of such an agent; anyone else, even with `grant`, gets `rights.denied`. Nobody makes it a member of a
+group (`grant.reserved`).
 
 ## How rights act
 

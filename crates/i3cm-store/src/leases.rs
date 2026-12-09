@@ -94,6 +94,15 @@ impl Store {
     /// May the caller lock this object in `mode`: a delete lock needs read, the others what
     /// [`Store::may_lock`] needs.
     async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
+        // an agent a person invited: read only, no lock at all; otherwise a lock needs the right
+        // it protects (a delete lock `delete`, a write lock `write`)
+        if let Some(d) = &ctx.delegated {
+            if d.read_only {
+                return Ok(false);
+            }
+            let art = if mode == "delete" { Art::Delete } else { Art::Write };
+            return self.may_on(c, ctx, id, art, None).await;
+        }
         // a delete lock keeps others from deleting: whoever reads the object may take one
         if mode == "delete" {
             return self.readable_on(c, ctx, id).await;
@@ -441,6 +450,10 @@ impl Store {
         if holder != ctx.me() {
             if !force {
                 return Err(BaseError::not_found("lock.unknown", "no such lock (or it expired)").hint("only its holder releases a lock; others may break it with `?break=true`"));
+            }
+            // an agent a person invited never breaks a lock, whatever the person may do
+            if ctx.delegated.is_some() {
+                return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
             }
             for r in &rows {
                 let oid: Uuid = r.get(0);

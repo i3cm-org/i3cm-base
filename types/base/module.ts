@@ -2,9 +2,10 @@ import type { ProfileDef } from "../lib";
 
 export const module = { name: "base", requires: [] as string[] };
 export const rooms: string[] = [];
-/** The park room of `base` keeps what the kernel writes about the modules of the tenant, and in the
- * operator tenant the hosts, deployments and catalog entries of the instance; installs in each tenant. */
-export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install"] };
+/** The park room of `base` keeps what the kernel writes about the modules of the tenant and its
+ * invited agents, and in the operator tenant the hosts, deployments and catalog entries of the
+ * instance; installs in each tenant. */
+export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
     { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant"], types: ["*"], room: "root" },
@@ -17,6 +18,9 @@ export const profiles: ProfileDef[] = [
   // installs modules for the tenant through POST /v1/installs (assigned to the account itself; the
   // tenant's administrators may anyway); no rights on objects
   { name: "installer", rights: [] },
+  // invites agents with a copy of the holder's own rights (`POST /v1/agent-invitations`): assigned
+  // at the root, to person accounts only (the kernel checks); it gives no rights on objects
+  { name: "agentInviter", assign: "person", rights: [] },
   { name: "reader", rights: [ { sign: "+", art: ["read"], types: ["*"], room: "root" } ] },
   { name: "person-clerk", rights: [
     { sign: "+", art: ["write", "create", "delete"], types: ["base:Person", "base:Company"], room: "root" },
