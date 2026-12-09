@@ -231,6 +231,13 @@ impl Store {
                 // one blob in memory at a time
                 let Some(r) = c.query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha]).await.map_err(db)? else { continue };
                 let data: Vec<u8> = r.get(0);
+                // a file of that name with other bytes (a partial write, damage) is replaced
+                // before the database copy goes
+                let path = fs.blob_path(&sha);
+                if path.is_file() && !matches!(crate::files::FileStore::file_sha256(&path), Ok((h, n)) if h == sha && n == data.len() as u64) {
+                    tracing::warn!(sha256 = %sha, "a blob file had other bytes than its name says; written again from the database");
+                    std::fs::remove_file(&path).map_err(|e| BaseError::internal(format!("remove damaged blob file {}: {e}", path.display())))?;
+                }
                 let got = fs.put_bytes(&data).await?;
                 if got != sha {
                     return Err(BaseError::internal(format!("blob {sha} has the hash {got}; left in the database")));

@@ -12,3 +12,9 @@ export class Sheet {
   @indexed title!: string;
   @partOf folder?: Ref<Folder, "sheets">;
 }
+
+/** A type whose table ends like the tables one release keeps (`t_legacy_moved`): never dropped. */
+@ns("legacy")
+export class Moved {
+  @indexed name!: string;
+}

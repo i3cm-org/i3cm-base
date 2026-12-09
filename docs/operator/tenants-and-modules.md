@@ -69,11 +69,12 @@ Exit codes are fixed:
 |---|---|---|
 | 0 | done, including a repeat that changed nothing (`module install` and `worker install` of an installed package say `unchanged`) | |
 | 1 | any other failure, among them a malformed `I3CM_TRUSTED_KEYS_FILE` and an unhealthy server (`health`) | `failed`, `health.failed` |
-| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory, `set-development` without `--confirm` naming the tenant | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing`, `tenant.development_not_confirmed` |
+| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory, `set-development` without `--confirm` naming the tenant | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing`, `tenant.development_not_confirmed`, `upgrade.no_data_dir` |
 | 3 | what the command would create exists already: `init-tenant` for an existing tenant or a second operator tenant; nothing changed | `tenant.exists`, `operator.exists` |
 | 4 | something named does not exist: tenant, login, or a file the command reads (package, catalog, key file) | `tenant.not_found`, `account.not_found`, `file.not_found` |
 | 5 | the database is not configured, both `I3CM_DATABASE_URL` and `I3CM_DATABASE_URL_FILE` are set, or the database cannot be reached | `database.not_configured`, `database.unreachable` |
-| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, switching development mode off or switching the operator tenant, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed`, `tenant.development_one_way`, `tenant.development_operator` |
+| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, switching development mode off or switching the operator tenant, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed`, `tenant.development_one_way`, `tenant.development_operator`, `upgrade.server_running`, `upgrade.servers_unknown`, `upgrade.running`, `upgrade.modules_not_ready`, `upgrade.not_finished`, `upgrade.module_unresolved` |
+| 7 | `upgrade-012 --apply` or `--finish` ran but did not do everything (a step failed in a tenant, a blob had no file or other bytes, a shared file could not be removed); the report is printed and names it under `incomplete` | |
 
 Other errors of the kernel keep their own ids and take the code of their class (not found 4,
 invalid 2, conflict or refusal 6, anything else 1).

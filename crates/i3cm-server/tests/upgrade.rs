@@ -160,6 +160,46 @@ fn strs(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
 }
 
+/// Wait until no connection holds the upgrade lock (a killed run's connection is closed by the
+/// server a moment later).
+async fn unlocked(c: &tokio_postgres::Client) {
+    for _ in 0..300 {
+        let held: i64 = c.query_one("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted", &[]).await.unwrap().get(0);
+        if held == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the upgrade lock stayed held");
+}
+
+/// A 0.11.3 stock brought to `ready` by `--apply` and `--accept-dropped` (modules without the
+/// condition): what `--finish` needs.
+async fn ready_stock(name: &str) -> (String, PathBuf, PathBuf) {
+    let (url, data) = stock(name).await;
+    let modules = modules_dir(false);
+    let (code, r) = upgrade(&url, &modules, &data, &["--apply"]);
+    assert_eq!(code, 0, "{r}");
+    let (code, r) = upgrade(&url, &modules, &data, &["--accept-dropped", "acme", "--accept-dropped", "beta"]);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(r["ready"], json!(true), "{r}");
+    (url, data, modules)
+}
+
+fn shared_files(data: &Path) -> usize {
+    let mut n = 0;
+    for a in std::fs::read_dir(data.join("blobs")).unwrap().flatten() {
+        let an = a.file_name().to_string_lossy().to_string();
+        if an.len() != 2 || !a.path().is_dir() {
+            continue;
+        }
+        for b in std::fs::read_dir(a.path()).into_iter().flatten().flatten() {
+            n += std::fs::read_dir(b.path()).into_iter().flatten().flatten().filter(|f| f.path().is_file()).count();
+        }
+    }
+    n
+}
+
 /// Every table with its columns and its number of rows, and the files below the data directory:
 /// equal before and after a run means the run wrote nothing.
 async fn snapshot(url: &str, data: &Path) -> String {
@@ -210,6 +250,7 @@ async fn the_check_of_a_0_11_3_stock_writes_nothing() {
     assert_eq!(code, 0, "{r}");
     assert_eq!(r["mode"], json!("check"), "{r}");
     assert_eq!(r["schema"]["current"], json!(false), "{r}");
+    assert_eq!((r["heartbeats"].clone(), r["servingInstances"].clone()), (json!(true), json!(0)), "{r}");
     for m in ["schema", "rooms-0.12", "blob-count-0.12", "assignment-objects"] {
         assert!(strs(&r["startPending"]).contains(&m.to_string()), "{m}: {r}");
     }
@@ -305,6 +346,7 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     child.kill().unwrap();
     let _ = child.wait();
     h.rollback().await.unwrap();
+    unlocked(&c).await;
     let nulls = |t: Uuid| {
         let c = &c;
         async move { c.query_one("SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[&t]).await.unwrap().get::<_, i64>(0) }
@@ -355,7 +397,10 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert_eq!(code, 0, "{r}");
     assert!(r["oldTables"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(r["blobs"]["sharedFiles"], json!(0), "{r}");
-    assert_eq!(r["finished"]["blobs"]["missing"], json!([]), "{r}");
+    assert_eq!((r["finished"]["blobs"]["missing"].clone(), r["finished"]["blobs"]["damaged"].clone()), (json!([]), json!([])), "{r}");
+    // a type whose table ends like a kept table is no kept table
+    let live: bool = c.query_one("SELECT to_regclass('t_legacy_moved') IS NOT NULL", &[]).await.unwrap().get(0);
+    assert!(live, "the table of the type legacy:Moved stays");
     let gone: bool = c.query_one("SELECT to_regclass('token_moved') IS NULL AND to_regclass('invitation_moved') IS NULL AND to_regclass('assignment') IS NULL", &[]).await.unwrap().get(0);
     assert!(gone, "{r}");
     // every content row has its tenant's file, with its bytes
@@ -368,6 +413,143 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     // the store opens and serves on the finished stock
     let s = Store::connect(&url, i3cm_server::load_catalog(&i3cm_server::test_catalog()).unwrap(), 4).await.unwrap();
     assert!(s.tenant_ids().await.unwrap().len() >= 2);
+}
+
+/// Transactions without a number between numbered ones (a database that ran a version counting
+/// them for a while): the check says how many numbers move; `--apply` puts the uncounted first, by
+/// id, and keeps the order of the others, whose numbers move by that many.
+#[tokio::test]
+async fn numbers_move_when_numbered_and_uncounted_transactions_mix() {
+    let (url, data) = stock("upgrade_mixed").await;
+    let modules = modules_dir(false);
+    let c = client(&url).await;
+    let acme: Uuid = c.query_one("SELECT id FROM tenant WHERE name='acme'", &[]).await.unwrap().get(0);
+    let before: Vec<i64> = c.query("SELECT id FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert!(before.len() > 12, "{before:?}");
+    // numbered before and after: the 5th to 8th lose their number
+    let mut middle: Vec<i64> = before[4..8].to_vec();
+    c.execute("UPDATE txn SET seq=NULL WHERE tenant_id=$1 AND id = ANY($2)", &[&acme, &middle]).await.unwrap();
+    let numbered: Vec<i64> = before.iter().filter(|i| !middle.contains(i)).copied().collect();
+    let (code, r) = upgrade(&url, &modules, &data, &[]);
+    assert_eq!(code, 0, "{r}");
+    let t = tenant(&r, "acme");
+    assert_eq!((t["withoutSeq"].clone(), t["seqShifted"].clone()), (json!(4), json!(numbered.len())), "{t}");
+    assert_eq!(tenant(&r, "beta")["seqShifted"], json!(0));
+    let (code, r) = upgrade(&url, &modules, &data, &["--apply"]);
+    assert_eq!(code, 0, "{r}");
+    let a = &tenant(&r, "acme")["applied"];
+    assert_eq!((a["seqNumbered"].clone(), a["seqOrder"].clone()), (json!(4), json!("id")), "{a}");
+    // the start wrote transactions of its own (with numbers) before the numbering: they move too
+    assert!(a["seqShifted"].as_i64().unwrap() >= numbered.len() as i64, "{a}");
+    let after: Vec<(i64, i64)> = c.query("SELECT id, seq FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert!(after.iter().enumerate().all(|(i, (_, s))| *s == i as i64 + 1), "1..n without gaps: {after:?}");
+    middle.sort();
+    let ids: Vec<i64> = after.iter().map(|(i, _)| *i).collect();
+    assert_eq!(ids[..4], middle[..], "the uncounted first, by id");
+    assert_eq!(ids[4..4 + numbered.len()], numbered[..], "the others in their order");
+    assert_eq!(tenant(&r, "acme")["seqShifted"], json!(0), "nothing moves any more");
+}
+
+/// `--finish` cut off while it drops the kept tables (after the shared files went): run again,
+/// it completes. Before that: a blob whose file is missing, or whose shared file has another size,
+/// keeps the instance from being ready (refused, nothing removed); a shared file of the right size
+/// with other bytes stops `--finish` after checking (exit code 7, nothing removed, no table
+/// dropped).
+#[tokio::test]
+async fn finish_stops_at_missing_or_damaged_blobs_and_completes_after_an_abort() {
+    let (url, data, modules) = ready_stock("upgrade_finish").await;
+    let c = client(&url).await;
+    let fs = i3cm_store::files::FileStore::at(&data);
+    // a blob of one tenant only, still only in the shared layout
+    let (sha, size): (String, i64) = c
+        .query_one("SELECT sha256, size FROM tenant_blob GROUP BY sha256, size HAVING count(*) = 1 ORDER BY sha256 LIMIT 1", &[])
+        .await
+        .map(|r| (r.get(0), r.get(1)))
+        .unwrap();
+    let shared = fs.blob_path(&sha);
+    let bytes = std::fs::read(&shared).unwrap();
+    assert_eq!(bytes.len() as i64, size);
+    let files_before = shared_files(&data);
+    let kept = |c: &tokio_postgres::Client| {
+        let c = c;
+        async move { c.query_one("SELECT to_regclass('token_moved') IS NOT NULL", &[]).await.unwrap().get::<_, bool>(0) }
+    };
+    // missing
+    std::fs::remove_file(&shared).unwrap();
+    let (code, e) = upgrade(&url, &modules, &data, &["--finish", "--json"]);
+    assert_eq!((code, e["error"]["errorId"].clone()), (6, json!("upgrade.not_finished")), "{e}");
+    let (_, r) = upgrade(&url, &modules, &data, &[]);
+    assert_eq!((r["ready"].clone(), r["blobs"]["missing"].clone()), (json!(false), json!(1)), "{r}");
+    assert!(strs(&r["notReady"]).contains(&"blobs without a file".to_string()), "{r}");
+    assert_eq!(shared_files(&data), files_before - 1);
+    assert!(kept(&c).await);
+    // another size
+    std::fs::write(&shared, [&bytes[..], b"x"].concat()).unwrap();
+    let (code, e) = upgrade(&url, &modules, &data, &["--finish", "--json"]);
+    assert_eq!((code, e["error"]["errorId"].clone()), (6, json!("upgrade.not_finished")), "{e}");
+    assert_eq!(shared_files(&data), files_before);
+    // the right size, other bytes: found by the check of every file
+    let mut other = bytes.clone();
+    other[0] ^= 0xff;
+    std::fs::write(&shared, &other).unwrap();
+    let (code, r) = upgrade(&url, &modules, &data, &["--finish"]);
+    assert_eq!(code, 7, "{r}");
+    let damaged = r["finished"]["blobs"]["damaged"].as_array().unwrap();
+    assert_eq!(damaged.len(), 1, "{r}");
+    assert_eq!(damaged[0]["sha256"], json!(sha));
+    assert_eq!(r["finished"]["droppedTables"], json!([]), "{r}");
+    assert!(r["incomplete"].as_array().is_some_and(|i| !i.is_empty()), "{r}");
+    assert_eq!(shared_files(&data), files_before, "no shared file removed");
+    assert!(kept(&c).await, "no table dropped");
+    // the right bytes again; cut off while it waits to drop a kept table
+    std::fs::write(&shared, &bytes).unwrap();
+    let mut hold = client(&url).await;
+    let h = hold.transaction().await.unwrap();
+    h.batch_execute("LOCK TABLE token_moved IN ACCESS SHARE MODE").await.unwrap();
+    let mut child = cmd(&url, &modules, &data, &["--finish"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut waited = false;
+    for _ in 0..2400 {
+        let n: i64 = c.query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DROP TABLE%'", &[]).await.unwrap().get(0);
+        if n > 0 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(waited, "the run reaches the kept tables");
+    child.kill().unwrap();
+    let _ = child.wait();
+    h.rollback().await.unwrap();
+    unlocked(&c).await;
+    assert_eq!(shared_files(&data), 0, "the shared files went before the tables");
+    // run again: done
+    let (code, r) = upgrade(&url, &modules, &data, &["--finish"]);
+    assert_eq!(code, 0, "{r}");
+    assert!(!kept(&c).await, "{r}");
+    assert!(r["oldTables"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["ready"], json!(true), "{r}");
+    let file = fs.tenant_blob_path(c.query_one("SELECT tenant_id FROM tenant_blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0), &sha, size);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}
+
+/// While a writing run holds the upgrade lock, a server does not start (before it opens the store,
+/// and again once it recorded its heartbeat); a second writing run is refused.
+#[tokio::test]
+async fn a_server_does_not_start_while_upgrade_012_writes() {
+    let url = db_named("upgrade_lock");
+    let s = Store::connect(&url, i3cm_server::load_catalog(&i3cm_server::test_catalog()).unwrap(), 4).await.unwrap();
+    let lock = i3cm_store::upgrade::lock(&url).await.unwrap();
+    assert_eq!(i3cm_store::upgrade::refuse_while_running(&url).await.unwrap_err().error_id, "upgrade.running");
+    assert_eq!(i3cm_store::upgrade::lock(&url).await.err().unwrap().error_id, "upgrade.running");
+    assert_eq!(s.register_instance().await.unwrap_err().error_id, "upgrade.running");
+    let c = client(&url).await;
+    let rows: i64 = c.query_one("SELECT count(*) FROM server_instance", &[]).await.unwrap().get(0);
+    assert_eq!(rows, 0, "the refused instance took its heartbeat back");
+    drop(lock);
+    unlocked(&c).await;
+    i3cm_store::upgrade::refuse_while_running(&url).await.unwrap();
+    s.register_instance().await.unwrap();
+    s.retire_instance().await.unwrap();
 }
 
 /// The rate of `--apply` on a stock of many objects whose versions are not in the history index

@@ -12,9 +12,10 @@
 //!   tenant in a transaction of its own: the `seq` of transactions written before it was
 //!   counted, the history index `object_change` for old versions, and the module sync of tenants
 //!   not yet synced for the running catalog (its `frozenSkipped` and `partsWidened` kept);
-//! * [`Store::upgrade_finish`] removes what one release kept for the way back: the renamed
-//!   tables (`*_moved`), the former table `assignment`, and the blob files of the shared layout
-//!   once every tenant has its own link;
+//! * [`Store::upgrade_finish`] removes what one release kept: the renamed tables (by exact
+//!   name), the former table `assignment`, and the blob files of the shared layout once every
+//!   blob a tenant names has its own checked file; it cannot be undone (only a backup brings
+//!   them back);
 //! * [`Store::upgrade_accept`] records the operator's consent to profiles whose assignments give
 //!   another set of rights than before (`--accept-dropped`).
 
@@ -36,21 +37,37 @@ pub const START_MIGRATIONS: &[&str] = &["rooms-0.12", "blob-count-0.12", "assign
 /// Former tables whose rows the start moves into objects, each with the type it moves them into:
 /// a table counts as waiting only when the loaded catalog has the type (a kernel that does not
 /// move the table yet keeps using it).
-const MOVED_AT_START: &[(&str, &str)] = &[
-    ("token", "base:Token"),
-    ("invitation", "base:Invitation"),
-    ("generator", "base:Generator"),
-    ("generator_template", "base:GeneratorTemplate"),
-    ("generator_run", "base:Generator"),
-    ("generator_notice", "base:Generator"),
-];
+const MOVED_AT_START: &[(&str, &str)] = &[("token", "base:Token"), ("invitation", "base:Invitation")];
 
-/// Error id of `--apply` and `--finish` while a serving instance of the database is live.
+/// The tables the start renamed after moving their rows into objects, kept for one release to
+/// look rows up: by exact name, nothing else is ever dropped.
+const KEPT_TABLES: &[&str] = &["token_moved", "invitation_moved"];
+
+/// The tables of rows a move could not take, by exact name.
+const UNMOVED_TABLES: &[&str] = &["credentials_unmoved"];
+
+/// Error id of `--apply`, `--finish` and `--accept-dropped` while a serving instance of the
+/// database is live.
 pub const SERVER_RUNNING: &str = "upgrade.server_running";
-/// Error id of `--finish` while a tenant is not done.
+/// Error id of a writing run when the database records no heartbeats (a database of 0.11.0, no
+/// table `server_instance`) and `--servers-stopped` was not given.
+pub const SERVERS_UNKNOWN: &str = "upgrade.servers_unknown";
+/// Error id of a writing run while another one holds the upgrade lock, and of a server start
+/// while a writing run holds it.
+pub const RUNNING: &str = "upgrade.running";
+/// Error id of `--finish` while a tenant is not done or the instance not ready.
 pub const NOT_FINISHED: &str = "upgrade.not_finished";
+/// Error id of `--finish` while a module is held or active but not loaded in a tenant
+/// (`--accept-dropped` does not clear it).
+pub const MODULE_UNRESOLVED: &str = "upgrade.module_unresolved";
+/// Error id of `--finish` without a data directory.
+pub const NO_DATA_DIR: &str = "upgrade.no_data_dir";
 /// Error id of `--apply` while a module active in a tenant is not loaded.
 pub const MODULES_NOT_READY: &str = "upgrade.modules_not_ready";
+
+/// The advisory lock a writing run holds for its whole run (on a connection of its own); a
+/// server does not start while it is held.
+pub const LOCK_KEY: i64 = 0x6933_636d_7570_6731;
 
 /// What a run does besides reading.
 #[derive(Debug, Default, Clone)]
@@ -84,21 +101,25 @@ async fn count<C: GenericClient>(c: &C, sql: &str, params: &[&(dyn tokio_postgre
     Ok(c.query_one(sql, params).await.map_err(db)?.get(0))
 }
 
-/// The renamed tables one release keeps (`<table>_moved`, `<table>_moved_<mark>`).
-fn moved_tables(have: &BTreeSet<String>) -> Vec<String> {
-    have.iter()
-        .filter(|t| {
-            let Some(i) = t.rfind("_moved") else { return false };
-            let (head, rest) = (&t[..i], &t[i + "_moved".len()..]);
-            !head.is_empty() && (rest.is_empty() || (rest.starts_with('_') && rest.len() > 1 && rest[1..].chars().all(|c| c.is_ascii_alphanumeric())))
-        })
-        .cloned()
-        .collect()
+/// Names of the tables the loaded catalog maps types and references to: never kept or dropped
+/// tables, whatever their name.
+fn catalog_tables(model: &Model) -> BTreeSet<String> {
+    model.catalog.types.iter().map(type_table).chain(model.catalog.references.iter().map(ref_table)).collect()
 }
 
-/// The tables of rows a move could not take (`credentials_unmoved`, `generators_unmoved`).
-fn unmoved_tables(have: &BTreeSet<String>) -> Vec<String> {
-    have.iter().filter(|t| t.ends_with("_unmoved")).cloned().collect()
+/// A name the upgrade may drop: one of the exact names given, never a type or reference table.
+fn legacy(name: &str, mapped: &BTreeSet<String>) -> bool {
+    !name.starts_with("t_") && !name.starts_with("r_") && !mapped.contains(name)
+}
+
+/// The renamed tables one release keeps that exist (exact names only).
+fn moved_tables(have: &BTreeSet<String>, mapped: &BTreeSet<String>) -> Vec<String> {
+    KEPT_TABLES.iter().filter(|t| have.contains(**t) && legacy(t, mapped)).map(|t| t.to_string()).collect()
+}
+
+/// The tables of rows a move could not take that exist (exact names only).
+fn unmoved_tables(have: &BTreeSet<String>, mapped: &BTreeSet<String>) -> Vec<String> {
+    UNMOVED_TABLES.iter().filter(|t| have.contains(**t) && legacy(t, mapped)).map(|t| t.to_string()).collect()
 }
 
 /// The pairs (object, transaction, kind) the history index `object_change` names for the
@@ -170,14 +191,67 @@ async fn changes_missing<C: GenericClient>(c: &C, model: &Model, have: &BTreeSet
     .await
 }
 
-/// Whether a serving instance of the database is live (its heartbeat younger than
-/// `I3CM_INSTANCE_ALIVE`): how many.
-async fn serving<C: GenericClient>(c: &C, have: &BTreeSet<String>) -> Result<i64> {
+/// How many serving instances of the database are live: their heartbeat younger than the
+/// liveness each instance recorded for itself (`I3CM_INSTANCE_ALIVE` of that server; the default
+/// for rows of servers that did not record it). `None` when the database records no heartbeats
+/// (no table `server_instance`, a database of 0.11.0): servers cannot be seen then.
+pub async fn serving<C: GenericClient>(c: &C, have: &BTreeSet<String>) -> Result<Option<i64>> {
     if !have.contains("server_instance") {
-        return Ok(0);
+        return Ok(None);
     }
-    let alive = crate::sync_gate::env_secs("I3CM_INSTANCE_ALIVE", crate::sync_gate::ALIVE_SECS) as f64;
-    count(c, "SELECT count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => $1)", &[&alive]).await
+    let default = crate::sync_gate::ALIVE_SECS as f64;
+    let alive = if has_column(c, "server_instance", "alive_secs").await? { "coalesce(alive_secs::float8, $1)" } else { "$1" };
+    Ok(Some(count(c, &format!("SELECT count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => {alive})"), &[&default]).await?))
+}
+
+/// Whether a writing run of `upgrade-012` holds the upgrade lock now.
+pub async fn running<C: GenericClient>(c: &C) -> Result<bool> {
+    let free: bool = c.query_one("SELECT pg_try_advisory_lock_shared($1)", &[&LOCK_KEY]).await.map_err(db)?.get(0);
+    if free {
+        c.execute("SELECT pg_advisory_unlock_shared($1)", &[&LOCK_KEY]).await.map_err(db)?;
+    }
+    Ok(!free)
+}
+
+fn upgrade_running() -> BaseError {
+    BaseError::new(ErrorKind::Conflict, RUNNING, "upgrade-012 is running on this database").hint("wait for upgrade-012 to end, then start the server")
+}
+
+/// Refuse a server start while a writing run of `upgrade-012` holds its lock (a connection of
+/// its own; called before the server opens the store).
+pub async fn refuse_while_running(url: &str) -> Result<()> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.map_err(db)?;
+    let task = tokio::spawn(conn);
+    let res = running(&client).await;
+    drop(client);
+    let _ = task.await;
+    if res? {
+        return Err(upgrade_running());
+    }
+    Ok(())
+}
+
+/// The upgrade lock of a writing run, held on a connection of its own until dropped.
+pub struct UpgradeLock {
+    _client: tokio_postgres::Client,
+    _task: tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+}
+
+/// Take the upgrade lock for a writing run; refused while another run holds it. A server that
+/// starts afterwards refuses to serve (it checks the lock before it opens the store and again
+/// after it recorded its heartbeat); the run looks for live servers after taking it.
+pub async fn lock(url: &str) -> Result<UpgradeLock> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.map_err(db)?;
+    let task = tokio::spawn(conn);
+    let got: bool = client.query_one("SELECT pg_try_advisory_lock($1)", &[&LOCK_KEY]).await.map_err(db)?.get(0);
+    if !got {
+        return Err(BaseError::new(ErrorKind::Conflict, RUNNING, "another upgrade-012 run holds the upgrade lock").hint("wait for the other run to end"));
+    }
+    Ok(UpgradeLock { _client: client, _task: task })
+}
+
+pub(crate) fn upgrade_running_error() -> BaseError {
+    upgrade_running()
 }
 
 /// A profile of a tenant as its rows say: a condition, a minus right, a block.
@@ -192,7 +266,7 @@ struct ProfileRows {
 /// profile or one it includes carries a condition or a minus right (it gives nothing until its
 /// module's new package is synced, and then gives its rights without the condition), or belongs
 /// to a module that is not loaded (it gives nothing). One entry per such profile: `profile`,
-/// `reason` (`condition`, `minus`, `module_not_loaded`), `assignments` (live assignments reaching
+/// `reason` (`condition`, `minus`, `block_removed`, `module_not_loaded`), `assignments` (live assignments reaching
 /// it), `blocks` (it carried a block or a minus right: dropping it gives other profiles more),
 /// `afterSync` (`acts_without_condition` when the loaded package defines it without the
 /// condition, `replaced` when a sync did so already, `gives_nothing` otherwise),
@@ -424,7 +498,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         start_pending.push("whole-placements".into());
     }
     let mut old = vec![];
-    for t in moved_tables(&have) {
+    for t in moved_tables(&have, &catalog_tables(model)) {
         let n = count(c, &format!("SELECT count(*) FROM {t}"), &[]).await?;
         old.push(json!({"table": t, "rows": n}));
     }
@@ -433,7 +507,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         old.push(json!({"table": "assignment", "rows": n}));
     }
     let mut unmoved = Map::new();
-    for t in unmoved_tables(&have) {
+    for t in unmoved_tables(&have, &catalog_tables(model)) {
         let n = count(c, &format!("SELECT count(*) FROM {t}"), &[]).await?;
         unmoved.insert(t, json!(n));
     }
@@ -490,6 +564,8 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         objects_total += objects;
         let txns = if have.contains("txn") { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1", &[id]).await? } else { 0 };
         let without_seq = if seq_col { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[id]).await? } else { txns };
+        // numbering the old ones first moves the numbers the others have
+        let seq_shifted = if without_seq > 0 { txns - without_seq } else { 0 };
         let missing = changes_missing(c, model, &have, kind_col, *id).await?;
         let mut outstanding: Vec<String> = vec![];
         let mut attention: Vec<String> = vec![];
@@ -505,7 +581,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             }
         }
         let mut unmoved_here = Map::new();
-        for t in unmoved_tables(&have) {
+        for t in unmoved_tables(&have, &catalog_tables(model)) {
             let n = count(c, &format!("SELECT count(*) FROM {t} WHERE tenant_id=$1"), &[id]).await?;
             unmoved_here.insert(t, json!(n));
         }
@@ -593,6 +669,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             "objects": objects,
             "transactions": txns,
             "withoutSeq": without_seq,
+            "seqShifted": seq_shifted,
             "objectChangeMissing": missing,
             "waitingMove": moves,
             "unmoved": unmoved_here,
@@ -603,13 +680,30 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             "seconds": t0.elapsed().as_secs_f64(),
         }));
     }
-    let ready = start_pending.is_empty() && done == tenants.len();
-    let mut finish_blockers: Vec<String> = vec![];
-    if !ready {
-        finish_blockers.push("tenants not done".into());
+    // what --finish needs: the start done, every tenant done, no row left unmoved, no blob
+    // without a file, no live server; and a data directory
+    let unmoved_rows: i64 = unmoved.values().filter_map(Value::as_i64).sum();
+    let blobs_missing = blobs["missing"].as_i64().unwrap_or(0);
+    let mut blockers: Vec<String> = vec![];
+    if !start_pending.is_empty() {
+        blockers.push("the start has not run".into());
     }
-    if instances > 0 {
-        finish_blockers.push("a serving instance is live".into());
+    if done != tenants.len() {
+        blockers.push("tenants not done".into());
+    }
+    if unmoved_rows > 0 {
+        blockers.push("rows not moved".into());
+    }
+    if blobs_missing > 0 {
+        blockers.push("blobs without a file".into());
+    }
+    if instances.unwrap_or(0) > 0 {
+        blockers.push("a serving instance is live".into());
+    }
+    let ready = blockers.is_empty();
+    let mut finish_blockers = blockers.clone();
+    if files.is_none() {
+        finish_blockers.push("no data directory".into());
     }
     Ok(json!({
         "mode": "check",
@@ -617,6 +711,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         "schema": {"current": schema_current, "migrations": migrations},
         "startPending": start_pending,
         "servingInstances": instances,
+        "heartbeats": instances.is_some(),
         "modules": {
             "loaded": model.catalog.modules.iter().map(|m| json!({"module": m.name, "version": m.version})).collect::<Vec<_>>(),
             "notLoaded": not_loaded,
@@ -628,6 +723,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         "tenants": tenants,
         "objects": objects_total,
         "ready": ready,
+        "notReady": blockers,
         "finish": {"possible": finish_blockers.is_empty(), "blockers": finish_blockers},
         "seconds": started.elapsed().as_secs_f64(),
     }))
@@ -673,6 +769,9 @@ pub fn summary(r: &Value) -> String {
         if u > 0 {
             bits.push(format!("{u} row(s) not moved"));
         }
+        if let Some(n) = t["seqShifted"].as_i64().filter(|n| *n > 0) {
+            bits.push(format!("{n} transaction number(s) shift"));
+        }
         if let Some(a) = t.get("applied") {
             bits.push(format!("{:.2} s", a["seconds"].as_f64().unwrap_or(0.0)));
         }
@@ -685,19 +784,38 @@ pub fn summary(r: &Value) -> String {
     if let Some(n) = r["blobs"]["sharedFiles"].as_u64().filter(|n| *n > 0) {
         out.push(format!("  {n} blob file(s) in the shared layout (removed by --finish)"));
     }
+    if r["heartbeats"] == json!(false) {
+        out.push("  this database records no heartbeats (0.11.0): servers cannot be seen; stop every server yourself, then give --servers-stopped".into());
+    }
     if r["ready"] == json!(true) {
-        out.push("  every tenant is done".into());
+        out.push("  ready: every tenant is done".into());
+    } else if let Some(n) = r["notReady"].as_array().filter(|n| !n.is_empty()) {
+        out.push(format!("  not ready: {}", n.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
     }
     out.join("\n")
 }
 
+/// What [`renumber`] did in a tenant.
+#[derive(Default)]
+struct Numbered {
+    /// Transactions that had no number.
+    numbered: i64,
+    /// Transactions whose number moved (they had one, and the old ones come first).
+    shifted: i64,
+    /// How the old ones were ordered: `commit time` (PostgreSQL keeps commit timestamps,
+    /// `track_commit_timestamp`) or `id` (the order they were opened in).
+    order: &'static str,
+}
+
 /// Per tenant in a transaction of its own: number the transactions written before `seq` was
-/// counted (those first, by their id, then the others in their order), the tenant's clock to
-/// the last. Returns how many were numbered anew (0 when every transaction had its number).
-async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<i64> {
+/// counted, those first (by commit time where PostgreSQL kept it, otherwise by id: the order they
+/// were opened in), then the others in their order, which moves their numbers; the tenant's clock
+/// to the last. Nothing when every transaction has its number.
+async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Numbered> {
     if count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[&tenant]).await? == 0 {
-        return Ok(0);
+        return Ok(Numbered::default());
     }
+    let commit_ts: bool = c.query_one("SELECT current_setting('track_commit_timestamp') = 'on'", &[]).await.map_err(db)?.get(0);
     c.batch_execute("BEGIN").await.map_err(db)?;
     let res = async {
         // the tenant's write turn: writers of the tenant wait meanwhile (see `session::clock`)
@@ -705,19 +823,38 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<i64> {
         c.execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
         let open = count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[&tenant]).await?;
         if open == 0 {
-            return Ok(0);
+            return Ok(Numbered::default());
+        }
+        let shifted = count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NOT NULL", &[&tenant]).await?;
+        // commit times of the old ones, where PostgreSQL still has them (an error, for
+        // transactions older than the kept range, falls back to the id)
+        let mut order = "id";
+        let mut key = "NULL::timestamptz".to_string();
+        if commit_ts {
+            c.batch_execute("SAVEPOINT commit_ts").await.map_err(db)?;
+            match c.query_one("SELECT count(pg_xact_commit_timestamp(xmin)) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[&tenant]).await {
+                Ok(r) if r.get::<_, i64>(0) == open => {
+                    c.batch_execute("RELEASE SAVEPOINT commit_ts").await.map_err(db)?;
+                    order = "commit time";
+                    key = "pg_xact_commit_timestamp(xmin)".into();
+                }
+                Ok(_) => c.batch_execute("RELEASE SAVEPOINT commit_ts").await.map_err(db)?,
+                Err(_) => c.batch_execute("ROLLBACK TO SAVEPOINT commit_ts").await.map_err(db)?,
+            }
         }
         // out of the way of the unique index first (negative numbers never meet positive ones)
         c.execute("UPDATE txn SET seq = -seq WHERE tenant_id=$1 AND seq IS NOT NULL", &[&tenant]).await.map_err(db)?;
         c.execute(
-            "UPDATE txn t SET seq = o.n FROM (SELECT id, row_number() OVER (ORDER BY (seq IS NOT NULL), CASE WHEN seq IS NULL THEN id END, -seq) AS n FROM txn WHERE tenant_id=$1) o \
-             WHERE t.tenant_id=$1 AND t.id=o.id",
+            &format!(
+                "UPDATE txn t SET seq = o.n FROM (SELECT id, row_number() OVER (ORDER BY (seq IS NOT NULL), CASE WHEN seq IS NULL THEN {key} END, CASE WHEN seq IS NULL THEN id END, -seq) AS n \
+                 FROM txn WHERE tenant_id=$1) o WHERE t.tenant_id=$1 AND t.id=o.id"
+            ),
             &[&tenant],
         )
         .await
         .map_err(db)?;
         c.execute("UPDATE tenant_clock SET seq = (SELECT coalesce(max(seq), 0) FROM txn WHERE tenant_id=$1) WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
-        Ok::<_, BaseError>(open)
+        Ok::<_, BaseError>(Numbered { numbered: open, shifted, order })
     }
     .await;
     match res {
@@ -760,14 +897,37 @@ fn refused(id: &str, text: &str) -> BaseError {
     BaseError::new(ErrorKind::Conflict, id, text)
 }
 
+fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
+    crate::files::FileStore::file_sha256(path)
+}
+
+/// Make a directory entry durable (after a link into it).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The modules a report names as held or active but not loaded, per tenant: `--accept-dropped`
+/// does not clear these; the module has to load (or be deactivated or removed).
+fn unresolved_modules(report: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for t in report["tenants"].as_array().into_iter().flatten() {
+        for a in t["attention"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(m) = a.strip_prefix("module.held:").or_else(|| a.strip_prefix("module.not_loaded:")) {
+                out.push(format!("{} in {}", m, t["tenant"].as_str().unwrap_or("")));
+            }
+        }
+    }
+    out
+}
+
 impl Store {
     /// Refuse while a serving instance of the database is live: `--apply` and `--finish` run with
-    /// the servers stopped.
+    /// the servers stopped. A database without heartbeats passes (the caller asked for
+    /// `--servers-stopped` then).
     async fn upgrade_alone(&self) -> Result<()> {
         let c = self.client().await?;
         let have = tables(&**c).await?;
-        let n = serving(&**c, &have).await?;
-        if n > 0 {
+        if let Some(n) = serving(&**c, &have).await?.filter(|n| *n > 0) {
             return Err(refused(SERVER_RUNNING, "a server of this database is running").with("instances", n.to_string()).hint("stop every server of the instance first, then run upgrade-012 again"));
         }
         Ok(())
@@ -777,8 +937,10 @@ impl Store {
     /// per tenant (all, or `scope.tenant`) the numbering of old transactions, the history index
     /// for old versions and the module sync if the tenant is not synced for the running catalog
     /// (module code must be loaded for its hooks). Every step finds what an earlier, aborted run
-    /// wrote and does only the rest. Returns per tenant what it did and how long it took;
-    /// `progress` gets one line per tenant.
+    /// wrote and does only the rest. A step that fails in a tenant is reported with it
+    /// (`error`, or the sync's `failed`) and the run goes on with the next tenant; `failed` lists
+    /// such tenants. Returns per tenant what it did and how long it took; `progress` gets one
+    /// line per tenant.
     pub async fn upgrade_apply(&self, scope: &Scope, progress: &(dyn Fn(&str) + Sync)) -> Result<Value> {
         self.upgrade_alone().await?;
         let c = self.client().await?;
@@ -792,15 +954,34 @@ impl Store {
         }
         let started = Instant::now();
         let mut out = Map::new();
+        let mut failed = vec![];
         for (id, name) in list {
             let t0 = Instant::now();
+            let mut entry = Map::new();
+            let mut error: Option<BaseError> = None;
             let c = self.client().await?;
             let s0 = Instant::now();
-            let numbered = renumber(&**c, id).await?;
-            let seq_secs = s0.elapsed().as_secs_f64();
+            match renumber(&**c, id).await {
+                Ok(n) => {
+                    entry.insert("seqNumbered".into(), json!(n.numbered));
+                    entry.insert("seqShifted".into(), json!(n.shifted));
+                    if n.numbered > 0 {
+                        entry.insert("seqOrder".into(), json!(n.order));
+                    }
+                }
+                Err(e) => error = Some(e),
+            }
+            entry.insert("seqSeconds".into(), json!(s0.elapsed().as_secs_f64()));
             let b0 = Instant::now();
-            let added = backfill(&**c, &self.model, id).await?;
-            let change_secs = b0.elapsed().as_secs_f64();
+            if error.is_none() {
+                match backfill(&**c, &self.model, id).await {
+                    Ok(n) => {
+                        entry.insert("objectChangeAdded".into(), json!(n));
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+            entry.insert("objectChangeSeconds".into(), json!(b0.elapsed().as_secs_f64()));
             let complete: bool = c
                 .query_opt("SELECT 1 FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2 AND state IN ('complete','held_modules')", &[&id, &self.gate.catalog])
                 .await
@@ -808,26 +989,47 @@ impl Store {
                 .is_some();
             drop(c);
             let y0 = Instant::now();
-            let sync = if complete {
+            let mut sync_failed = false;
+            let sync = if complete || error.is_some() {
                 json!({"ran": false})
             } else {
                 match self.sync_modules(id).await {
-                    Ok(s) => json!({"ran": true, "failed": s.failed, "frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "changes": s.changes.len()}),
-                    Err(e) => json!({"ran": true, "error": e}),
+                    Ok(s) => {
+                        sync_failed = !s.failed.is_empty();
+                        json!({"ran": true, "failed": s.failed, "frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "changes": s.changes.len()})
+                    }
+                    Err(e) => {
+                        sync_failed = true;
+                        json!({"ran": true, "error": e})
+                    }
                 }
             };
             let sync_secs = y0.elapsed().as_secs_f64();
             let secs = t0.elapsed().as_secs_f64();
-            progress(&format!(
-                "tenant {name}: {numbered} transaction(s) numbered ({seq_secs:.2} s), {added} history row(s) added ({change_secs:.2} s), sync {} ({sync_secs:.2} s); {secs:.2} s",
-                if complete { "not needed" } else if sync.get("error").is_some() { "failed" } else { "ran" }
-            ));
-            out.insert(
-                name,
-                json!({"seqNumbered": numbered, "seqSeconds": seq_secs, "objectChangeAdded": added, "objectChangeSeconds": change_secs, "sync": sync, "syncSeconds": sync_secs, "seconds": secs}),
-            );
+            let numbered = entry.get("seqNumbered").cloned().unwrap_or(json!(0));
+            let added = entry.get("objectChangeAdded").cloned().unwrap_or(json!(0));
+            let line = match &error {
+                Some(e) => format!("tenant {name}: failed ({}: {}); {secs:.2} s", e.error_id, e.description),
+                None => format!(
+                    "tenant {name}: {numbered} transaction(s) numbered ({:.2} s), {added} history row(s) added ({:.2} s), sync {} ({sync_secs:.2} s); {secs:.2} s",
+                    entry["seqSeconds"].as_f64().unwrap_or(0.0),
+                    entry["objectChangeSeconds"].as_f64().unwrap_or(0.0),
+                    if complete { "not needed" } else if sync_failed { "failed" } else { "ran" }
+                ),
+            };
+            progress(&line);
+            if let Some(e) = error {
+                entry.insert("error".into(), json!(e));
+                failed.push(name.clone());
+            } else if sync_failed {
+                failed.push(name.clone());
+            }
+            entry.insert("sync".into(), sync);
+            entry.insert("syncSeconds".into(), json!(sync_secs));
+            entry.insert("seconds".into(), json!(secs));
+            out.insert(name, Value::Object(entry));
         }
-        Ok(json!({"tenants": out, "seconds": started.elapsed().as_secs_f64()}))
+        Ok(json!({"tenants": out, "failed": failed, "seconds": started.elapsed().as_secs_f64()}))
     }
 
     /// Record the operator's consent for a tenant (by name): every profile the check lists for it
@@ -857,13 +1059,25 @@ impl Store {
         Ok(out)
     }
 
-    /// The run with `--finish`: once every tenant is done (`report`, from [`check`] after the
-    /// start), the content still held in the database goes to files, every blob a row names gets
-    /// the file of its tenant (a link to the shared file), the shared files go, and the tables one
-    /// release kept are dropped (what their rows counted in the tenants' blobs taken out first).
-    /// Refused while a tenant is not done or a server runs.
+    /// The run with `--finish`, once the instance is ready (`report`, from [`check`] after the
+    /// start): content still held in the database goes to files; every blob a tenant names gets
+    /// the file of its tenant (a link to the shared file), each checked by its SHA-256 and size
+    /// and made durable; only when every one is there, and no server came up meanwhile, the files
+    /// of the shared layout go and the tables one release kept are dropped (what their rows
+    /// counted in the tenants' blobs taken out first). A blob without a file, or with other
+    /// bytes, stops it before anything is removed (`stopped`). Refused while a tenant is not done,
+    /// a module is unresolved, there is no data directory, or a server runs.
     pub async fn upgrade_finish(&self, report: &Value) -> Result<Value> {
+        let Some(fs) = self.files_opt() else {
+            return Err(BaseError::invalid(NO_DATA_DIR, "--finish needs the data directory of the instance").hint("set I3CM_DATA_DIR (or --data-dir) to the instance's data directory"));
+        };
         self.upgrade_alone().await?;
+        let unresolved = unresolved_modules(report);
+        if !unresolved.is_empty() {
+            return Err(refused(MODULE_UNRESOLVED, "modules are held or active but not loaded")
+                .with("modules", unresolved.join("; "))
+                .hint("install a version of the module that loads, or deactivate or remove it in the tenant; --accept-dropped does not clear this"));
+        }
         if report["ready"] != json!(true) {
             let open: Vec<String> = report["tenants"]
                 .as_array()
@@ -872,52 +1086,106 @@ impl Store {
                 .filter(|t| t["state"] != json!("done"))
                 .map(|t| format!("{}: {}", t["tenant"].as_str().unwrap_or(""), t["state"].as_str().unwrap_or("")))
                 .collect();
-            return Err(refused(NOT_FINISHED, "not every tenant is done").with("tenants", open.join("; ")).hint("run upgrade-012 --apply, and --accept-dropped NAME where a tenant needs attention"));
+            let why: Vec<&str> = report["notReady"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            return Err(refused(NOT_FINISHED, "the instance is not ready")
+                .with("notReady", why.join(", "))
+                .with("tenants", open.join("; "))
+                .hint("run upgrade-012 --apply, then --accept-dropped <tenant> for tenants with dropped profiles; see notReady"));
         }
         let mut out = Map::new();
         // content held in the database (an instance that ran without a data directory)
-        if let Some(fs) = self.files_opt() {
-            let moved = self.migrate_blobs().await?;
-            out.insert("movedFromDatabase".into(), json!(moved));
-            // every named blob gets the file of its tenant
-            let c = self.client().await?;
-            let have = tables(&**c).await?;
-            let (mut linked, mut missing) = (0u64, vec![]);
-            let named = named_blobs(&**c, &have).await?;
-            for (t, sha, size) in &named {
-                if fs.tenant_blob_path(*t, sha, *size).is_file() {
-                    continue;
-                }
+        let moved = self.migrate_blobs().await?;
+        out.insert("movedFromDatabase".into(), json!(moved));
+        // every named blob gets the file of its tenant, checked
+        let c = self.client().await?;
+        let have = tables(&**c).await?;
+        let named = named_blobs(&**c, &have).await?;
+        drop(c);
+        let (mut linked, mut missing, mut damaged) = (0u64, vec![], vec![]);
+        let mut verified: BTreeSet<String> = BTreeSet::new();
+        for (t, sha, size) in &named {
+            let dst = fs.tenant_blob_path(*t, sha, *size);
+            if !dst.is_file() {
                 let old = fs.blob_path(sha);
-                if std::fs::metadata(&old).map(|m| m.is_file() && m.len() as i64 == *size).unwrap_or(false) {
-                    fs.link_tenant(&old, *t, sha, *size)?;
-                    linked += 1;
-                } else {
+                if !old.is_file() {
                     missing.push(json!({"tenant": t, "sha256": sha, "size": size}));
-                }
-            }
-            // the shared files: removed when no named blob of that hash is without its own file
-            let keep: BTreeSet<&str> = missing.iter().filter_map(|m| m["sha256"].as_str()).collect();
-            let (mut removed, mut bytes) = (0u64, 0u64);
-            for (p, sha, n) in shared_blob_files(fs.root()) {
-                if keep.contains(sha.as_str()) {
                     continue;
                 }
-                if std::fs::remove_file(&p).is_ok() {
+                match hash_file(&old) {
+                    Ok((h, n)) if h == *sha && n as i64 == *size => {}
+                    Ok((h, n)) => {
+                        damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": old.display().to_string(), "fileSha256": h, "fileSize": n}));
+                        continue;
+                    }
+                    Err(e) => {
+                        damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": old.display().to_string(), "error": e.to_string()}));
+                        continue;
+                    }
+                }
+                fs.link_tenant(&old, *t, sha, *size)?;
+                if let Some(dir) = dst.parent() {
+                    sync_dir(dir).map_err(|e| BaseError::internal(format!("sync {}: {e}", dir.display())))?;
+                }
+                linked += 1;
+            }
+            match hash_file(&dst) {
+                Ok((h, n)) if h == *sha && n as i64 == *size => {
+                    verified.insert(sha.clone());
+                }
+                Ok((h, n)) => damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "fileSha256": h, "fileSize": n})),
+                Err(e) => damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "error": e.to_string()})),
+            }
+        }
+        let stopped = !missing.is_empty() || !damaged.is_empty();
+        let mut blobs = json!({"linked": linked, "missing": missing, "damaged": damaged});
+        if stopped {
+            // nothing removed, nothing dropped: the shared files may be the only copy
+            blobs["sharedRemoved"] = json!(0);
+            out.insert("blobs".into(), blobs);
+            out.insert("stopped".into(), json!("blobs without a file, or with other bytes: no shared file removed, no table dropped"));
+            out.insert("droppedTables".into(), json!([]));
+            return Ok(Value::Object(out));
+        }
+        // a server that came up since the start of the run would write into the shared layout
+        self.upgrade_alone().await?;
+        let (mut removed, mut bytes, mut errors) = (0u64, 0u64, vec![]);
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for (p, _sha, n) in shared_blob_files(fs.root()) {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {
                     removed += 1;
                     bytes += n;
+                    if let Some(d) = p.parent() {
+                        dirs.insert(d.to_path_buf());
+                    }
                 }
+                Err(e) => errors.push(json!({"file": p.display().to_string(), "error": e.to_string()})),
             }
-            out.insert("blobs".into(), json!({"linked": linked, "missing": missing, "sharedRemoved": removed, "sharedBytes": bytes}));
-        } else {
-            out.insert("blobs".into(), json!("not touched: no data directory given"));
         }
-        // the tables one release kept
+        // empty directories of the shared layout (`blobs/aa/bb`, then `blobs/aa`)
+        for d in &dirs {
+            let _ = std::fs::remove_dir(d);
+            if let Some(up) = d.parent() {
+                let _ = std::fs::remove_dir(up);
+            }
+        }
+        blobs["sharedRemoved"] = json!(removed);
+        blobs["sharedBytes"] = json!(bytes);
+        blobs["removeErrors"] = json!(errors);
+        blobs["verified"] = json!(verified.len());
+        out.insert("blobs".into(), blobs);
+        // the tables one release kept, by exact name; the tables of unmoved rows when empty
         let mut c = self.client().await?;
         let have = tables(&**c).await?;
-        let mut drop_list = moved_tables(&have);
+        let mapped = catalog_tables(&self.model);
+        let mut drop_list = moved_tables(&have, &mapped);
+        for t in unmoved_tables(&have, &mapped) {
+            if count(&**c, &format!("SELECT count(*) FROM {t}"), &[]).await? == 0 {
+                drop_list.push(t);
+            }
+        }
         let assignments_moved: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM kern_migration WHERE name='assignment-objects')", &[]).await.map_err(db)?.get(0);
-        if assignments_moved && have.contains("assignment") {
+        if assignments_moved && have.contains("assignment") && legacy("assignment", &mapped) {
             drop_list.push("assignment".into());
         }
         let mut dropped = vec![];
@@ -957,10 +1225,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kept_and_unmoved_tables_are_told_apart() {
-        let have: BTreeSet<String> =
-            ["token_moved", "invitation_moved", "generator_run_moved_1765000000", "credentials_unmoved", "generators_unmoved", "moved", "_moved", "object", "x_moved_"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(moved_tables(&have), vec!["generator_run_moved_1765000000", "invitation_moved", "token_moved"]);
-        assert_eq!(unmoved_tables(&have), vec!["credentials_unmoved", "generators_unmoved"]);
+    fn only_the_known_tables_are_kept_or_dropped() {
+        let mapped: BTreeSet<String> = ["t_sample_moved".to_string()].into();
+        let have: BTreeSet<String> = ["token_moved", "invitation_moved", "generator_moved", "t_sample_moved", "r_sample_foo_moved", "credentials_unmoved", "x_unmoved", "object"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(moved_tables(&have, &mapped), vec!["token_moved", "invitation_moved"]);
+        assert_eq!(unmoved_tables(&have, &mapped), vec!["credentials_unmoved"]);
+        assert!(!legacy("t_sample_moved", &mapped) && !legacy("r_sample_foo_moved", &mapped) && legacy("token_moved", &mapped));
+        assert!(!legacy("token_moved", &["token_moved".to_string()].into()), "a table the catalog maps is never dropped");
     }
 }

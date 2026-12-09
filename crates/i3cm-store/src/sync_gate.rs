@@ -577,7 +577,7 @@ impl Store {
         for _ in 0..REGISTER_TRIES {
             let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = c
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             if n == 1 {
@@ -601,7 +601,7 @@ impl Store {
                 .map_err(db)?;
             let g: i64 = tx.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = tx
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             tx.commit().await.map_err(db)?;
@@ -616,6 +616,12 @@ impl Store {
     /// The instance's generation is drawn and recorded: keep it and start the heartbeat, one
     /// every `I3CM_INSTANCE_HEARTBEAT` seconds counted from the start of the previous one.
     async fn registered(&self, c: deadpool_postgres::Object, g: i64) -> Result<i64> {
+        // recorded first, then the upgrade lock: a run of `upgrade-012` that took the lock before
+        // sees this row, one that takes it later refuses (it looks for live servers after locking)
+        if crate::upgrade::running(&**c).await? {
+            c.execute("DELETE FROM server_instance WHERE generation=$1", &[&g]).await.map_err(db)?;
+            return Err(crate::upgrade::upgrade_running_error());
+        }
         drop(c);
         let _ = self.gate.generation.set(g);
         self.heartbeat_once().await;
@@ -675,7 +681,7 @@ impl Store {
         let n = c.execute("UPDATE server_instance SET last_seen=clock_timestamp() WHERE generation=$1", &[&g]).await.map_err(db)?;
         if n == 0 {
             let host = std::env::var("HOSTNAME").unwrap_or_default();
-            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+            c.execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)]).await.map_err(db)?;
         }
         c.execute("DELETE FROM server_instance WHERE last_seen < now() - make_interval(hours => $1)", &[&INSTANCE_KEEP_HOURS]).await.map_err(db)?;
         let live: HashMap<String, usize> = c

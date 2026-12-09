@@ -1306,19 +1306,35 @@ impl Store {
                         continue;
                     }
                     // rows of an earlier package with a condition or a minus right gave nothing
-                    // since 0.12; replaced, the profile's assignments act without them: recorded
-                    // for the operator (`upgrade-012` lists it until accepted)
+                    // since 0.12; replaced, the profile's assignments act without them. A block
+                    // the new package no longer has opens to others what it kept from them.
+                    // Recorded for the operator (`upgrade-012` lists it until accepted).
                     let condition = have.iter().any(|r| r.5.is_some());
                     let minus = have.iter().any(|r| r.1 == "-");
-                    if condition || minus {
-                        let blocks = minus || have.iter().any(|r| r.1 == "block");
+                    let blocks_of = |rows: &[RightRow]| -> Vec<(Vec<String>, Vec<String>, Option<Uuid>)> {
+                        rows.iter().filter(|r| r.1 == "block").map(|r| (r.2.clone(), r.3.clone(), r.4)).collect()
+                    };
+                    let (old_blocks, new_blocks) = (blocks_of(&have), blocks_of(&want));
+                    let block_removed = old_blocks.iter().any(|b| !new_blocks.contains(b));
+                    if condition || minus || block_removed {
+                        let blocks = minus || !old_blocks.is_empty();
+                        let reason = if condition {
+                            "condition"
+                        } else if minus {
+                            "minus"
+                        } else {
+                            "block_removed"
+                        };
                         c.execute(
                             "INSERT INTO profile_replaced (tenant_id, profile, reason, blocks) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, profile) DO NOTHING",
-                            &[&tenant, &p.name, &if condition { "condition" } else { "minus" }, &blocks],
+                            &[&tenant, &p.name, &reason, &blocks],
                         )
                         .await
                         .map_err(db)?;
-                        warnings.push(format!("{name}: profile {} had a condition or a minus right; its assignments now act without it (upgrade-012 lists them)", p.name));
+                        warnings.push(format!(
+                            "{name}: profile {} had a condition, a minus right or a block its new version lacks; its assignments now act without it (upgrade-012 lists them)",
+                            p.name
+                        ));
                     }
                     c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;

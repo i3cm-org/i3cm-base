@@ -11,6 +11,10 @@ and the module `legacy-1.0.0` (a profile with a condition that also blocks), wri
 0.11.3 API what an instance holds (tenants, rooms, persons, documents with content, a few versions,
 a deleted object, links, parts, assignments, tokens, invitations, generators), stops it and dumps
 the database as plain INSERT statements; the content files of the data directory go to `blobs/`.
+
+Made again, the stock has other ids, hashes and times; the tests depend on none of them. They do
+depend on its transactions lying before the moment a test first starts 0.12 on it (the history
+index is completed only for transactions before that), which holds for any stock made earlier.
 """
 import argparse, json, os, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 

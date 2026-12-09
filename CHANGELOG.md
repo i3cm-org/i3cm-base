@@ -11,14 +11,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Without options it only reads (one read-only transaction, no schema change, nothing written):
   what the start still has to do, modules left out and where they are active, per tenant its state
   and what is left, `partsWidened`, `frozenSkipped`, rows that could not be moved
-  (`credentials_unmoved`, …), and profiles whose assignments give other rights than before
-  (`dropped`). `--apply` (servers stopped) numbers transactions written before they were counted,
-  fills the history index for old versions and syncs tenants not yet synced, repeatable after an
-  abort; `--accept-dropped <tenant>` records the operator's consent; `--finish` links every content
-  file into its tenant's place, removes the files of the shared layout and drops the tables kept for
-  one release. See [docs/operator/README.md](docs/operator/README.md#checking-the-upgrade-to-012-upgrade-012).
-  The module sync now keeps its `frozenSkipped` and `partsWidened` with the tenant, and records a
-  profile it replaced whose earlier rows carried a condition or a minus right.
+  (`credentials_unmoved`), profiles whose assignments give other rights than before (`dropped`),
+  and `ready`. `--apply` numbers transactions written before they were counted (the numbers of
+  the others move: take a new full backup afterwards, backup readers start over), fills the
+  history index for old versions and syncs tenants not yet synced, repeatable after an abort;
+  `--accept-dropped <tenant>` records the operator's consent; `--finish` links every content file
+  into its tenant's place after checking it, then removes the files of the shared layout and drops
+  the tables kept for one release. **`--finish` cannot be undone**: only a backup taken before
+  brings back what it removes. **`--apply`, `--accept-dropped` and `--finish` need every server of
+  the instance stopped**; while they run a server does not start (`upgrade.running`). A run that
+  did not do everything exits with the new code 7. See the order of steps in
+  [docs/operator/README.md](docs/operator/README.md#upgrading-to-012-with-upgrade-012).
+  The first start adds `tenant_sync.report`, `server_instance.alive_secs` and the tables
+  `profile_replaced` and `upgrade_accept`. The module sync now keeps its `frozenSkipped` and
+  `partsWidened` with the tenant, records a profile it replaced whose earlier rows carried a
+  condition, a minus right or a block the new version lacks, and servers record the liveness
+  they count with.
 
 ## 0.12.4 (2026-12-09)
 
