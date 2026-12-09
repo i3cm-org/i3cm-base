@@ -905,7 +905,7 @@ impl Store {
                 Ok((self.view_mode(c, ctx, id, Some(v), lang, mode).await?, Some(v)))
             }
             (Some(v), Some((f, end))) => {
-                let (def, side) = self.end_at(c, ctx, f, end, v).await?;
+                let (def, side, pinned) = self.end_at(c, ctx, f, end, v).await?;
                 let (this, other) = match side {
                     Side::Holder => ("a_id", "b_id"),
                     Side::Target => ("b_id", "a_id"),
@@ -927,7 +927,10 @@ impl Store {
                         .hint("`via` reads only the objects at the end of the frozen object, as its entries list them"));
                 }
                 let tv = self.state_by_seq(c, ctx.tenant, id, v).await?;
-                Ok((self.view_mode(c, ctx, id, Some(tv), lang, AtMode::Via).await?, Some(tv)))
+                // only the frozen state pins its targets; another version of F needs `history`
+                // on the target as well
+                let mode = if pinned { AtMode::Via } else { AtMode::History };
+                Ok((self.view_mode(c, ctx, id, Some(tv), lang, mode).await?, Some(tv)))
             }
         }
     }
@@ -935,8 +938,9 @@ impl Store {
     /// Checks for reading end `end` of object `f` at version `v`: the caller reads `f` and the
     /// part declaring the end now, the end is a datum end of `f` (else `ends.at_unsupported`),
     /// and `v` is the version `f` was frozen in or, with `history` on that part, a version of
-    /// `f`. Answers the reference and the side of `f`.
-    async fn end_at<'s, C: GenericClient>(&'s self, c: &C, ctx: &Ctx, f: Uuid, end: &str, v: i64) -> Result<(&'s i3cm_core::catalog::RefDef, Side)> {
+    /// `f`. Answers the reference, the side of `f` and whether `v` is the frozen version (only
+    /// then are the targets pinned: read without `history` on them).
+    async fn end_at<'s, C: GenericClient>(&'s self, c: &C, ctx: &Ctx, f: Uuid, end: &str, v: i64) -> Result<(&'s i3cm_core::catalog::RefDef, Side, bool)> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", f.to_string());
         self.view(c, ctx, f, None, "en").await?;
         let set: BTreeSet<String> = types_of(c, ctx.tenant, f, None).await?.into_keys().collect();
@@ -966,7 +970,7 @@ impl Store {
             return Err(nf());
         }
         if frozen_version(c, ctx.tenant, f).await? == Some(v) {
-            return Ok((def, side));
+            return Ok((def, side, true));
         }
         let mut history = false;
         for t in &readable {
@@ -987,7 +991,7 @@ impl Store {
         if !is_version {
             return Err(BaseError::invalid("version.unknown", "not a version of the object").with("id", f.to_string()).with("version", v.to_string()).hint("take a version from GET /v1/objects/{id}/versions"));
         }
-        Ok((def, side))
+        Ok((def, side, false))
     }
 
     /// Several objects with their versions in one read (at most [`MAX_BATCH_READ`]), in the
@@ -1036,12 +1040,14 @@ impl Store {
 
     /// An object as an entry of an end read at version `v` of the object holding the end: in
     /// its state then (see [`Store::state_by_seq`]), if the caller reads it now.
-    async fn summary_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, v: i64, lang: &str) -> Result<Option<Summary>> {
+    async fn summary_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, v: i64, mode: AtMode, lang: &str) -> Result<Option<Summary>> {
         if !self.readable(c, ctx, id).await? {
             return Ok(None);
         }
         let tv = self.state_by_seq(c, ctx.tenant, id, v).await?;
-        match self.view_mode(c, ctx, id, Some(tv), lang, AtMode::Via).await {
+        // AtMode::History for an end read at a version other than the frozen one: a target
+        // without `history` is left out
+        match self.view_mode(c, ctx, id, Some(tv), lang, mode).await {
             Ok(x) => Ok(Some(Summary {
                 id,
                 display_name: self.main_type(&x.types).map(|t| t.display_name.clone()).unwrap_or_default(),
@@ -1116,9 +1122,10 @@ impl Store {
                 readable.insert(t.clone());
             }
         }
-        if let (true, Some(t)) = (readable.is_empty(), without_history) {
-            return Err(history_denied(&t));
+        if let (true, Some(t)) = (readable.is_empty(), &without_history) {
+            return Err(history_denied(t));
         }
+        let partial_history = without_history.is_some();
         // who created or deleted the object is a detail of the whole object: shown only to who
         // reads every type it carries now
         // the types it carries now as stored, not as the caller's view shows them (that view
@@ -1222,6 +1229,9 @@ impl Store {
                 "content" => content_visible,
                 "type" | "attributes" => detail.as_ref().map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x))).unwrap_or(false),
                 "text" => detail.as_ref().and_then(|tt| self.model.text_type(tt)).map(|d| readable.contains(&d.owner)).unwrap_or(false),
+                // the reference row does not name its declaring part: a caller lacking `history`
+                // on a part it reads sees no link changes in detail
+                "reference" if partial_history => false,
                 "reference" => match detail.as_ref().and_then(|o| o.parse::<Uuid>().ok()) {
                     Some(o) => match other_readable.get(&o) {
                         Some(b) => *b,
@@ -1285,15 +1295,15 @@ impl Store {
     pub async fn ends_page_at(&self, ctx: &Ctx, id: Uuid, end: &str, at: Option<i64>, limit: i64, offset: i64, lang: &str) -> Result<(Vec<Summary>, Option<i64>)> {
         let c = self.client().await?;
         let v = self.view(&**c, ctx, id, None, lang).await?;
-        let at = match at {
+        let (at, mode) = match at {
             Some(a) => {
-                self.end_at(&**c, ctx, id, end, a).await?;
-                Some(a)
+                let (_, _, pinned) = self.end_at(&**c, ctx, id, end, a).await?;
+                (Some(a), if pinned { AtMode::Via } else { AtMode::History })
             }
             // nothing at a datum end of a frozen object changes, but the objects there do
             None => match v.frozen_version {
-                Some(fv) if self.is_datum_end(&**c, ctx.tenant, id, end).await? => Some(fv),
-                _ => None,
+                Some(fv) if self.is_datum_end(&**c, ctx.tenant, id, end).await? => (Some(fv), AtMode::Via),
+                _ => (None, AtMode::Via),
             },
         };
         // one more row than asked tells whether there is a next page
@@ -1306,7 +1316,7 @@ impl Store {
         for (other, link) in rows {
             let s = match at {
                 None => self.summary(&**c, ctx, other, lang).await?,
-                Some(a) => self.summary_at(&**c, ctx, other, a, lang).await?,
+                Some(a) => self.summary_at(&**c, ctx, other, a, mode, lang).await?,
             };
             if let Some(mut s) = s {
                 s.link = Some(link);

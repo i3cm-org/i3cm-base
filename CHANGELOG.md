@@ -23,8 +23,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   version that is not one of the object's). **Changed:** a datum end of a frozen object now lists
   its objects in their state when it was frozen, each entry with `"at": <frozenVersion>`.
   `GET /v1/objects/{id}?at=<v>&via=<F>&end=<end>` reads such an object in that state without
-  `history` on it, one step only, for F's `frozenVersion` (other versions of F with `history` on
-  F); the state is the object's last version committed no later than `v`. Errors:
+  `history` on it, one step only, for F's `frozenVersion` (other versions of F need `history` on
+  F and on the object); the state is the object's last version committed no later than `v`. Errors:
   `rights.denied` (`params.art: "history"`), `object.not_found`, `via.incomplete`.
 - **Pinned entries in views:** below a frozen object an aspect shows the objects at its datum ends
   as nodes `p:<F>:<id>` with `"pinned": true`, `at`, `via` and `end`, in their state when it was

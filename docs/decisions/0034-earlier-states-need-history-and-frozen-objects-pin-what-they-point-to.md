@@ -24,8 +24,8 @@ what it pointed to as it was then, without the right to read every earlier state
    the object and show as they are now.
 4. **`via`, one step.** An object at a datum end of a frozen object F is read in that state
    without `history` on it, when the caller reads F, the part declaring the end and the object
-   now. Only the version of F that froze it qualifies, others need `history` on F. From that
-   object there is no second step.
+   now. Only the version of F that froze it pins; another version of F needs `history` on F and
+   on the object. From that object there is no second step.
 5. **The state of the target** is its last version committed no later than F's version, by the
    tenant's commit sequence. Order numbers follow the start of the orders and are not monotonic
    across objects.

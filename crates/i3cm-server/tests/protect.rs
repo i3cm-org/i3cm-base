@@ -719,9 +719,12 @@ async fn traversal_through_a_frozen_object() {
     // not without reading the object now
     let (_, mr) = env.user("p:mail-reader").await;
     assert_eq!(err_id(mr.get_object_via(t, fv, m, "concerns").await.unwrap_err()), "object.not_found");
-    // with `history` on the mail: an earlier version of it as well
+    // another version of the mail pins nothing: with `history` on the mail only, the topic's
+    // earlier state stays closed (and its entry is left out); with `history` on both it opens
     let (_, h) = env.user("p:historian").await;
-    assert_eq!(h.get_object_via(t, created, m, "concerns").await.unwrap().attr("title"), Some(&json!("before")));
+    assert_eq!(err_id(h.get_object_via(t, created, m, "concerns").await.unwrap_err()), "rights.denied");
+    assert!(h.ends_at(m, "concerns", created).await.unwrap().is_empty());
+    assert_eq!(env.admin.get_object_via(t, created, m, "concerns").await.unwrap().attr("title"), Some(&json!("before")));
     assert_eq!(err_id(h.get_object_via(t, created - 1, m, "concerns").await.unwrap_err()), "version.unknown");
 
     // a view pins the topic under the frozen mail: in its state then, without children
