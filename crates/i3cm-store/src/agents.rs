@@ -17,6 +17,7 @@
 
 use crate::Store;
 use crate::context::{AGENT_EXCLUDED_PROFILES, Ctx, db};
+use crate::credentials::{self as cr, CredWrite, INVITATION, INVITATIONS, TOKEN, TOKENS};
 use crate::order::Op;
 use crate::schema::{ref_table, type_table};
 use crate::session::{Audit, Session};
@@ -178,7 +179,9 @@ struct Row {
     created_by: Uuid,
 }
 
-const ROW_SQL: &str = "SELECT id, account, label, coalesce(mode, 'read'), created_at, expires_at, used_at, revoked_at, attempts_after_use, expires_at <= now(), created_by FROM invitation";
+fn row_sql() -> String {
+    format!("SELECT id, account, label, coalesce(mode, 'read'), created_at, expires_at, used_at, revoked_at, attempts_after_use, expires_at <= now(), created_by FROM {INVITATIONS} i")
+}
 
 fn row(r: &tokio_postgres::Row) -> Row {
     Row {
@@ -424,7 +427,7 @@ impl Store {
             // (an invitation that expired unused does not count; revoking ends the invitation)
             let n: i64 = sess
                 .client()
-                .query_one("SELECT count(*) FROM invitation WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 AND revoked_at IS NULL AND (used_at IS NOT NULL OR expires_at > now())", &[&ctx.tenant, &person])
+                .query_one(&format!("SELECT count(*) FROM {INVITATIONS} i WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 AND revoked_at IS NULL AND (used_at IS NOT NULL OR expires_at > now())"), &[&ctx.tenant, &person])
                 .await
                 .map_err(db)?
                 .get(0);
@@ -458,15 +461,17 @@ impl Store {
             sess.client().execute("UPDATE object SET created_by=$3 WHERE tenant_id=$1 AND created_txn=$2 AND created_by IS NULL", &[&ctx.tenant, &sess.txn, &person]).await.map_err(db)?;
             let secret = new_secret()?;
             let expires = Utc::now() + Duration::minutes(minutes);
-            let id: Uuid = sess
-                .client()
-                .query_one(
-                    "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, kind, label, mode, token_days) VALUES ($1,$2,$3,$4,$5,'agent',$6,$7,$8) RETURNING id",
-                    &[&ctx.tenant, &agent, &hash_token(&secret), &person, &expires, &label, &mode, &(days as i32)],
-                )
-                .await
-                .map_err(db)?
-                .get(0);
+            let vals = cr::values([
+                ("account", cr::id(agent)),
+                ("createdBy", cr::id(person)),
+                ("expiresAt", cr::ts(expires)),
+                ("kind", json!("agent")),
+                ("label", json!(label)),
+                ("mode", json!(mode)),
+                ("tokenDays", json!(days)),
+            ]);
+            let mut cw = CredWrite::in_order(&mut sess, ctx.tenant, person);
+            let id = cw.create(sess.client(), &self.model, INVITATION, &hash_token(&secret), vals).await?;
             let _ = delegation;
             Ok((id, agent, secret, expires))
         }
@@ -489,7 +494,7 @@ impl Store {
     async fn own_invitation<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Row> {
         let r = c
             .query_opt(
-                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'"),
+                &format!("{} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'", row_sql()),
                 &[&ctx.tenant, &id],
             )
             .await
@@ -509,7 +514,7 @@ impl Store {
     ) -> Result<Row> {
         let r = c
             .query_opt(
-                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'"),
+                &format!("{} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'", row_sql()),
                 &[&ctx.tenant, &id],
             )
             .await
@@ -603,7 +608,7 @@ impl Store {
             &pctx
         };
         let rows: Vec<Row> = c
-            .query(&format!("{ROW_SQL} WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 ORDER BY created_at DESC, id LIMIT 200"), &[&ctx.tenant, &who])
+            .query(&format!("{} WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 ORDER BY created_at DESC, id LIMIT 200", row_sql()), &[&ctx.tenant, &who])
             .await
             .map_err(db)?
             .iter()
@@ -627,7 +632,7 @@ impl Store {
             };
             let tok = c
                 .query_one(
-                    "SELECT max(last_used), max(expires_at) FILTER (WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) FROM token WHERE tenant_id=$1 AND account=$2",
+                    &format!("SELECT max(last_used), max(expires_at) FILTER (WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2"),
                     &[&ctx.tenant, &r.account],
                 )
                 .await
@@ -685,7 +690,7 @@ impl Store {
                 let mut kctx = kernel_of(ctx);
                 let applied: Result<Vec<Uuid>> = async {
                     let c = sess.client();
-                    c.execute("SELECT 1 FROM invitation WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.id]).await.map_err(db)?;
+                    c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.id]).await.map_err(db)?;
                     c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.created_by]).await.map_err(db)?;
                     c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.account]).await.map_err(db)?;
                     let (ops, held) = self.plan_ops(sess.client(), ctx, r, &plan).await?;
@@ -696,7 +701,7 @@ impl Store {
                         sess.client().execute("UPDATE object SET created_by=$3 WHERE tenant_id=$1 AND created_txn=$2 AND created_by IS NULL", &[&ctx.tenant, &sess.txn, &ctx.me()]).await.map_err(db)?;
                     }
                     if matches!(plan, Plan::Revoke) {
-                        revoke_rows(&sess, ctx.tenant, r.id, r.account).await?;
+                        revoke_rows(self, &mut sess, ctx.tenant, ctx.me(), r.id, r.account).await?;
                         sess.mark_wrote();
                     }
                     Ok(held)
@@ -855,14 +860,21 @@ impl Store {
         if !self.account_active(&*tx, ctx.tenant, r.account).await? || !self.is_human(&*tx, ctx.tenant, ctx.me()).await? {
             return Err(BaseError::conflict("agent.inactive", "the agent is deactivated").with("agent", r.account.to_string()));
         }
-        let current: Option<DateTime<Utc>> = tx
-            .query_one(
-                "SELECT max(expires_at) FROM token WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND expires_at > now()",
+        // the agent's valid tokens, locked (after the agent)
+        let valid: Vec<(Uuid, DateTime<Utc>)> = tx
+            .query(
+                &format!("SELECT id, expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND expires_at > now() ORDER BY id"),
                 &[&ctx.tenant, &r.account],
             )
             .await
             .map_err(db)?
-            .get(0);
+            .iter()
+            .map(|x| (x.get(0), x.get(1)))
+            .collect();
+        let mut cw = CredWrite::new(ctx.tenant, ctx.me());
+        let ids: Vec<Uuid> = valid.iter().map(|v| v.0).collect();
+        cw.lock(&*tx, &ids).await?;
+        let current: Option<DateTime<Utc>> = valid.iter().map(|v| v.1).max();
         let Some(current) = current else {
             return Err(BaseError::conflict(
                 "agent.token_expired",
@@ -872,7 +884,17 @@ impl Store {
         };
         let expires =
             (current + Duration::days(days)).min(Utc::now() + Duration::days(TOKEN_DAYS_MAX));
-        tx.execute("UPDATE token SET expires_at=$3 WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND expires_at > now()", &[&ctx.tenant, &r.account, &expires]).await.map_err(db)?;
+        // checked again under the lock: a token revoked meanwhile stays revoked
+        let still: Vec<Uuid> = tx
+            .query(&format!("SELECT id FROM {TOKENS} t WHERE tenant_id=$1 AND id = ANY($2) AND revoked_at IS NULL AND expires_at > now() ORDER BY id"), &[&ctx.tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|x| x.get(0))
+            .collect();
+        for t in still {
+            cw.set(&*tx, &self.model, TOKEN, t, cr::values([("expiresAt", cr::ts(expires))])).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(json!({"id": id, "account": r.account, "tokenExpires": expires}))
     }
@@ -1024,12 +1046,12 @@ impl Store {
     }
 }
 
-/// Rows outside the objects a revocation ends, in the same transaction: the invitation and every
-/// token of the account.
-async fn revoke_rows(sess: &Session, tenant: Uuid, invitation: Uuid, account: Uuid) -> Result<()> {
-    let c = sess.client();
-    c.execute("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL", &[&tenant, &invitation]).await.map_err(db)?;
-    c.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&tenant, &account]).await.map_err(db)?;
+/// The credentials a revocation ends, in the same order: the invitation and every token of the
+/// account.
+async fn revoke_rows(store: &Store, sess: &mut Session, tenant: Uuid, by: Uuid, invitation: Uuid, account: Uuid) -> Result<()> {
+    let mut cw = CredWrite::in_order(sess, tenant, by);
+    cw.revoke_invitations(sess.client(), &store.model, &[invitation]).await?;
+    cw.revoke_tokens_where(sess.client(), &store.model, "t.account=$2", &[&account]).await?;
     Ok(())
 }
 

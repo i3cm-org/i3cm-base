@@ -18,6 +18,7 @@
 use crate::Store;
 use crate::agents::{SPONSOR, kernel_of, new_secret};
 use crate::context::{AGENT_EXCLUDED_PROFILES, Ctx, db};
+use crate::credentials::{self as cr, CredWrite, INVITATION, INVITATIONS, TOKENS};
 use crate::order::Op;
 use crate::schema::{ref_table, type_table};
 use crate::session::Session;
@@ -315,16 +316,21 @@ impl Store {
         Ok(id)
     }
 
-    /// The open (unused, not revoked) agent invitations of `account` end now.
-    async fn revoke_open_codes<C: GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-        account: Uuid,
-    ) -> Result<u64> {
-        c.execute("UPDATE invitation SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND kind='agent' AND used_at IS NULL AND revoked_at IS NULL", &[&tenant, &account])
+    /// The open (unused, not revoked) agent invitations of `account` end now (written by `by`).
+    async fn revoke_open_codes(&self, sess: &mut Session, tenant: Uuid, by: Uuid, account: Uuid) -> Result<u64> {
+        let ids: Vec<Uuid> = sess
+            .client()
+            .query(&format!("SELECT i.id FROM {INVITATIONS} i WHERE i.tenant_id=$1 AND i.account=$2 AND i.kind='agent' AND i.used_at IS NULL AND i.revoked_at IS NULL"), &[&tenant, &account])
             .await
-            .map_err(db)
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut cw = CredWrite::in_order(sess, tenant, by);
+        cw.revoke_invitations(sess.client(), &self.model, &ids).await
     }
 
     /// `issue-redeem-code(account, ttl-minutes)`: a redemption code for an agent account of
@@ -378,7 +384,8 @@ impl Store {
                     .hint("activate it first (activate-account)"),
             );
         }
-        self.revoke_open_codes(c, h.tenant, account).await?;
+        self.revoke_open_codes(sess, h.tenant, req.account, account).await?;
+        let c = sess.client();
         let label: Option<String> = c
             .query_opt(&format!("SELECT \"purpose\" FROM {} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", type_table(self.model.require_type(AGENT_ACCOUNT)?)), &[&h.tenant, &account])
             .await
@@ -386,14 +393,17 @@ impl Store {
             .and_then(|r| r.get(0));
         let secret = new_secret()?;
         let expires: DateTime<Utc> = Utc::now() + Duration::minutes(ttl_minutes);
-        let id: Uuid = c
-            .query_one(
-                "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, kind, label, mode, token_days) VALUES ($1,$2,$3,$4,$5,'agent',$6,$7,$8) RETURNING id",
-                &[&h.tenant, &account, &hash_token(&secret), &req.account, &expires, &label, &MODE_MODULE, &(CODE_TOKEN_DAYS as i32)],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("createdBy", cr::id(req.account)),
+            ("expiresAt", cr::ts(expires)),
+            ("kind", json!("agent")),
+            ("label", json!(label)),
+            ("mode", json!(MODE_MODULE)),
+            ("tokenDays", json!(CODE_TOKEN_DAYS)),
+        ]);
+        let mut cw = CredWrite::in_order(sess, h.tenant, req.account);
+        let id = cw.create(sess.client(), &self.model, INVITATION, &hash_token(&secret), vals).await?;
         sess.mark_wrote();
         Ok(json!({"invitation": id, "secret": secret, "expires": expires}))
     }
@@ -467,14 +477,18 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        let n = c
-            .execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())", &[&h.tenant, &account])
+        // how many were still valid; all that are not revoked end
+        let n: i64 = c
+            .query_one(&format!("SELECT count(*) FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())"), &[&h.tenant, &account])
             .await
-            .map_err(db)?;
-        c.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&h.tenant, &account]).await.map_err(db)?;
-        self.revoke_open_codes(c, h.tenant, account).await?;
+            .map_err(db)?
+            .get(0);
+        let by = h.me();
+        let mut cw = CredWrite::in_order(sess, h.tenant, by);
+        cw.revoke_tokens_where(sess.client(), &self.model, "t.account=$2", &[&account]).await?;
+        self.revoke_open_codes(sess, h.tenant, by, account).await?;
         sess.mark_wrote();
-        Ok(n)
+        Ok(n as u64)
     }
 
     /// `account-info(account)`: whether an agent account of `module` is active, when its last
@@ -490,15 +504,17 @@ impl Store {
         self.may_see_agent(c, h, module, account).await?;
         let active = self.account_active(c, h.tenant, account).await?;
         let (redeemed, attempts): (Option<DateTime<Utc>>, i32) = c
-            .query_opt("SELECT used_at, attempts_after_use FROM invitation WHERE tenant_id=$1 AND account=$2 AND kind='agent' ORDER BY created_at DESC, id DESC LIMIT 1", &[&h.tenant, &account])
+            .query_opt(&format!("SELECT i.used_at, i.attempts_after_use FROM {INVITATIONS} i WHERE i.tenant_id=$1 AND i.account=$2 AND i.kind='agent' ORDER BY i.created_at DESC, i.id DESC LIMIT 1"), &[&h.tenant, &account])
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1)))
             .unwrap_or((None, 0));
         let t = c
             .query_one(
-                "SELECT count(*) FILTER (WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())), max(last_used), \
-                 max(expires_at) FILTER (WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())) FROM token WHERE tenant_id=$1 AND account=$2",
+                &format!(
+                    "SELECT count(*) FILTER (WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())), max(t.last_used), \
+                     max(t.expires_at) FILTER (WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())) FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.account=$2"
+                ),
                 &[&h.tenant, &account],
             )
             .await
@@ -564,8 +580,6 @@ impl Store {
         if current == Some(sponsor) {
             return Ok(());
         }
-        self.revoke_open_codes(c, h.tenant, account).await?;
-        sess.mark_wrote();
         let mut ops = vec![];
         if current.is_some() {
             ops.push(Op::Unlink {
@@ -585,6 +599,8 @@ impl Store {
         for op in &ops {
             sess.apply(self, &mut kctx, op).await?;
         }
+        // the open code was the former sponsor's
+        self.revoke_open_codes(sess, h.tenant, req.account, account).await?;
         Ok(())
     }
 

@@ -443,7 +443,7 @@ fn an_own_agent_acts_with_a_copy_of_the_persons_rights() {
         let days = (chrono::DateTime::parse_from_rfc3339(r["expires"].as_str().unwrap()).unwrap().timestamp() - chrono::Utc::now().timestamp()) / 86400;
         assert!((364..=365).contains(&days), "{r}");
         let (inv, agent, at) = e.invited(&pt, "own").await;
-        let tok: chrono::DateTime<chrono::Utc> = e.sql_one("SELECT max(expires_at) FROM token WHERE account=$1", &[&agent]).await;
+        let tok: chrono::DateTime<chrono::Utc> = e.sql_one("SELECT max(\"expiresAt\") FROM t_base_token WHERE \"account\"=$1::text AND valid_to IS NULL", &[&agent.to_string()]).await;
         assert!(((tok - chrono::Utc::now()).num_days() - 90).abs() <= 1, "{tok}");
 
         // the copy: writer in two rooms, reader in the other room; nothing else
@@ -815,7 +815,7 @@ fn the_life_of_an_agent_invitation() {
         // an expired invitation
         let (code, v) = e.invite(&pt, json!({"label": "late", "mode": "read", "ttlMinutes": 1})).await;
         assert_eq!(code, 200, "{v}");
-        e.store.client().await.unwrap().execute("UPDATE invitation SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+        e.store.client().await.unwrap().execute("UPDATE t_base_invitation SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()]).await.unwrap();
         let (code, v) = e.redeem(v["secret"].as_str().unwrap()).await;
         assert_eq!((code, v["error_id"].as_str()), (401, Some("invitation.expired")), "{v}");
 
@@ -824,7 +824,8 @@ fn the_life_of_an_agent_invitation() {
         for q in [
             "SELECT count(*) FROM txn_audit WHERE coalesce(target, '') LIKE '%' || $1 || '%'",
             "SELECT count(*) FROM idempotency WHERE coalesce(response::text, '') LIKE '%' || $1 || '%'",
-            "SELECT count(*) FROM invitation WHERE hash LIKE '%' || $1 || '%'",
+            "SELECT count(*) FROM token_hash WHERE hash LIKE '%' || $1 || '%'",
+            "SELECT count(*) FROM t_base_invitation x WHERE to_jsonb(x)::text LIKE '%' || $1 || '%'",
         ] {
             let n: i64 = c.query_one(q, &[&secret]).await.unwrap().get(0);
             assert_eq!(n, 0, "{q}");
@@ -843,7 +844,7 @@ fn the_life_of_an_agent_invitation() {
         }
         let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/renew"), Some(json!({"tokenDays": 366}))).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("invitation.ttl")), "{v}");
-        let tok: chrono::DateTime<chrono::Utc> = e.sql_one("SELECT max(expires_at) FROM token WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &Uuid::parse_str(r1["account"].as_str().unwrap()).unwrap()]).await;
+        let tok: chrono::DateTime<chrono::Utc> = e.sql_one("SELECT max(\"expiresAt\") FROM t_base_token WHERE tenant_id=$1 AND \"account\"=$2 AND valid_to IS NULL", &[&e.tenant, &r1["account"].as_str().unwrap().to_string()]).await;
         assert!((tok - chrono::Utc::now()).num_days() <= 365, "{tok}");
 
         // revoke in one order: the account, its tokens, its assignments, the record
