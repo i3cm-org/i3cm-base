@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.4 (2026-12-09)
+## 0.12.5 (unreleased)
 
 - **`i3cm-server upgrade-012`: check, complete and finish the upgrade to 0.12.** The migration at
   the start stays; the command reports it ([0044](docs/decisions/0044-upgrade-012-checks-and-completes-the-start-migration.md)).
@@ -19,6 +19,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   one release. See [docs/operator/README.md](docs/operator/README.md#checking-the-upgrade-to-012-upgrade-012).
   The module sync now keeps its `frozenSkipped` and `partsWidened` with the tenant, and records a
   profile it replaced whose earlier rows carried a condition or a minus right.
+
+## 0.12.4 (2026-12-09)
 
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
