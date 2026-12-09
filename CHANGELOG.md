@@ -27,6 +27,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `partsWidened` with the tenant, records a profile it replaced whose earlier rows carried a
   condition, a minus right or a block the new version lacks, and servers record the liveness
   they count with.
+- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
+  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
+  404; it now answers 404 `request.unknown_path` with a hint, as documented.
 
 ## 0.12.4 (2026-12-09)
 
