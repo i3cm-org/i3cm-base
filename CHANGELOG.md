@@ -11,13 +11,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   every server start) ran its DDL even when the schema was current, and `ALTER TABLE … ADD COLUMN
   IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` take table locks even when they change nothing.
   Now each applied statement is recorded by its fingerprint and only new ones run, under the
-  advisory lock of migrations: a current schema runs no DDL, and installing a module runs only that
-  module's statements. A due statement waits at most 5 seconds for its table lock; after three
-  tries (about 18 seconds per statement) the start or command fails with `database.schema_busy`
+  advisory lock of migrations. On a current schema nothing runs, so an open or an install neither
+  waits for nor deadlocks with a running server; installing a new module runs only that module's
+  statements. When statements on existing tables are due (a kernel upgrade, a module update that
+  adds attributes), each waits at most 5 seconds for its table lock, and an install can still meet
+  a deadlock; it is then tried again. A server start tries each due statement three times (about
+  18 seconds per statement); an install tries the whole install three times (about 18 seconds of
+  waiting for table locks in all). Then the start or command fails with `database.schema_busy`
   (exit code 6 on the command line) instead of hanging, and an install installs nothing. Waiting
-  for another opener's schema change ends the same way after 60 seconds. The first start of this
-  version applies the kernel schema once more and records it (its statements changed); from then
-  on only new statements run.
+  for another opener that holds the schema lock ends the same way after 60 seconds, once per start
+  and once per install try (an install gives up after about 198 seconds at worst). **Changed:** a
+  container that starts while another one runs a long data migration or index build on the same
+  database now stops with `database.schema_busy` after 60 seconds instead of waiting; restart it,
+  or start the containers one after another for such upgrades. The first start of this version
+  applies the kernel schema once more and records it (its statements changed); from then on only
+  new statements run.
 
 - **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
   every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
@@ -59,7 +67,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
   row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
   the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
-
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.

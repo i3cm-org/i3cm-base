@@ -394,15 +394,27 @@ can activate it.
 
 **Installing next to running servers.** The installer and every server start run only the schema
 statements the database has not applied yet; each applied statement is recorded by its fingerprint in
-the table `schema_state`. Once the servers run the installer's kernel version, an install runs only the
-new module's statements, which create its own tables, so it neither waits for nor deadlocks with a
-running server's orders or search index build. When statements of existing tables are due (a kernel
-upgrade, a module update that adds attributes), they hold one advisory lock, so installers and starting
-containers apply them one after the other, and each statement waits at most 5 seconds for its table
-lock. An install is tried three times in all (about 18 seconds per due statement); then it fails with
-`database.schema_busy` (exit code 6) and installs nothing. Waiting more than 60 seconds for another
-installer or container that is changing the schema ends the same way. Repeat it when the servers are
-idle, or stop them for the upgrade.
+the table `schema_state`. Once the servers run the installer's kernel version and the schema is
+current, an install runs only the new module's statements, which create its own tables, so it neither
+waits for nor deadlocks with a running server's orders or search index build.
+
+When statements on existing tables are due (a kernel upgrade, a module update that adds attributes),
+they hold one advisory lock, so installers and starting containers apply them one after the other,
+and each statement waits at most 5 seconds for its table lock. The install holds the locks of the
+statements it ran while it waits for the next one, so it can still meet a deadlock with the search
+index build; it is then tried again. The whole install is tried three times (about 18 seconds of
+waiting for table locks in all, plus up to 60 seconds per try for the lock of another installer or
+container that is changing the schema: about 198 seconds at worst); then it fails with
+`database.schema_busy` (exit code 6) and installs nothing. Repeat it when the servers are idle, or stop
+them for the upgrade.
+
+A database that a 0.12.4 installer changed last, with no server of a later version started since, is
+not taken over as it is: the first install of the later version runs the whole kernel schema and can
+meet the case above. Start a server of the new version first.
+
+A tenant that holds two live configurations of one module type keeps the index that allows only one
+from being made; until one of them is deleted, every start and every install tries that one index
+again (it locks only that configuration table, against writes, for a moment).
 
 A statement is not run again once it is recorded. If a table, column or index of the schema was
 dropped by hand, delete the records (`DELETE FROM schema_state;`) and start a server: every statement

@@ -60,7 +60,9 @@ pub fn col(name: &str) -> String {
 /// (`schema_ensure`): edit a comment freely, but any other edit of a statement makes it a new one
 /// that runs once more on every database. Undo an earlier statement with a later one (a
 /// `DROP INDEX` after its `CREATE INDEX` is recognised and keeps the earlier one from running
-/// again), never by editing it. (A database set up by a version before 0.12.5, which recorded one
+/// again), never by editing it. A statement added again with the same text after its undo never
+/// runs (its fingerprint is recorded): to redo something, write a changed statement. Comment lines
+/// and whitespace do not count, also inside string literals and `$$` bodies. (A database set up by a version before 0.12.5, which recorded one
 /// fingerprint of the whole schema, is taken over without DDL only while this text and the catalog
 /// statements are byte for byte the ones that version recorded.)
 pub const SYSTEM: &str = r#"

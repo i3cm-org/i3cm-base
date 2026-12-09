@@ -500,7 +500,8 @@ impl Store {
 
 /// A pooled connection holding the session lock of migrations: dropped while it still holds it
 /// (an error, a cancelled future), it is closed rather than returned to the pool, which releases
-/// the lock and drops every session setting.
+/// the lock and drops every session setting. A statement in flight at that moment runs to its end
+/// (or its lock timeout) on the server, inside a transaction that is never committed.
 struct SessionGuard(Option<deadpool_postgres::Object>);
 
 impl Drop for SessionGuard {
