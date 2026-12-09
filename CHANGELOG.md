@@ -6,7 +6,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.5 (unreleased)
 
-- **Bundled dms and mail from their packages:** The image bundles dms 0.5.2 and mail 0.13.0 from
+- **Bundled dms and mail from their packages:** The image bundles dms 0.5.2 and mail 0.13.3 from
   their signed release packages. `deploy/modules.lock.json` names each with its version and
   SHA-256; the build fetches the package from the module's release in i3cm-org and stops unless
   the checksum matches and the signature is one by the key of i3cm-org
