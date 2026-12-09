@@ -1090,6 +1090,19 @@ async fn generators_and_settings_are_objects_with_versions() {
     let gv = versions("t_base_generator", gid).await;
     assert_eq!(gv.len(), 2, "created and changed: {gv:?}");
     assert!(gv.iter().all(Option::is_some), "each version has a commit number: {gv:?}");
+    // the volume of the run log: each run is one such version (plus its line in object_change
+    // and its txn), 1440 a day for a schedule every minute
+    let bytes: i64 = c
+        .query_one(
+            "SELECT (SELECT max(pg_column_size(x.*)) FROM t_base_generator x WHERE x.object_id=$1) + (SELECT max(pg_column_size(s.*)) FROM object_state s WHERE s.object_id=$1) \
+             + (SELECT max(pg_column_size(oc.*)) FROM object_change oc WHERE oc.object_id=$1) + (SELECT max(pg_column_size(t.*)) FROM txn t JOIN t_base_generator x ON x.tenant_id=t.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1)",
+            &[&gid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i32>(0) as i64;
+    eprintln!("generator version: {bytes} bytes of rows (without indexes), {} KiB a day at one run a minute", bytes * 1440 / 1024);
+    assert!(bytes < 2048, "{bytes}");
     let sid: Uuid = c.query_one("SELECT object_id FROM t_base_tenantsettings WHERE tenant_id=$1 AND valid_to IS NULL", &[&t.tenant]).await.unwrap().get(0);
     let sv = versions("t_base_tenantsettings", sid).await;
     assert_eq!(sv.len(), 2, "made with the tenant, changed by the route: {sv:?}");

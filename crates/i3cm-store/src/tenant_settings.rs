@@ -64,6 +64,26 @@ pub(crate) async fn settings_id<C: GenericClient>(c: &C, tenant: Uuid) -> Result
     .map(|r| r.get(0)))
 }
 
+/// The settings object of a new tenant, from its columns, inside the open order `sess` that sets
+/// the tenant up (after its park room): under the order's transaction, so the tenant has it from
+/// its first commit on and no later writer numbers it out of order. Under the lock the move at
+/// start takes, so that a move running meanwhile in another container does not make a second one.
+pub(crate) async fn create_in(sess: &mut Session, m: &Model, tenant: Uuid) -> Result<()> {
+    if !have_table(sess.client()).await? || !has_park(sess.client(), tenant).await? {
+        return Ok(());
+    }
+    sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant]).await.map_err(db)?;
+    if settings_id(sess.client(), tenant).await?.is_some() {
+        return Ok(());
+    }
+    let v = from_columns(sess.client(), tenant).await?;
+    let id = Uuid::new_v4();
+    let mut w = CredWrite::at(tenant, Uuid::nil(), sess.txn);
+    w.create_object(sess.client(), m, SETTINGS, id, v).await?;
+    sess.kernel_wrote(&[id]);
+    Ok(())
+}
+
 /// The values of a new settings object: the tenant's columns as they are.
 async fn from_columns<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Map<String, Value>> {
     let r = c

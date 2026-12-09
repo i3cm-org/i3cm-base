@@ -635,6 +635,19 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
     });
 }
 
+/// The notes of the example's `tick` schedule in the tenant and the occurrences its generator's
+/// versions record as run.
+async fn tick_runs(e: &Env) -> (i64, i64) {
+    let ticks = e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count() as i64;
+    let c = e.store.client().await.unwrap();
+    let runs: i64 = c
+        .query_one("SELECT count(DISTINCT x.\"lastRun\"->>'due') FROM t_base_generator x WHERE x.tenant_id=$1 AND x.\"name\"='schedule:tick' AND x.\"lastRun\"->>'result'='ok'", &[&e.tenant])
+        .await
+        .unwrap()
+        .get(0);
+    (ticks, runs)
+}
+
 /// Wait until the tenant is open for this process and no sync of it is running or queued: a
 /// scheduler pass skips a tenant that is still syncing, so a test ticks only after this event.
 async fn ready(e: &Env) {
@@ -667,13 +680,15 @@ fn the_scheduler_runs_a_due_operation_exactly_once_with_two_containers() {
         ready(&e).await;
         let (a, b) = tokio::join!(e.rt.tick("one"), rt2.tick("two"));
         let _ = (a.unwrap(), b.unwrap());
-        let ticks = e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count();
         // every pass serves all tenants of the database (another test's pass may have run this
-        // tenant's occurrence): what counts is that it ran exactly once
-        assert_eq!(ticks, 1);
+        // tenant's occurrence, or the one of the minute before): what counts is that each
+        // occurrence ran exactly once, one note per occurrence its generator's versions record
+        let (ticks, runs) = tick_runs(&e).await;
+        assert!(ticks >= 1 && ticks == runs, "{ticks} notes for {runs} occurrences");
         let again = e.rt.tick("one").await.unwrap() + rt2.tick("two").await.unwrap();
         let _ = again;
-        assert_eq!(e.notes().await.into_iter().filter(|n| n.starts_with("tick")).count(), 1, "same period: no second run");
+        let (ticks2, runs2) = tick_runs(&e).await;
+        assert!(ticks2 == runs2 && ticks2 - ticks == runs2 - runs, "same period: no second run ({ticks2} notes for {runs2} occurrences)");
     });
 }
 
@@ -4687,7 +4702,14 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
         assert!(!e.notes().await.iter().any(|n| n == "held-run"));
         // synced: the run happens
         c.execute("UPDATE module_version SET version='1.1.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
-        e.rt.tick("one").await.unwrap();
+        // (a pass of another test may hold the run for a moment: then it runs there)
+        for _ in 0..50 {
+            e.rt.tick("one").await.unwrap();
+            if e.notes().await.iter().any(|n| n == "held-run") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
     });
 }

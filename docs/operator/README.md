@@ -344,6 +344,26 @@ Checks that became stricter (a module that passed before may be refused on insta
     not be moved"; nobody of that tenant signs in until a later start or module sync moves them.
     A row that cannot become an object (no account, or an object has its id) is logged and kept
     in the table `credentials_unmoved`; it lets nobody in. Issue that account a new token.
+- **0.12.4:** generators become objects (`base:Generator`), their templates too
+  (`base:GeneratorTemplate`), each with its id; the latest run and the open notice of a generator
+  move into it, what its last runs created to `generator_created`. Earlier runs stay only in the
+  renamed table (below). A template's content becomes the object it was taken from: a run takes
+  that object's content as it is then. The time zone, development mode and search configurations
+  of a tenant become its `base:TenantSettings`; the columns of `tenant` stay, derived from it and
+  rebuilt at every start. Take a backup first.
+  - **No rolling update.** Stop every older server before starting the new one: an older server
+    neither sees nor runs the moved generators.
+  - The tables `generator`, `generator_template`, `generator_run` and `generator_notice` are renamed
+    `generator_moved`, `generator_template_moved`, `generator_run_moved` and
+    `generator_notice_moved` once every tenant is moved; they are dropped in a later release, and
+    you may drop them yourself. The unused table `schedule_run` is no longer created; you may drop
+    it. A tenant from a version before park rooms is moved after its first module sync; until then
+    its generators do not run.
+  - A tenant whose move fails keeps its rows and logs "generators of the tenant could not be
+    moved"; they do not run until a later start or module sync moves them. A row that cannot be
+    moved (no id or identity, an object has its id, a template whose generator was not moved) is
+    logged and kept in `generators_unmoved`; recreate that generator through the routes.
+  - A schedule that runs every minute adds about 0.8 MB of versions a day to its tenant.
 - **0.12.3:** the first start adds:
   - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
     browser session; the token an operator session was opened with; provisional);

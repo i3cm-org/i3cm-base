@@ -157,6 +157,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
   `409 order.retry`. Existing rows move at the first start; no rolling update across this change
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
+- **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
+  every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
+  zone, development mode, search configurations), all in the park room of `base`. Creating,
+  changing, deleting and resuming a generator, each run, `PUT /v1/tenant/time-zone`,
+  `PUT /v1/tenant/search-configs` and the switch to development mode write versions with a commit
+  number; an order that writes one answers `base.managed`. No profile reads generators and
+  templates through the object API (their routes stay the way to them); `base:admin` reads the
+  settings. The list of recent runs is read from the generator's versions; which container ran a
+  run is no longer kept. **Changed:** a template no longer keeps the hash of the content it was
+  given: a run takes the content the object named in `content.from` has at the time of the run
+  (`content.none` if it has none), and `GET /v1/generators/{id}` shows that content. Routes and
+  answers are otherwise unchanged. Existing rows move at the first start; no rolling update across
+  this change ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
 
 ## 0.12.3 (2026-12-08)
 

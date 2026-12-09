@@ -212,6 +212,8 @@ impl Store {
                     for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
                         self.mirror_module(&mut sess, &mut ctx, m).await?;
                     }
+                    // the settings of the tenant, in its park room
+                    crate::tenant_settings::create_in(&mut sess, &self.model, tenant).await?;
                     sess.mark_wrote();
                     Ok::<_, BaseError>(())
                 }

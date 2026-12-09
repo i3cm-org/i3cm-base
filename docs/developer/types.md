@@ -345,6 +345,28 @@ both types in the park room of `base` through the object API, with accounts, lab
 hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
 too.
 
+## Generators and the settings of the tenant
+
+Generators, their templates and the settings of a tenant are objects in the park room of `base`,
+`@noFreeze`, written only by the kernel; any other write is `409 base.managed` and modules cannot
+derive types from them. Ids are id-valued text attributes; JSON is kept as text.
+
+| Type | Attributes |
+|---|---|
+| `base:Generator` | `origin` (`module`, `tenant`, `user`), `module` (`@indexed`), `name`, `identity` (`@indexed`, the account it runs as), `owner` (`@indexed`, user generators), `rrule`, `target` (JSON text: `{"op", "params"}` or `{"clone": true, "room"}`), `rules` (JSON text), `state` (`active`, `resting`), `failures` (in a row), `runs` (successful), `since`, `lastRun: Struct<{due, doneAt?, result?, error?}>`, `notice: Struct<{error, count, updatedAt}>` |
+| `base:GeneratorTemplate` | `generator` (`@indexed`, its generator's id), `ord`, `data` (JSON text of `types`, `texts`, `links`), `contentFrom` (the object a clone takes its content from at the time of the run) |
+| `base:TenantSettings` | `timeZone`, `development`, `developmentSince`, `searchConfigs: string[]`; one per tenant, made with it |
+
+The routes of [generators](api.md#generators) write generators and templates, `PUT
+/v1/tenant/time-zone`, `PUT /v1/tenant/search-configs` and the switch to development mode the
+settings. Each run of a generator is a version (`lastRun`, `runs`, `failures`, `notice`), about
+600 bytes of rows: some 0.8 MB a day for a schedule that runs every minute. Which container ran it
+and what a run created are not versions. No profile reads generators and templates through the
+object API (users reach them through their routes, which check the origin); `base:admin` reads
+`base:TenantSettings`. The kernel keeps the columns of the tenant it reads on every request
+(`time_zone`, `development`, `development_since`, `search_configs`) derived from the settings
+object and rebuilds them from it at every start.
+
 `base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
 sets it, and it never changes (`409 base.managed`). Such an account also carries

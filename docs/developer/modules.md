@@ -778,7 +778,9 @@ export const filters: Record<string, FilterDef> = {
   (an operation of this module, running as the handle's identity: the user the code runs for, or a
   carrier after `impersonate`), `update` (`id`, `rrule`, `target`, `state`), `remove`, `list`. Use it
   for series a user started: each run has that user's rights at the time. A module offers a carrier
-  for tenant generators with `forTenantGenerators: true`.
+  for tenant generators with `forTenantGenerators: true`. Generators are objects only the kernel
+  writes (`base:Generator`): a change through `generator` is a version under the order's
+  transaction, and an order that writes `base:Generator` directly is `base.managed`.
 
 Build and run:
 

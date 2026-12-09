@@ -405,6 +405,10 @@ Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced sinc
 
 A generator runs, after a recurrence rule, an operation of a module or the cloning of its
 templates, in the identity it was made for, with that identity's rights at the time of each run.
+Generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`, see
+[types](types.md#generators-and-the-settings-of-the-tenant)) that only the kernel writes and no
+profile reads: these routes are the way to them, and every change and every run is a version with
+a commit number.
 
 * **Origin decides who changes it**, not rights: `user` (an own routine) only its user, `tenant`
   only tenant administrators (accounts that may grant rights at the root room), `module` only its
@@ -420,16 +424,18 @@ templates, in the identity it was made for, with that identity's rights at the t
 * Rules (UTC): `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY` with `INTERVAL`, `BYDAY` (daily,
   weekly), `BYMONTHDAY` (monthly), `BYHOUR`, `BYMINUTE`; intervals count from 1970-01-01, weeks from
   Monday. Other parts are refused (`generator.bad_rrule`). A new or resumed generator first runs at
-  the next occurrence; missed occurrences are not made up, each occurrence runs exactly once even
-  with several main containers.
+  the next occurrence; missed occurrences are not made up (an occurrence still waiting when the
+  next one is due gives way to it), each occurrence runs exactly once even with several main
+  containers.
 * **Templates** (`"target": {"clone": true, "room": "<room id>"}`): `POST
   /v1/generators/{id}/templates {"types": {"ns:Type": {attributes}}, "texts": {"ns:text": "..."},
   "content": {"from": "<object id>"}, "links": [{"reference": "ns:Type.end", "to": "<id>"}]}`, `PUT`
-  and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: it is
-  no object and appears in no aspect, list, search, `grep`, FUSE view or export; required attributes
-  may be empty until a run. A run creates one object per template in the room, with the texts, the
-  same content (no copy of the file) and the links to objects outside the templates; hooks run as
-  for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
+  and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: no
+  profile reads it, so it appears in no aspect, list, search, `grep`, FUSE view or export; required
+  attributes may be empty until a run. A run creates one object per template in the room, with the
+  texts, the content the object named in `content.from` has at the time of the run (no copy of the
+  file; none there: the run fails with `content.none`) and the links to objects outside the
+  templates; hooks run as for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
   duration added to the run's date, for dates and date-times) or `{"title": "Closing {month}"}`
   (`{date}`, `{month}`, `{year}`, `{run}`); a key `ns:Type.attr` limits a rule to one type.
 * `GET /v1/generators/{id}/preview[?count=5]` shows what the generator will do without writing:
@@ -437,9 +443,11 @@ templates, in the identity it was made for, with that identity's rights at the t
   generator that clones, `ops`: the operations of the next run with the rules applied (or
   `{"error": …}` if the templates cannot be cloned). Rights are checked at the run, as its account.
 * `GET /v1/generators` lists what the caller may change or resume, `GET /v1/generators/{id}` adds
-  the templates, the last runs (`due`, `result`, `error`, `created`) and the open notice; `PATCH`
-  changes `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` removes the
-  generator with its templates and log.
+  the templates (`content` with the current `sha256`, `mediaType`, `size` and `filename` of the
+  object named in `from`), the last runs (`due`, `doneAt`, `result`, `error`, `created`; read from
+  the generator's versions, `created` kept for the last 100) and the open notice; `PATCH` changes
+  `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` deletes the generator with
+  its templates (a last version of each, marked deleted).
 * **Errors**: a failed run is logged; the generator keeps one notice (`GET
   /v1/generators/notices`: own user generators, and for tenant administrators the tenant and module
   generators), updated by later failures; after three failures in a row it rests until `POST
@@ -611,9 +619,9 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
-| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
+| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited; a version of the tenant's `base:TenantSettings` |
 | `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
-| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
+| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search); a version of the tenant's `base:TenantSettings` |
 | `POST /v1/qr` | a QR code as SVG for a text or a SEPA credit transfer (EPC QR code, GiroCode), see [QR codes](#qr-codes) |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
