@@ -110,6 +110,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/tokens", "Issue a token"),
     ("get", "/v1/tokens", "List tokens"),
     ("delete", "/v1/tokens/{id}", "Revoke a token"),
+    ("post", "/v1/agent-invitations", "Invite an agent of one's own with a copy of one's rights (base:agentInviter): {label, mode own|read, ttlMinutes? 1-60, tokenDays? 1-365}; answers the secret once"),
+    ("get", "/v1/agent-invitations", "The caller's agent invitations and agents: state, token end, copyWider"),
+    ("delete", "/v1/agent-invitations/{id}", "Revoke an invited agent in one order (account, tokens, assignments)"),
+    ("post", "/v1/agent-invitations/{id}/renew", "Extend the agent's token: {tokenDays? (default 90)}, at most 365 days from now"),
+    ("post", "/v1/agent-invitations/{id}/reactivate", "Switch a deactivated invited agent on again"),
+    ("get", "/v1/agent-invitations/{id}/assignments", "The invited agent's assignments and those wider than the person's rights"),
+    ("post", "/v1/agent-invitations/{id}/assignments", "Add a pair the person holds to the agent's copy: {profile, room?, profileRooms?, mask?}"),
+    ("delete", "/v1/agent-invitations/{id}/assignments/{a}", "End an assignment of the invited agent"),
     ("post", "/v1/invitations", "Invite oneself (another device) or, as administrator, a person: {account?, ttl? (hours)}; answers the one-time link"),
     ("get", "/v1/invitations", "Invitations (own, or all for an administrator), without secrets"),
     ("delete", "/v1/invitations/{id}", "Revoke an open invitation"),
@@ -198,6 +206,18 @@ pub const GUIDE: &str = r#"# Working with an i3cm base (for agents)
 
 You need the address of the server and a token. Keep them together; the token goes nowhere
 but to this address and never into a file in a repository.
+
+## 0. If you were given an invitation secret instead of a token
+
+Redeem it once, within its lifetime (at most 60 minutes):
+
+    curl -X POST -H "X-I3cm-Request: 1" -H "Content-Type: application/json" \
+         -d '{"secret": "..."}' $SERVER/v1/invitations/redeem
+
+The answer `{account, token, expires}` holds your bearer token. Store it in a file only you can
+read (`umask 077`), never in a chat or a repository. A second attempt fails and is shown to the
+person who invited you. What you may do is a copy of that person's rights at the invitation; some
+routes (tokens, devices, invitations, assignments, administration) refuse you whatever they are.
 
 ## 1. Check the token
 
