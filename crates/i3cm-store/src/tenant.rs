@@ -386,6 +386,8 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
         }
         let days = check_ttl(ttl_days)?;
+        let label = check_label(label)?;
+        let label = label.as_deref();
         let mut expires = Utc::now() + Duration::days(days);
         let account = match account {
             Some(a) if a != ctx.me() => {
@@ -452,11 +454,11 @@ pub const TOKEN_TTL_DAYS: i64 = 90;
 /// Lifetime of the first token of a new tenant (start key).
 pub const INIT_TOKEN_TTL_DAYS: i64 = 1;
 
-/// Characters a token's label given on the command line may have.
+/// Characters a token's label may have (command line and `POST /v1/tokens`).
 pub const MAX_LABEL_CHARS: usize = 200;
 
-/// A label given on the command line: trimmed, empty is none; too long or with control
-/// characters `token.bad_label`.
+/// A token's label as given (command line, `POST /v1/tokens`): trimmed, empty is none; too long or
+/// with control characters `token.bad_label`.
 pub fn check_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) else { return Ok(None) };
     if l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control) {

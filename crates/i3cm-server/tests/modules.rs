@@ -609,6 +609,9 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         let bob = v["created"]["bob"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomReader", "carrier": bob})).await;
         assert_eq!(code, 200, "{v}");
+        // a label is held to the same limit as on the command line (it is copied into the audit)
+        let (code, v) = e.post("/v1/tokens", json!({"account": bob, "label": "x".repeat(201), "ttl": 1})).await;
+        assert!(code == 400 && v.to_string().contains("token.bad_label"), "{code} {v}");
         let (code, t) = e.post("/v1/tokens", json!({"account": bob, "label": "test", "ttl": 1})).await;
         assert_eq!(code, 200, "{t}");
         let r = e.http.post(format!("{}/v1/modules/example/ops/refs", e.base)).bearer_auth(t["token"].as_str().unwrap()).json(&json!({"id": p})).send().await.unwrap();
@@ -835,10 +838,18 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     bad[n] ^= 0xff;
     assert!(verify_with(&bad, None, &dev).is_err(), "a damaged package fails even on a development instance");
     // a key bound to a name prefix holds only for packages whose name begins with it
-    let bound_ok = Trust::build(&builtin, &[], "", Some(&format!("{own} exam # own example modules\n")), false);
-    assert_eq!(bound_ok.bound, vec![(own.clone(), "exam".to_string())]);
+    let bound_ok = Trust::build(&builtin, &[], "", Some(&format!("{own} example # own example modules\n")), false);
+    assert_eq!(bound_ok.bound, vec![(own.clone(), "example".to_string())]);
     assert!(!bound_ok.keys.contains(&own));
     assert!(verify_with(&own_pkg, Some(&own_sig), &bound_ok).is_ok());
+    // a prefix holds only up to a separator: `exam` does not cover `example`
+    let bound_short = Trust::build(&builtin, &[], "", Some(&format!("{own} exam\n")), false);
+    let e = verify_with(&own_pkg, Some(&own_sig), &bound_short).unwrap_err();
+    assert!(e.downcast_ref::<Refused>().is_some(), "{e:#}");
+    use i3cm_server::install::prefix_matches;
+    for (name, prefix, ok) in [("acme", "acme", true), ("acme-x", "acme", true), ("acme.x", "acme", true), ("acme:x", "acme", true), ("acmeevil", "acme", false), ("acme-x", "acme-", true), ("acme", "acme-", false), ("acmeevil", "acme-", false), ("x", "", false)] {
+        assert_eq!(prefix_matches(name, prefix), ok, "{name} under {prefix}");
+    }
     let bound_other = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), false);
     let e = verify_with(&own_pkg, Some(&own_sig), &bound_other).unwrap_err();
     assert!(format!("{e:#}").contains("acme-") && e.downcast_ref::<Refused>().is_some(), "{e:#}");
@@ -857,6 +868,11 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     assert!(check_key_file(&format!("{own} acme- extra\n")).is_err());
     assert!(check_key_file(&format!("{own} acme/\n")).is_err());
     assert!(check_key_file("abc\n").is_err());
+    // a file without a final newline may be read half written: refused, never read as wider trust
+    assert!(check_key_file("").is_ok());
+    let e = check_key_file(&format!("{own} acme-\n{org}")).unwrap_err();
+    assert!(e.contains("newline"), "{e}");
+    assert!(check_key_file(&format!("{own} ac")).is_err());
     // the shipped key file parses (no key until i3cm-org publishes one)
     let _ = Trust::builtin();
 }
@@ -3295,6 +3311,12 @@ fn workers_install_signed_and_preview_without_tools() {
         let e2 = install_worker(&mods, &signed, &Trust::keys(&["00".repeat(32)])).unwrap_err();
         assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
         assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
+        // a package that is both a worker and a module package is refused, even on development
+        let both = work.join(format!("both-{}.tar.gz", uuid::Uuid::new_v4()));
+        std::fs::write(&both, repack_with(&std::fs::read(&unsigned).unwrap(), "module.json", br#"{"modules":[{"name":"acme-x"}]}"#)).unwrap();
+        let e3 = install_worker(&mods, &both, &Trust { allow_unsigned: true, ..Default::default() }).unwrap_err();
+        assert_eq!(e3.downcast_ref::<i3cm_server::install::Refused>().map(|r| r.id), Some("package.ambiguous"), "{e3:#}");
+        assert!(!mods.join("workers/mdplain").exists());
         let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
         assert!(r.signed && r.signature_kept && r.tools.is_empty() && !r.unchanged, "{r:?}");
         // the same package again: nothing to do, said so

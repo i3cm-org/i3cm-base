@@ -729,6 +729,8 @@ async fn cli_audits_labels_json_exit_codes_and_url_file() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("token.bad_label"), "{out:?}");
     assert_eq!(code(&run(&["create-token", "cli-o", "root", "--ttl", "999"])), 2);
     assert_eq!(code(&run(&["create-token", "cli-o"])), 2, "usage (clap)");
+    let out = run(&["create-token", "cli-o", "--json"]);
+    assert_eq!((code(&out), json_of(&out)["error"]["errorId"].as_str()), (2, Some("usage")), "{out:?}");
     let out = run_with("both", &["create-token", "cli-o", "root", "--json"]);
     assert_eq!(code(&out), 5, "{out:?}");
     assert_eq!(json_of(&out)["error"]["errorId"], "database.not_configured");

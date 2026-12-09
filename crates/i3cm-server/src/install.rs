@@ -35,7 +35,8 @@ pub fn parse_keys(text: &str) -> Vec<String> {
 }
 
 /// Keys of a key file bound to a name prefix: lines `<key> <prefix>`; the key holds only for
-/// module and worker packages whose name begins with the prefix.
+/// module and worker packages whose name is the prefix or continues it after a separator (see
+/// [`prefix_matches`]).
 pub fn parse_bound(text: &str) -> Vec<(String, String)> {
     key_lines(text).filter(|f| f.len() == 2).map(|f| (f[0].to_string(), f[1].to_string())).collect()
 }
@@ -45,9 +46,26 @@ fn key_lines(text: &str) -> impl Iterator<Item = Vec<&str>> {
     text.lines().map(|l| l.split('#').next().unwrap_or("").split_whitespace().collect::<Vec<_>>()).filter(|f| !f.is_empty())
 }
 
+/// Whether a package name falls under a key's prefix: the name is the prefix, or begins with it
+/// and continues after a separator (`-`, `_`, `.`, `:`), which may also end the prefix itself. So
+/// `acme` and `acme-` cover `acme-x` and `acme.x`, never `acmeevil`.
+pub fn prefix_matches(name: &str, prefix: &str) -> bool {
+    const SEP: &str = "-_.:";
+    if prefix.is_empty() || !name.starts_with(prefix) {
+        return false;
+    }
+    let rest = &name[prefix.len()..];
+    rest.is_empty() || prefix.ends_with(|c| SEP.contains(c)) || rest.starts_with(|c| SEP.contains(c))
+}
+
 /// Check a key file: each line a key (64 hex characters) and at most a prefix (letters, digits,
-/// `-`, `_`, `.`, `:`; at most 64 characters). A file of comments only is valid.
+/// `-`, `_`, `.`, `:`; at most 64 characters). A file of comments only is valid. A file that is
+/// not empty must end with a newline: one without it may be read while it is being written, and a
+/// line cut short could bind a key to a shorter prefix or to none.
 pub fn check_key_file(text: &str) -> std::result::Result<(), String> {
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err("the file does not end with a newline, so it may be in the middle of being written; replace the file by renaming a complete one over it".into());
+    }
     for (n, line) in text.lines().enumerate() {
         let f: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
         if f.is_empty() {
@@ -100,7 +118,7 @@ impl Trust {
     /// prefix of the name.
     pub fn keys_for(&self, name: &str) -> Vec<String> {
         let mut k = self.keys.clone();
-        k.extend(self.bound.iter().filter(|(_, p)| name.starts_with(p.as_str())).map(|(k, _)| k.clone()));
+        k.extend(self.bound.iter().filter(|(_, p)| prefix_matches(name, p)).map(|(k, _)| k.clone()));
         k
     }
 
@@ -734,8 +752,12 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
     Ok((files, warnings))
 }
 
-/// The name of a module package (`module.json`) or worker package (`worker.json`).
+/// The name of a module package (`module.json`) or worker package (`worker.json`); none for a
+/// package that holds both (no key bound to a prefix holds for it).
 fn package_name(files: &Files) -> Option<String> {
+    if files.contains_key("module.json") && files.contains_key("worker.json") {
+        return None;
+    }
     if let Some(b) = files.get("module.json") {
         return serde_json::from_slice::<Catalog>(b).ok().and_then(|c| c.modules.first().map(|m| m.name.clone()));
     }
@@ -781,8 +803,14 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let sig_path = PathBuf::from(format!("{}.sig", pkg_path.display()));
     let sig = std::fs::read_to_string(&sig_path).ok();
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
+    if files.contains_key("module.json") {
+        return Err(Refused { id: "package.ambiguous", text: "the package holds both module.json and worker.json; a worker package holds worker.json only".into() }.into());
+    }
     let manifest = Manifest::parse(files.get("worker.json").context("package without worker.json")?).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
     let key = signing_key(&pkg, sig.as_deref(), &trust.keys_for(&manifest.name));
+    if key.is_none() && !trust.allow_unsigned {
+        return Err(Refused { id: "package.untrusted", text: format!("worker {:?} is not signed by a key trusted for its name", manifest.name) }.into());
+    }
     let wasm = files.get("worker.wasm").context("package without worker.wasm")?;
     check_component(wasm).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone())))?;
     let root = modules_dir.join("workers");

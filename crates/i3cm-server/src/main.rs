@@ -501,8 +501,21 @@ async fn main() {
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tokio_postgres=warn".into()))
         .init();
-    // usage errors end here with exit code 2 (clap)
-    let cli = Cli::parse();
+    // a call that cannot be parsed ends here with exit code 2; with `--json` anywhere in it, also
+    // with the JSON error (clap's help and version answers are no errors)
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) => e.exit(),
+        Err(e) => {
+            if std::env::args().any(|a| a == "--json") {
+                let text = e.render().to_string();
+                eprint!("{text}");
+                println!("{}", serde_json::json!({"error": {"exitCode": exit::USAGE, "errorId": "usage", "description": text.trim()}}));
+                std::process::exit(exit::USAGE);
+            }
+            e.exit()
+        }
+    };
     let json = cli.json;
     if let Err(e) = run(cli).await {
         let (code, id) = exit::classify(&e);
@@ -594,11 +607,36 @@ fn be(e: i3cm_core::BaseError) -> anyhow::Error {
     anyhow::Error::new(e)
 }
 
+/// Characters of the host user an audit line of the command line names (`cli:<user>`).
+const MAX_CLI_USER_CHARS: usize = 64;
+
+/// The host user the audit line names: `USER` without control characters, trimmed, at most
+/// [`MAX_CLI_USER_CHARS`] characters; `unknown` when that leaves nothing.
+fn cli_user(raw: Option<&str>) -> String {
+    let u: String = raw.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+    let u: String = u.trim().chars().take(MAX_CLI_USER_CHARS).collect();
+    if u.trim().is_empty() { "unknown".into() } else { u.trim().to_string() }
+}
+
+/// The audit line of a command that changed something in a store opened for it alone (worker and
+/// module installs): a database that cannot be reached is a warning (`auditFailed`), the command
+/// stays done and still answers.
+async fn audit_after(url: &str, catalog: &std::path::Path, action: &str, target: &str, answer: &mut serde_json::Value) {
+    match connect(url, catalog, 2).await {
+        Ok(store) => cli_audit(&store, None, action, target, Some(answer)).await,
+        Err(e) => {
+            let id = exit::classify(&e).1;
+            eprintln!("warning: the command was done, but its audit line could not be written ({id})");
+            answer["auditFailed"] = serde_json::json!(id);
+        }
+    }
+}
+
 /// The audit line of a command (see `Store::cli_audit`). The command is done when this runs: a
 /// line that cannot be written is reported (stderr, and `auditFailed` in the answer), not
 /// hidden, and does not undo the command.
 async fn cli_audit(store: &i3cm_store::Store, tenant: Option<uuid::Uuid>, action: &str, target: &str, answer: Option<&mut serde_json::Value>) {
-    let user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "unknown".into());
+    let user = cli_user(std::env::var("USER").ok().as_deref());
     match store.cli_audit(tenant, &user, action, target).await {
         Ok(true) => {}
         Ok(false) => eprintln!("note: no operator tenant on this instance; {action} is not in an audit trail"),
@@ -751,7 +789,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let who = format!("cli:{}", cli_user(std::env::var("USER").ok().as_deref()));
             let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
@@ -760,7 +798,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let who = format!("cli:{}", cli_user(std::env::var("USER").ok().as_deref()));
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
@@ -805,7 +843,11 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::UploadKey => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
             let k = store.upload_public_key().map_err(be)?;
-            println!("{}", hex::encode(k));
+            if cli.json {
+                println!("{}", serde_json::json!({"key": hex::encode(k)}));
+            } else {
+                println!("{}", hex::encode(k));
+            }
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
@@ -836,9 +878,8 @@ async fn run(cli: Cli) -> Result<()> {
             // a worker installs without the database; the audit line needs it
             match db() {
                 Ok(url) => {
-                    let store = connect(&url, &catalog, 2).await?;
                     let target = format!("{} {} {}{}", r.worker, r.version, r.sha256, if r.unchanged { " unchanged" } else { "" });
-                    cli_audit(&store, None, "cli.worker_install", &target, Some(&mut v)).await;
+                    audit_after(&url, &catalog, "cli.worker_install", &target, &mut v).await;
                 }
                 Err(_) => eprintln!("note: no database configured (I3CM_DATABASE_URL or I3CM_DATABASE_URL_FILE); the installation is not in an audit trail"),
             }
@@ -865,9 +906,8 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("{}: unchanged (this package is installed already)", r.module);
             }
             let mut v = serde_json::to_value(&r)?;
-            let store = connect(&db()?, &catalog, 2).await?;
             let target = format!("{} {}{}", r.module, r.sha256, if r.unchanged { " unchanged" } else { "" });
-            cli_audit(&store, None, "cli.module_install", &target, Some(&mut v)).await;
+            audit_after(&db()?, &catalog, "cli.module_install", &target, &mut v).await;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::InitTenant {
@@ -1006,15 +1046,13 @@ async fn run(cli: Cli) -> Result<()> {
             let url = format!("http://{}/health", SocketAddr::new(host, listen.port()));
             let res = reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).no_proxy().build()?.get(&url).send().await;
             match res {
-                Ok(r) if r.status().is_success() => {}
-                Ok(r) => {
-                    eprintln!("not healthy: {url} answered {}", r.status());
-                    std::process::exit(1);
+                Ok(r) if r.status().is_success() => {
+                    if cli.json {
+                        println!("{}", serde_json::json!({"healthy": true, "url": url}));
+                    }
                 }
-                Err(e) => {
-                    eprintln!("not healthy: {url}: {e}");
-                    std::process::exit(1);
-                }
+                Ok(r) => return Err(exit::fail(exit::OTHER, "health.failed", format!("not healthy: {url} answered {}", r.status()))),
+                Err(e) => return Err(exit::fail(exit::OTHER, "health.failed", format!("not healthy: {url}: {e}"))),
             }
         }
         Cmd::Dev { data, listen } => {
@@ -1056,5 +1094,17 @@ fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
         for e in &s.failed {
             tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cli_user_is_short_and_one_line() {
+        assert_eq!(super::cli_user(Some("ops")), "ops");
+        assert_eq!(super::cli_user(Some("  ops\n cli:root \u{7}")), "ops cli:root");
+        assert_eq!(super::cli_user(Some("\n\t")), "unknown");
+        assert_eq!(super::cli_user(None), "unknown");
+        assert_eq!(super::cli_user(Some(&"x".repeat(500))).chars().count(), super::MAX_CLI_USER_CHARS);
     }
 }

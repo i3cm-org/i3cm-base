@@ -238,7 +238,11 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 // the key file as it is now (changed keys hold without a restart)
                 let trust = match op.trust_now() {
                     Ok(t) => t,
-                    Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "operator.trust_unreadable", format!("{e:#}")),
+                    Err(e) => {
+                        // the details (path, line) go to the log, not to the caller
+                        tracing::error!("trusted keys unreadable: {e:#}");
+                        return fail(StatusCode::INTERNAL_SERVER_ERROR, "operator.trust_unreadable", "the trusted keys of this instance cannot be read; see the server log".into());
+                    }
                 };
                 match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &trust).await {
                     Ok(r) => {

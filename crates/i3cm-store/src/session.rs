@@ -109,11 +109,21 @@ pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: 
     Ok(())
 }
 
+/// The SQL that sets the transaction-local settings naming the token `$1` (a uuid): its id and its
+/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters. The one place that knows where a
+/// token's label is kept.
+fn token_settings_sql() -> String {
+    format!(
+        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(label, {}) FROM token WHERE id=$1::uuid), ''), true)",
+        crate::tenant::MAX_LABEL_CHARS
+    )
+}
+
 /// Name `token` (its id and label) in every row of `txn` the open transaction writes from now on
 /// (the column defaults read these transaction-local settings).
 pub(crate) async fn set_token<C: tokio_postgres::GenericClient>(c: &C, token: Option<Uuid>) -> Result<()> {
     if let Some(t) = token {
-        c.execute("SELECT set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT label FROM token WHERE id=$1::uuid), ''), true)", &[&t])
+        c.execute(format!("SELECT {}", token_settings_sql()).as_str(), &[&t])
             .await
             .map_err(db)?;
     }
@@ -191,7 +201,7 @@ impl Store {
         let txn: i64 = match ctx.token {
             Some(t) => c
                 .query_one(
-                    "SELECT nextval('txn_seq'), set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT label FROM token WHERE id=$1::uuid), ''), true)",
+                    format!("SELECT nextval('txn_seq'), {}", token_settings_sql()).as_str(),
                     &[&t],
                 )
                 .await
