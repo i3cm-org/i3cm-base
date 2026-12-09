@@ -120,7 +120,7 @@ impl Store {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
             tx.execute(
-                "INSERT INTO tenant (id, name, root_room, development, time_zone, operator) VALUES ($1,$2,$3,$4,$5,$6)",
+                "INSERT INTO tenant (id, name, root_room, development, time_zone, operator, development_since) VALUES ($1,$2,$3,$4,$5,$6, CASE WHEN $4 THEN now() END)",
                 &[&tenant, &name, &root, &development, &time_zone, &operator],
             )
             .await

@@ -1129,6 +1129,32 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
     });
 }
 
+/// An ordinary tenant switched to development mode gets the modules mandatory in development
+/// tenants at once (room, profile, active), like one created as a development tenant.
+#[test]
+fn a_tenant_switched_to_development_gets_the_modules_mandatory_there() {
+    rt().block_on(async {
+        let out = root().join("target/devmand-switch.json");
+        let mut cmd = Command::new("node");
+        cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--module").arg(root().join("tests/modules/devmand"));
+        assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+        let store = Store::connect(&db_named("devswitch_test"), i3cm_server::load_catalog(&out).unwrap(), 4).await.unwrap();
+        store.set_development_allowed(true);
+        let name = format!("switch-{}", uuid::Uuid::new_v4());
+        let t = store.init_tenant(&name, "admin").await.unwrap();
+        assert!(!store.module_active(t.tenant, "devmand").await.unwrap());
+        let s = store.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.tenant, true, Some(&name)).await.unwrap();
+        assert!(!s.unchanged && s.development_since.is_some(), "{s:?}");
+        assert!(!s.warnings.iter().any(|w| w.contains("module sync failed")), "{s:?}");
+        assert!(store.module_active(t.tenant, "devmand").await.unwrap());
+        let c = store.client().await.unwrap();
+        assert!(c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t.tenant]).await.unwrap().is_some());
+        assert!(c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t.tenant]).await.unwrap().is_some());
+        let ctx = store.ctx(t.tenant, t.admin_account).await.unwrap();
+        assert!(ctx.development && !ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
+    });
+}
+
 /// Aspects of a module appear only once it is active (mail from `i3cm-mail` next to the kernel
 /// checkout); skipped when the module checkouts are not present.
 #[test]
