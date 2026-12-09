@@ -4,3 +4,7 @@ office's proof keys in the WOPI tests. They protect nothing and must never be us
 `conditions-module/cond.json` is the catalog part of a minimal module with one right, for the test
 of rights with conditions at start. `studio-modules/` is a modules directory with one installed
 module (`archive`, mandatory: its sources and a template) that the studio tests build against and serve from.
+
+`dms-copy/dms.json` is the catalog part of the copy of `dms` that earlier images carried in
+`deploy/modules` (no version, no code); `tests/bundle.rs` starts a tenant with it before it moves
+the tenant to the image's published packages.

@@ -7,15 +7,26 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## 0.12.5 (unreleased)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.2 and mail 0.13.0 from
-  their signed release packages. `deploy/modules.lock.json` names them with their SHA-256; the
-  copy of dms in `deploy/modules` is gone, and the modules still kept there are `tasks` and
-  `office`. mail is mandatory and requires dms: the module sync activates it, with dms, in every
-  existing tenant at the first start of the new image. The image build needs https access to
-  github.com to fetch the packages. dms 0.5.2 brings module code (`dms.wasm`), which the former
-  copy did not.
+  their signed release packages. `deploy/modules.lock.json` names each with its version and
+  SHA-256; the build fetches the package from the module's release in i3cm-org and stops unless
+  the checksum matches and the signature is one by the key of i3cm-org
+  (`deploy/keys/i3cm-org.pub`). An entry's `url` is now optional and only allowed below
+  `https://github.com/i3cm-org/`. The copy of dms in `deploy/modules` is gone; the modules still
+  kept there are `tasks` and `office`. The image build needs https access to github.com.
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
+
+### Upgrade notes
+
+- **mail is new, dms now runs code, both are active everywhere after the first start.** The image
+  brings `mail` for the first time, as a mandatory module, and `dms` now as its package with
+  module code (`dms.wasm`, compiled at the first start and kept in `<modules dir>/.cache`). At the
+  first start of the new image the module sync activates `mail` in every existing tenant, with
+  `dms` it requires, and moves `dms` to the package's version (its upgrade hook runs once per
+  tenant). This happens once and needs no action; tenants where it stayed held show in
+  `GET /v1/operator/modules/sync`. A `dms` you installed yourself in a lower version is replaced
+  by the image's, as for every bundled module; one that names no version is kept.
 
 ## 0.12.4 (2026-12-09)
 

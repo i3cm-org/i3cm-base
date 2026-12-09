@@ -22,9 +22,10 @@ mandatory modules `text` and the colour schemes (`colors`) join them in a later 
 as published packages; the module sync then activates them in every tenant by itself
 ([tenants-and-modules.md](tenants-and-modules.md#mandatory-modules)). The build
 takes the bundled modules from two places: published packages named with version and SHA-256 in
-`deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
-modules kept in `deploy/modules` until they have a published package (today `tasks` and
-`office`). `dms` (0.5.2) and `mail` (0.13.0) come from their signed release packages; see [deploy/modules/README.md](../../deploy/modules/README.md). Both
+`deploy/modules.lock.json` (today `dms` and `mail`; fetched and checked by the build, a wrong
+checksum or signature stops it) and the modules kept in `deploy/modules` until they have a
+published package (today `tasks` and `office`). The lock file names the versions the image
+bundles; see [deploy/modules/README.md](../../deploy/modules/README.md). Both
 programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
 works; a setup that mounts the binaries elsewhere calls them by their full path.
 

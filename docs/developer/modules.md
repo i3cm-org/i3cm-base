@@ -1275,10 +1275,13 @@ Installed modules are in force after the next start of the main container. The i
 modules from two places ([deploy/modules/README.md](../../deploy/modules/README.md)):
 
 * Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
-  `{ "name": "dms", "version": "0.5.2", "sha256": "<SHA-256 of the package>", "url":
-  "https://…/dms-0.5.2.tar.gz" }` (today `dms` 0.5.2 and `mail` 0.13.0, each from its signed
-  release package). The image build (`tools/typecat/bundle.mjs`) fetches each
-  package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
+  `{ "name": "<name>", "version": "<version>", "sha256": "<SHA-256 of the package>" }`. The
+  package is fetched from the module's release in i3cm-org
+  (`https://github.com/i3cm-org/i3cm-<name>/releases/download/v<version>/<name>-<version>.tar.gz`;
+  an optional `"url"` names another place below `https://github.com/i3cm-org/`), its signature
+  from the same URL with `.sig`. The image build (`tools/typecat/bundle.mjs`) fetches each
+  package over https, checks it against `sha256`, its signature against the key of i3cm-org
+  (`deploy/keys/i3cm-org.pub`) and its files against its `SHA256SUMS`, checks that it holds the
   module of the entry and names that version in `module.json` (`pack` writes the package's
   version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
   into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
