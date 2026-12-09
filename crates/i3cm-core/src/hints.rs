@@ -80,6 +80,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("create.no_rooms", "give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}"),
     ("create.one_room", "create a room or an assignment with room, in one room"),
     ("create.room_and_same_rooms", "give either room or sameRoomsAs"),
+    ("database.schema_busy", "try again when the servers of the database are idle, or stop them for the upgrade"),
     ("defaultView.bad_definition", "write @defaultView({ icon: \"file.svg\", iconRule: { attr, map }, views: [\"ns:aspect\"], provider: \"op\" }) with iconRule, views and provider optional"),
     ("defaultView.icon_rule", "name an enumeration of the type or a supertype in iconRule.attr, and only its values as keys of map"),
     ("defaultView.icon_weight", "give @iconWeight a whole number from 0 to 1000"),

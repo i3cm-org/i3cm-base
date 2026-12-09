@@ -56,6 +56,15 @@ pub fn col(name: &str) -> String {
     format!("\"{}\"", name.replace('"', ""))
 }
 
+/// The kernel's tables. Each statement runs once per database and is recorded by its fingerprint
+/// (`schema_ensure`): edit a comment freely, but any other edit of a statement makes it a new one
+/// that runs once more on every database. Undo an earlier statement with a later one (a
+/// `DROP INDEX` after its `CREATE INDEX` is recognised and keeps the earlier one from running
+/// again), never by editing it. A statement added again with the same text after its undo never
+/// runs (its fingerprint is recorded): to redo something, write a changed statement. Comment lines
+/// and whitespace do not count, also inside string literals and `$$` bodies. (A database set up by a version before 0.12.5, which recorded one
+/// fingerprint of the whole schema, is taken over without DDL only while this text and the catalog
+/// statements are byte for byte the ones that version recorded.)
 pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
@@ -371,6 +380,11 @@ BEGIN
 END $$;
 "#;
 
+/// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling
+/// update a server of an earlier version may still write rows without the value they fill in.
+/// (`tenant_sync.state` needs none: the column is NOT NULL with a default.)
+pub const BACKFILLS: &str = "UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;";
+
 /// The GIN index of the full-text search: per tenant and configuration first, so a search reads
 /// only its own tenant (needs the extension btree_gin). No pending list (`fastupdate`): its
 /// flush would land on one writer.
@@ -445,6 +459,8 @@ pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
 
 /// The statement making the configuration index of `t` (none for other types). It does not fail
 /// where a tenant holds two live configurations: that would stop the start of every tenant.
+/// Where it leaves the index out, the statement is not recorded (`schema_ensure` checks the index
+/// after a statement with an exception handler), so every open tries it again; keep the handler.
 fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
     if t.name == i3cm_core::catalog::MODULE_CONFIG || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
         return None;

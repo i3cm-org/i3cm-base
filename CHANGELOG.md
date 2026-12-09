@@ -17,6 +17,27 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `measure` starts from a copy and appends one JSON line per run. The same source builds against
   0.11, where the members' rights come from a room condition instead of assignments. `--probe
   case=ms` adds a `pg_sleep` to one case, to check the thresholds of a comparison.
+- **Fixed: installing a module next to a running server no longer deadlocks with the search index
+  build.** The schema setup at every open (`module install`, every command that opens the store,
+  every server start) ran its DDL even when the schema was current, and `ALTER TABLE … ADD COLUMN
+  IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` take table locks even when they change nothing.
+  Now each applied statement is recorded by its fingerprint and only new ones run, under the
+  advisory lock of migrations. On a current schema nothing runs, so an open or an install neither
+  waits for nor deadlocks with a running server; installing a new module runs only that module's
+  statements. When statements on existing tables are due (a kernel upgrade, a module update that
+  adds attributes), each waits at most 5 seconds for its table lock, and an install can still meet
+  a deadlock; it is then tried again. A server start tries each due statement three times (about
+  18 seconds per statement); an install tries the whole install three times (about 18 seconds of
+  waiting for table locks in all). Then the start or command fails with `database.schema_busy`
+  (exit code 6 on the command line) instead of hanging, and an install installs nothing. Waiting
+  for another opener that holds the schema lock ends the same way after 60 seconds, once per start
+  and once per install try (an install gives up after about 198 seconds at worst). **Changed:** a
+  container that starts while another one runs a long data migration or index build on the same
+  database now stops with `database.schema_busy` after 60 seconds instead of waiting; restart it,
+  or start the containers one after another for such upgrades. The first start of this version
+  applies the kernel schema once more and records it (its statements changed); from then on only
+  new statements run.
+
 - **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
   every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
   zone, development mode, search configurations), all in the park room of `base`. Creating,
@@ -60,9 +81,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   a hash, whatever Postgres estimates. It is held in memory, not limited by `work_mem`: measured at
   roughly 300 bytes per hidden object for each place (a query with several branches, such as a
   search, has one per branch), about 30 MB with a hundred thousand hidden objects.
+- **Search in the browser:** the header of the UI has a search field. Enter shows the hits of
+  `GET /v1/search` instead of tree and detail pane (address `#s=<words>`), each with the icon,
+  name, type, description, fields and views of its default view and the snippet with the matches
+  marked; "More results" pages with `I3cm-Next`, a click opens the object. `/` focuses the field,
+  Escape clears it. Only types with a default view are searched; an empty answer says so and
+  offers "Search all types" (`all=true`). Warnings of the answer (an index still being built,
+  `search.no_default_view`) show as a short note above the hits. Errors (a refused query, no
+  right, search unavailable) show in place, in English and German
+  ([ui.md](docs/developer/ui.md#search)).
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
+- **Fixed: reads of many objects no longer ask for the placements of each object on its own.** A
+  batch read (`POST /v1/objects/batch`), a page of an end, of a room's objects and of a list with
+  `where` read the placements of all their objects in one query; administrators were slower there
+  than in 0.11.3. The answers are unchanged.
 - **Fixed: pages of aspect children are fast again.** To give each child its `pathName`, every
   page read every object of the listing one by one, even an empty page and even a listing too long
   to get path names at all (more than 10,000 entries). In a tenant with about 18,000 items one page
