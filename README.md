@@ -84,7 +84,7 @@ frozen for good.
 | `crates/i3cm-sdk` | Versioned objects and conflicts as results, for module code (wasm32) and clients |
 | `crates/i3cm-tools` | The Unix tools on the data: parser, engine, output |
 | `crates/i3cm-cli` | The program `i3cm`: FUSE driver, tools by their Unix names, `i3cm-init`, `i3cm studio`, `i3cm scaffold` |
-| `crates/i3cm-loadtest` | Load test with the accounting example |
+| `crates/i3cm-loadtest` | Load tests: the accounting example, full-text search, and the `rooms` gauge (three tenant sizes, three readers, reads, parts, pages and writes) |
 | `examples/example-module` | A complete module with Rust code, hook, schedule and release workflow |
 | `ui/` | Browser UI: static frame (currently with Fluent 2 Web Components), data only through the API |
 | `deploy/` | Dockerfile, compose files, bundled mandatory modules |
@@ -102,6 +102,7 @@ make test-text-wasm   # i3cm-text as a wasm32-wasip2 component, its tests on the
 make doccheck         # documented endpoints, options and variables exist in the code
 cargo run -p i3cm-server -- dev     # embedded PostgreSQL, tenant "dev", prints an admin token
 make loadtest         # 1000 accounts, 45 accountants, 100,000 journal entries, navigation
+cargo run --release -p i3cm-loadtest -- --rooms run --size small   # the rooms gauge on an embedded database
 ```
 
 Production-like: `docker compose -f deploy/compose.yaml up --build`, then
