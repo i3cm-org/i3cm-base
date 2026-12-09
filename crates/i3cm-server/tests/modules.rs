@@ -547,11 +547,22 @@ fn after_hooks_write_in_the_same_order() {
         let attrs = &note["parts"][0]["attributes"];
         assert_eq!(attrs["status"], "done");
         assert!(attrs["doneAt"].is_string(), "{note}");
-        assert!(e.notes().await.iter().any(|n| n == "log: report done"));
+        let (code, list) = e.get("/v1/types/example:Note/objects?limit=500").await;
+        assert_eq!(code, 200, "{list}");
+        let log = list.as_array().unwrap().iter().find(|o| o["displayName"] == "log: report done").unwrap_or_else(|| panic!("no log note: {list}"));
+        let ids = vec![id.clone(), log["id"].as_str().unwrap().to_string()];
         let c = e.store.client().await.unwrap();
+        // only the transactions that wrote the note or its log note: other writers of the tenant
+        // (scheduler passes, generators, settings) may commit in between
         let txns: Vec<i64> = c
-            // scheduler passes (the module's carriers) may write in between
-            .query("SELECT DISTINCT t.id FROM txn t WHERE t.tenant_id=$1 AND t.id > $2 AND t.account <> ALL(SELECT account FROM module_carrier WHERE tenant_id=$1)", &[&e.tenant, &txn])
+            .query(
+                "SELECT DISTINCT x FROM (\
+                   SELECT created_txn AS x FROM object WHERE tenant_id=$1 AND id = ANY($3::text[]::uuid[]) \
+                   UNION SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id = ANY($3::text[]::uuid[]) \
+                   UNION SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id = ANY($3::text[]::uuid[])\
+                 ) w WHERE x > $2 ORDER BY x",
+                &[&e.tenant, &txn, &ids],
+            )
             .await
             .unwrap()
             .iter()

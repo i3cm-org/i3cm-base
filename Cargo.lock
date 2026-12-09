@@ -1677,6 +1677,7 @@ dependencies = [
  "i3cm-client",
  "i3cm-server",
  "rand 0.10.4",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

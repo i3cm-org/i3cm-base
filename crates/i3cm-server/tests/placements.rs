@@ -365,6 +365,11 @@ fn place_rules_follow_their_trigger_and_fall_back() {
         let mut origins: Vec<(String, String)> = view["placements"].as_array().unwrap().iter().map(|p| (p["room"].as_str().unwrap().to_string(), p["origin"].as_str().unwrap().to_string())).collect();
         origins.sort();
         assert_eq!(origins, sorted(vec![(root, "own".into()), (active, "rule".into())]).into_iter().map(|(r, o)| (r.to_string(), o)).collect::<Vec<_>>(), "{view}");
+        // a batch read (the placements of all its objects in one query) shows the same rooms
+        // and origins
+        let (code, b) = e.post("/v1/objects/batch", json!({"ids": [c, Uuid::new_v4()]})).await;
+        assert_eq!(code, 200, "{b}");
+        assert_eq!((&b["objects"][0]["rooms"], &b["objects"][0]["placements"]), (&view["rooms"], &view["placements"]), "{b}");
         // a new object like it takes only its own placements, as ordinary ones
         let (code, v) = e.order(json!([{"op": "create", "ref": "d", "sameRoomsAs": c, "types": {"rules:Doc": {"title": "like c"}}}])).await;
         assert_eq!(code, 200, "{v}");
