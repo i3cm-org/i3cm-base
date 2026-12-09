@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.3 (unreleased)
+## 0.12.4 (unreleased)
 
 - **Command line for scripts and controllers:** `init-tenant`, `create-token`, `invite`, `module
   install` and `worker install` each write an audit line (`function` `cli`, tool `cli:<user>`, never
@@ -33,6 +33,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   line in the file now stops the command instead of being taken as a key. The file is read at every
   check, so installations through the operator surface use a changed file without a restart.
   Features `keys-by-prefix`, `keys-reload`.
+
+## 0.12.3 (2026-12-08)
+
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as

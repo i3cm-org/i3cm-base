@@ -1353,7 +1353,7 @@ them through its transaction (`txn_audit.txn`). The kernel's own work (schedules
 generators) and the command line name none (the command line writes its own audit lines with the
 tool `cli:<user>`, see the operator documentation). So a step taken with a controller's start
 token is told apart from one the same person took in the browser. Transactions written before
-0.12.3 name no token.
+0.12.4 name no token.
 
 **The last administrator is protected.** An order, or the end of an assignment, that would leave the
 tenant without an active account able to grant rights at the root room is refused with 409
