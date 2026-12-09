@@ -39,10 +39,12 @@ pub fn offer_default() -> bool {
     std::env::var("I3CM_REGISTRY_OFFER_DEFAULT").map(|v| v.trim().eq_ignore_ascii_case("all")).unwrap_or(false)
 }
 
-/// Whether this is a development instance (`I3CM_ALLOW_DEVELOPMENT`): entries of the source `dev`
-/// are installed only there.
-fn development_instance() -> bool {
-    std::env::var("I3CM_ALLOW_DEVELOPMENT").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false)
+/// Whether entries of the source `dev` (unsigned packages) are installed: only on a development
+/// instance that also accepts unsigned packages (`I3CM_ALLOW_DEVELOPMENT` and
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES`; the server refuses to start with the second alone).
+fn unsigned_packages_allowed() -> bool {
+    let on = |name: &str| std::env::var(name).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false);
+    on("I3CM_ALLOW_DEVELOPMENT") && on("I3CM_ALLOW_UNSIGNED_PACKAGES")
 }
 
 /// A name, version or source: starts with a letter or digit, then letters, digits, `.`, `-`, `_`,
@@ -486,10 +488,17 @@ impl Store {
         let sources: std::collections::HashSet<String> = c.query("SELECT source FROM registry_source", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let origin_ok = |v: &Value| {
             let src = text(v, "source");
-            sources.contains(&src) && (src != "dev" || development_instance())
+            sources.contains(&src) && (src != "dev" || unsigned_packages_allowed())
         };
+        let from_dev = rows.iter().any(|(_, v)| text(v, "source") == "dev");
         let rows: Vec<&(Uuid, Value)> = rows.into_iter().filter(|(_, v)| origin_ok(v)).collect();
         if rows.is_empty() {
+            if from_dev && !unsigned_packages_allowed() {
+                // the entry is there but unsigned: say which switches would admit it
+                return Err(not_offered()
+                    .with("source", "dev")
+                    .hint("entries of the source dev are unsigned and installed only on a development instance with I3CM_ALLOW_DEVELOPMENT=true and I3CM_ALLOW_UNSIGNED_PACKAGES=true; ask the operator"));
+            }
             return Err(not_offered());
         }
         let mut live: Vec<&(Uuid, Value)> = rows.iter().copied().filter(|(_, v)| !flag(v, "withdrawn")).collect();

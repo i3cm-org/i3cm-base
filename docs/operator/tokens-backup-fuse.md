@@ -61,12 +61,13 @@ modules that are active there by themselves; do not restore a development instan
 into a production instance.
 
 The database holds the instance's secrets (table `instance_secret`), among them the key that
-signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains
+signs precompiled workers and module code on the modules volume (`workers/.cache`, `.cache`).
+Every database dump contains
 it: whoever has a dump and write access to the modules volume can make cache files the server
 loads as native code. Keep dumps as protected as the server itself. If the key is missing after a
 restore (a dump without it, a new database), the server creates a new one at the start; every cache
-file then fails its check, is removed and its worker compiled again once.
-`I3CM_WORKER_CACHE=off` runs without the cache.
+file then fails its check, is removed and its worker or module compiled again once.
+`I3CM_WASM_CACHE=off` runs without the caches (`I3CM_WORKER_CACHE=off`: without the workers' only).
 
 ## FUSE and containers
 

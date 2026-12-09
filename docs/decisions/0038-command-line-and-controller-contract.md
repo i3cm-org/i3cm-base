@@ -73,8 +73,8 @@ key for every package name.
   `operator.trust_unreadable` instead; the details (path, line) go to the server log only.
 - A key removed from the file stops nothing that is already loaded: modules and workers checked at
   the start keep running until the next start.
-- A development instance accepts a package signed by a bound key outside its prefix, with a
-  warning, as it accepts unsigned packages.
+- An instance that accepts unsigned packages (both switches, see 0037) accepts a package signed by
+  a bound key outside its prefix as well, with a warning.
 
 ## Not part of this decision
 

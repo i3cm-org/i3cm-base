@@ -444,7 +444,8 @@ fn database_url(url: Option<&str>, file: Option<&std::path::Path>) -> std::resul
     }
 }
 
-/// The operator allows development tenants (and unsigned module packages) on this instance.
+/// The operator allows development tenants on this instance (unsigned packages need
+/// I3CM_ALLOW_UNSIGNED_PACKAGES as well).
 fn development_allowed() -> Result<bool> {
     flag("I3CM_ALLOW_DEVELOPMENT")
 }
@@ -650,8 +651,10 @@ async fn cli_audit(store: &i3cm_store::Store, tenant: Option<uuid::Uuid>, action
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    // a yes/no setting with another value stops every command instead of reading as "no"
+    // a yes/no setting with another value stops every command instead of reading as "no", and
+    // I3CM_ALLOW_UNSIGNED_PACKAGES without I3CM_ALLOW_DEVELOPMENT stops it as well
     flag("I3CM_ALLOW_DEVELOPMENT")?;
+    let unsigned = i3cm_server::install::unsigned_packages_allowed()?;
     let catalog = cli.catalog.clone().unwrap_or_else(default_catalog);
     let db_url = database_url(cli.db.as_deref(), cli.db_file.as_deref());
     let db = || db_url.clone().map_err(|e| exit::fail(exit::DATABASE, "database.not_configured", e));
@@ -660,6 +663,9 @@ async fn run(cli: Cli) -> Result<()> {
             // settings that would otherwise switch something off silently are checked first
             flag("I3CM_ALLOW_DEVELOPMENT")?;
             flag("I3CM_DEV_HTTP")?;
+            if unsigned {
+                tracing::warn!("I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance");
+            }
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
