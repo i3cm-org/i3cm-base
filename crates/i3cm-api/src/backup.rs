@@ -2,9 +2,10 @@
 //! and contents of other tenants through `GET /v1/objects/{id}/content?tenant=…`. Only an
 //! account with the right `backup` may use them; the right gives nothing at any other route.
 //!
-//! A running answer (the rows of `changes`, a content) checks the caller again every 60 seconds
-//! ([`RECHECK_SECS`]): its token, its account, its right and its scope as the next request would.
-//! When one of them no longer holds, the answer breaks off (without the end line of `changes`).
+//! A running answer (the rows of `changes`, a content) checks the caller again before a piece
+//! once 60 seconds ([`RECHECK_SECS`]) have passed since its last check: its token, its account,
+//! its right and its scope as the next request would. When one of them no longer holds, the
+//! answer breaks off instead of sending the piece (without the end line of `changes`).
 
 use crate::{ApiError, R, auth};
 use axum::body::Body;
@@ -35,14 +36,17 @@ async fn still_allowed(s: &Store, h: &HeaderMap, tenant: Uuid) -> bool {
 
 type Chunks = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>;
 
-/// The body `inner`, checked again every [`RECHECK_SECS`] while it is sent: once the caller has
-/// lost the right or the tenant, it ends with an error (the client sees the answer break off).
+/// The body `inner`, checked again while it is sent: before a piece is sent, when the last check
+/// lies [`RECHECK_SECS`] or more back (also when the piece itself took that long to come). Once
+/// the caller has lost the right or the tenant, it ends with an error instead of the piece (the
+/// client sees the answer break off), so nothing leaves later than one interval after a check.
 fn guarded(s: Store, h: HeaderMap, tenant: Uuid, inner: Chunks) -> Chunks {
     let state = (inner, std::time::Instant::now(), s, h, false);
     Box::pin(futures_util::stream::unfold(state, move |(mut inner, mut last, s, h, done)| async move {
         if done {
             return None;
         }
+        let item = inner.next().await?;
         let every = std::time::Duration::from_secs(RECHECK_SECS.load(Ordering::Relaxed).max(1));
         if last.elapsed() >= every {
             if !still_allowed(&s, &h, tenant).await {
@@ -51,13 +55,16 @@ fn guarded(s: Store, h: HeaderMap, tenant: Uuid, inner: Chunks) -> Chunks {
             }
             last = std::time::Instant::now();
         }
-        let item = inner.next().await?;
         Some((item, (inner, last, s, h, false)))
     }))
 }
 
 /// Downloads of contents running per account with the right `backup` (this process).
 static DOWNLOADS: Mutex<Option<HashMap<Uuid, u32>>> = Mutex::new(None);
+/// Answers of `changes` running per account (this process); each holds a database connection.
+static CHANGES: Mutex<Option<HashMap<Uuid, u32>>> = Mutex::new(None);
+/// Seconds a caller beyond the limit waits before it tries again (`Retry-After`).
+const RETRY_SECS: u64 = 5;
 
 /// The most concurrent downloads per account with the right `backup` (`I3CM_BACKUP_DOWNLOADS`,
 /// default 8).
@@ -73,12 +80,12 @@ pub fn downloads_limit() -> Result<u32, BaseError> {
     }
 }
 
-/// A download slot, given back when the answer's body is dropped.
-struct Slot(Uuid);
+/// A slot of a running answer, given back when the answer's body is dropped.
+struct Slot(Uuid, &'static Mutex<Option<HashMap<Uuid, u32>>>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut g = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = g.as_mut()
             && let Some(n) = m.get_mut(&self.0)
         {
@@ -90,15 +97,20 @@ impl Drop for Slot {
     }
 }
 
-fn take_slot(account: Uuid) -> Result<Slot, BaseError> {
+/// A slot among the contents (`DOWNLOADS`) or the answers of `changes` (`CHANGES`) of an account,
+/// at most [`downloads_limit`] of each at once; beyond: `429 backup.too_many` with `Retry-After`.
+fn take_slot(account: Uuid, map: &'static Mutex<Option<HashMap<Uuid, u32>>>, what: &str) -> Result<Slot, BaseError> {
     let limit = downloads_limit()?;
-    let mut g = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
     let n = g.get_or_insert_with(HashMap::new).entry(account).or_insert(0);
     if *n >= limit {
-        return Err(BaseError::new(ErrorKind::TooMany, "backup.too_many", "this account runs as many downloads as allowed").with("limit", limit));
+        return Err(BaseError::new(ErrorKind::TooMany, "backup.too_many", "this account runs as many of these answers as allowed")
+            .with("limit", limit)
+            .with("what", what)
+            .with("retryAfter", RETRY_SECS));
     }
     *n += 1;
-    Ok(Slot(account))
+    Ok(Slot(account, map))
 }
 
 /// The state of the backup routes: the store and the operator secret, if the instance has one.
@@ -165,10 +177,13 @@ async fn changes(State(st): State<Bk>, h: HeaderMap, Path(id): Path<String>, Que
         None => i3cm_store::backup::DEFAULT_ROWS,
         Some(m) => m.trim().parse::<i64>().map_err(|_| BaseError::invalid("backup.max_rows_invalid", "maxRows must lie between 1 and 100000").with("maxRows", m.to_string()))?,
     };
+    let slot = take_slot(r.ctx.me(), &CHANGES, "changes")?;
     let lines = s.backup_changes(tenant, after, max_rows).await?;
-    // each line as it is read; an error ends the body without the end line
-    let stream = futures_util::stream::unfold(lines, |mut r| async move { r.recv().await.map(|l| (l, r)) }).map(|l| match l {
+    // each line as it is read; an error ends the body without the end line; the slot is held
+    // until the body has been sent (or the connection dropped)
+    let stream = futures_util::stream::unfold(lines, |mut r| async move { r.recv().await.map(|l| (l, r)) }).map(move |l| match l {
         Ok(mut l) => {
+            let _held = &slot;
             l.push('\n');
             Ok(axum::body::Bytes::from(l))
         }
@@ -183,11 +198,16 @@ async fn changes(State(st): State<Bk>, h: HeaderMap, Path(id): Path<String>, Que
 /// A content of another tenant for a caller with the right `backup` and the tenant in its
 /// scope: `None` when the caller is not such a reader (the ordinary route answers).
 pub(crate) async fn content(s: &Store, h: &HeaderMap, ctx: &i3cm_store::Ctx, id: Uuid, tenant: Uuid, at: Option<i64>) -> R<Option<Response>> {
-    let Ok(scope) = s.backup_right(ctx).await else { return Ok(None) };
+    // not a reader: the ordinary route answers; any other failure (the database) is an error
+    let scope = match s.backup_right(ctx).await {
+        Ok(sc) => sc,
+        Err(e) if e.error_id == "backup.right_required" => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     if !scope.covers(tenant) {
         return Ok(None);
     }
-    let slot = take_slot(ctx.me())?;
+    let slot = take_slot(ctx.me(), &DOWNLOADS, "contents")?;
     let info = s.backup_content(tenant, id, at).await?;
     let resp = crate::files::stream(h, info, true).await?;
     let (parts, body) = resp.into_parts();

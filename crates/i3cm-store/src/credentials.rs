@@ -229,8 +229,16 @@ impl CredWrite {
         else {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         };
-        let txn = self.number(c).await?;
         let (from, mut row): (i64, Value) = (cur.get(0), cur.get(1));
+        // a later expiry is held to the same 90 days as a new token of a backup reader
+        if t == TOKEN && changes.contains_key("expiresAt") {
+            let expires = changes.get("expiresAt").and_then(Value::as_str).and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|d| d.with_timezone(&Utc));
+            let account = row.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            if let Some(account) = account {
+                crate::backup::check_backup_ttl(c, tenant, account, expires).await?;
+            }
+        }
+        let txn = self.number(c).await?;
         if let Some(o) = row.as_object_mut() {
             o.extend(changes);
         }

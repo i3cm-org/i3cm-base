@@ -79,7 +79,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 (parts not counted) | protects from forgotten locks | `lock.too_many` |
 | locked objects per account with their parts (`MAX_LOCKED_ROWS_PER_ACCOUNT`) | 100 000 | bounds parts, which the limit above leaves out | `lock.too_many` |
 | rows of one `changes` answer of a backup reader (`maxRows`, `MAX_ROWS`) | 1 to 100,000, default 10,000; whole transactions, so an answer may exceed it by the rest of its last transaction | bounds one answer | `backup.max_rows_invalid` |
-| contents a backup reader downloads at the same time (operator: `I3CM_BACKUP_DOWNLOADS`) | 8 per account and server process | a backup does not take the server's bandwidth | 429 `backup.too_many` |
+| contents a backup reader downloads at the same time, and `changes` answers it reads at the same time, each counted on its own (operator: `I3CM_BACKUP_DOWNLOADS`) | 8 per account and server process | a backup does not take the server's bandwidth or its database connections | 429 `backup.too_many` with `Retry-After` (`params.what`: `contents` or `changes`) |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
@@ -1921,8 +1921,11 @@ with the drone, a list of tenant ids or `allTenants`. The operator sets it throu
 [tokens-backup-fuse.md](../operator/tokens-backup-fuse.md#application-backup)); without a scope a
 reader reads nothing. Every request checks the token, the right and the scope again, so a revoked
 token, a deactivated drone, an ended assignment or an ended scope stops the next request. A
-running answer (the rows of `changes`, a content) checks the same every 60 seconds and breaks
-off once one of them no longer holds (`changes` then lacks its end line).
+running answer (the rows of `changes`, a content) checks the same before it sends a piece once 60
+seconds have passed since its last check, also when the piece itself took longer to come, and
+breaks off instead of sending it once one of them no longer holds (`changes` then lacks its end
+line): nothing leaves more than 60 seconds after the last check that passed. Minus and `block`
+rights on the art `backup` have no effect: end the assignment or the scope instead.
 
 | Call | Answer |
 |---|---|

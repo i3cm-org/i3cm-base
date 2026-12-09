@@ -111,7 +111,12 @@ of the operator tenant with the profile `base:backupReader`; the API it uses is 
    (`backup.bad_scope`), an account that is
    no drone of the operator tenant too (`backup.not_a_drone`); an audit line that cannot be
    written in a tenant is a warning in the answer, the scope is changed. An ended scope stays as
-   an object without tenants; setting a new one changes it.
+   an object without tenants; setting a new one changes it. A tenant restored under its id
+   rejoins every scope that still names it (and the scopes with `allTenants`), with an audit
+   line. These lines are written after the change, the creation or the restore has been
+   committed: a reader may read the tenant before its line exists, and the line comes as a later
+   transaction than the ones it read then; a crash in between leaves the change without its
+   line.
 
 A reader in scope reads every row and every content of its tenants, also of objects nobody else may
 read, persons' settings and the hashes of tokens and invitations, and the history up to the last
@@ -121,8 +126,19 @@ token in a file only the reader's process can read, and both as protected as the
 comes only from `base:backupReader` itself: a module profile that names the art `backup`, or one
 that includes the profile, gives nothing. Revoke the token, deactivate the drone, end
 its assignment or end the scope to stop it: the next request is refused, and a download or a
-`changes` answer that is running breaks off within 60 seconds (it checks the reader again at that
-interval).
+`changes` answer that is running sends nothing more than 60 seconds after its last check that
+passed (it checks the reader again before a piece once that interval is over, and breaks off).
+Minus and `block` rights on the art `backup` have no effect. A reader runs at most 8 downloads
+and 8 `changes` answers at once per server process (`I3CM_BACKUP_DOWNLOADS`); beyond, `429
+backup.too_many` with `Retry-After`.
+
+**The backup directory is as trusted as a dump of the database.** A restore writes its rows as
+they are, past every check an order would make: whoever can change the directory can give
+themselves any profile, `base:operator` included, and bring their own tokens. Store and move it
+with the same protection as database dumps, not with the lesser protection of the reader's
+process. When in doubt, restore with `--revoke-credentials` (every token and open invitation of
+the restored tenants is revoked) and compare the summary the restore prints (tokens that work,
+holders of `base:operator`, `base:admin`, `base:backupReader`) with what you expect.
 
 ### What a backup holds and what it does not
 
@@ -138,8 +154,10 @@ blobs/<aa>/<bb>/<sha256>             contents, by the first two pairs of hex dig
 It holds every transaction with its audit lines, every object, every version of attributes, types,
 placements, references, contents and texts, assignments of profiles, the tenant's module records,
 and its tokens, devices and invitations (as hashes of their secrets, as the instance stores them).
-It does not hold profiles (the module sync writes them again), generators (their state starts anew
-after a restore), what the instance derives (the index
+It does not hold profiles (the module sync writes them again), generators and their templates
+(their definitions and state are lost on a restore and are written again by hand), the counter of
+attempts at a used agent invitation (it starts at zero), the rows of tokens and invitations the
+move to objects could not take (`credentials_unmoved`), what the instance derives (the index
 of token hashes, the grants of assignments, own rooms, hidden objects: a restore derives them
 again; the reason given for hiding is lost), leases, uploads in flight and the instance's own
 secrets. Keep the directory as protected as the server: with it, a
@@ -151,7 +169,7 @@ transaction the directory holds. Revoke such tokens again after the restore.
 ```sh
 i3cm-server restore --from <dir> [--tenant <id or name>]... [--as <old>=<new name>]...
                     [--until <seq>] [--phase rows|contents|all] [--complete] [--report <file>]
-                    [--export-id <uuid>]
+                    [--export-id <uuid>] [--revoke-credentials]
 ```
 
 A directory without `export.json` is refused (`restore.export_missing`).
@@ -171,7 +189,12 @@ belong to `--phase contents`, `--until` to `rows` and `all`.
 - `--tenant` picks tenants of `tenants.json` by id or name (repeatable; none: every tenant). A
   name that matches more than one entry is refused (`restore.tenant_ambiguous`); give the id.
 - `--as OLD=NEW` restores the tenant `OLD` under the name `NEW` with a new id; the rows keep their
-  object ids. Without `--as` the tenant keeps its id and name. A tenant named twice by `--as` is
+  object ids. `NEW` has 1 to 100 characters, no spaces around it and no control characters
+  (`restore.option_invalid`).
+- `--revoke-credentials` revokes every token and open invitation of the restored tenants, also
+  under their own id (`tokens.reason`: `asked with --revoke-credentials`). Each tenant's report
+  has `access`: `usableTokens` and the holders of `base:operator`, `base:admin` and
+  `base:backupReader`; standard error repeats it as one line per tenant. Without `--as` the tenant keeps its id and name. A tenant named twice by `--as` is
   refused.
 - A tenant whose id (without `--as`) or name already exists in the instance is refused with
   `restore.tenant_exists`; nothing is written for it, the others go on. The report (JSON) names
@@ -180,6 +203,9 @@ belong to `--phase contents`, `--until` to `rows` and `all`.
   refused. Objects removed for good up to it stay removed;
   removals after it are listed in the report (`purges.later`), not applied. Remove them again with
   `i3cm-server purge-object` if they must stay removed.
+- Development mode is one way, also through a restore: a tenant that was in development mode at
+  the time of the backup (`tenants.json`), or switched to it in any transaction of the directory,
+  comes back in development mode with its time, also with `--until` before the switch.
 - **A restore to a state before a redaction brings the redacted values back.** Redactions up to
   `--until` are applied; one after it is listed in the report, not applied. Redact again after
   such a restore, or restore up to a transaction after the redaction.
@@ -241,7 +267,9 @@ when the object is redacted with a replacement content or removed for good
 The modules the tenant used must be installed in the same or a newer version
 (`restore.module_missing`, `restore.module_older`). Before anything is written, the restore also
 refuses rows with a table or a column this instance does not know (`restore.unknown_table`,
-`restore.unknown_column`), a directory with a gap in the transaction numbers (`restore.gap`),
+`restore.unknown_column`), a content row whose hash is not 64 lowercase hex digits or whose size
+is negative, a `rootRoom` in `tenants.json` that is no room of the rows, an operator tenant whose
+rows assign `base:operator` to nobody (`restore.bad_input`), a directory with a gap in the transaction numbers (`restore.gap`),
 unreadable lines (`restore.bad_input`) and an `--until` beyond the directory or for more than one
 tenant (`restore.until_invalid`). Redactions up to `--until` are applied: their
 values replace those of the earlier versions, and a replaced content points to its replacement, so

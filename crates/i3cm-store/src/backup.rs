@@ -60,8 +60,6 @@ pub enum Part {
     PerObject,
     /// Every type table (`t_*`), at this place in the order, by table name.
     TypeTables,
-    /// Versioned rows found by their own validity (`valid_from`, `valid_to`).
-    Versioned,
     /// Every reference table (`r_*`), at this place in the order, by table name.
     RefTables,
     /// Rows that name the transaction that wrote them last (`txn` column); the row as it is now.
@@ -291,7 +289,7 @@ fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
                     };
                     parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, {op}, ({full})::text, NULL::text FROM {q} x JOIN r ON r.id=x.{col} WHERE x.tenant_id=$1"));
                 }
-                Part::PerObject | Part::TypeTables | Part::Versioned | Part::RefTables => {
+                Part::PerObject | Part::TypeTables | Part::RefTables => {
                     // a row of an object counts for the transactions that changed the object
                     let per_object = matches!(spec.part, Part::PerObject | Part::TypeTables);
                     let by = |col: &str| if per_object { format!("JOIN p ON p.object_id=x.object_id AND p.txn=x.{col} JOIN r ON r.id=x.{col}") } else { format!("JOIN r ON r.id=x.{col}") };
@@ -331,9 +329,10 @@ async fn holds_backup<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid) -> R
 }
 
 /// Refuse a token for an account that holds the right `backup` unless it expires within
-/// [`TOKEN_DAYS`]. Called for every new token ([`crate::credentials::CredWrite::create`]).
+/// [`TOKEN_DAYS`] (5 minutes of margin for the time a write waits). Called for every new token
+/// and every later expiry ([`crate::credentials::CredWrite::create`], `set`).
 pub(crate) async fn check_backup_ttl<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid, expires: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
-    let limit = chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS) + chrono::Duration::minutes(1);
+    let limit = chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS) + chrono::Duration::minutes(5);
     if expires.is_some_and(|e| e <= limit) {
         return Ok(());
     }
@@ -358,7 +357,7 @@ pub(crate) async fn check_backup_tokens<C: GenericClient>(c: &C, tenant: Uuid, a
         .query_one(
             &format!(
                 "SELECT count(*) FROM {} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.revoked_at IS NULL \
-                 AND (t.expires_at IS NULL OR t.expires_at > now() + make_interval(days => $3::int) + interval '1 minute')",
+                 AND (t.expires_at IS NULL OR t.expires_at > now() + make_interval(days => $3::int) + interval '5 minutes')",
                 crate::credentials::TOKENS
             ),
             &[&tenant, &account, &(TOKEN_DAYS as i32)],
@@ -582,7 +581,8 @@ impl Store {
         tx.commit().await.map_err(db)
     }
 
-    /// A new tenant is in the scope of every drone with `allTenants`: one audit line each.
+    /// A new or restored tenant is in the scope of every drone with `allTenants`, and of every
+    /// scope that names its id: one audit line each.
     pub(crate) async fn note_backup_scopes(&self, tenant: Uuid) -> Result<()> {
         let Ok((op, _)) = self.op_tenant().await else { return Ok(()) };
         if op == tenant {
@@ -590,11 +590,18 @@ impl Store {
         }
         let rows = {
             let c = self.client().await?;
-            self.live_rows(&**c, op, BACKUP_SCOPE, "coalesce(x.\"allTenants\", false)", &[]).await?
+            self.live_rows(&**c, op, BACKUP_SCOPE, "true", &[]).await?
         };
+        // every scope that reaches the tenant: allTenants, or its id in the list (a tenant
+        // restored under its id rejoins the scopes that still name it)
         for (_, v) in rows {
+            let sc = scope_of(&v);
+            if !sc.covers(tenant) {
+                continue;
+            }
             let drone = v.get("drone").and_then(Value::as_str).unwrap_or_default().to_string();
-            self.audit_line(tenant, "backup-scope", "backup.scope_granted", &format!("drone {drone} of the operator tenant (all tenants)"), "kernel").await?;
+            let how = if sc.all { "all tenants" } else { "named in its scope" };
+            self.audit_line(tenant, "backup-scope", "backup.scope_granted", &format!("drone {drone} of the operator tenant ({how})"), "kernel").await?;
         }
         Ok(())
     }

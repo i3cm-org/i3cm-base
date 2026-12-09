@@ -65,6 +65,9 @@ pub struct RestoreOptions {
     /// The export the tenants waiting for their contents came from, when the directory now
     /// given replaces the one phase rows read (its `export.json` names another id).
     pub export_id: Option<Uuid>,
+    /// Revoke every token and open invitation of the restored tenants (phases rows and all),
+    /// not only those of backup readers.
+    pub revoke_credentials: bool,
 }
 
 /// A line of `changes`: a head (`txn`) or a row (`table`, `op`, `row`).
@@ -126,10 +129,14 @@ fn matches(t: &Value, sel: &str) -> bool {
     t.get("id").and_then(Value::as_str) == Some(sel) || t.get("name").and_then(Value::as_str) == Some(sel)
 }
 
-/// The path of a blob in the directory.
-fn blob_path(dir: &Path, sha: &str) -> PathBuf {
-    let (a, b) = (sha.get(0..2).unwrap_or("00"), sha.get(2..4).unwrap_or("00"));
-    dir.join("blobs").join(a).join(b).join(sha)
+/// Whether `sha` is a hash as contents are named by: 64 lowercase hex digits.
+pub(crate) fn valid_sha(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The path of a blob in the directory; `None` for a name that is no hash.
+fn blob_path(dir: &Path, sha: &str) -> Option<PathBuf> {
+    valid_sha(sha).then(|| dir.join("blobs").join(&sha[0..2]).join(&sha[2..4]).join(sha))
 }
 
 /// The origin of a directory: the `exportId` of its `export.json`, written by the reader that
@@ -171,6 +178,9 @@ impl Store {
         if opt.phase == Phase::Contents && opt.until.is_some() {
             return Err(only("--until", "rows or all"));
         }
+        if opt.phase == Phase::Contents && opt.revoke_credentials {
+            return Err(only("--revoke-credentials", "rows or all"));
+        }
         let all = read_tenants(&opt.from)?;
         let origin = match opt.export_id {
             Some(id) => id.to_string(),
@@ -194,6 +204,12 @@ impl Store {
             }
             if renames.iter().any(|(id, _)| *id == t["id"]) {
                 return Err(invalid("restore.option_invalid", "--as names this tenant twice").with("option", "--as").with("tenant", old.clone()));
+            }
+            // a name as a new tenant takes it: trimmed, 1 to 100 characters, no control characters
+            if new.trim() != new || new.is_empty() || new.chars().count() > 100 || new.chars().any(char::is_control) {
+                return Err(invalid("restore.option_invalid", "--as gives a tenant name of 1 to 100 characters, without spaces around it or control characters")
+                    .with("option", "--as")
+                    .with("name", new.chars().take(120).collect::<String>()));
             }
             renames.push((t["id"].clone(), new.clone()));
         }
@@ -308,7 +324,7 @@ impl Store {
         .await
         .map_err(db)?;
         // read and check every line before anything is written
-        let (last, later) = self.stage(&tx, &opt.from, src, opt.until, &cols).await?;
+        let (last, later, switched) = self.stage(&tx, &opt.from, src, opt.until, &cols).await?;
         let until = opt.until.unwrap_or(last);
         if until > last || until < 1 {
             return Err(invalid("restore.until_invalid", "--until lies outside the transactions of the directory").with("until", until).with("last", last));
@@ -323,6 +339,23 @@ impl Store {
         .map_err(db)?;
         // redactions up to --until: their values replace those of the earlier versions
         let redactions = self.apply_redactions(&tx, &cols).await?;
+        // a content names its file by hash and size: only 64 lowercase hex digits and a size of
+        // 0 or more, so no row (also after a redaction) points outside the blob stores
+        if let Some(r) = tx
+            .query_opt(
+                "SELECT seq, data->>'sha256', data->>'size' FROM restore_row WHERE tbl='content' AND op='opened' \
+                 AND (coalesce(data->>'sha256', '') !~ '^[0-9a-f]{64}$' OR coalesce(data->>'size', '') !~ '^[0-9]+$') LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(db)?
+        {
+            let (seq, sha, size): (i64, Option<String>, Option<String>) = (r.get(0), r.get(1), r.get(2));
+            return Err(invalid("restore.bad_input", "a content row names its file with a hash that is not 64 lowercase hex digits, or with no size of 0 or more")
+                .with("seq", seq)
+                .with("sha256", sha.unwrap_or_default().chars().take(80).collect::<String>())
+                .with("size", size.unwrap_or_default()));
+        }
         // purges up to --until: the rows of the purged objects go
         let mut purges = vec![];
         let mut purged_ids: Vec<String> = vec![];
@@ -360,8 +393,12 @@ impl Store {
         let ts = |k: &str| t.get(k).cloned().unwrap_or(Value::Null);
         let root: Option<Uuid> = ts("rootRoom").as_str().and_then(|s| Uuid::parse_str(s).ok());
         let created: Option<chrono::DateTime<chrono::Utc>> = ts("createdAt").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
-        let development = ts("development").as_bool().unwrap_or(false);
-        let since: Option<chrono::DateTime<chrono::Utc>> = ts("developmentSince").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        // development mode is one way: on when the tenant had it at the time of the backup
+        // (tenants.json) or switched it on in any transaction of the directory, also one after
+        // --until; it never comes back off
+        let parse_at = |v: &Value| v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        let development = ts("development").as_bool().unwrap_or(false) || switched.is_some();
+        let since: Option<chrono::DateTime<chrono::Utc>> = parse_at(&ts("developmentSince")).or_else(|| switched.as_ref().and_then(parse_at));
         let zone: Option<String> = ts("timeZone").as_str().map(String::from);
         // the operator tenant comes back as such only while the instance has none
         let was_operator = ts("operator").as_bool().unwrap_or(false);
@@ -396,6 +433,24 @@ impl Store {
             vec![]
         };
         let derived = self.derive(&tx, tenant, until, &cols).await?;
+        // tenants.json is checked against the rows: its root room is a room of the tenant, and
+        // an operator tenant holds an assignment of base:operator
+        let root_ok = match root {
+            Some(r) => tx
+                .query_opt("SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name='base:Room' AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &r])
+                .await
+                .map_err(db)?
+                .is_some(),
+            None => false,
+        };
+        if !root_ok {
+            return Err(invalid("restore.bad_input", "rootRoom in tenants.json names no room of the tenant's rows").with("rootRoom", ts("rootRoom")));
+        }
+        if operator
+            && tx.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND profile=$2 LIMIT 1", &[&tenant, &crate::operator::OPERATOR_PROFILE]).await.map_err(db)?.is_none()
+        {
+            return Err(invalid("restore.bad_input", "tenants.json names an operator tenant whose rows assign base:operator to nobody"));
+        }
         // contents follow in phase contents; until then they answer `content.not_restored`
         if rows.get("content").copied().unwrap_or(0) > 0 {
             tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
@@ -405,8 +460,10 @@ impl Store {
         // invitation under a new name, when cut at --until, or when the directory ends before the
         // backup did (its last transaction is below the tenant's `seq` in tenants.json, or that
         // `seq` is missing); otherwise the tokens of backup readers, which are set up anew.
-        let all_credentials = renamed || opt.until.is_some() || behind;
-        let reason = if renamed {
+        let all_credentials = renamed || opt.until.is_some() || behind || opt.revoke_credentials;
+        let reason = if opt.revoke_credentials {
+            "asked with --revoke-credentials"
+        } else if renamed {
             "restored under a new name"
         } else if opt.until.is_some() {
             "restored to an earlier transaction"
@@ -450,6 +507,25 @@ impl Store {
             return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance").with("table", "token_hash").with("skipped", conflicts as i64));
         }
         let restored: i64 = tx.query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1"), &[&tenant]).await.map_err(db)?.get(0);
+        // who can act in the tenant after the restore: the tokens that work, and the holders of
+        // the profiles that rule it (to compare with what the operator expects)
+        let usable: i64 = tx
+            .query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())"), &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
+        let mut access = serde_json::Map::new();
+        access.insert("usableTokens".into(), json!(usable));
+        for p in [crate::operator::OPERATOR_PROFILE, "base:admin", crate::backup::BACKUP_PROFILE] {
+            let holders: Vec<Uuid> = tx
+                .query("SELECT DISTINCT holder FROM room_grant WHERE tenant_id=$1 AND profile=$2 ORDER BY holder", &[&tenant, &p])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            access.insert(p.to_string(), json!(holders));
+        }
         tx.commit().await.map_err(db)?;
         drop(c);
         // readable now by every backup reader with allTenants: a line in the tenant's audit
@@ -469,6 +545,7 @@ impl Store {
                 "purges": {"applied": purges, "later": later}, "redactions": redactions,
                 "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "hashes": hashes, "reason": reason}, "moduleVersionsUnknown": unknown_versions, "exportId": origin,
                 "operator": was_operator.then_some(operator),
+                "access": access,
                 "sync": sync,
             }),
         ))
@@ -502,12 +579,20 @@ impl Store {
         for r in &rows {
             let (sha, size): (String, i64) = (r.get(0), r.get(1));
             let Some(fs) = fs else { break };
+            // rows are checked when written; a name that is no hash is never looked up
+            let Some(src) = blob_path(dir, &sha).filter(|_| size >= 0) else {
+                let (objects, versions): (Vec<Uuid>, Vec<i64>) = (r.get(3), r.get(4));
+                for (o, v) in objects.iter().zip(versions) {
+                    missing.push(json!({"objectId": o, "version": v, "size": size, "problem": "name"}));
+                }
+                continue;
+            };
             if fs.tenant_blob_path(tenant, &sha, size).is_file() {
                 present += 1;
                 continue;
             }
             // copied and checked in one pass: the instance never shares a file with the directory
-            match fs.copy_tenant_checked(&blob_path(dir, &sha), tenant, &sha, size)? {
+            match fs.copy_tenant_checked(&src, tenant, &sha, size)? {
                 Ok(()) => loaded += 1,
                 Err(why) => {
                     let (objects, versions): (Vec<Uuid>, Vec<i64>) = (r.get(3), r.get(4));
@@ -533,9 +618,10 @@ impl Store {
     }
 
     /// Read the files of a tenant into the staging table: heads, rows and their keys, the
-    /// column names of this instance. Returns the last seq of the directory and the purges after
-    /// `until`.
-    async fn stage(&self, tx: &tokio_postgres::Transaction<'_>, dir: &Path, src: Uuid, until: Option<i64>, cols: &HashMap<String, Vec<String>>) -> Result<(i64, Vec<Value>)> {
+    /// column names of this instance. Stage the rows of the directory up to `until`; returns the last transaction of the
+    /// directory, the purges and redactions after `until`, and the time of the first switch to
+    /// development mode in any transaction of the directory.
+    async fn stage(&self, tx: &tokio_postgres::Transaction<'_>, dir: &Path, src: Uuid, until: Option<i64>, cols: &HashMap<String, Vec<String>>) -> Result<(i64, Vec<Value>, Option<Value>)> {
         let base = dir.join("changes").join(src.to_string());
         let mut files: Vec<PathBuf> = std::fs::read_dir(&base).map_err(|e| io(&base, e))?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ndjson")).collect();
         files.sort();
@@ -544,6 +630,7 @@ impl Store {
         let mut later = vec![];
         let mut last: i64 = 0;
         let mut cur_txn: Option<i64> = None;
+        let mut switched: Option<Value> = None;
         let gap = |expected: i64, found: i64| invalid("restore.gap", "the transactions of the directory are not complete and ascending").with("expected", expected).with("found", found);
         for f in &files {
             let reader = std::io::BufReader::new(std::fs::File::open(f).map_err(|e| io(f, e))?);
@@ -563,6 +650,12 @@ impl Store {
                         return Err(gap(last + 1, seq));
                     }
                     last = seq;
+                    if switched.is_none() && head.get().contains(crate::development::ACTION) {
+                        let h: Value = serde_json::from_str(head.get()).unwrap_or(Value::Null);
+                        if h["audit"].as_array().is_some_and(|a| a.iter().any(|x| x["action"] == crate::development::ACTION)) {
+                            switched = Some(h["at"].clone());
+                        }
+                    }
                     if until.is_some_and(|u| seq > u) {
                         cur_txn = None;
                         continue;
@@ -611,7 +704,7 @@ impl Store {
         if last == 0 {
             return Err(invalid("restore.bad_input", "no transactions for the tenant in the directory").with("tenant", src.to_string()));
         }
-        Ok((last, later))
+        Ok((last, later, switched))
     }
 
     /// Every module the rows name is installed here, in the same or a newer version.
@@ -777,11 +870,10 @@ impl Store {
 
 /// Move a sequence forward so that it hands out numbers above `target`; never backwards, also
 /// while other sessions draw from it. A short way is walked with `nextval`; a long one is set,
-/// past the value just drawn, so only more draws than the distance in that instant could meet
-/// it. (The walk's aggregate names the series' `g`, so it belongs to the subquery.)
+/// past the value just drawn and never below the sequence's last value. (The walk's aggregate names the series' `g`, so it belongs to the subquery.)
 async fn advance_seq(tx: &tokio_postgres::Transaction<'_>, seq: &str, target: i64) -> Result<()> {
     tx.query_one(
-        "SELECT CASE WHEN a.t <= b.c THEN b.c WHEN a.t - b.c <= 10000 THEN (SELECT max(nextval(a.s) + 0 * g) FROM generate_series(1, a.t - b.c) g) ELSE setval(a.s, a.t) END \
+        "SELECT CASE WHEN a.t <= b.c THEN b.c WHEN a.t - b.c <= 10000 THEN (SELECT max(nextval(a.s) + 0 * g) FROM generate_series(1, a.t - b.c) g) ELSE setval(a.s, GREATEST(a.t, pg_sequence_last_value(a.s))) END \
          FROM (SELECT $1::text::regclass AS s, $2::bigint AS t) a, LATERAL (SELECT nextval(a.s) AS c) b",
         &[&seq, &target],
     )

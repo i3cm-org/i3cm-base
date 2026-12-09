@@ -17,12 +17,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   /v1/operator/backup-scopes/{drone}` (`tenants` or `allTenants`,
   `backup.bad_scope`, `backup.tenant_unknown`, `backup.not_a_drone`), with audit lines in the
   operator tenant and in each tenant gained or lost. A running answer checks the caller again
-  every 60 seconds and breaks off once the right or the tenant is gone. The reader's tokens
+  before a piece once 60 seconds have passed and breaks off once the right or the tenant is
+  gone. At most 8 downloads and 8 `changes` answers per reader and process
+  (`429 backup.too_many` with `Retry-After`). The reader's tokens
   renew through the bridge like any drone's. The head of each transaction carries `onBehalfOf`.
   `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`),
   up to a transaction (`--until`) and in two phases (`--phase rows|contents|all`); it rebuilds
   `token_hash`, the grants, the own rooms and the hidden objects, and revokes the tokens of
-  backup readers (all tokens under `--as`, `--until` or a directory that ends early); exit codes
+  backup readers (all tokens under `--as`, `--until`, a directory that ends early or
+  `--revoke-credentials`), reports who can act in each restored tenant, refuses content rows whose
+  hash could name a path, and keeps development mode on; exit codes
   7 (contents lost) and 8 (the report could not be written). Rows written before they named
   their transaction are stamped at every start. New errors `content.not_restored` (503),
   `content.lost` (404), `backup.*`, `restore.*`, `grant.reserved`, `token.ttl_required`; new

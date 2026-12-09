@@ -522,7 +522,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("backup.not_a_drone", "give the backup scope to a drone account of the operator tenant"),
     ("backup.right_required", "use the token of a drone account of the operator tenant with the profile base:backupReader"),
     ("backup.tenant_unknown", "use a tenant id that GET /v1/backup/tenants lists"),
-    ("backup.too_many", "wait until one of the running downloads ends, then repeat"),
+    ("backup.too_many", "wait until one of your running downloads or changes answers ends (Retry-After), then repeat"),
     ("content.lost", "this version of the content is gone; an administrator ends the loss by redacting the object with a replacement content or removing it for good"),
     ("content.not_restored", "repeat later: the contents are loaded after the rows of the tenant have been restored"),
     ("token.ttl_required", "issue tokens of this account with a lifetime of at most 90 days"),

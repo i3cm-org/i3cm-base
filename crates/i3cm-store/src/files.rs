@@ -65,7 +65,11 @@ impl FileStore {
     /// The file of a blob of one tenant: `blobs/<tenant>/<aa>/<bb>/<sha256>-<size>`. The same
     /// content in two tenants lies twice; purging a tenant removes `blobs/<tenant>/`.
     pub fn tenant_blob_path(&self, tenant: uuid::Uuid, sha: &str, size: i64) -> PathBuf {
-        let (a, b) = (sha.get(0..2).unwrap_or("00"), sha.get(2..4).unwrap_or("00"));
+        // a name that is no hash never leaves the tenant's directory (and names no file there)
+        if !crate::restore::valid_sha(sha) || size < 0 {
+            return self.root.join("blobs").join(tenant.to_string()).join("invalid-name");
+        }
+        let (a, b) = (&sha[0..2], &sha[2..4]);
         self.root.join("blobs").join(tenant.to_string()).join(a).join(b).join(format!("{sha}-{size}"))
     }
 

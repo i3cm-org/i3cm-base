@@ -27,8 +27,9 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
    deployment's drone renews as any drone). Its scope, the tenants it reads, is an object
    `base:BackupScope` of the operator tenant, written only through operator routes and audited in
    the operator tenant and in each tenant gained or lost; an ended scope keeps its object without
-   tenants. A running answer checks the reader again every 60 seconds and breaks off once the
-   right or the tenant is gone.
+   tenants. A running answer checks the reader again before a piece once 60 seconds have passed
+   since its last check and breaks off once the right or the tenant is gone, so nothing leaves
+   more than 60 seconds after the last check that passed.
 3. Contents are fetched separately by their link and checked against their hash.
 4. Removing an object for good is a numbered transaction as well; a restore applies the removals up
    to the transaction it restores to and lists later ones.
@@ -52,8 +53,8 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
 - **Restoring rows and contents in one step only:** a large tenant would stay closed until every
   file is copied.
 - **A flag that closes the tenant during the restore, or gaps in the numbers:** the restore writes
-  in one database transaction, so the tenant appears complete or not at all; no extra state is
-  needed.
+  rows in one database transaction, so the tenant's rows appear complete or not at all (the module
+  sync and the contents come after); no extra state is needed.
 - **Backup readers in every tenant, with the scope in a table of the kernel:** a tenant
   administrator could make a reader of other tenants' data, and the scope would be neither
   versioned nor in the backup. Readers in the operator tenant, with their scope as objects there,
@@ -65,6 +66,12 @@ hash; a tenant should not stay closed while gigabytes of them are copied back.
   sensitive as a dump. The short token life, the scope and the check of running answers bound the
   damage of a leak. A restore revokes the tokens of backup readers (their scopes come back as
   objects), so a restored operator tenant is not read by an old reader until it gets new tokens.
+- A backup directory is as trusted as a dump of the database. A restore writes rows past every
+  check of an order, so whoever can change the directory can make themselves operator or
+  administrator of a restored tenant and bring tokens of their own. It has to be stored with the
+  same protection as dumps. A restore refuses content rows whose hash could name a path, and
+  `--revoke-credentials` revokes every token and invitation; its report names who holds the
+  ruling profiles. An authenticity check of the directory is left for later.
 - Tokens, devices and invitations are in the backup, so issuing and revoking them are numbered
   transactions too. A restore under the same id brings them back working; under a new name or to
   an earlier transaction, or from a directory that ends before the backup did, they are revoked. Profiles and generators are not in the backup; profiles

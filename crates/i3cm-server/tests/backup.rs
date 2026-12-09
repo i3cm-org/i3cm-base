@@ -374,6 +374,7 @@ fn opts(dir: &Path, tenants: &[&str], renames: &[(&str, &str)], until: Option<i6
         phase,
         complete: false,
         export_id: None,
+        revoke_credentials: false,
     }
 }
 
@@ -1176,4 +1177,129 @@ async fn a_backup_reader_renews_through_the_bridge() {
     let exp: chrono::DateTime<chrono::Utc> =
         c.query_one("SELECT max(\"expiresAt\") FROM t_base_token WHERE tenant_id=$1 AND \"account\"=$2::text AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&o.id, &drone.to_string()]).await.unwrap().get(0);
     assert!(exp <= chrono::Utc::now() + chrono::Duration::days(90) + chrono::Duration::minutes(1), "{exp}");
+}
+
+/// Development mode is one way: a restore to a transaction before the switch keeps it on, with
+/// its time, also from a `tenants.json` written before the switch (the switch's audit line in
+/// the directory counts).
+#[tokio::test]
+async fn development_mode_survives_a_restore_to_before_the_switch() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    history(&t).await;
+    let before = seq_of(&src, t.id).await;
+    src.set_development_allowed(true);
+    src.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.id, true, Some(&t.name)).await.unwrap();
+    let since = |s: Store, id: Uuid| async move {
+        let v: Option<chrono::DateTime<chrono::Utc>> = s.client().await.unwrap().query_one("SELECT development_since FROM tenant WHERE id=$1", &[&id]).await.unwrap().get(0);
+        v
+    };
+    let want = since(src.clone(), t.id).await;
+    assert!(want.is_some());
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dev");
+    fetch(&base, &token, &dir, 1000).await;
+    let (dst, _) = served(&urls().1).await;
+    let name = format!("dev-{}", short());
+    let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &name)], Some(before), Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let id = dst.tenant_by_name(&name).await.unwrap();
+    assert!(dst.tenant_is_development(id).await.unwrap());
+    assert_eq!(since(dst.clone(), id).await, want);
+    // tenants.json from before the switch
+    let mut list: Value = serde_json::from_slice(&std::fs::read(dir.join("tenants.json")).unwrap()).unwrap();
+    for x in list["tenants"].as_array_mut().unwrap() {
+        x["development"] = json!(false);
+        x.as_object_mut().unwrap().remove("developmentSince");
+    }
+    std::fs::write(dir.join("tenants.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+    let name2 = format!("dev-{}", short());
+    let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &name2)], Some(before), Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let id2 = dst.tenant_by_name(&name2).await.unwrap();
+    assert!(dst.tenant_is_development(id2).await.unwrap());
+    assert!(since(dst.clone(), id2).await.is_some());
+}
+
+/// A directory that was changed: a content row whose hash names a path, or a root room that is
+/// no room of the tenant, is refused before anything is written; a new name under `--as` is
+/// checked like one of a new tenant.
+#[tokio::test]
+async fn a_forged_directory_is_refused() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    history(&t).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let (dst, _) = served(&urls().1).await;
+    let real = sha(b"version one");
+    for forged in ["../../../../etc/passwd", "/etc/passwd", "..//blobs/00/00/x", &real.to_uppercase()] {
+        let dir = tmp("forged");
+        fetch(&base, &token, &dir, 1000).await;
+        for f in walk(&dir.join("changes")) {
+            let text = std::fs::read_to_string(&f).unwrap();
+            std::fs::write(&f, text.replace(&real, forged)).unwrap();
+        }
+        let name = format!("forged-{}", short());
+        let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &name)], None, Phase::All)).await.unwrap();
+        assert_eq!(r["failed"], 1, "{forged}: {r:#}");
+        assert_eq!(r["tenants"][0]["error"]["error_id"], "restore.bad_input", "{forged}: {r:#}");
+        assert!(dst.tenant_by_name(&name).await.is_err(), "nothing written");
+    }
+    // a root room that is no room of the tenant
+    let dir = tmp("root");
+    fetch(&base, &token, &dir, 1000).await;
+    let mut list: Value = serde_json::from_slice(&std::fs::read(dir.join("tenants.json")).unwrap()).unwrap();
+    list["tenants"][0]["rootRoom"] = json!(Uuid::new_v4());
+    std::fs::write(dir.join("tenants.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+    let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &format!("root-{}", short()))], None, Phase::All)).await.unwrap();
+    assert_eq!(r["tenants"][0]["error"]["error_id"], "restore.bad_input", "{r:#}");
+    // names under --as
+    for bad in [" padded", "with\nnewline", &"x".repeat(101)] {
+        let e = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, bad)], None, Phase::All)).await.unwrap_err();
+        assert_eq!(e.error_id, "restore.option_invalid", "{bad:?}");
+    }
+}
+
+/// `--revoke-credentials` revokes every token of a tenant restored under its id; the report
+/// names who can act in it afterwards.
+#[tokio::test]
+async fn a_restore_can_revoke_every_credential() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    history(&t).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("revoke");
+    fetch(&base, &token, &dir, 1000).await;
+    let (dst, dbase) = served(&urls().1).await;
+    // not with phase contents
+    let e = dst.restore(&RestoreOptions { revoke_credentials: true, ..opts(&dir, &[], &[], None, Phase::Contents) }).await.unwrap_err();
+    assert_eq!(e.error_id, "restore.option_invalid");
+    let r = dst.restore(&RestoreOptions { revoke_credentials: true, ..opts(&dir, &[&t.name], &[], None, Phase::All) }).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let rt = &r["tenants"][0];
+    assert!(rt["tokens"]["revoked"].as_i64().unwrap() >= 1, "{rt:#}");
+    assert_eq!(rt["tokens"]["reason"], "asked with --revoke-credentials");
+    assert_eq!(rt["access"]["usableTokens"], 0, "{rt:#}");
+    assert!(rt["access"]["base:admin"].as_array().unwrap().contains(&json!(t.admin_account)), "{rt:#}");
+    assert_eq!(rt["access"]["base:operator"], json!([]));
+    assert_eq!(call(&dbase, "GET", "/v1/modules", None, t.admin.token()).await.0, 401);
+}
+
+/// A tenant purged and restored under its id rejoins a scope that still names it, with a line
+/// in its audit.
+#[tokio::test]
+async fn a_restored_tenant_rejoins_its_scope_with_an_audit_line() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    history(&t).await;
+    let (drone, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("rejoin");
+    fetch(&base, &token, &dir, 1000).await;
+    src.purge_tenant(&t.name, Some(&t.name), "test").await.unwrap();
+    let r = src.restore(&opts(&dir, &[&t.name], &[], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let lines = audits(&src, t.id, "backup.scope_granted").await;
+    assert!(lines.iter().any(|a| a.contains(&drone.to_string()) && a.contains("named in its scope")), "{lines:?}");
+    let (st, _) = call(&base, "GET", &format!("/v1/backup/tenants/{}/changes", t.id), None, &token).await;
+    assert_eq!(st, 200);
 }

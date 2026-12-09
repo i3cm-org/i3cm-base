@@ -62,7 +62,12 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        let retry = (status == StatusCode::SERVICE_UNAVAILABLE).then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let retry = match status {
+            StatusCode::SERVICE_UNAVAILABLE => Some(e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS)),
+            // a limit that says when to try again
+            StatusCode::TOO_MANY_REQUESTS => e.params.get("retryAfter").and_then(Value::as_u64),
+            _ => None,
+        };
         let mut r = (status, Json(e)).into_response();
         if let Some(secs) = retry {
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));

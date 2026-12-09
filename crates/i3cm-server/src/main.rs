@@ -247,6 +247,10 @@ enum Cmd {
         /// whose export.json names another id
         #[arg(long)]
         export_id: Option<uuid::Uuid>,
+        /// Revoke every token and open invitation of the restored tenants, not only those of
+        /// backup readers (phases rows and all)
+        #[arg(long)]
+        revoke_credentials: bool,
     },
     /// Print the public key upload tokens are checked with (hex, Ed25519)
     UploadKey,
@@ -939,7 +943,7 @@ async fn run(cli: Cli) -> Result<()> {
             let r = store.gc_blobs(t, files).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::Restore { tenant, rename, from, until, phase, report, complete, export_id } => {
+        Cmd::Restore { tenant, rename, from, until, phase, report, complete, export_id, revoke_credentials } => {
             let usage = |d: String| be(i3cm_core::BaseError::invalid("restore.option_invalid", d));
             let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| usage("--phase: rows, contents or all".into()))?;
             let mut renames = vec![];
@@ -951,7 +955,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id };
+            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id, revoke_credentials };
             let r = store.restore(&opt).await.map_err(be)?;
             // the report first: a failure to write the file must not hide what was restored
             let mut shown = r.clone();
@@ -961,6 +965,21 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             println!("{}", serde_json::to_string_pretty(&shown)?);
+            // who can act in each restored tenant, to compare with what is expected
+            for t in r["tenants"].as_array().into_iter().flatten().filter(|t| t.get("access").is_some()) {
+                let a = &t["access"];
+                let n = |p: &str| a[p].as_array().map_or(0, Vec::len);
+                eprintln!(
+                    "restored {} ({}): {} usable tokens; base:operator {}, base:admin {}, base:backupReader {} holders; tokens revoked: {}",
+                    t["as"]["name"].as_str().or(t["tenant"].as_str()).unwrap_or("?"),
+                    t["as"]["id"].as_str().or(t["id"].as_str()).unwrap_or("?"),
+                    a["usableTokens"],
+                    n("base:operator"),
+                    n("base:admin"),
+                    n("base:backupReader"),
+                    t["tokens"]["revoked"]
+                );
+            }
             // the hashes of missing contents only in the report file, readable by its owner only
             if let Some(p) = report
                 && let Err(e) = write_private(&p, &format!("{}\n", serde_json::to_string_pretty(&r)?))
