@@ -22,6 +22,7 @@
 //!   tenant (`bridge:<host>`), in one transaction; the token itself is in neither.
 
 use crate::context::{db, Ctx};
+use crate::credentials::{self as cr, CredWrite, TOKENS};
 use crate::operator::{kernel_ctx, no_tenant, OperatorCaller};
 use crate::order::{Op, Order};
 use crate::schema::type_table;
@@ -531,15 +532,25 @@ impl Store {
             let mut off = Map::new();
             off.insert("deactivated".into(), json!(true));
             w.sess.apply(self, &mut w.ctx, &Op::Update { id: old.to_string(), types: [("base:AgentAccount".to_string(), off)].into() }).await?;
-            w.sess.client().execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&tenant, &old]).await.map_err(db)?;
+            let mut cw = CredWrite::in_order(&mut w.sess, tenant, Uuid::nil());
+            cw.revoke_tokens_where(w.sess.client(), &self.model, "t.account=$2", &[&old]).await?;
         }
         let now = Utc::now();
+        // the drones' tokens: in the operator tenant within this order, in another tenant under a
+        // transaction of that tenant
+        let mut creds: std::collections::BTreeMap<Uuid, CredWrite> = std::collections::BTreeMap::new();
         for d in &deps {
             let mut dv = Map::new();
             dv.insert("hostChange".into(), json!(now.to_rfc3339()));
             w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), dv)].into() }).await?;
             if let Some(drone) = d.drone {
-                w.sess.client().execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&d.tenant, &drone]).await.map_err(db)?;
+                if !creds.contains_key(&d.tenant) {
+                    let cw = if d.tenant == tenant { CredWrite::in_order(&mut w.sess, tenant, Uuid::nil()) } else { CredWrite::new(d.tenant, Uuid::nil()) };
+                    creds.insert(d.tenant, cw);
+                }
+                if let Some(cw) = creds.get_mut(&d.tenant) {
+                    cw.revoke_tokens_where(w.sess.client(), &self.model, "t.account=$2", &[&drone]).await?;
+                }
                 w.sess.client().execute("UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&d.id]).await.map_err(db)?;
             }
         }
@@ -588,8 +599,10 @@ impl Store {
             .map(|r| (r.get(0), r.get(1)));
         let open = c
             .query_opt(
-                "SELECT b.token, b.replaces, b.reason FROM bridge_token b JOIN token t ON t.id=b.token \
-                 WHERE b.deployment=$1 AND b.acked_at IS NULL AND b.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now() ORDER BY b.issued_at DESC LIMIT 1",
+                &format!(
+                    "SELECT b.token, b.replaces, b.reason FROM bridge_token b JOIN {TOKENS} t ON t.tenant_id=b.tenant_id AND t.id=b.token \
+                     WHERE b.deployment=$1 AND b.acked_at IS NULL AND b.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now() ORDER BY b.issued_at DESC LIMIT 1"
+                ),
                 &[&deployment],
             )
             .await
@@ -607,7 +620,7 @@ impl Store {
         let (Some(drone), Some(_)) = (d.drone, b.last_ack) else { return Ok(None) };
         let row = c
             .query_one(
-                "SELECT coalesce(bool_or(expires_at IS NULL), false), max(expires_at) FROM token WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND NOT provisional AND (expires_at IS NULL OR expires_at > now())",
+                &format!("SELECT coalesce(bool_or(expires_at IS NULL), false), max(expires_at) FROM {TOKENS} t WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL AND NOT provisional AND (expires_at IS NULL OR expires_at > now())"),
                 &[&d.tenant, &drone],
             )
             .await
@@ -900,7 +913,10 @@ impl Store {
         let ends = action == "deployment.stopped" || v.contains_key("host");
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), v)].into() }).await?;
         if ends {
-            end_open_bridge(w.sess.client(), d.id).await?;
+            // the provisional token lies in the drone's tenant: within this order when that is the
+            // operator tenant, else under a transaction of the drone's tenant
+            let mut cw = if d.tenant == tenant { CredWrite::in_order(&mut w.sess, tenant, Uuid::nil()) } else { CredWrite::new(d.tenant, Uuid::nil()) };
+            end_open_bridge(w.sess.client(), &self.model, &mut cw, d.id).await?;
         }
         if two {
             let who = caller.actor();
@@ -1265,6 +1281,9 @@ impl Store {
             return Err(BaseError::conflict("deployment.no_drone", "the drone account of the deployment is deleted or deactivated"));
         }
         let b = Self::bridge_of(&*tx, d.id).await?;
+        // the drone's tokens in its tenant, under a transaction of that tenant (numbered at its
+        // first write: the drone's tenant first, as below)
+        let mut cw = CredWrite::new(d.tenant, Uuid::nil());
         if !Self::reason_fits(&*tx, &d, &b, reason).await? {
             let why = match reason {
                 "start" => "a token was acknowledged for this deployment already",
@@ -1284,7 +1303,7 @@ impl Store {
             }
             Some((open, n, _)) => {
                 // a repeat after a lost answer: the provisional token is replaced, the cap untouched
-                tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&open]).await.map_err(db)?;
+                cw.revoke_tokens(&*tx, &self.model, &[open]).await?;
                 tx.execute("UPDATE bridge_token SET ended_at=now() WHERE token=$1", &[&open]).await.map_err(db)?;
                 n + 1
             }
@@ -1304,14 +1323,8 @@ impl Store {
         let token = new_token();
         let provisional_until = Utc::now() + Duration::minutes(PROVISIONAL_MINUTES);
         let expires = Utc::now() + Duration::days(TOKEN_TTL_DAYS);
-        let id: Uuid = tx
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, provisional) VALUES ($1,$2,$3,'bridge',$4,true) RETURNING id",
-                &[&hash_token(&token), &d.tenant, &drone, &provisional_until],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let vals = cr::values([("account", cr::id(drone)), ("kind", json!("bearer")), ("label", json!("bridge")), ("expiresAt", cr::ts(provisional_until)), ("provisional", json!(true))]);
+        let id = cw.create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.execute(
             "INSERT INTO bridge_token (token, deployment, tenant_id, account, reason, expires_at, replaces) VALUES ($1,$2,$3,$4,$5,$6,$7)",
             &[&id, &d.id, &d.tenant, &drone, &reason, &expires, &replaces],
@@ -1337,14 +1350,8 @@ impl Store {
         }
         let token = new_token();
         let expires = Utc::now() + Duration::days(TOKEN_TTL_DAYS);
-        let id: Uuid = tx
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, provisional) VALUES ($1,$2,$3,'host',$4,true) RETURNING id",
-                &[&hash_token(&token), &h.tenant, &h.auth.account, &expires],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let vals = cr::values([("account", cr::id(h.auth.account)), ("kind", json!("bearer")), ("label", json!("host")), ("expiresAt", cr::ts(expires)), ("provisional", json!(true))]);
+        let id = CredWrite::new(h.tenant, h.auth.account).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.execute("INSERT INTO host_renewal (token, old, host) VALUES ($1,$2,$3)", &[&id, &h.auth.token, &h.host]).await.map_err(db)?;
         other_line(&*tx, h.tenant, h.auth.account, &format!("host:{}", h.name), "host.token_renewed", &format!("{} {id}", h.host)).await?;
         tx.commit().await.map_err(db)?;
@@ -1365,8 +1372,12 @@ impl Store {
         let row = tx.query_opt("SELECT old FROM host_renewal WHERE token=$1 AND used_at IS NULL", &[&token]).await.map_err(db)?;
         let Some(row) = row else { return Err(BaseError::conflict("bridge.not_provisional", "the renewed token was acknowledged already")) };
         let old: Uuid = row.get(0);
-        tx.execute("UPDATE token SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL", &[&old]).await.map_err(db)?;
-        tx.execute("UPDATE token SET provisional=false WHERE id=$1", &[&token]).await.map_err(db)?;
+        // a controller's tokens lie in the operator tenant
+        let tenant: Uuid = tx.query_one("SELECT id FROM tenant WHERE operator", &[]).await.map_err(db)?.get(0);
+        let mut cw = CredWrite::new(tenant, Uuid::nil());
+        cw.lock(&*tx, &[old, token]).await?;
+        cw.revoke_tokens(&*tx, &self.model, &[old]).await?;
+        cw.set(&*tx, &self.model, cr::TOKEN, token, cr::values([("provisional", json!(false))])).await?;
         tx.execute("UPDATE host_renewal SET used_at=now() WHERE token=$1", &[&token]).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(())
@@ -1437,7 +1448,7 @@ impl Store {
             let c = w.sess.client();
             let open = c
                 .query_opt(
-                    "SELECT 1 FROM bridge_token b JOIN token t ON t.id=b.token WHERE b.token=$1 AND b.acked_at IS NULL AND b.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now()",
+                    &format!("SELECT 1 FROM bridge_token b JOIN {TOKENS} t ON t.tenant_id=b.tenant_id AND t.id=b.token WHERE b.token=$1 AND b.acked_at IS NULL AND b.ended_at IS NULL AND t.revoked_at IS NULL AND t.expires_at > now()"),
                     &[&token],
                 )
                 .await
@@ -1446,9 +1457,12 @@ impl Store {
             if !open {
                 return Err(not_open());
             }
-            c.execute("UPDATE bridge_token SET acked_at=now() WHERE token=$1", &[&token]).await.map_err(db)?;
-            c.execute("UPDATE token SET provisional=false, expires_at=(SELECT expires_at FROM bridge_token WHERE token=$1) WHERE id=$1", &[&token]).await.map_err(db)?;
-            c.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND id<>$3 AND revoked_at IS NULL", &[&tenant, &drone, &token]).await.map_err(db)?;
+            let full: DateTime<Utc> = c
+                .query_opt("UPDATE bridge_token SET acked_at=now() WHERE token=$1 AND acked_at IS NULL AND ended_at IS NULL RETURNING expires_at", &[&token])
+                .await
+                .map_err(db)?
+                .ok_or_else(not_open)?
+                .get(0);
             let mut v = Map::new();
             if d.state == "approved" {
                 v.insert("state".into(), json!("running"));
@@ -1459,6 +1473,29 @@ impl Store {
             if !v.is_empty() {
                 w.sess.apply(self, &mut w.ctx, &Op::Update { id: dep.to_string(), types: [(DEPLOYMENT.to_string(), v)].into() }).await?;
             }
+            // the drone's tokens: within this order when the drone is in the operator tenant,
+            // else under a transaction of the drone's tenant
+            let mut cw = if tenant == op { CredWrite::in_order(&mut w.sess, op, Uuid::nil()) } else { CredWrite::new(tenant, Uuid::nil()) };
+            let c = w.sess.client();
+            let others: Vec<Uuid> = c
+                .query(&format!("SELECT t.id FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.id<>$3 AND t.revoked_at IS NULL"), &[&tenant, &drone, &token])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            cw.lock(c, &[others.as_slice(), &[token]].concat()).await?;
+            // still open under the lock (a stop or move may have revoked it meanwhile)
+            let still = c
+                .query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.id=$2 AND t.revoked_at IS NULL AND t.expires_at > now()"), &[&tenant, &token])
+                .await
+                .map_err(db)?
+                .is_some();
+            if !still {
+                return Err(not_open());
+            }
+            cw.set(c, &self.model, cr::TOKEN, token, cr::values([("provisional", json!(false)), ("expiresAt", cr::ts(full))])).await?;
+            cw.revoke_tokens(c, &self.model, &others).await?;
             let how = if by.is_some() { "ack" } else { "sign-in" };
             other_line(w.sess.client(), tenant, Uuid::nil(), &format!("bridge:{host_name}"), "bridge.acknowledged", &format!("{drone} {reason} {token} {how}")).await?;
             Ok::<_, BaseError>(())
@@ -1496,7 +1533,7 @@ pub(crate) async fn lock_host<C: GenericClient>(c: &C, host: Uuid) -> Result<()>
 /// host's (a replacement of the account committed while the request waited ends it here).
 pub(crate) async fn check_controller<C: GenericClient>(store: &Store, c: &C, h: &HostCaller) -> Result<()> {
     let valid = c
-        .query_opt("SELECT 1 FROM token WHERE id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())", &[&h.auth.token])
+        .query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"), &[&h.tenant, &h.auth.token])
         .await
         .map_err(db)?
         .is_some();
@@ -1511,13 +1548,9 @@ pub(crate) async fn check_controller<C: GenericClient>(store: &Store, c: &C, h: 
 }
 
 /// End the open provisional token of a deployment (stopped, or moved to another host).
-async fn end_open_bridge<C: GenericClient>(c: &C, dep: Uuid) -> Result<()> {
-    c.execute(
-        "UPDATE token SET revoked_at=now() WHERE revoked_at IS NULL AND id IN (SELECT token FROM bridge_token WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL)",
-        &[&dep],
-    )
-    .await
-    .map_err(db)?;
+async fn end_open_bridge<C: GenericClient>(c: &C, m: &Model, cw: &mut CredWrite, dep: Uuid) -> Result<()> {
+    let open: Vec<Uuid> = c.query("SELECT token FROM bridge_token WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+    cw.revoke_tokens(c, m, &open).await?;
     c.execute("UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep]).await.map_err(db)?;
     Ok(())
 }

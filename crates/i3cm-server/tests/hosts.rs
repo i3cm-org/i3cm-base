@@ -500,7 +500,7 @@ async fn bridge_reasons_repeats_and_cap() {
     assert_eq!((st, err(&v)), (409, "bridge.reason_mismatch"), "{v}");
 
     // due: the running token expires within 14 days
-    c.execute("UPDATE token SET expires_at = now() + interval '3 days' WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&plain.tenant, &id_of(&drone)]).await.unwrap();
+    c.execute("UPDATE t_base_token SET \"expiresAt\" = now() + interval '3 days' WHERE tenant_id=$1 AND \"account\"::uuid=$2 AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&plain.tenant, &id_of(&drone)]).await.unwrap();
     let desired = e.ok("GET", "/v1/operator/hosts/me/desired", None, &t2).await;
     assert!(desired["deployments"][0]["tokenDue"].is_string(), "{desired}");
     let (st, v) = e.bridge(&t2, &dep, "due").await;
@@ -511,7 +511,7 @@ async fn bridge_reasons_repeats_and_cap() {
     e.ok("PATCH", &path, Some(json!({"recoverAllowed": true})), &e.ops.token).await;
     let (st, lapsing) = e.bridge(&t2, &dep, "recover").await;
     assert_eq!(st, 200, "{lapsing}");
-    c.execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&id_of(&lapsing["tokenId"])]).await.unwrap();
+    c.execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&id_of(&lapsing["tokenId"])]).await.unwrap();
     let (st, v) = e.me(lapsing["token"].as_str().unwrap()).await;
     assert_eq!((st, err(&v)), (401, "auth.expired_token"), "{v}");
     let (st, v) = e.bridge(&t2, &dep, "recover").await;
@@ -664,7 +664,7 @@ async fn renewal_replacement_in_flight_and_repairs() {
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
     let c = e.store.client().await.unwrap();
     let days: f64 = c
-        .query_one("SELECT extract(epoch FROM expires_at - now())::float8 / 86400 FROM token t JOIN host_renewal r ON r.token=t.id", &[])
+        .query_one("SELECT extract(epoch FROM t.\"expiresAt\" - now())::float8 / 86400 FROM t_base_token t JOIN host_renewal r ON r.token=t.object_id WHERE t.valid_to IS NULL", &[])
         .await
         .unwrap()
         .get(0);
@@ -694,7 +694,7 @@ async fn renewal_replacement_in_flight_and_repairs() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(!waiting.is_finished() && !lock_wait.is_finished(), "the requests wait for the host's lock");
-    c.execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND revoked_at IS NULL", &[&e.ops.tenant, &acc1]).await.unwrap();
+    c.execute("UPDATE t_base_token SET \"revokedAt\"=now() WHERE tenant_id=$1 AND \"account\"::uuid=$2 AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&e.ops.tenant, &acc1]).await.unwrap();
     hold.commit().await.unwrap();
     let (st, v) = waiting.await.unwrap();
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");

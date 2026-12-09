@@ -290,7 +290,7 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     assert_eq!(st, 200, "{v}");
     {
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE invitation SET expires_at = now() - interval '1 second' WHERE hash=$1", &[&hash_token(&late)]).await.unwrap();
+        c.execute("UPDATE t_base_invitation SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=(SELECT object_id FROM token_hash WHERE hash=$1) AND valid_to IS NULL", &[&hash_token(&late)]).await.unwrap();
     }
     let (st, _, v) = e.redeem(&late).await;
     assert_eq!((st, err(&v)), (409, "claim.invalid"), "{v}");
@@ -385,7 +385,7 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     // after 30 minutes it no longer counts
     {
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE hash=$1", &[&hash_token(&session)]).await.unwrap();
+        c.execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=(SELECT object_id FROM token_hash WHERE hash=$1) AND valid_to IS NULL", &[&hash_token(&session)]).await.unwrap();
     }
     let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&session), None).await;
     assert_eq!((st, err(&v)), (401, "auth.expired_token"), "{v}");
@@ -395,7 +395,7 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     let alice2 = e.store.create_token_unchecked(e.ops.tenant, e.ops.admin_account, Some(1)).await.unwrap();
     {
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE token SET expires_at = now() + interval '10 minutes' WHERE id=$1", &[&alice2.id]).await.unwrap();
+        c.execute("UPDATE t_base_token SET \"expiresAt\" = now() + interval '10 minutes' WHERE object_id=$1 AND valid_to IS NULL", &[&alice2.id]).await.unwrap();
     }
     let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&alice2.token), None).await;
     assert_eq!(st, 200, "{v}");
@@ -487,7 +487,7 @@ async fn a_failed_tenant_creation_leaves_nothing_behind() {
     {
         let c = s.client().await.unwrap();
         c.execute(
-            "INSERT INTO invitation (tenant_id, account, hash, created_by, expires_at, claim) VALUES ($1,$2,$3,$2,now() + interval '1 day',true)",
+            "INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($3,$1,'invitation',gen_random_uuid(),$2)",
             &[&ops.tenant, &ops.admin_account, &taken],
         )
         .await
@@ -506,21 +506,58 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
     let url = db_named("op_upgrade");
     let old = store(&url).await;
     let t = old.init_tenant("old", "admin").await.unwrap();
-    // the database as an earlier version left it
+    let inv = old.create_invitation_unchecked(t.tenant, t.admin_account, None).await.unwrap();
+    let token_id = old.authenticate(&t.token).await.unwrap().token;
+    // the database as an earlier version left it: tokens and invitations in tables of their own
+    // (without the columns of later versions), no operator tenant
     {
         let c = old.client().await.unwrap();
         c.batch_execute(
-            "DROP INDEX tenant_one_operator; ALTER TABLE tenant DROP COLUMN operator; ALTER TABLE invitation DROP COLUMN claim; ALTER TABLE token DROP COLUMN from_session; ALTER TABLE token DROP COLUMN parent; DELETE FROM schema_state;",
+            "DROP INDEX tenant_one_operator; ALTER TABLE tenant DROP COLUMN operator; DELETE FROM schema_state;
+             CREATE TABLE token (hash text PRIMARY KEY, tenant_id uuid NOT NULL, account uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), id uuid NOT NULL DEFAULT gen_random_uuid(),
+               label text, expires_at timestamptz, revoked_at timestamptz, last_used timestamptz, kind text NOT NULL DEFAULT 'bearer');
+             CREATE TABLE invitation (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id uuid NOT NULL, account uuid NOT NULL, hash text UNIQUE NOT NULL, created_by uuid NOT NULL,
+               created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, used_at timestamptz, revoked_at timestamptz, device uuid, device_expires_at timestamptz);
+             INSERT INTO token (hash, tenant_id, account, created_at, id, label, expires_at, kind)
+               SELECT h.hash, h.tenant_id, h.account, o.created_at, h.object_id, x.\"label\", x.\"expiresAt\", x.\"kind\" FROM token_hash h
+               JOIN t_base_token x ON x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL JOIN object o ON o.tenant_id=h.tenant_id AND o.id=h.object_id;
+             INSERT INTO invitation (id, tenant_id, account, hash, created_by, created_at, expires_at)
+               SELECT h.object_id, h.tenant_id, h.account, h.hash, x.\"createdBy\"::uuid, o.created_at, x.\"expiresAt\" FROM token_hash h
+               JOIN t_base_invitation x ON x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL JOIN object o ON o.tenant_id=h.tenant_id AND o.id=h.object_id;
+             CREATE TEMP TABLE gone AS SELECT object_id AS id FROM token_hash;
+             DELETE FROM token_hash; DELETE FROM token_use; DELETE FROM t_base_token; DELETE FROM t_base_invitation;
+             DELETE FROM object_type WHERE object_id IN (SELECT id FROM gone); DELETE FROM object_state WHERE object_id IN (SELECT id FROM gone);
+             DELETE FROM object_room WHERE object_id IN (SELECT id FROM gone); DELETE FROM object_change WHERE object_id IN (SELECT id FROM gone);
+             DELETE FROM object WHERE id IN (SELECT id FROM gone);",
         )
         .await
         .unwrap();
+        assert!(old.authenticate(&t.token).await.is_err());
     }
     drop(old);
-    // the start of the new version
+    // the start of the new version: the rows became objects with their ids, the hashes moved to
+    // token_hash and into the objects, the former tables are renamed
     let s = store(&url).await;
     assert_eq!(s.operator_tenant().await.unwrap(), None);
     let a = s.authenticate(&t.token).await.unwrap();
     assert!(!a.from_session && a.kind == "bearer");
+    assert_eq!(a.token, token_id);
+    {
+        let c = s.client().await.unwrap();
+        let left: bool = c
+            .query_one("SELECT to_regclass('token') IS NULL AND to_regclass('invitation') IS NULL AND to_regclass('token_moved') IS NOT NULL AND to_regclass('invitation_moved') IS NOT NULL", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(left, "the former tables are renamed");
+        // the objects carry the hashes, and token_hash equals a rebuild from them
+        let carried: i64 = c.query_one("SELECT count(*) FROM token_hash h JOIN t_base_token x ON x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"hash\"=h.hash", &[]).await.unwrap().get(0);
+        assert!(carried >= 1);
+        let objects: i64 = c.query_one("SELECT count(*) FROM token_hash h JOIN object_type t ON t.tenant_id=h.tenant_id AND t.object_id=h.object_id AND t.valid_to IS NULL", &[]).await.unwrap().get(0);
+        assert_eq!(objects, 2);
+    }
+    let redeemed = s.redeem_invitation(&inv.secret, Some("laptop")).await.unwrap();
+    assert_eq!(redeemed.account, t.admin_account);
     assert!(!s.ctx(t.tenant, t.admin_account).await.unwrap().operator);
     let (addr, _t) = serve(s.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     // the existing tenant's administrator is no operator

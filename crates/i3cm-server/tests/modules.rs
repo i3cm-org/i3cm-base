@@ -6506,6 +6506,101 @@ fn a_package_with_conditions_is_left_out_at_start() {
     assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
 }
 
+/// Frozen objects and module code: an object created with an `@autoFreeze` type is frozen at
+/// the end of the creating order (here the templates the activation sets up), still writable
+/// within it; an `upgrade` hook writing a frozen object does not fail, the write is left out
+/// and the sync reports it per type as `frozenSkipped`; a `freeze` hook in the phase `commit`
+/// refuses on the end state of the order. A new version of a module lists the parts whose
+/// whole's rights now reach them (`partsWidened`).
+#[test]
+fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("autofreeze", |cat| {
+            for t in cat["types"].as_array_mut().unwrap() {
+                if t["name"] == "example:Template" {
+                    t["autoFreeze"] = json!(true);
+                }
+            }
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.retain(|h| !(h["type"] == "example:Note" && h["phase"] == "commit"));
+            hooks.push(json!({"type": "example:Note", "on": "freeze", "phase": "commit", "op": "checkAtEnd"}));
+            // a before hook of the update the upgrade hook leaves out: undone with it
+            hooks.push(json!({"type": "example:Template", "on": "update", "phase": "before", "op": "echo"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let template = |purpose: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/types/example:Template/objects?attr=purpose&eq={purpose}")).await;
+                assert_eq!(code, 200, "{v}");
+                let id = v[0]["id"].as_str().unwrap().to_string();
+                let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+                o
+            }
+        };
+        let log = template("setup-log").await;
+        assert_eq!(log["frozen"], json!(true), "frozen at the end of the activation: {log}");
+        let log_title = |o: &Value| o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").map(|p| p["attributes"]["title"].clone()).unwrap_or(Value::Null);
+        assert_eq!(log_title(&log), json!("activate - -> 1.1.0"));
+        // written within the creating order, frozen after it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "t", "types": {"example:Template": {"purpose": "mine", "title": "a"}}}, {"op": "update", "id": "t", "types": {"example:Template": {"title": "b"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let mine = v["created"]["t"].as_str().unwrap().to_string();
+        let (_, o) = e.get(&format!("/v1/objects/{mine}")).await;
+        assert_eq!((o["frozen"].clone(), log_title(&o)), (json!(true), json!("b")), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": mine, "types": {"example:Template": {"title": "c"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.frozen")), "{v}");
+
+        // an upgrade: the hook's write of the frozen log is left out and counted, with its
+        // before hook (whose run leaves no line in the audit trail)
+        let c = e.store.client().await.unwrap();
+        let echoes = || {
+            let c = &c;
+            let t = e.tenant;
+            async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND module='example' AND function='echo'", &[&t]).await.unwrap().get::<_, i64>(0) }
+        };
+        let echoes_before = echoes().await;
+        assert!(echoes_before > 0, "the before hook ran for the update in the order above");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.frozen_skipped.get("example:Template"), Some(&1), "{s:?}");
+        assert_eq!(log_title(&template("setup-log").await), json!("activate - -> 1.1.0"), "the frozen object kept its data");
+        assert_eq!(echoes().await, echoes_before, "the before hook of the skipped update left nothing");
+        assert!(s.parts_widened.iter().any(|p| p == &json!({"part": "example:Doc", "end": "note", "whole": "example:Note", "reference": "example:Doc.note"})), "{s:?}");
+        // in any other order it stays the error (above); a sync without a new version lists nothing
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.frozen_skipped.is_empty() && s.parts_widened.is_empty(), "{s:?}");
+
+        // a freeze hook in the phase commit refuses on the end state
+        let note = |title: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": title, "status": "open"}}})).await;
+                assert_eq!(code, 200, "{v}");
+                v["created"]["new"].as_str().unwrap().to_string()
+            }
+        };
+        let veto = note("veto").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": veto}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "{v}");
+        let fine = note("fine").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}, {"op": "update", "id": fine, "types": {"example:Note": {"title": "now a veto"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "written after the freeze, seen by the commit hook: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(false), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(true), "{o}");
+    });
+}
+
 /// The public ed25519 key of i3cm-org built into the server.
 const I3CM_ORG_KEY: &str = "5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0";
 

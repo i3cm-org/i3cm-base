@@ -288,6 +288,10 @@ pub struct Summary {
     pub types: Vec<String>,
     pub link: Option<Uuid>,
     pub value: Option<Value>,
+    /// The version the entry shows the object in (a datum end of a frozen object, or an end
+    /// read at a version).
+    #[serde(default)]
+    pub at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -618,6 +622,27 @@ impl Client {
             Some(v) => self.get_q(&format!("/objects/{id}"), &[("at", v)]).await,
             None => self.get(&format!("/objects/{id}")).await,
         }
+    }
+
+    /// An object as it was when it hung at the datum end `end` of the frozen object `via`, in
+    /// version `at` of that object (the `at` of the entry of the end).
+    pub async fn get_object_via(&self, id: Uuid, at: i64, via: Uuid, end: &str) -> Result<ObjectView> {
+        self.get_q(&format!("/objects/{id}"), &[("at", at.to_string()), ("via", via.to_string()), ("end", end.to_string())]).await
+    }
+
+    /// The objects at a datum end of an object in its version `at`, each in its state then.
+    pub async fn ends_at(&self, id: Uuid, end: &str, at: i64) -> Result<Vec<Summary>> {
+        self.get_q(&format!("/objects/{id}/ends/{end}"), &[("at", at)]).await
+    }
+
+    /// The content of an object at version `at`.
+    pub async fn get_content_at(&self, id: Uuid, at: i64) -> Result<Vec<u8>> {
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).query(&[("at", at)]).send_retry().await?).await?.bytes().await?.to_vec())
+    }
+
+    /// A text of an object at version `at` (a derived text as it is now).
+    pub async fn get_text_at(&self, id: Uuid, text_type: &str, at: i64) -> Result<String> {
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).query(&[("at", at)]).send_retry().await?).await?.text().await?)
     }
 
     pub async fn versions(&self, id: Uuid) -> Result<Vec<Version>> {

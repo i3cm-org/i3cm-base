@@ -98,7 +98,7 @@ fn model() -> Model {
                 {"name": "h:reader", "rights": [plus(&["read"], &["h:Mail", "h:Att", "h:Task"]), plus(&["read"], &chain.iter().map(String::as_str).collect::<Vec<_>>())]},
                 {"name": "h:writer", "rights": [plus(&["read", "write", "create", "delete", "freeze"], &["h:Mail", "h:Att", "h:Task"])]},
                 {"name": "h:atthider", "rights": [plus(&["read", "hide"], &["h:Att"])]},
-                {"name": "h:reviewer", "rights": [plus(&["read"], &["h:Mail", "h:Att", "h:Task"]), plus(&["hide"], &["h:Mail"])]},
+                {"name": "h:reviewer", "rights": [plus(&["read", "history"], &["h:Mail", "h:Att", "h:Task"]), plus(&["hide"], &["h:Mail"])]},
                 {"name": "h:star", "rights": [plus(&["*"], &["h:Mail"])]}
             ]}))
         .unwrap(),

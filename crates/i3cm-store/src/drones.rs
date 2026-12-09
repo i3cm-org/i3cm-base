@@ -1376,11 +1376,12 @@ impl Store {
             .query_one(
                 &format!(
                     "SELECT a.\"login\", coalesce(a.\"deactivated\", false), \
-                     (SELECT max(last_used) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
+                     (SELECT max(last_used) FROM {tokens} t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id), \
                      (SELECT count(*) FROM lease l WHERE l.tenant_id=a.tenant_id AND l.holder=a.object_id AND l.expires_at > now() AND NOT l.part), \
-                     (SELECT count(*) FROM token t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) \
+                     (SELECT count(*) FROM {tokens} t WHERE t.tenant_id=a.tenant_id AND t.account=a.object_id AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) \
                      AND coalesce(t.last_used, t.created_at) >= now() - interval '90 days') \
-                     FROM {acc} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL"
+                     FROM {acc} a WHERE a.tenant_id=$1 AND a.object_id=$2 AND a.valid_to IS NULL",
+                    tokens = crate::credentials::TOKENS
                 ),
                 &[&ctx.tenant, &id],
             )
@@ -1530,18 +1531,19 @@ impl Store {
         if let Some(d) = self.active_deployment_of(&*tx, ctx.tenant, Some(id)).await? {
             return Err(crate::hosts::deployment_active(d).hint("the operator of the instance lets the controller fetch a new token (recoverAllowed on the deployment)"));
         }
-        let new_id: Uuid = tx
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,'drone',$4) RETURNING id",
-                &[&crate::tenant::hash_token(&token), &ctx.tenant, &id, &expires],
-            )
+        use crate::credentials::{self as cr, CredWrite};
+        let mut w = CredWrite::new(ctx.tenant, ctx.me());
+        let old: Vec<Uuid> = tx
+            .query(&format!("SELECT t.id FROM {} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.revoked_at IS NULL", cr::TOKENS), &[&ctx.tenant, &id])
             .await
             .map_err(db)?
-            .get(0);
-        let revoked = tx
-            .execute("UPDATE token SET revoked_at=now() WHERE tenant_id=$1 AND account=$2 AND id<>$3 AND revoked_at IS NULL", &[&ctx.tenant, &id, &new_id])
-            .await
-            .map_err(db)?;
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        w.lock(&*tx, &old).await?;
+        let vals = cr::values([("account", cr::id(id)), ("kind", json!("bearer")), ("label", json!("drone")), ("expiresAt", cr::ts(expires))]);
+        let new_id = w.create(&*tx, &self.model, cr::TOKEN, &crate::tenant::hash_token(&token), vals).await?;
+        let revoked = w.revoke_tokens(&*tx, &self.model, &old).await?;
         tx.commit().await.map_err(db)?;
         let issued = crate::tenant::Issued { id: new_id, token, expires_at: Some(expires) };
         Ok(json!({"token": serde_json::to_value(issued).unwrap_or_default(), "revoked": revoked}))

@@ -354,16 +354,19 @@ impl Store {
     /// Issue a token without rights check; `from_session`: the request that asks for it was
     /// signed in through a browser session (or with a token made in one).
     pub async fn issue_token_from(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>, from_session: bool) -> Result<Issued> {
+        use crate::credentials::{self as cr, CredWrite};
         let token = new_token();
-        let c = self.client().await?;
-        let id: Uuid = c
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, from_session) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
-                &[&hash_token(&token), &tenant, &account, &label, &expires_at, &from_session],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("kind", json!("bearer")),
+            ("label", json!(label)),
+            ("expiresAt", expires_at.map(cr::ts).unwrap_or(Value::Null)),
+            ("fromSession", json!(from_session)),
+        ]);
+        let id = CredWrite::new(tenant, Uuid::nil()).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
+        tx.commit().await.map_err(db)?;
         Ok(Issued { id, token, expires_at })
     }
 
@@ -431,7 +434,10 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM token WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                &format!(
+                    "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM {} t WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                    crate::credentials::TOKENS
+                ),
                 &[&ctx.tenant, &filter],
             )
             .await
@@ -523,6 +529,10 @@ pub struct Activation {
     pub rights: Vec<serde_json::Value>,
     /// Objects that received imprinted types (catch-up).
     pub imprinted: i64,
+    /// Per type, writes left out because the object is frozen: imprinting (a frozen host keeps
+    /// its types) and operations of the module's `activate` hooks.
+    #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub frozen_skipped: std::collections::BTreeMap<String, u64>,
     /// A dry run: everything was checked and computed, nothing was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
@@ -682,8 +692,9 @@ impl Store {
                 self.ensure_park_assignments(&mut sess, &mut kctx, &m.name, cr, id, &have).await?;
                 carriers.push(cr.name.clone());
             }
-            // catch-up of imprinting rules on existing objects
+            // catch-up of imprinting rules on existing objects (frozen ones keep their types)
             let mut imprinted = 0i64;
+            let mut frozen_skipped: std::collections::BTreeMap<String, u64> = Default::default();
             for t in self.model.catalog.types.iter().filter(|t| Model::module_of(&t.name) == name && !t.imprints_on.is_empty()) {
                 if t.attributes.iter().any(|a| a.required) {
                     return Err(BaseError::invalid("module.catch_up_value", "an imprinted type with required attributes needs catch-up values").with("type", t.name.clone()));
@@ -697,7 +708,7 @@ impl Store {
                     .query(
                         "SELECT o.id, coalesce(o.last_txn, o.created_txn) FROM object o WHERE o.tenant_id=$1 AND o.id IN ( \
                            SELECT DISTINCT ot.object_id FROM object_type ot \
-                           JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+                           JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL AND NOT st.frozen \
                            WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
                            AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)) \
                          ORDER BY o.id FOR UPDATE",
@@ -705,6 +716,21 @@ impl Store {
                     )
                     .await
                     .map_err(db)?;
+                let frozen: i64 = sess
+                    .client()
+                    .query_one(
+                        "SELECT count(DISTINCT ot.object_id) FROM object_type ot \
+                         JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL AND st.frozen \
+                         WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
+                         AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)",
+                        &[&tenant, &hosts, &t.name],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0);
+                if frozen > 0 {
+                    frozen_skipped.insert(t.name.clone(), frozen as u64);
+                }
                 if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > sess.txn) {
                     return Err(BaseError::conflict("order.retry", "a later order changed an object first").with("id", r.get::<_, Uuid>(0).to_string()).hint("activate the module again"));
                 }
@@ -733,15 +759,18 @@ impl Store {
                 .map_err(db)?;
             // the module, its profiles and what it registered, as objects
             self.mirror_module(&mut sess, &mut kctx, &m).await?;
-            Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
+            Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted, frozen_skipped))
         }
         .await;
         match res {
-            Ok((rooms, profiles, carriers, rights, imprinted)) => {
+            Ok((rooms, profiles, carriers, rights, imprinted, mut frozen_skipped)) => {
                 let txn = sess.txn;
                 // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
                 let sess = if dry_run { sess } else { self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await? };
+                for (t, n) in sess.frozen_skipped() {
+                    *frozen_skipped.entry(t.clone()).or_default() += n;
+                }
                 sess.finish(self, &mut gctx, !dry_run).await?;
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
@@ -764,7 +793,7 @@ impl Store {
                         Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
                     }
                 }
-                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run, warnings })
+                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, frozen_skipped, dry_run, warnings })
             }
             Err(e) => {
                 sess.abort().await;
@@ -1005,6 +1034,15 @@ pub struct ModuleSync {
     /// `module.upgrade_pending` until a later sync succeeds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<BaseError>,
+    /// Per type, operations of `activate` and `upgrade` hooks left out because the object is
+    /// frozen (frozen objects keep their data; new required attributes do not reach them).
+    #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub frozen_skipped: std::collections::BTreeMap<String, u64>,
+    /// Parts whose whole's rights now reach them (`@partOf` without `@inheritsRights`), per
+    /// module that reached a new version in the tenant (not at its first activation):
+    /// `{"part", "end", "whole", "reference"}` each.
+    #[serde(rename = "partsWidened", default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_widened: Vec<Value>,
 }
 
 /// Order of two module versions by semantic versioning (`MAJOR.MINOR.PATCH`, a pre-release
@@ -1133,6 +1171,10 @@ impl Store {
         self.record_sync_on(&*lock, tenant, &held, complete && !rules_wait).await?;
         lock.commit().await.map_err(db)?;
         drop(lc);
+        // tokens and invitations of an earlier version waited for the park room of base
+        if let Err(e) = self.migrate_credentials_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "tokens and invitations of an earlier version were not moved into objects");
+        }
         self.note_open(tenant, !complete || rules_wait);
         if !rules_wait {
             return Ok(out);
@@ -1344,7 +1386,7 @@ impl Store {
             if resumed && self.order_runner().is_some() {
                 self.mark_sections(sess.client(), tenant, &name, None).await?;
                 changes.push(format!("{name}: lifecycle hook continued in sections"));
-                return Ok::<_, BaseError>((changes, life));
+                return Ok::<_, BaseError>((changes, life, false));
             }
             let life = match life {
                 Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
@@ -1371,24 +1413,33 @@ impl Store {
                 changes.push(format!("{name}: module records written"));
             }
             warnings.append(&mut notes);
-            Ok::<_, BaseError>((changes, life))
+            // a new version of the module (not its first activation in the tenant): the parts its
+            // whole's rights reach now that it did not declare so (`@inheritsRights`) are listed
+            let widen = matches!(life, Some(("upgrade", _)));
+            Ok::<_, BaseError>((changes, life, widen))
         }
         .await;
         out.warnings.append(&mut warnings);
         // a module that fails is reported and left as it was; the other modules go on
         match res {
-            Ok((changes, _)) if changes.is_empty() => {
+            Ok((changes, _, _)) if changes.is_empty() => {
                 sess.abort().await;
                 Ok(false)
             }
-            Ok((changes, life)) => {
+            Ok((changes, life, widen)) => {
+                let widened = if widen { self.parts_widened(&name) } else { vec![] };
                 let sess = match life {
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
                     None => Ok(sess),
                 };
                 let mut sess = sess?;
                 sess.mark_wrote();
+                let skipped = sess.frozen_skipped().clone();
                 sess.finish(self, &mut gctx, true).await?;
+                for (t, n) in skipped {
+                    *out.frozen_skipped.entry(t).or_default() += n;
+                }
+                out.parts_widened.extend(widened);
                 out.changes.extend(changes);
                 // searchable attributes, display names or imprinted types may have changed
                 self.reindex_module(tenant, &name).await;
@@ -1419,6 +1470,21 @@ impl Store {
             .ok_or_else(|| BaseError::not_found("tenant.not_found", "no such tenant").with("tenant", tenant))?;
         drop(c);
         self.sync_modules_forced(id).await
+    }
+}
+
+impl Store {
+    /// The references of a module whose part now takes every right on its whole although the
+    /// module did not declare `@inheritsRights` (`rightsWidened` in the catalog): `{"part",
+    /// "end", "whole", "reference"}` each.
+    pub fn parts_widened(&self, module: &str) -> Vec<Value> {
+        self.model
+            .catalog
+            .references
+            .iter()
+            .filter(|r| r.rights_widened && Model::module_of(&r.holder.type_name) == module)
+            .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
+            .collect()
     }
 }
 

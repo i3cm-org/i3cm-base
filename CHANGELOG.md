@@ -6,6 +6,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
+  `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
+  without it are left out, and with none left the answer is 404 `rights.denied` with
+  `params.art: "history"`. A role without `history` loses the version list and `?at=` (the
+  **Versions** tab shows the error). The current state stays readable. `base:admin` and profiles
+  with `*` hold it; `write` does not include it. Modules give `history` in their own profiles
+  where their users need versions. The version an object was frozen in is read without it, with
+  the rooms and placements of now. Rights for an earlier version are those of now, where the
+  object lies now ([0034](docs/decisions/0034-earlier-states-need-history-and-frozen-objects-pin-what-they-point-to.md)).
+  While a caller lacks `history` on a part it reads, link changes in the version list show as
+  `hidden`.
+- **Content and texts at a version:** `GET /v1/objects/{id}/content` and
+  `GET /v1/objects/{id}/texts/{textType}` take `?at=` (with `history`) and `?at=&via=&end=`; a
+  derived text always comes as it is now.
+- **Reading through a frozen object:** `GET /v1/objects/{id}/ends/{end}?at=<version>` lists a
+  datum end as it was then (`ends.at_unsupported`, 400, for a lookup end; `version.unknown` for a
+  version that is not one of the object's). **Changed:** a datum end of a frozen object now lists
+  its objects in their state when it was frozen, each entry with `"at": <frozenVersion>`.
+  `GET /v1/objects/{id}?at=<v>&via=<F>&end=<end>` reads such an object in that state without
+  `history` on it, one step only, for F's `frozenVersion` (other versions of F need `history` on
+  F and on the object); the state is the object's last version committed no later than `v`, its
+  rooms and placements those of now. Errors: `object.not_found` (also for an object that did not
+  hang at F), `rights.denied` (`params.art: "history"`), `version.unknown`, `via.incomplete`.
+- **Pinned entries in views:** below a frozen object an aspect shows the objects at its datum ends
+  as nodes `p:<F>:<id>` with `"pinned": true`, `at`, `via` and `end`, in their state when it was
+  frozen, without children, files or their last change. Objects over lookup ends show as they
+  are now.
+- **Frozen objects and module updates:** in the order of an `activate` or `upgrade` hook an
+  operation that would fail with `object.frozen` is left out with its `before` hooks and counted;
+  the module sync and the activation report `frozenSkipped`. Imprinting at activation skips
+  frozen objects.
+- **Changed:** `purge-object` refuses a frozen object, and an object with a frozen part, with 409
+  `object.frozen`.
+- **`partsWidened`:** typecat marks a `@partOf` without `@inheritsRights` as
+  `"rightsWidened": true` in the catalog; the module sync lists those references
+  (`{"part", "end", "whole", "reference"}`) when a new version of the module reaches a tenant
+  (not at its first activation).
+- **Rust client:** `get_object_via`, `ends_at`, `get_content_at` and `get_text_at`; `Summary.at`.
 - **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
   development tenants only. Module packages (command line, operator routes, loading at the start),
   worker packages and catalog entries of the source `dev` without a trusted signature are accepted
@@ -79,6 +117,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   through the operator surface use a changed file without a restart (a file that cannot be read
   there answers 500 `operator.trust_unreadable`); a removed key stops nothing already loaded until
   the next start. Features `keys-by-prefix`, `keys-reload`.
+- **Tokens and invitations are objects:** every token (bearer token, device, operator session,
+  provisional token of the bridge or of a controller's renewal) is a `base:Token`, every invitation
+  (device invitation, agent invitation, claim) a `base:Invitation`, in the park room of `base`.
+  Issuing, revoking, redeeming and acknowledging write versions with a commit number; an order that
+  writes one answers `base.managed`; `base:admin` reads them through the object API. Each object
+  carries the hash of its secret (`hash`), never the secret; the kernel's index of hashes
+  (`token_hash`) is derived from the objects, rebuilt at every start and with
+  `i3cm-server repair token-hash`, so a tenant restored whole under its id lets its tokens in
+  again. The last use and the attempts after an agent invitation was used are not versions
+  (`token_use`, `invitation_attempt`). Routes and answers are unchanged, except that issuing,
+  revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
+  `409 order.retry`. Existing rows move at the first start; no rolling update across this change
+  ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
 
 ## 0.12.3 (2026-12-08)
 

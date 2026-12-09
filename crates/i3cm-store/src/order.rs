@@ -372,6 +372,11 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("installs are made through POST /v1/installs; the catalog through the operator routes");
     }
+    if t == crate::credentials::TOKEN || t == crate::credentials::INVITATION {
+        return BaseError::conflict("base.managed", "only the kernel writes this type")
+            .with("type", t.to_string())
+            .hint("tokens, devices and invitations are made and revoked through /v1/tokens, /v1/invitations and the device routes");
+    }
     BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
 }
 
@@ -431,7 +436,7 @@ pub(crate) struct Exec<'a> {
 }
 
 /// What an order freezes at its end, and what that checks then.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Freezing {
     /// Objects to freeze with their parts: marked by `freeze`, or created with `@autoFreeze`.
     marked: BTreeSet<Uuid>,
