@@ -435,8 +435,9 @@ impl Store {
             for stmt in &ddl {
                 sha2::Digest::update(&mut h, stmt.as_bytes());
             }
-            schema_ensure::adopt(&**c, &hex::encode(sha2::Digest::finalize(h)), &stmts).await?;
-            schema_ensure::ensure(&**c, &stmts, schema_ensure::Mode::Locked).await?;
+            // boxed: keeps the future of `connect` small (callers run it on test threads)
+            Box::pin(schema_ensure::adopt(&**c, &hex::encode(sha2::Digest::finalize(h)), &stmts)).await?;
+            Box::pin(schema_ensure::ensure(&**c, &stmts, schema_ensure::Mode::Locked)).await?;
             // the configuration indexes, at every start: one left out because a tenant held two
             // live configurations is made once that is resolved
             self.check_config_indexes(&**c).await?;
