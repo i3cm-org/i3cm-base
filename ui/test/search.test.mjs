@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fakeApi, installDom, settle } from "../lib/testing.js";
-import { searchPath, nextMarker, hitView, snippetParts, searchMessage, focusesSearch } from "../lib/search.js";
+import { readFileSync } from "node:fs";
+import { searchPath, nextMarker, hitView, snippetParts, searchMessage, searchNotes, focusesSearch, searchHref, searchFromHash, showSearchIn } from "../lib/search.js";
 
 const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
 const ID2 = "0e5a3c1b-2d4f-4a6b-8c9d-1e2f3a4b5c6d";
@@ -19,6 +20,7 @@ const HIT = {
 test("the request: query trimmed, page size, the marker of the next page", () => {
   assert.equal(searchPath({ q: "  rechnung mai " }), "/v1/search?q=rechnung+mai&limit=20");
   assert.equal(searchPath({ q: "a&b", after: "xyz", limit: 5 }), "/v1/search?q=a%26b&limit=5&after=xyz");
+  assert.equal(searchPath({ q: "a", all: true }), "/v1/search?q=a&limit=20&all=true", "all only when asked for");
   assert.equal(nextMarker(new Map([["i3cm-next", "m2"]])), "m2");
   assert.equal(nextMarker(new Map()), null);
 });
@@ -46,10 +48,18 @@ test("the snippet marks the matches the server put between **", () => {
   assert.deepEqual(snippetParts(""), []);
 });
 
-test("errors in plain words: not signed in, not allowed, a refused query with its hint", () => {
+test("errors in plain words: not signed in, not allowed (404 rights.denied), unavailable, a refused query with its hint", () => {
   assert.equal(searchMessage({ status: 401 })[0], "Sign in again to search.");
-  assert.equal(searchMessage({ status: 403, hint: "ask an administrator" })[1], "ask an administrator");
+  assert.deepEqual(searchMessage({ status: 404, error_id: "rights.denied", description: "not allowed or not found" }), ["You may not search here.", null]);
+  assert.equal(searchMessage({ status: 403 })[0], "You may not search here.");
+  assert.equal(searchMessage({ status: 503, error_id: "search.unavailable", description: "no btree_gin" })[0], "The search is not available right now. Try again later.");
   assert.deepEqual(searchMessage({ status: 400, description: "too many words", hint: "use at most 32" }), ["too many words", "use at most 32"]);
+  assert.deepEqual(searchMessage({ status: 500, message: "boom (500)" }), ["The search failed.", null], "never the English message with its status");
+});
+
+test("a warning the frame does not know shows the server's description", () => {
+  assert.deepEqual(searchNotes({ warnings: [{ id: "x.new", description: "Something changed.", hint: "Ask later." }] }), [["Something changed. Ask later.", {}]]);
+  assert.deepEqual(searchNotes({ warnings: ["x.bare"] }), [["Note from the search: {id}", { id: "x.bare" }]]);
 });
 
 test("/ focuses the field only when no field has the focus", () => {
@@ -60,6 +70,10 @@ test("/ focuses the field only when no field has the focus", () => {
   assert.equal(focusesSearch({ key: "/" }, { localName: "div", isContentEditable: true }), false);
   assert.equal(focusesSearch({ key: "/", ctrlKey: true }, { localName: "body" }), false);
   assert.equal(focusesSearch({ key: "a" }, { localName: "body" }), false);
+  for (const tag of ["fluent-select", "fluent-number-field", "fluent-search"]) assert.equal(focusesSearch({ key: "/" }, { localName: tag }), false, tag);
+  assert.equal(focusesSearch({ key: "/" }, { localName: "div", getAttribute: (k) => (k === "role" ? "textbox" : null) }), false);
+  const host = { localName: "my-editor", shadowRoot: { activeElement: { localName: "textarea" } } };
+  assert.equal(focusesSearch({ key: "/" }, host), false, "a field inside a component's shadow root");
 });
 
 // ---- components ----
@@ -101,11 +115,34 @@ test("a query renders its hits from the default views, with snippet and fields",
 });
 
 test("an empty result says so", async () => {
-  const r = results(fakeApi({ "GET /v1/search?q=nothing&limit=20": { body: { hits: [], total: 0, ranked: "full", complete: true } } }));
+  const api = fakeApi({ "GET /v1/search?q=nothing&limit=20": { body: { hits: [], total: 0, ranked: "full", complete: true } } });
+  const r = results(api);
   r.query = "nothing";
   await settle();
   assert.equal(all(r, "sr-hit").length, 0);
-  assert.equal(text(one(r, "sr-status")), "No results for “nothing”.");
+  const status = one(r, "sr-status");
+  assert.ok(text(status).startsWith("No results for “nothing”."));
+  assert.ok(text(status).includes("Only types that have a default view are searched."));
+  assert.ok(!api.calls[0].path.includes("all="), "the default search leaves all out");
+});
+
+test("\"Search all types\" repeats the query with all=true and says so", async () => {
+  const api = fakeApi({
+    "GET /v1/search?q=vertrag&limit=20": { body: { hits: [], total: 0, complete: true } },
+    "GET /v1/search?q=vertrag&limit=20&all=true": { body: { hits: [HIT], total: 1, complete: true } },
+  });
+  const r = results(api);
+  const asked = [];
+  r.addEventListener("searchall", (ev) => asked.push(ev.detail));
+  r.query = "vertrag";
+  await settle();
+  one(r, "sr-all").dispatchEvent({ type: "click" });
+  await settle();
+  assert.equal(api.calls[1].path, "/v1/search?q=vertrag&limit=20&all=true");
+  assert.deepEqual(asked, ["vertrag"]);
+  assert.equal(all(r, "sr-hit").length, 1);
+  assert.equal(r.heading.textContent, "Search results for “vertrag” in all types");
+  assert.equal(one(r, "sr-all"), undefined);
 });
 
 test("warnings of the answer show as a note above the hits, so an empty result does not read as nothing there", async () => {
@@ -124,7 +161,7 @@ test("warnings of the answer show as a note above the hits, so an empty result d
     "Note from the search: x.new",
   ]);
   assert.ok(r.children.indexOf(one(r, "sr-notes")) < r.children.indexOf(one(r, "sr-list")), "above the hits");
-  assert.equal(text(one(r, "sr-status")), "No results for “vertrag”.");
+  assert.ok(text(one(r, "sr-status")).startsWith("No results for “vertrag”."));
   const quiet = results(fakeApi({ "GET /v1/search?q=a&limit=20": { body: { hits: [], total: 0, complete: true } } }));
   quiet.query = "a";
   await settle();
@@ -138,8 +175,9 @@ test("an error is shown with its hint; 401 and 403 in plain words", async () => 
   const err = one(r, "sr-error");
   assert.equal(err.getAttribute("role"), "alert");
   assert.equal(text(err), "too many wordsuse at most 32 words");
-  for (const [status, msg] of [[401, "Sign in again to search."], [403, "You may not search here."]]) {
-    const x = results(fakeApi({ "GET /v1/search?q=b&limit=20": { status, body: { error_id: "rights.denied" } } }));
+  for (const [status, id, msg] of [[401, "auth.not_signed_in", "Sign in again to search."], [404, "rights.denied", "You may not search here."],
+    [503, "search.unavailable", "The search is not available right now. Try again later."]]) {
+    const x = results(fakeApi({ "GET /v1/search?q=b&limit=20": { status, body: { error_id: id, description: "server words" } } }));
     x.query = "b";
     await settle();
     assert.ok(text(one(x, "sr-error")).startsWith(msg));
@@ -195,4 +233,138 @@ test("the field: a labelled search form, Enter searches, Escape clears", async (
   assert.deepEqual(asked, ["zucchini"]);
   f.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   assert.equal(f.value, "");
+});
+
+/** An api whose answers the test releases one by one, in any order; it records the abort signals. */
+function heldApi() {
+  const held = new Map();
+  const api = (path, init = {}) => new Promise((resolve) => {
+    const q = new URL(path, "http://x").searchParams.get("q");
+    held.set(q, { signal: init.signal, answer: (body, headers = {}) => resolve({ ok: true, status: 200, headers: new Map(Object.entries(headers)), json: async () => body }) });
+  });
+  return { api, held };
+}
+
+test("a new query cancels the one still running; a late answer of the old query is dropped", async () => {
+  const { api, held } = heldApi();
+  const r = results(api);
+  r.query = "old";
+  await settle();
+  r.query = "new";
+  await settle();
+  assert.equal(held.get("old").signal?.aborted, true, "the old request is aborted");
+  assert.equal(held.get("new").signal?.aborted, false);
+  // out of order: the new answer first, then the old one (an api that ignores the signal)
+  held.get("new").answer({ hits: [{ ...HIT, id: ID2, displayName: "New hit", defaultViews: [] }], total: 1 });
+  await settle();
+  held.get("old").answer({ hits: [HIT, HIT], total: 2 });
+  await settle();
+  assert.deepEqual(all(r, "sr-title").map(text), ["New hit"]);
+  assert.equal(text(one(r, "sr-status")), "1 result");
+  assert.equal(r.heading.textContent, "Search results for “new”");
+});
+
+test("mark-up in titles, snippets and fields stays text", async () => {
+  const xss = "<img src=x onerror=alert(1)>";
+  const r = results(fakeApi({ "GET /v1/search?q=x&limit=20": { body: { total: 1, hits: [{
+    id: ID, types: ["wiki:Page"], displayName: xss, snippet: `before **${xss}** after`,
+    defaultViews: [{ type: "wiki:Page", displayName: xss, description: "", views: [], fields: [{ label: xss, value: xss }] }],
+  }] } } }));
+  r.query = "x";
+  await settle();
+  assert.equal(r.querySelectorAll("img").length, 0, "no element made from the text");
+  assert.equal(text(one(r, "sr-title")), xss);
+  assert.equal(r.querySelector("mark").textContent, xss, "the marked match is text in a <mark>");
+  assert.ok(text(one(r, "sr-fields")).includes(xss));
+});
+
+test("a failed later page keeps \"More results\" to try again; the first page takes the focus", async () => {
+  let fail = true;
+  const api = fakeApi({
+    "GET /v1/search?q=z&limit=20": { body: { hits: [HIT], total: 2 }, headers: { "i3cm-next": "p2" } },
+    "GET /v1/search?q=z&limit=20&after=p2": () => (fail ? { status: 503, body: { error_id: "search.unavailable" } } : { body: { hits: [{ ...HIT, id: ID2 }], total: 2 } }),
+  });
+  const r = results(api);
+  let focused = 0;
+  r.query = "z";
+  r.heading.focus = () => focused++;
+  await settle();
+  assert.equal(focused, 1, "after a search the focus moves to the results heading");
+  one(r, "sr-more").dispatchEvent({ type: "click" });
+  await settle();
+  assert.ok(text(one(r, "sr-error")).startsWith("The search is not available right now."));
+  assert.ok(one(r, "sr-more"), "the button stays");
+  assert.equal(all(r, "sr-hit").length, 1, "the hits shown stay");
+  fail = false;
+  one(r, "sr-more").dispatchEvent({ type: "click" });
+  await settle();
+  assert.equal(api.calls.at(-1).path, "/v1/search?q=z&limit=20&after=p2", "the same page again");
+  assert.equal(all(r, "sr-hit").length, 2);
+  assert.equal(one(r, "sr-error"), undefined);
+  assert.equal(focused, 1, "a later page leaves the focus where it is");
+});
+
+test("one live region for the element's life; a hit without an object id is not a link", async () => {
+  const api = fakeApi({
+    "GET /v1/search?q=a&limit=20": { body: { hits: [{ id: "broken", displayName: "No id" }], total: 1 } },
+    "GET /v1/search?q=b&limit=20": { body: { hits: [], total: 0 } },
+  });
+  const r = results(api);
+  r.query = "a";
+  await settle();
+  const region = one(r, "sr-status");
+  assert.equal(region.getAttribute("role"), "status");
+  assert.equal(one(r, "sr-title").localName, "span");
+  r.query = "b";
+  await settle();
+  assert.equal(one(r, "sr-status"), region, "the same element");
+});
+
+test("the frame's search page: address, Back from an object, all types", async () => {
+  const api = fakeApi({ "GET /v1/search?q=zucchini&limit=20": { body: { hits: [HIT], total: 1 } }, "GET /v1/search?q=zucchini&limit=20&all=true": { body: { hits: [HIT], total: 1 } } });
+  const res = results(api);
+  const loc = { hash: "" }, entries = [];
+  const hist = { pushState: (_, __, h) => { entries.push(["push", h]); loc.hash = h; }, replaceState: (_, __, h) => { entries.push(["replace", h]); loc.hash = h; } };
+  const page = document.createElement("div"), main = { hidden: false }, field = { value: "" };
+  const parts = { page, main, field, results: res, loc, hist };
+  page.hidden = true;
+  // Enter in the field: a new history entry
+  showSearchIn(parts, "zucchini");
+  await settle();
+  assert.deepEqual(entries, [["push", "#s=zucchini"]]);
+  assert.deepEqual([main.hidden, page.hidden, page.children[0]], [true, false, res]);
+  assert.equal(field.value, "zucchini");
+  assert.equal(all(res, "sr-hit").length, 1);
+  // a hit opens its object (the frame sets the address), then Back returns to the address of the hits
+  res.addEventListener("open", (ev) => { loc.hash = ev.detail.href; main.hidden = false; page.hidden = true; field.value = ""; });
+  one(res, "sr-title").dispatchEvent({ type: "click", preventDefault() {} });
+  assert.equal(loc.hash, `#a=_id&n=o:${ID}`);
+  loc.hash = "#s=zucchini";
+  const back = searchFromHash(loc.hash);
+  showSearchIn(parts, back.query, { keep: true, all: back.all });
+  await settle();
+  assert.equal(entries.length, 1, "Back adds no entry");
+  assert.deepEqual([main.hidden, page.hidden, field.value, page.children.length], [true, false, "zucchini", 1]);
+  assert.equal(api.calls.length, 2, "the hits are asked again");
+  // an address of all types
+  assert.deepEqual(searchFromHash(searchHref("zucchini", true)), { query: "zucchini", all: true });
+  assert.equal(searchFromHash("#s=%20"), null);
+  assert.equal(searchFromHash("#a=_id&n=o:x"), null);
+  showSearchIn(parts, "zucchini", { keep: true, all: true });
+  await settle();
+  assert.deepEqual(entries.at(-1), ["replace", "#s=zucchini&all=1"]);
+  assert.equal(api.calls.at(-1).path, "/v1/search?q=zucchini&limit=20&all=true");
+});
+
+test("every text of the search has a German entry in the frame", () => {
+  const src = ["../components/search.js", "../lib/search.js"].map((f) => readFileSync(new URL(f, import.meta.url), "utf8")).join("\n");
+  const keys = new Set();
+  for (const [, args] of src.matchAll(/\b[Tt]\(([^()]*)\)/g)) for (const [, k] of args.matchAll(/"((?:[^"\\]|\\.)+)"/g)) keys.add(k);
+  for (const [, k] of src.matchAll(/^\s+"[\w.]+": "([^"]+)",$/gm)) keys.add(k);
+  for (const [, k] of src.matchAll(/out\.push\(\["([^"]+)"/g)) keys.add(k);
+  for (const [, k] of src.matchAll(/\? \["([^"]+)", \{/g)) keys.add(k);
+  const de = readFileSync(new URL("../frame.js", import.meta.url), "utf8") + readFileSync(new URL("../lib/texts-de.js", import.meta.url), "utf8");
+  assert.ok(keys.size > 20, `found ${keys.size} texts`);
+  const missing = [...keys].filter((k) => !de.includes(`"${k}": "`));
+  assert.deepEqual(missing, []);
 });

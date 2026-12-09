@@ -1167,17 +1167,31 @@ the room of an object; a hit that carries `roomName` shows it. A click on the na
 object at its stable address `#a=_id&n=o:<id>`.
 
 Above the list the number of matches (`total`, or "More than n" with `totalAtLeast`), or "No
-results" for none. Above that, a short note lists what the answer warns about, so that few or no
-hits do not read as "nothing there": the index still being built (`complete: false`, with
-`progress`), a rebuild running (`rebuilding`), and each entry of `warnings` (for example
-`search.no_default_view`, `config.fallback`; an unknown id is shown as it is). The frame does not
-send `all=true`: it searches the types with a default view, as the endpoint does by default, so a
-module whose types should be found gives them a default view. "More results" asks the next page with the marker of `I3cm-Next` (`after`); the last
-page has none. The endpoint filters by rights, the frame shows what it answers. An error shows in
-place (`role="alert"`) with its hint: a refused query (400, e.g. `search.too_many_terms`) with the
-server's description, 403 as "You may not search here.", and 401 signs out as every request of the
-frame does. The texts are English and German, like the rest of the frame. The reference picker
-of the object form does not search yet.
+results" for none. The frame does not send `all=true`: like the endpoint by default, it searches
+only types that have a default view, so a module whose objects should be found gives its types
+one. Because the endpoint warns about this only when `types` is named, an empty answer says so
+("Only types that have a default view are searched.") and offers **Search all types**, which
+repeats the query with `all=true` at the address `#s=<words>&all=1`. Above the number, a short
+note lists what the answer warns about, so that few or no hits do not read as "nothing there":
+the index still being built (`complete: false`, with `progress`), a rebuild running
+(`rebuilding`), and each entry of `warnings` (`search.no_default_view`, `config.fallback`,
+`config.unknown` in the frame's words; another id with the server's `description` and `hint`).
+
+"More results" asks the next page with the marker of `I3cm-Next` (`after`); the last page has
+none. When a later page fails, the error shows and the button stays, to try the same page again.
+A new search cancels the request still running (`AbortController`), and an answer that arrives
+late is dropped. After the first page the focus moves to the heading of the hits; the line with
+the number is one live region (`role="status"`) for the page's life, so screen readers announce it.
+
+The endpoint filters by rights; the frame shows what it answers. An error shows in place
+(`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
+description and hint (in the language the frame asked for, where the server has it), 404
+`rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
+available right now. Try again later."; 401 signs out, as every request of the frame does. The
+snippet's marks are found by splitting at `**`, so a text that itself contains `**` may be marked
+in the wrong places (text only, never mark-up). The texts are English and German, like the rest
+of the frame (a test checks that each has a German entry). The reference picker of the object
+form does not search yet.
 
 ## Running it
 

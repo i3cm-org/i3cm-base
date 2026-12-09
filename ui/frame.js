@@ -15,7 +15,7 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 // the search field of the header and its hits
 import "./components/search.js";
-import { focusesSearch } from "./lib/search.js";
+import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, apiPath, inviteFromHash, fileActions, toolPageTitle } from "./lib/i3cm-ui.js";
@@ -97,6 +97,8 @@ const UI_DE = {
   "A language setting of the search is not available; another stands in, so some word forms may not be found.": "Eine Spracheinstellung der Suche ist nicht verfügbar; eine andere springt ein, daher werden manche Wortformen eventuell nicht gefunden.",
   "A language setting of the search is not known to the database and was left out.": "Eine Spracheinstellung der Suche ist der Datenbank unbekannt und wurde weggelassen.",
   "Note from the search: {id}": "Hinweis der Suche: {id}",
+  "Search results for “{q}” in all types": "Suchergebnisse für „{q}“ in allen Typen", "Only types that have a default view are searched.": "Durchsucht werden nur Typen mit einer Standardansicht.",
+  "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
 };
 /** A text of the frame in its language (English is the key). */
@@ -204,7 +206,7 @@ function resetSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   // nor the open node, the tool page buttons and the open page
-  current = null; $("#search").value = ""; $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true; $("#agents").hidden = true;
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; $("#pages").replaceChildren(); $("#page").replaceChildren(); $("#drones").hidden = true; $("#modules").hidden = true; $("#agents").hidden = true;
   show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
@@ -957,7 +959,7 @@ async function start() {
   show("#app");
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) showPage(h.get("p"), { keep: true });
-  else if (h.get("s")) showSearch(h.get("s"), { keep: true });
+  else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
   else if (h.get("a")) select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 }
 window.addEventListener("hashchange", () => {
@@ -966,7 +968,8 @@ window.addEventListener("hashchange", () => {
   if (inv) return redeemInvite(inv).catch(() => show("#login"));
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p")) return showPage(h.get("p"), { keep: true });
-  if (h.get("s")) return showSearch(h.get("s"), { keep: true });
+  const sh = searchFromHash(location.hash);
+  if (sh) return showSearch(sh.query, { keep: true, all: sh.all });
   if (h.get("a") && (h.get("a") !== current?.aspect || h.get("n") !== current?.entry.node))
     select(h.get("a"), { node: h.get("n") || "", file: !!h.get("f"), name: h.get("f") || undefined, displayName: h.get("f") || h.get("a") }, "");
 });
@@ -1141,22 +1144,21 @@ function showModules() {
 $("#modules").addEventListener("click", () => showModules());
 
 // ---- search (GET /v1/search): the field in the header, the hits on the frame's page ----------
+/** One results element for the page's life (its live region stays); made at the first search. */
+let searchResults = null;
 /** Show the hits of `query` instead of tree and detail pane, at the address `#s=<query>` (so Back
  *  from an object returns to them). A hit opens its object at the stable address `#a=_id&n=o:<id>`. */
-function showSearch(query, { keep = false } = {}) {
+function showSearch(query, { keep = false, all = false } = {}) {
   if ($("#app").hidden) return;
   current = null;
-  const h = `#${q({ s: query })}`;
-  if (location.hash !== h) keep ? history.replaceState(null, "", h) : history.pushState(null, "", h);
-  $("#search").value = query;
-  const res = el("base-search-results");
-  Object.assign(res, { api, t: T, iconBase: config.apiBase });
-  res.addEventListener("open", (ev) => { location.hash = ev.detail.href; });
-  const page = $("#page");
-  page.replaceChildren(res);
-  document.querySelector("main").hidden = true;
-  page.hidden = false;
-  res.query = query;
+  if (!searchResults) {
+    searchResults = el("base-search-results");
+    Object.assign(searchResults, { api, t: T, iconBase: config.apiBase });
+    searchResults.addEventListener("open", (ev) => { location.hash = ev.detail.href; });
+    // "Search all types": the address says so, so that Back and a kept link search the same
+    searchResults.addEventListener("searchall", (ev) => history.replaceState(null, "", searchHref(ev.detail, true)));
+  }
+  showSearchIn({ page: $("#page"), main: document.querySelector("main"), field: $("#search"), results: searchResults, loc: location, hist: history }, query, { keep, all });
 }
 $("#search").t = T;
 $("#search").addEventListener("query", (ev) => showSearch(ev.detail));

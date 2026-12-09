@@ -51,47 +51,68 @@ customElements.define("base-search", BaseSearch);
  * default view (icon, title, type, room where the hit names one, description, fields of a view
  * provider, its views as links) with the snippet, matches marked. Paged with "More results"
  * (the marker of `I3cm-Next`). The endpoint filters by rights: the list shows what it answers.
+ * Only types with a default view are searched unless `all` is set; an empty answer offers
+ * "Search all types". A new query cancels the request still running (AbortController) and an
+ * answer that arrives late is dropped. The status line is one live region for the element's life.
  * Properties: `api` (the frame's api), `t`, `iconBase` (prefix of icon addresses), `describe`
- * (md => node, the mode "description"), then `query` (set last, loads the first page).
- * Event: `open` (detail: { id, href }) when a hit is chosen.
+ * (md => node, the mode "description"), `all`, then `query` (set last, loads the first page).
+ * Events: `open` (detail: { id, href }) when a hit is chosen; `searchall` (detail: the query)
+ * when the person asks to search all types.
  */
 export class BaseSearchResults extends HTMLElement {
   t = T0;
   iconBase = "";
   describe = renderDescription;
+  all = false;
   #q = "";
   #seq = 0;
   #next = null;
   #count = 0;
+  #ctl = null;
   set query(q) { this.#q = String(q ?? "").trim(); this.load(); }
   get query() { return this.#q; }
+  disconnectedCallback() { this.abort(); }
+  /** Cancel the request still running, if any. */
+  abort() { this.#ctl?.abort(); this.#ctl = null; }
 
   async load() {
     const T = this.t;
+    this.abort();
     this.#next = null; this.#count = 0;
-    this.status = el("p", { class: "sr-status", role: "status", "aria-live": "polite" });
-    this.notes = el("ul", { class: "sr-notes" });
-    this.list = el("ul", { class: "sr-list", "aria-label": T("Search results") });
-    this.foot = el("div", { class: "lv-foot" });
-    this.replaceChildren(el("h2", {}, fill(T("Search results for “{q}”"), { q: this.#q })), this.notes, this.status, this.list, this.foot);
+    // the parts are made once and stay in place, so that the live region announces its changes
+    if (!this.heading) {
+      this.heading = el("h2", { tabindex: "-1" });
+      this.notes = el("ul", { class: "sr-notes" });
+      this.status = el("p", { class: "sr-status", role: "status", "aria-live": "polite" });
+      this.list = el("ul", { class: "sr-list", "aria-label": T("Search results") });
+      this.foot = el("div", { class: "lv-foot" });
+      this.replaceChildren(this.heading, this.notes, this.status, this.list, this.foot);
+    }
+    this.heading.replaceChildren(fill(T(this.all ? "Search results for “{q}” in all types" : "Search results for “{q}”"), { q: this.#q }));
+    for (const part of [this.notes, this.status, this.list, this.foot]) part.replaceChildren();
     await this.more();
   }
 
   async more() {
-    const T = this.t, seq = ++this.#seq, q = this.#q;
-    if (!q) { this.status.textContent = T("Enter a word to search."); return; }
+    const T = this.t, seq = ++this.#seq, q = this.#q, first = this.#count === 0 && !this.#next;
+    if (!q) { this.status.replaceChildren(T("Enter a word to search.")); return; }
+    this.#ctl?.abort();
+    const ctl = this.#ctl = typeof AbortController === "function" ? new AbortController() : null;
     this.foot.replaceChildren(el("fluent-spinner", { size: "tiny" }), el("span", { class: "sr-only" }, T("Searching…")));
     let r, body;
     try {
-      r = await this.api(searchPath({ q, after: this.#next, limit: SEARCH_PAGE }));
+      r = await this.api(searchPath({ q, after: this.#next, limit: SEARCH_PAGE, all: this.all }), ctl ? { signal: ctl.signal } : {});
       body = await r.json();
     } catch (e) {
-      if (seq !== this.#seq) return;
+      if (seq !== this.#seq || e?.name === "AbortError") return;
       const [text, hint] = searchMessage(e, T);
-      this.foot.replaceChildren(el("div", { class: "error sr-error", role: "alert" }, text, hint ? el("div", { class: "error-hint" }, hint) : null));
+      // a later page that failed keeps "More results", which tries the same page again
+      this.foot.replaceChildren(el("div", { class: "error sr-error", role: "alert" }, text, hint ? el("div", { class: "error-hint" }, hint) : null),
+        this.#next ? this.moreButton() : "");
       return;
     }
     if (seq !== this.#seq) return;
+    if (this.#ctl === ctl) this.#ctl = null;
     const hits = Array.isArray(body?.hits) ? body.hits : [];
     for (const h of hits) this.list.append(this.hit(hitView(h)));
     this.#count += hits.length;
@@ -100,13 +121,26 @@ export class BaseSearchResults extends HTMLElement {
     // what the answer warns about (types left out, the index being built), so that few or no hits
     // do not read as "nothing there"
     this.notes.replaceChildren(...searchNotes(body).map(([key, args]) => el("li", {}, fill(T(key), args))));
-    this.foot.replaceChildren(this.#next ? el("fluent-button", { size: "small", class: "sr-more", onclick: () => this.more() }, T("More results")) : "");
+    this.foot.replaceChildren(this.#next ? this.moreButton() : "");
+    if (first) this.heading.focus?.();
+  }
+  moreButton() { return el("fluent-button", { size: "small", class: "sr-more", onclick: () => this.more() }, this.t("More results")); }
+
+  /** Search the same words in all types, also those without a default view (asked for, never by default). */
+  searchAll() {
+    this.all = true;
+    this.dispatchEvent(new CustomEvent("searchall", { detail: this.#q }));
+    return this.load();
   }
 
-  /** The line above the list: how many objects match, or that none does; a note while the index is built. */
+  /** The line above the list: how many objects match, or that none does (with "Search all types"). */
   summary(body) {
     const T = this.t, out = [];
-    if (!this.#count) out.push(el("span", { class: "empty" }, fill(T("No results for “{q}”."), { q: this.#q })));
+    if (!this.#count) {
+      out.push(el("span", { class: "empty" }, fill(T("No results for “{q}”."), { q: this.#q })));
+      if (!this.all) out.push(" ", el("span", { class: "sr-hint" }, T("Only types that have a default view are searched.")), " ",
+        el("fluent-button", { size: "small", appearance: "subtle", class: "sr-all", onclick: () => this.searchAll() }, T("Search all types")));
+    }
     else if (body?.totalAtLeast != null) out.push(fill(T("More than {n} results"), { n: body.totalAtLeast }));
     else if (body?.total === 1) out.push(T("1 result"));
     else out.push(fill(T("{n} results"), { n: body?.total ?? this.#count }));
@@ -119,7 +153,9 @@ export class BaseSearchResults extends HTMLElement {
     const icon = el("span", { class: "sr-icon", "aria-hidden": "true" });
     if (v.icon) icon.style?.setProperty("--sr-icon", `url("${this.iconBase}${v.icon}")`);
     else icon.setAttribute("class", "sr-icon sr-icon-none");
-    const title = el("a", { class: "sr-title", href: v.href ?? "#", onclick: (ev) => { ev.preventDefault?.(); this.open(v); } }, v.title);
+    // a hit without a valid object id cannot be opened: its name is text, not a link
+    const title = v.href ? el("a", { class: "sr-title", href: v.href, onclick: (ev) => { ev.preventDefault?.(); this.open(v); } }, v.title)
+      : el("span", { class: "sr-title" }, v.title);
     let desc = null;
     if (v.description) {
       try { desc = el("div", { class: "sr-desc" }, this.describe(v.description)); }
