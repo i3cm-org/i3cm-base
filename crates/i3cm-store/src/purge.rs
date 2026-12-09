@@ -242,7 +242,35 @@ impl Store {
             .collect();
         tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &creds]).await.map_err(db)?;
         ids.extend(creds);
+        // generators owned by or running as a purged account go with it, with their templates
+        let have_gens: bool = tx.query_one("SELECT to_regclass('t_base_generator') IS NOT NULL AND to_regclass('t_base_generatortemplate') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        let gens: Vec<Uuid> = if have_gens {
+            tx.query(
+                "SELECT DISTINCT object_id FROM t_base_generator WHERE tenant_id=$1 AND (\"owner\"::uuid = ANY($2) OR \"identity\"::uuid = ANY($2)) AND NOT (object_id = ANY($2)) ORDER BY object_id",
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+        } else {
+            vec![]
+        };
+        if !gens.is_empty() {
+            let mut gen_objects = gens.clone();
+            for r in tx.query("SELECT DISTINCT object_id FROM t_base_generatortemplate WHERE tenant_id=$1 AND \"generator\"::uuid = ANY($2)", &[&tenant, &gens]).await.map_err(db)? {
+                gen_objects.push(r.get(0));
+            }
+            gen_objects.sort();
+            gen_objects.dedup();
+            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &gen_objects]).await.map_err(db)?;
+            ids.extend(gen_objects);
+        }
         let mut counts = BTreeMap::new();
+        if !gens.is_empty() {
+            counts.insert("generator".to_string(), gens.len() as u64);
+        }
         // the room tree and placements in purged rooms (of objects deleted earlier) go with them
         tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
@@ -277,21 +305,6 @@ impl Store {
             if n > 0 {
                 *counts.entry(t.to_string()).or_insert(0) += n;
             }
-        }
-        // generators owned by or running as a purged account go with it
-        let gens: Vec<Uuid> = tx
-            .query("SELECT id FROM generator WHERE tenant_id=$1 AND (owner = ANY($2) OR identity = ANY($2))", &[&tenant, &ids])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        if !gens.is_empty() {
-            for t in ["generator_template", "generator_run", "generator_notice"] {
-                tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND generator_id = ANY($2)"), &[&tenant, &gens]).await.map_err(db)?;
-            }
-            let n = tx.execute("DELETE FROM generator WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &gens]).await.map_err(db)?;
-            counts.insert("generator".into(), n);
         }
         tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});

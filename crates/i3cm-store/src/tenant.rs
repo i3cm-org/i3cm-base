@@ -291,6 +291,8 @@ impl Store {
                 },
             )
             .await?;
+        // the settings object, and the column derived from it (a tenant without its object yet:
+        // the column alone)
         sess.client()
             .execute(
                 "UPDATE tenant SET time_zone=$2 WHERE id=$1",
@@ -299,6 +301,8 @@ impl Store {
             .await
             .map_err(db)?;
         sess.mark_wrote();
+        let tz = zone.map(|z| Value::String(z.to_string())).unwrap_or(Value::Null);
+        crate::tenant_settings::write_in(&mut sess, &self.model, ctx.tenant, ctx.me(), crate::credentials::values([("timeZone", tz)])).await?;
         sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
         let mut c = ctx.clone();
         sess.finish(self, &mut c, true).await?;
@@ -1175,6 +1179,13 @@ impl Store {
         // tokens and invitations of an earlier version waited for the park room of base
         if let Err(e) = self.migrate_credentials_now().await {
             tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "tokens and invitations of an earlier version were not moved into objects");
+        }
+        // so did generators and the settings of the tenant (a new tenant gets its settings object here)
+        if let Err(e) = self.migrate_generators_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "generators of an earlier version were not moved into objects");
+        }
+        if let Err(e) = self.migrate_tenant_settings_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "the settings of the tenant did not become an object");
         }
         self.note_open(tenant, !complete || rules_wait);
         if !rules_wait {

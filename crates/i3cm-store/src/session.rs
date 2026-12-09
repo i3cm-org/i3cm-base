@@ -876,6 +876,60 @@ impl Session {
             let _ = c.batch_execute("ROLLBACK").await;
         }
     }
+
+    /// Whether the order has written nothing yet (no operation, no row outside them).
+    fn unwritten(&self) -> bool {
+        let s = &self.state;
+        !s.marked && s.locked.is_empty() && s.touched.is_empty() && s.new_objects.is_empty() && s.links.is_empty() && s.ends.is_empty()
+    }
+
+    /// Lock objects of `tenant` the kernel itself writes inside this order (generators from module
+    /// code, the run of a generator, the settings of the tenant), in id order, as an operation
+    /// locks what it changes. An object a later order committed while this one waited: an order
+    /// that has written nothing yet takes a newer number and goes on, otherwise `order.retry`.
+    /// With `skip_locked` an object another transaction holds is passed over and the answer is
+    /// `None`. Returns the transaction the kernel writes under (the order's own); the objects count
+    /// as written by the order from here on.
+    pub(crate) async fn kernel_lock(&mut self, tenant: Uuid, ids: &[Uuid], skip_locked: bool) -> Result<Option<i64>> {
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.state.locked.contains(i)).collect();
+        want.sort();
+        want.dedup();
+        if !want.is_empty() {
+            let skip = if skip_locked { " SKIP LOCKED" } else { "" };
+            let rows = self
+                .client()
+                .query(&format!("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE{skip}"), &[&tenant, &want])
+                .await
+                .map_err(db)?;
+            if skip_locked && rows.len() < want.len() {
+                return Ok(None);
+            }
+            let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
+            if newest > self.txn && self.unwritten() {
+                let old = self.txn;
+                let c = self.client();
+                let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+                c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+                c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+                self.txn = new;
+            }
+            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > self.txn) {
+                return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
+                    .with("id", r.get::<_, Uuid>(0).to_string())
+                    .hint("repeat the order (with the same Idempotency-Key)"));
+            }
+        }
+        self.kernel_wrote(ids);
+        Ok(Some(self.txn))
+    }
+
+    /// Objects the kernel wrote (or created) in this order under its transaction: the order gets a
+    /// commit number, keeps its transaction number, and no operation versions them again.
+    pub(crate) fn kernel_wrote(&mut self, ids: &[Uuid]) {
+        self.state.marked = true;
+        self.state.locked.extend(ids.iter().copied());
+        self.state.bumped.extend(ids.iter().copied());
+    }
 }
 
 impl Drop for Session {

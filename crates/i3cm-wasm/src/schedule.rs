@@ -1,8 +1,9 @@
 //! Scheduler: runs the generators of all tenants. The `schedules` of modules are module
-//! generators (reconciled on every pass). Every due occurrence is a row; claiming it
-//! (`FOR UPDATE SKIP LOCKED`), running the operation or cloning the templates, and marking it
-//! done happen in one order in the generator's identity, so an occurrence runs exactly once even
-//! with several main containers at one database. Each run uses the identity's current rights.
+//! generators (reconciled on every pass). The due occurrence of a generator is the latest one not
+//! yet in its `lastRun`; claiming it (the generator's lock, `SKIP LOCKED`, and a new version with
+//! the run), running the operation or cloning the templates happen in one order in the
+//! generator's identity, so an occurrence runs exactly once even with several main containers at
+//! one database. Each run uses the identity's current rights.
 
 use crate::Runtime;
 use i3cm_core::{BaseError, Result};
@@ -15,9 +16,10 @@ use serde_json::{json, Value};
 const RUNS_PER_PASS: i64 = 200;
 
 impl Runtime {
-    /// One scheduler pass: reconcile module schedules, create the due runs, then execute every
-    /// open one this container can claim. Returns the number of runs executed here.
+    /// One scheduler pass: reconcile module schedules, then execute every due run this container
+    /// can claim. Returns the number of runs executed here. `worker` names the container in logs.
     pub async fn tick(&self, worker: &str) -> Result<usize> {
+        tracing::trace!(worker, "scheduler pass");
         let store = self.store();
         for tenant in store.tenant_ids().await? {
             // a tenant still syncing keeps its module schedules as they are until it is open; once
@@ -31,10 +33,9 @@ impl Runtime {
                 store.nudge_sync(tenant);
             }
         }
-        store.plan_generator_runs(chrono::Utc::now()).await?;
         let mut ran = 0;
         for (g, due) in store.open_generator_runs(RUNS_PER_PASS).await? {
-            if self.run_generator(&g, due, worker).await {
+            if self.run_generator(&g, due).await {
                 ran += 1;
             }
         }
@@ -42,7 +43,7 @@ impl Runtime {
     }
 
     /// Execute one occurrence; true if it ran successfully here.
-    async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> bool {
+    async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>) -> bool {
         let store = self.store();
         // a tenant still syncing, or a module waiting for its lifecycle hooks: skipped like a run
         // claimed elsewhere, without a failure counted and without resting; a later pass runs it
@@ -53,7 +54,7 @@ impl Runtime {
             // tenant: the occurrence is closed as skipped, not counted; later ones run once the
             // module is back (closed, so that skipped occurrences do not pile up)
             Ok(Gate::Skip(e)) => {
-                if let Err(e2) = store.note_generator_passed(g, due, worker, "skipped", &e).await {
+                if let Err(e2) = store.note_generator_passed(g, due, "skipped", &e).await {
                     tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
                 }
                 return false;
@@ -71,7 +72,7 @@ impl Runtime {
                     .with("identity", g.identity.to_string())
                     .hint("reactivate the account, or delete the generator");
                 let notify = g.origin != Origin::User;
-                if let Err(e2) = store.note_generator_failure(g, due, worker, &e, notify, true).await {
+                if let Err(e2) = store.note_generator_failure(g, due, &e, notify, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");
                 }
                 return false;
@@ -82,9 +83,9 @@ impl Runtime {
             }
         }
         // a conflict between parallel orders is retried once at once, like the client libraries do
-        let mut res = self.run_generator_order(g, due, worker).await;
+        let mut res = self.run_generator_order(g, due).await;
         if matches!(&res, Err(e) if e.error_id == "order.retry") {
-            res = self.run_generator_order(g, due, worker).await;
+            res = self.run_generator_order(g, due).await;
         }
         match res {
             Ok(None) => false,
@@ -96,7 +97,7 @@ impl Runtime {
             }
             Err(e) if e.error_id == "generator.identity_inactive" || e.error_id == "auth.account_inactive" => {
                 // deactivated between the check above and the claim
-                if let Err(e2) = store.note_generator_failure(g, due, worker, &e, g.origin != Origin::User, true).await {
+                if let Err(e2) = store.note_generator_failure(g, due, &e, g.origin != Origin::User, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");
                 }
                 false
@@ -105,7 +106,7 @@ impl Runtime {
             // lifecycle hooks, say): skipped as above
             Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
             Err(e) if e.error_id == "module.inactive" || e.error_id == "module.not_installed" => {
-                if let Err(e2) = store.note_generator_passed(g, due, worker, "skipped", &e).await {
+                if let Err(e2) = store.note_generator_passed(g, due, "skipped", &e).await {
                     tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
                 }
                 false
@@ -113,7 +114,7 @@ impl Runtime {
             // a passing conflict (a lock on one object, a newer version, a busy tenant): logged,
             // not counted toward rest; the next occurrence tries again
             Err(e) if PASSING.contains(&e.error_id.as_str()) => {
-                if let Err(e2) = store.note_generator_passed(g, due, worker, "conflict", &e).await {
+                if let Err(e2) = store.note_generator_passed(g, due, "conflict", &e).await {
                     tracing::warn!(error = %e2.description, "noting a generator conflict failed");
                 }
                 false
@@ -122,7 +123,7 @@ impl Runtime {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
                 for _ in 0..3 {
-                    if store.note_generator_failure(g, due, worker, &e, true, false).await.is_ok() {
+                    if store.note_generator_failure(g, due, &e, true, false).await.is_ok() {
                         break;
                     }
                 }
@@ -132,7 +133,7 @@ impl Runtime {
     }
 
     /// The order of one run: claim, then operation or clones. `Ok(None)`: claimed elsewhere.
-    async fn run_generator_order(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> Result<Option<Value>> {
+    async fn run_generator_order(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>) -> Result<Option<Value>> {
         let store = self.store();
         let mut ctx = store.ctx(g.tenant, g.identity).await?;
         let op = g.target.get("op").and_then(Value::as_str).map(str::to_string);
@@ -146,8 +147,8 @@ impl Runtime {
             None => (g.module.clone(), Some("clone".to_string())),
         };
         let audit = Audit { module, function, tool: Some("generator".into()) };
-        let session = store.begin(&ctx, &audit).await?;
-        let run = match store.claim_generator_run(session.client(), g, due, worker).await {
+        let mut session = store.begin(&ctx, &audit).await?;
+        let run = match store.claim_generator_run(&mut session, g, due).await {
             Ok(Some(n)) => n,
             Ok(None) => {
                 session.abort().await;
@@ -284,21 +285,27 @@ impl Runtime {
         // the schedule's generator row is held for the run: a scheduler pass claiming an occurrence
         // (or a second request) waits or is refused instead of running it twice at once
         let name = format!("schedule:{op}");
-        let held = session
-            .client()
-            .query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &module, &name])
-            .await;
-        let exists = session.client().query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&caller.tenant, &module, &name]).await;
-        match (held, exists) {
-            (Ok(None), Ok(Some(_))) => {
+        let gen_id = match store.schedule_generator(session.client(), caller.tenant, module, &name).await {
+            Ok(g) => g,
+            Err(e) => {
                 session.abort().await;
-                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+                return Err(e);
             }
-            (Err(e), _) | (_, Err(e)) => {
-                session.abort().await;
-                return Err(BaseError::internal(e.to_string()));
+        };
+        if let Some(gid) = gen_id {
+            // the generator's object is held (not written) for the run
+            let held = session.client().query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &gid]).await;
+            match held {
+                Ok(None) => {
+                    session.abort().await;
+                    return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+                }
+                Err(e) => {
+                    session.abort().await;
+                    return Err(BaseError::internal(e.to_string()));
+                }
+                Ok(Some(_)) => {}
             }
-            _ => {}
         }
         // who asked, as a line of the audit trail (the account, not only a text)
         if let Err(e) = session.audit(caller, 0, Some(module), Some(op), "schedule_run", Some(&identity.to_string())).await {
