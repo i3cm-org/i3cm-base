@@ -6,6 +6,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Load test: the `rooms` gauge.** `i3cm-loadtest --rooms catalog|build|measure|run` measures
+  reading and writing in rooms with a gauge module of its own and 19 filler modules (20 active
+  modules): tenants of 20,000, 500,000 and 2,000,000 objects (50, 2,000 and 5,000 cases with four
+  rooms each), read by an administrator and by members of 3 and of 200 cases with ten queries
+  each (object, batch of 200, list pages 1, 10 and 100, list with `where`, aspect pages 1 and 10,
+  room objects, a reference end), two cases of parts read by a reader of the whole only,
+  `GET /v1/ui/pages`, and the writes `create`, `link` and `place` with the database time per order
+  (`pg_stat_statements`). `build` writes the tenant once into a database meant to be dumped;
+  `measure` starts from a copy and appends one JSON line per run. The same source builds against
+  0.11, where the members' rights come from a room condition instead of assignments. `--probe
+  case=ms` adds a `pg_sleep` to one case, to check the thresholds of a comparison.
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with
