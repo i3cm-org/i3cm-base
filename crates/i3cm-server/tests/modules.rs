@@ -4714,6 +4714,64 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
     });
 }
 
+/// The cost of a run's version, measured: the rows a run writes for its generator (its version in
+/// the type table, its line in `object_change`, its transaction in `txn` and `txn_audit`), each
+/// with its share of the tables' indexes. Every successful run writes this; nothing trims it.
+#[test]
+fn the_versions_of_runs_are_measured() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&example().0, &db_named("g_volume")).await;
+        e.activate().await;
+        ready(&e).await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "volume"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = g["id"].as_str().unwrap().to_string();
+        gen_set(&e, &gid, "\"since\" = now() - interval '3 hours'").await;
+        // the occurrence opened again before each pass (the last run's due moved back): one run,
+        // one version each
+        for _ in 0..200 {
+            gen_set(&e, &gid, "\"lastRun\" = jsonb_set(coalesce(\"lastRun\", '{}'), '{due}', '\"2000-01-01T00:00:00Z\"')").await;
+            e.rt.tick("one").await.unwrap();
+        }
+        let c = e.store.client().await.unwrap();
+        let id = uuid::Uuid::parse_str(&gid).unwrap();
+        c.batch_execute("ANALYZE t_base_generator; ANALYZE object_change; ANALYZE txn; ANALYZE txn_audit;").await.unwrap();
+        let runs: i64 = c
+            .query_one("SELECT count(*) FROM t_base_generator WHERE tenant_id=$1 AND object_id=$2 AND \"lastRun\"->>'result'='ok'", &[&e.tenant, &id])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(runs >= 150, "{runs}");
+        let txns = "SELECT x.valid_from FROM t_base_generator x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.\"lastRun\"->>'result'='ok'";
+        let mut total = 0f64;
+        let mut parts = vec![];
+        for (table, rows) in [
+            ("t_base_generator", format!("SELECT pg_column_size(r.*) AS b FROM t_base_generator r WHERE r.tenant_id=$1 AND r.object_id=$2 AND r.\"lastRun\"->>'result'='ok'")),
+            ("object_change", format!("SELECT pg_column_size(r.*) AS b FROM object_change r WHERE r.tenant_id=$1 AND r.object_id=$2 AND r.txn IN ({txns})")),
+            ("txn", format!("SELECT pg_column_size(r.*) AS b FROM txn r WHERE r.tenant_id=$1 AND r.id IN ({txns})")),
+            ("txn_audit", format!("SELECT pg_column_size(r.*) AS b FROM txn_audit r WHERE r.tenant_id=$1 AND r.txn IN ({txns})")),
+        ] {
+            // the rows of the runs: their bytes and a line pointer each
+            let r = c.query_one(&format!("SELECT count(*)::float8, coalesce(avg(b), 0)::float8 FROM ({rows}) q"), &[&e.tenant, &id]).await.unwrap();
+            let (n, heap): (f64, f64) = (r.get(0), r.get(1));
+            // each row's share of the table's indexes (their size over the table's rows)
+            let idx: f64 = c
+                .query_one(
+                    "SELECT coalesce(sum(pg_relation_size(i.indexrelid)), 0)::float8 / greatest(max(t.reltuples), 1)::float8 FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid WHERE i.indrelid = $1::text::regclass",
+                    &[&table],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let per_run = n / runs as f64 * (heap + 4.0 + idx);
+            parts.push(format!("{table}: {:.1} rows, {heap:.0} + 4 + {idx:.0} index bytes each", n / runs as f64));
+            total += per_run;
+        }
+        eprintln!("a run's version: {total:.0} bytes ({}); one run a minute: {:.1} MB a day per generator", parts.join("; "), total * 1440.0 / 1_000_000.0);
+        assert!(total < 4096.0, "{total}");
+    });
+}
+
 /// A generator of a module that is not active in the tenant is skipped, not failed: its
 /// occurrences are closed as `skipped`, no failure counted, no resting; once the module is
 /// active again, the next occurrence runs.

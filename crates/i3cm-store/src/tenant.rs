@@ -295,16 +295,17 @@ impl Store {
             .await?;
         // the settings object, and the column derived from it (a tenant without its object yet:
         // the column alone)
-        sess.client()
-            .execute(
-                "UPDATE tenant SET time_zone=$2 WHERE id=$1",
-                &[&ctx.tenant, &zone],
-            )
-            .await
-            .map_err(db)?;
-        sess.mark_wrote();
         let tz = zone.map(|z| Value::String(z.to_string())).unwrap_or(Value::Null);
-        crate::tenant_settings::write_in(&mut sess, &self.model, ctx.tenant, ctx.me(), crate::credentials::values([("timeZone", tz)])).await?;
+        if !crate::tenant_settings::write_in(&mut sess, &self.model, ctx.tenant, ctx.me(), crate::credentials::values([("timeZone", tz)])).await? {
+            sess.client()
+                .execute(
+                    "UPDATE tenant SET time_zone=$2 WHERE id=$1",
+                    &[&ctx.tenant, &zone],
+                )
+                .await
+                .map_err(db)?;
+        }
+        sess.mark_wrote();
         sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
         let mut c = ctx.clone();
         sess.finish(self, &mut c, true).await?;

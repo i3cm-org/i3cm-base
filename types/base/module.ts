@@ -6,7 +6,7 @@ export const rooms: string[] = [];
  * invited agents, and in the operator tenant the hosts, deployments and catalog entries of the
  * instance; installs, tokens, invitations, generators with their templates and the settings of
  * the tenant in each tenant. */
-export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation", "base:Generator", "base:GeneratorTemplate", "base:TenantSettings"] };
+export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation", "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
     { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant", "history"], types: ["*"], room: "root" },

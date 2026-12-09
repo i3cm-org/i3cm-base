@@ -964,6 +964,7 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
     let old = store(&url).await;
     let t = old.init_tenant("old", "admin").await.unwrap();
     let (gid, tid, orphan, doc) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (kept_tid, gone_doc) = (Uuid::new_v4(), Uuid::new_v4());
     let root: Uuid;
     {
         let c = old.client().await.unwrap();
@@ -995,6 +996,10 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
         c.execute("INSERT INTO generator_notice (tenant_id, generator_id, error, count) VALUES ($1,$2,'{\"error_id\": \"rights.denied\"}',1)", &[&t.tenant, &gid]).await.unwrap();
         let data = json!({"types": {"base:Person": {"lastName": "{run}"}}, "content": {"from": doc.to_string(), "sha256": "00", "size": 1}});
         c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,$4)", &[&t.tenant, &gid, &tid, &data]).await.unwrap();
+        // a template whose object is gone, but whose content is still the tenant's: kept for it
+        c.execute("INSERT INTO tenant_blob (tenant_id, sha256, size, refs) VALUES ($1,'11',2,1)", &[&t.tenant]).await.unwrap();
+        let data = json!({"types": {"base:Person": {"lastName": "kept"}}, "content": {"from": gone_doc.to_string(), "sha256": "11", "size": 2, "mediaType": "text/plain", "filename": "a.txt"}});
+        c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,1,$4)", &[&t.tenant, &gid, &kept_tid, &data]).await.unwrap();
         // a template whose generator is not moved
         c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,'{}')", &[&t.tenant, &Uuid::new_v4(), &orphan]).await.unwrap();
     }
@@ -1011,6 +1016,14 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
         .unwrap()
         .get(0);
     assert!(renamed, "the former tables are renamed");
+    // with all their rows: the run history of before stays there for one release
+    for (tb, want) in [("generator_moved", 2), ("generator_template_moved", 3), ("generator_run_moved", 2), ("generator_notice_moved", 1)] {
+        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {tb} WHERE tenant_id=$1"), &[&t.tenant]).await.unwrap().get(0);
+        assert_eq!(n, want, "{tb}");
+    }
+    // the templates of before no longer hold their blobs; the content kept for one does
+    let refs: i64 = c.query_one("SELECT refs FROM tenant_blob WHERE tenant_id=$1 AND sha256='11'", &[&t.tenant]).await.unwrap().get(0);
+    assert_eq!(refs, 1, "held by the content kept for the template");
     let unmoved: Vec<(String, String)> = c.query("SELECT kind, reason FROM generators_unmoved WHERE tenant_id=$1 ORDER BY kind", &[&t.tenant]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
     assert_eq!(unmoved, vec![("generator".to_string(), "an object has its id".to_string()), ("template".to_string(), "its generator was not moved".to_string())]);
     // the generator, its template and its run as objects with their ids, each with a commit number
@@ -1027,7 +1040,16 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
     assert_eq!((g["runs"][0]["result"].as_str(), &g["runs"][0]["created"]), (Some("ok"), &json!({"t0": "x"})), "{g}");
     assert_eq!((g["notice"]["count"].as_i64(), g["notice"]["error"]["error_id"].as_str()), (Some(1), Some("rights.denied")), "{g}");
     assert_eq!(g["templates"][0]["id"], json!(tid), "{g}");
-    assert_eq!(g["templates"][0]["template"]["content"], json!({"from": doc}), "the content is the object it was taken from, no hash: {g}");
+    assert_eq!(g["templates"][0]["template"]["content"], json!({"from": doc}), "the content is the object it was taken from (gone, its blob too): {g}");
+    // the object the other one took its content from is gone: the content it was given is kept
+    // for it, by the kernel, and its runs take that
+    assert_eq!(g["templates"][1]["id"], json!(kept_tid), "{g}");
+    let kept = &g["templates"][1]["template"]["content"];
+    assert_eq!((kept["sha256"].as_str(), kept["size"].as_i64(), kept["mediaType"].as_str(), kept["filename"].as_str()), (Some("11"), Some(2), Some("text/plain"), Some("a.txt")), "{g}");
+    let kept_id = Uuid::parse_str(kept["from"].as_str().unwrap()).unwrap();
+    assert_ne!(kept_id, gone_doc);
+    let ty: String = c.query_one("SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND NOT implied", &[&t.tenant, &kept_id]).await.unwrap().get(0);
+    assert_eq!(ty, "base:TemplateContent");
     let preview = s.generator_preview(&ctx, gid, 1).await.unwrap();
     assert_eq!(preview["run"], 3, "{preview}");
     // the settings of the tenant: an object from its columns, the columns derived from it
@@ -1076,6 +1098,15 @@ async fn generators_and_settings_are_objects_with_versions() {
     let (code, v) = send(reqwest::Method::PUT, "/v1/tenant/time-zone".into(), Some(json!({"timeZone": "Europe/Berlin"}))).await;
     assert_eq!(code, 200, "{v}");
     let c = s.client().await.unwrap();
+    // a run holds the generator: a change waits a moment, then answers that it is running
+    {
+        let mut hold = s.client().await.unwrap();
+        let tx = hold.transaction().await.unwrap();
+        tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&t.tenant, &gid]).await.unwrap();
+        let (code, v) = send(reqwest::Method::PATCH, format!("/v1/generators/{gid}"), Some(json!({"name": "held"}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("generator.running")), "{v}");
+        tx.rollback().await.unwrap();
+    }
     let versions = |tb: &'static str, id: Uuid| {
         let c = &c;
         async move {
@@ -1116,6 +1147,26 @@ async fn generators_and_settings_are_objects_with_versions() {
     let mut o = Order::new();
     o.update(sid, json!({"base:TenantSettings": {"timeZone": "UTC"}}));
     assert_eq!(admin.order(&o).await.unwrap_err().error_id(), Some("base.managed"));
+    // nor placed, removed, deleted or linked: the settings (which the administrator reads) are
+    // refused as managed; the generator and its template, which nobody reads through orders, are
+    // refused without saying whether they exist
+    let room = admin.order(Order::new().create("r", None, json!({"base:Room": {"name": "elsewhere"}}))).await.unwrap().created["r"];
+    let park: Uuid = c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&t.tenant]).await.unwrap().get(0);
+    for id in [sid, gid, tid] {
+        let mut remove = Order::new();
+        remove.ops.push(json!({"op": "remove", "id": id, "room": park}));
+        for o in [Order::new().place(id, room).clone(), remove, Order::new().delete(id).clone(), Order::new().move_to(id, room).clone(), Order::new().link("base:Room.parent", id, room).clone()] {
+            let e = admin.order(&o).await.unwrap_err();
+            let want: &[&str] = if id == sid { &["base.managed"] } else { &["base.managed", "object.not_found", "rights.denied"] };
+            assert!(want.contains(&e.error_id().unwrap_or("")), "{id} {o:?}: {e:?}");
+        }
+    }
+    let still: i64 = c
+        .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NULL", &[&t.tenant, &vec![sid, gid, tid]])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(still, 3, "none of them changed");
     // the administrator reads the settings, not the generators or templates (their routes decide)
     let (code, v) = send(reqwest::Method::GET, format!("/v1/objects/{sid}"), None).await;
     assert_eq!(code, 200, "{v}");

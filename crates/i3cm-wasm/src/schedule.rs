@@ -89,12 +89,8 @@ impl Runtime {
         }
         match res {
             Ok(None) => false,
-            Ok(Some(created)) => {
-                if let Err(e) = store.note_generator_success(g, due, created).await {
-                    tracing::warn!(error = %e.description, "noting a generator run failed");
-                }
-                true
-            }
+            // what it created is in the run's version
+            Ok(Some(_)) => true,
             Err(e) if e.error_id == "generator.identity_inactive" || e.error_id == "auth.account_inactive" => {
                 // deactivated between the check above and the claim
                 if let Err(e2) = store.note_generator_failure(g, due, &e, g.origin != Origin::User, true).await {
@@ -111,12 +107,11 @@ impl Runtime {
                 }
                 false
             }
-            // a passing conflict (a lock on one object, a newer version, a busy tenant): logged,
-            // not counted toward rest; the next occurrence tries again
+            // a passing conflict (a lock on one object, a newer version, a busy tenant): nothing
+            // is written and nothing counted; the occurrence stays open, so a later pass tries it
+            // again while it is still the due one
             Err(e) if PASSING.contains(&e.error_id.as_str()) => {
-                if let Err(e2) = store.note_generator_passed(g, due, "conflict", &e).await {
-                    tracing::warn!(error = %e2.description, "noting a generator conflict failed");
-                }
+                tracing::info!(generator = %g.id, error_id = %e.error_id, "generator run met a passing conflict; left open for a later pass");
                 false
             }
             Err(e) => {
@@ -132,7 +127,8 @@ impl Runtime {
         }
     }
 
-    /// The order of one run: claim, then operation or clones. `Ok(None)`: claimed elsewhere.
+    /// The order of one run: claim, then operation or clones. `Ok(None)`: claimed elsewhere, or
+    /// changed since it was listed (identity or target: left open for the next pass).
     async fn run_generator_order(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>) -> Result<Option<Value>> {
         let store = self.store();
         let mut ctx = store.ctx(g.tenant, g.identity).await?;
@@ -148,7 +144,7 @@ impl Runtime {
         };
         let audit = Audit { module, function, tool: Some("generator".into()) };
         let mut session = store.begin(&ctx, &audit).await?;
-        let run = match store.claim_generator_run(&mut session, g, due).await {
+        let (run, now_g) = match store.claim_generator_run(&mut session, g, due).await {
             Ok(Some(n)) => n,
             Ok(None) => {
                 session.abort().await;
@@ -159,6 +155,14 @@ impl Runtime {
                 return Err(e);
             }
         };
+        // changed since it was listed: the order was opened for the old identity or operation;
+        // the next pass runs the occurrence as the generator is now. Changed rules are simply
+        // taken as they are now.
+        if now_g.identity != g.identity || now_g.target != g.target {
+            session.abort().await;
+            return Ok(None);
+        }
+        let g = &now_g;
         // the identity is checked again inside this order: no gap to a deactivation
         match store.identity_active_on(session.client(), g.tenant, g.identity).await {
             Ok(true) => {}

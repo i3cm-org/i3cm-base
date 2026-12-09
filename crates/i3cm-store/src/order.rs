@@ -377,7 +377,7 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("tokens, devices and invitations are made and revoked through /v1/tokens, /v1/invitations and the device routes");
     }
-    if t == crate::generators::GENERATOR || t == crate::generators::TEMPLATE {
+    if t == crate::generators::GENERATOR || t == crate::generators::TEMPLATE || t == crate::generators::TEMPLATE_CONTENT {
         return BaseError::conflict("base.managed", "only the kernel writes this type")
             .with("type", t.to_string())
             .hint("generators and their templates are made and changed through /v1/generators, and by module code through the host function generator");

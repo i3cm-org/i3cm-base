@@ -244,11 +244,11 @@ CREATE TABLE IF NOT EXISTS instance_secret (name text PRIMARY KEY, value bytea N
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 -- generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`), each
--- run a version of its generator; the former tables `generator`, `generator_template`,
--- `generator_run` and `generator_notice` are moved into objects at start (`migrate_generators`)
--- and then renamed `*_moved`; rows that cannot be moved stay in `generators_unmoved`. What a
--- successful run created is fleeting (not part of the object), for the list of recent runs.
-CREATE TABLE IF NOT EXISTS generator_created (tenant_id uuid NOT NULL, object_id uuid NOT NULL, due timestamptz NOT NULL, created jsonb, PRIMARY KEY (tenant_id, object_id, due));
+-- run a version of its generator with what it created; the rows of the former tables
+-- `generator`, `generator_template`, `generator_run` and `generator_notice` are moved into
+-- objects at start (`migrate_generators`, each tenant recorded in `kern_migration`), and the
+-- tables, with all their rows, are then renamed `*_moved`; rows that cannot be moved are copied
+-- to `generators_unmoved` (not tried again).
 CREATE TABLE IF NOT EXISTS generators_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 -- hidden objects (their parts are hidden through them, computed when read): the current state

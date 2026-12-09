@@ -19,8 +19,9 @@
 //!   their content from; a run reads that object's content as it is then.
 //! - **Runs**: each run is a version of its generator (`lastRun`, `runs`, `failures`, `notice`);
 //!   the run that succeeds writes it in its own order, under the order's transaction, after the
-//!   generator's lock and a look at `lastRun`, so an occurrence runs exactly once. The list of
-//!   recent runs comes from the versions; what a run created is fleeting (`generator_created`).
+//!   generator's lock and a look at `lastRun`, so an occurrence runs exactly once, and with what
+//!   the run created in `lastRun.created`. The list of recent runs comes from the versions. A
+//!   passing conflict writes nothing: the occurrence stays open for a later pass.
 //! - **Errors**: every run is logged at the generator; a failed run leaves one notice per
 //!   generator (updated on later failures) for the user or the tenant administrators; three
 //!   failures in a row put the generator to rest until it is resumed.
@@ -395,6 +396,15 @@ impl Origin {
 /// The type of a generator and of its templates.
 pub const GENERATOR: &str = "base:Generator";
 pub const TEMPLATE: &str = "base:GeneratorTemplate";
+/// The type of the content a template of an earlier version was given, kept by the kernel when
+/// the object it was taken from changed or went since.
+pub const TEMPLATE_CONTENT: &str = "base:TemplateContent";
+
+/// Seconds a route that changes a generator waits for it while a run holds it.
+pub const RUNNING_WAIT_SECS: u64 = 5;
+
+/// Largest `lastRun.created` kept in a run's version (its JSON text, in bytes).
+const CREATED_MAX: usize = 16 * 1024;
 
 /// The current generators with the columns of the former table `generator` (`target` and `rules`
 /// as JSON, `runs`, `last_run` and `notice` besides). Used as `FROM {GENS} g`.
@@ -429,6 +439,14 @@ pub struct Generator {
 }
 
 const COLS: &str = "tenant_id, id, origin, module, name, identity, owner, rrule, target, rules, state, failures, since";
+
+/// A generator whose occurrence is open, as read under its lock.
+struct Open {
+    runs: i64,
+    /// The count of the open notice (0 without one).
+    notices: i64,
+    g: Generator,
+}
 
 fn row_gen(r: &tokio_postgres::Row) -> Generator {
     Generator {
@@ -632,23 +650,87 @@ async fn template_ids<C: GenericClient>(c: &C, tenant: Uuid, gid: Uuid) -> Resul
     Ok(c.query(&format!("SELECT t.id FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&tenant, &gid]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
 }
 
-/// Delete the generator `id` with its templates and what its runs created, with `w`.
+/// Lock the generator `id` for a change through a route, waiting at most
+/// [`RUNNING_WAIT_SECS`] for a run that holds it (`409 generator.running`).
+async fn route_lock<C: GenericClient>(c: &C, w: &mut CredWrite, id: Uuid) -> Result<()> {
+    c.batch_execute(&format!("SET LOCAL lock_timeout = '{RUNNING_WAIT_SECS}s'")).await.map_err(db)?;
+    let tenant = w.tenant();
+    if let Err(e) = c.query("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await {
+        if e.as_db_error().is_some_and(|d| d.code().code() == "55P03") {
+            return Err(BaseError::conflict("generator.running", "the generator is running right now").with("id", id.to_string()).hint("repeat the request when the run is done"));
+        }
+        return Err(db(e));
+    }
+    // held now; the look at its version as any write takes it
+    w.lock(c, &[id]).await
+}
+
+/// Whether `id` is content the kernel keeps for a template (not an object of the tenant's).
+async fn kept_content<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+    Ok(c.query_opt("SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND valid_to IS NULL", &[&tenant, &id, &TEMPLATE_CONTENT]).await.map_err(db)?.is_some())
+}
+
+/// Delete the content the kernel kept for a template, if `from` is such content.
+async fn drop_kept<C: GenericClient>(c: &C, m: &i3cm_core::catalog::Model, w: &mut CredWrite, tenant: Uuid, from: Option<Uuid>) -> Result<()> {
+    if let Some(f) = from {
+        if kept_content(c, tenant, f).await? {
+            w.delete(c, m, TEMPLATE_CONTENT, f).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The object a template takes its content from.
+async fn content_from_of<C: GenericClient>(c: &C, tenant: Uuid, tid: Uuid) -> Result<Option<Uuid>> {
+    Ok(c.query_opt(&format!("SELECT t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.id=$2"), &[&tenant, &tid]).await.map_err(db)?.and_then(|r| r.get(0)))
+}
+
+/// Delete the template `tid` with the content the kernel kept for it.
+async fn delete_template_obj<C: GenericClient>(c: &C, m: &i3cm_core::catalog::Model, w: &mut CredWrite, tenant: Uuid, tid: Uuid) -> Result<()> {
+    let from = content_from_of(c, tenant, tid).await?;
+    w.delete(c, m, TEMPLATE, tid).await?;
+    drop_kept(c, m, w, tenant, from).await
+}
+
+/// Delete the generator `id` with its templates, with `w`.
 async fn delete_gen<C: GenericClient>(c: &C, m: &i3cm_core::catalog::Model, w: &mut CredWrite, tenant: Uuid, id: Uuid) -> Result<()> {
     for t in template_ids(c, tenant, id).await? {
-        w.delete(c, m, TEMPLATE, t).await?;
+        delete_template_obj(c, m, w, tenant, t).await?;
     }
     w.delete(c, m, GENERATOR, id).await?;
-    c.execute("DELETE FROM generator_created WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id]).await.map_err(db)?;
+    Ok(())
+}
+
+/// What a run created (the clones, or the operation's answer), into the version its claim wrote
+/// under the run's transaction `txn`, before the run commits. Too large an answer is kept as
+/// `{"truncated": true}`.
+pub(crate) async fn note_created<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, txn: i64, created: &Value) -> Result<()> {
+    let mut text = created.to_string();
+    if text.len() > CREATED_MAX {
+        text = json!({"truncated": true}).to_string();
+    }
+    c.execute(
+        "UPDATE t_base_generator SET \"lastRun\" = jsonb_set(\"lastRun\", '{created}', to_jsonb($4::text)) WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3 AND valid_to IS NULL AND \"lastRun\" IS NOT NULL",
+        &[&tenant, &id, &txn, &text],
+    )
+    .await
+    .map_err(db)?;
     Ok(())
 }
 
 /// A template as the routes show it: its parts, and the content as the object it is taken from
-/// holds it now (`from` alone when that object has none).
-async fn template_view<C: GenericClient>(c: &C, tenant: Uuid, data: &Value, content_from: Option<Uuid>) -> Result<Value> {
+/// holds it now. The content's details only for a caller who may read that object (or for
+/// content the kernel keeps for the template); else, and when that object has none, `from` alone.
+async fn template_view<C: GenericClient>(store: &Store, c: &C, ctx: &Ctx, data: &Value, content_from: Option<Uuid>) -> Result<Value> {
     let mut out = data.as_object().cloned().unwrap_or_default();
     out.remove("content");
     if let Some(from) = content_from {
-        let row = c.query_opt("SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &from]).await.map_err(db)?;
+        let may = kept_content(c, ctx.tenant, from).await? || store.readable_on(c, ctx, from).await?;
+        let row = if may {
+            c.query_opt("SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &from]).await.map_err(db)?
+        } else {
+            None
+        };
         let content = match row {
             Some(r) => json!({"from": from, "sha256": r.get::<_, String>(0), "mediaType": r.get::<_, String>(1), "size": r.get::<_, i64>(2), "filename": r.get::<_, Option<String>>(3)}),
             None => json!({"from": from}),
@@ -769,15 +851,16 @@ impl Store {
         let mut v = Self::gen_view(&g, ctx);
         let mut templates = vec![];
         for r in c.query(&format!("SELECT t.id, t.data, t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&ctx.tenant, &id]).await.map_err(db)? {
-            let view = template_view(&**c, ctx.tenant, &r.get::<_, Value>(1), r.get(2)).await?;
+            let view = template_view(self, &**c, ctx, &r.get::<_, Value>(1), r.get(2)).await?;
             templates.push(json!({"id": r.get::<_, Uuid>(0), "template": view}));
         }
-        // each run is a version: the first version with a run's `lastRun` is that run
+        // each run is a version: the first version with a run's `lastRun` is that run (among the
+        // latest versions only: the list is short, the versions are many)
         let runs: Vec<Value> = c
             .query(
-                "SELECT s.r, gc.created FROM (SELECT DISTINCT ON ((x.\"lastRun\"->>'due')::timestamptz) x.\"lastRun\" AS r, (x.\"lastRun\"->>'due')::timestamptz AS due \
-                 FROM t_base_generator x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.\"lastRun\" IS NOT NULL ORDER BY (x.\"lastRun\"->>'due')::timestamptz, x.valid_from) s \
-                 LEFT JOIN generator_created gc ON gc.tenant_id=$1 AND gc.object_id=$2 AND gc.due=s.due ORDER BY s.due DESC LIMIT $3",
+                "SELECT s.r FROM (SELECT DISTINCT ON ((v.\"lastRun\"->>'due')::timestamptz) v.\"lastRun\" AS r, (v.\"lastRun\"->>'due')::timestamptz AS due \
+                 FROM (SELECT x.\"lastRun\", x.valid_from FROM t_base_generator x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.\"lastRun\" IS NOT NULL ORDER BY x.valid_from DESC LIMIT $3::bigint * 4) v \
+                 ORDER BY (v.\"lastRun\"->>'due')::timestamptz, v.valid_from) s ORDER BY s.due DESC LIMIT $3",
                 &[&ctx.tenant, &id, &RUN_LOG],
             )
             .await
@@ -787,7 +870,7 @@ impl Store {
                 let run: Value = r.get(0);
                 let ts = |k: &str| run.get(k).and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc).to_rfc3339());
                 json!({"due": ts("due"), "doneAt": ts("doneAt"), "result": run.get("result").cloned().unwrap_or(Value::Null),
-                       "error": from_text(run.get("error")), "created": r.get::<_, Option<Value>>(1)})
+                       "error": from_text(run.get("error")), "created": from_text(run.get("created"))})
             })
             .collect();
         let notice = c
@@ -822,9 +905,13 @@ impl Store {
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("generator.not_found", "no such generator").with("id", id.to_string()))?
             .get(0);
+        // with the rights of the account the generator runs as, as the run would
         let ops = match (g.target.get("clone").and_then(Value::as_bool), next.first()) {
-            (Some(true), Some(due)) => match self.clone_ops(&**c, ctx, &g, *due, runs + 1).await {
-                Ok(ops) => json!(ops),
+            (Some(true), Some(due)) => match self.ctx(ctx.tenant, g.identity).await {
+                Ok(ictx) => match self.clone_ops(&**c, &ictx, &g, *due, runs + 1).await {
+                    Ok(ops) => json!(ops),
+                    Err(e) => json!({"error": e}),
+                },
                 Err(e) => json!({"error": e}),
             },
             _ => Value::Null,
@@ -867,13 +954,14 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        route_lock(&*tx, &mut w, id).await?;
         if !changes.is_empty() {
             w.set(&*tx, &self.model, GENERATOR, id, changes).await.map_err(gone(id))?;
         }
         // a generator that no longer clones keeps no templates
         if target.as_ref().is_some_and(|t| t.get("clone").and_then(Value::as_bool) != Some(true)) {
             for t in template_ids(&*tx, ctx.tenant, id).await? {
-                w.delete(&*tx, &self.model, TEMPLATE, t).await?;
+                delete_template_obj(&*tx, &self.model, &mut w, ctx.tenant, t).await?;
             }
         }
         tx.commit().await.map_err(db)?;
@@ -886,6 +974,7 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        route_lock(&*tx, &mut w, id).await?;
         delete_gen(&*tx, &self.model, &mut w, ctx.tenant, id).await?;
         tx.commit().await.map_err(db)
     }
@@ -900,6 +989,7 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        route_lock(&*tx, &mut w, id).await?;
         let now = w.now(&*tx).await?;
         w.set(&*tx, &self.model, GENERATOR, id, values([("state", json!("active")), ("failures", json!(0)), ("since", at(now)), ("notice", Value::Null)])).await.map_err(gone(id))?;
         tx.commit().await.map_err(db)?;
@@ -933,7 +1023,7 @@ impl Store {
     /// Check a template: known types and attributes, texts as strings, content taken from an
     /// object the caller may read, links to existing objects. Required attributes may be empty.
     /// Returns the parts to keep and the object the content is taken from.
-    async fn check_template(&self, ctx: &Ctx, data: &Value) -> Result<(Value, Option<Uuid>)> {
+    async fn check_template(&self, ctx: &Ctx, g: &Generator, data: &Value) -> Result<(Value, Option<Uuid>)> {
         let o = data.as_object().ok_or_else(|| BaseError::invalid("template.bad", "a template is an object").hint("{\"types\": {\"ns:Type\": {attributes}}, \"texts\": {}, \"content\": {\"from\": \"<object id>\"}, \"links\": []}"))?;
         for k in o.keys() {
             if !matches!(k.as_str(), "types" | "texts" | "content" | "links") {
@@ -973,8 +1063,19 @@ impl Store {
         if let Some(content) = o.get("content") {
             let from = content.get("from").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("template.bad", "content names the object to take it from").hint("{\"content\": {\"from\": \"<object id>\"}}"))?;
             let id = Uuid::parse_str(from).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID"))?;
-            // readable, with content
+            // readable by the caller, with content
             self.content_info(ctx, id).await?;
+            // and by the account the generator runs as: its runs read it
+            if g.identity != ctx.me() {
+                let c = self.client().await?;
+                let ictx = self.ctx(ctx.tenant, g.identity).await?;
+                if !self.readable_on(&**c, &ictx, id).await? {
+                    return Err(BaseError::not_found("template.source_unreadable", "the account this generator runs as cannot read the object the content is taken from")
+                        .with("id", id.to_string())
+                        .with("identity", g.identity.to_string())
+                        .hint("give the generator's account read access to that object, or take the content from another one"));
+                }
+            }
             out.remove("content");
             from_obj = Some(id);
         }
@@ -1002,14 +1103,19 @@ impl Store {
         if g.target.get("clone").and_then(Value::as_bool) != Some(true) {
             return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
         }
-        let (data, from) = self.check_template(ctx, data).await?;
+        let (data, from) = self.check_template(ctx, &g, data).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
         // the generator's lock: parallel adds count one after the other
-        w.lock(&*c, &[id]).await?;
-        if self.gen_on(&*c, ctx.tenant, id).await?.is_none() {
-            return Err(not_found(id));
+        route_lock(&*c, &mut w, id).await?;
+        match self.gen_on(&*c, ctx.tenant, id).await? {
+            None => return Err(not_found(id)),
+            // changed meanwhile to a target that does not clone
+            Some(now) if now.target.get("clone").and_then(Value::as_bool) != Some(true) => {
+                return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
+            }
+            Some(_) => {}
         }
         let n = template_ids(&*c, ctx.tenant, id).await?.len() as i64;
         if n >= MAX_TEMPLATES {
@@ -1023,24 +1129,29 @@ impl Store {
             ("contentFrom", from.map(|f| Value::String(f.to_string())).unwrap_or(Value::Null)),
         ]);
         w.create_object(&*c, &self.model, TEMPLATE, tid, vals).await?;
-        let view = template_view(&*c, ctx.tenant, &data, from).await?;
+        let view = template_view(self, &*c, ctx, &data, from).await?;
         c.commit().await.map_err(db)?;
         Ok(json!({"id": tid, "template": view}))
     }
 
     /// `PUT /v1/generators/{id}/templates/{tid}`: replace a template.
     pub async fn put_template(&self, ctx: &Ctx, id: Uuid, tid: Uuid, data: &Value) -> Result<Value> {
-        self.changeable_gen(ctx, id).await?;
-        let (data, from) = self.check_template(ctx, data).await?;
+        let g = self.changeable_gen(ctx, id).await?;
+        let (data, from) = self.check_template(ctx, &g, data).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
+        let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        route_lock(&*c, &mut w, id).await?;
         if !template_ids(&*c, ctx.tenant, id).await?.contains(&tid) {
             return Err(BaseError::not_found("template.not_found", "no such template at this generator").with("template", tid.to_string()));
         }
-        let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        let before = content_from_of(&*c, ctx.tenant, tid).await?;
         let vals = values([("data", json_text(&data)), ("contentFrom", from.map(|f| Value::String(f.to_string())).unwrap_or(Value::Null))]);
         w.set(&*c, &self.model, TEMPLATE, tid, vals).await?;
-        let view = template_view(&*c, ctx.tenant, &data, from).await?;
+        if before != from {
+            drop_kept(&*c, &self.model, &mut w, ctx.tenant, before).await?;
+        }
+        let view = template_view(self, &*c, ctx, &data, from).await?;
         c.commit().await.map_err(db)?;
         Ok(json!({"id": tid, "template": view}))
     }
@@ -1050,11 +1161,12 @@ impl Store {
         self.changeable_gen(ctx, id).await?;
         let mut c = self.client().await?;
         let c = c.transaction().await.map_err(db)?;
+        let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
+        route_lock(&*c, &mut w, id).await?;
         if !template_ids(&*c, ctx.tenant, id).await?.contains(&tid) {
             return Err(BaseError::not_found("template.not_found", "no such template at this generator").with("template", tid.to_string()));
         }
-        let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
-        w.delete(&*c, &self.model, TEMPLATE, tid).await?;
+        delete_template_obj(&*c, &self.model, &mut w, ctx.tenant, tid).await?;
         c.commit().await.map_err(db)
     }
 
@@ -1324,27 +1436,29 @@ impl Store {
 
     /// The current generator `id` locked for this transaction, if its occurrence `due` is still
     /// open: active, not before `since`, later than its last run.
-    async fn open_on<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, due: DateTime<Utc>) -> Result<Option<(i64, i32)>> {
+    async fn open_on<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, due: DateTime<Utc>) -> Result<Option<Open>> {
         let row = c
-            .query_opt(&format!("SELECT runs, failures, state, since, (last_run->>'due')::timestamptz FROM {GENS} g WHERE tenant_id=$1 AND id=$2"), &[&tenant, &id])
+            .query_opt(&format!("SELECT {COLS}, runs, (last_run->>'due')::timestamptz, coalesce((notice->>'count')::bigint, 0) FROM {GENS} g WHERE tenant_id=$1 AND id=$2"), &[&tenant, &id])
             .await
             .map_err(db)?;
         Ok(row.and_then(|r| {
-            let (runs, failures, state, since, last): (i64, i32, String, DateTime<Utc>, Option<DateTime<Utc>>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
-            (state == "active" && due >= since && last.is_none_or(|l| l < due)).then_some((runs, failures))
+            let g = row_gen(&r);
+            let (runs, last, notices): (i64, Option<DateTime<Utc>>, i64) = (r.get(13), r.get(14), r.get(15));
+            (g.state == "active" && due >= g.since && last.is_none_or(|l| l < due)).then_some(Open { runs, notices, g })
         }))
     }
 
     /// Claim an open run inside the order that will execute it: a new version of the generator
     /// under the order's transaction (`lastRun`, one more run, no failures, no notice), after its
-    /// lock and a look at `lastRun`, so an occurrence runs exactly once. Skipped (`None`) if
-    /// another container holds the generator or the occurrence is no longer open; else the number
-    /// of this run.
-    pub async fn claim_generator_run(&self, sess: &mut Session, g: &Generator, due: DateTime<Utc>) -> Result<Option<i64>> {
+    /// lock and a look at `lastRun`, so an occurrence runs exactly once; what the run creates goes
+    /// into that version when the order commits. Skipped (`None`) if another container holds the
+    /// generator or the occurrence is no longer open; else the number of this run and the
+    /// generator as it is now, under its lock (the run goes by it).
+    pub async fn claim_generator_run(&self, sess: &mut Session, g: &Generator, due: DateTime<Utc>) -> Result<Option<(i64, Generator)>> {
         let Some(txn) = sess.kernel_lock(g.tenant, &[g.id], true).await? else {
             return Ok(None);
         };
-        let Some((runs, _)) = self.open_on(sess.client(), g.tenant, g.id, due).await? else {
+        let Some(Open { runs, g: now_g, .. }) = self.open_on(sess.client(), g.tenant, g.id, due).await? else {
             return Ok(None);
         };
         let mut w = CredWrite::at(g.tenant, g.identity, txn);
@@ -1358,68 +1472,49 @@ impl Store {
             values([("lastRun", json!({"due": at(due), "doneAt": at(now), "result": "ok"})), ("runs", json!(run)), ("failures", json!(0)), ("notice", Value::Null)]),
         )
         .await?;
-        Ok(Some(run))
-    }
-
-    /// Note what a successful run created (after its commit): fleeting, beside the run's version,
-    /// for the list of runs; the oldest beyond the length of the list go.
-    pub async fn note_generator_success(&self, g: &Generator, due: DateTime<Utc>, created: Value) -> Result<()> {
-        let c = self.client().await?;
-        c.execute(
-            "INSERT INTO generator_created (tenant_id, object_id, due, created) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, object_id, due) DO UPDATE SET created=excluded.created",
-            &[&g.tenant, &g.id, &due, &created],
-        )
-        .await
-        .map_err(db)?;
-        c.execute(
-            "DELETE FROM generator_created WHERE tenant_id=$1 AND object_id=$2 AND due < (SELECT due FROM generator_created WHERE tenant_id=$1 AND object_id=$2 ORDER BY due DESC OFFSET $3 LIMIT 1)",
-            &[&g.tenant, &g.id, &(RUN_LOG - 1)],
-        )
-        .await
-        .map_err(db)?;
-        Ok(())
+        sess.run_of = Some(g.id);
+        Ok(Some((run, now_g)))
     }
 
     /// Write the outcome of an occurrence that did not run: a version of the generator, under a
     /// transaction of its own, if the occurrence is still open. `change` adds what else changes
-    /// (failures, state, notice) from the runs and failures as they are.
-    async fn note_run(&self, g: &Generator, due: DateTime<Utc>, result: &str, e: &BaseError, change: impl Fn(i32, &mut Map<String, Value>)) -> Result<()> {
+    /// (failures, state, notice) from the failures and the count of notices as they are under
+    /// the lock. A generator another container holds (running it) is left to that container.
+    async fn note_run(&self, g: &Generator, due: DateTime<Utc>, result: &str, e: &BaseError, change: impl Fn(i32, i64, &mut Map<String, Value>)) -> Result<()> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
+        let held = tx.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED", &[&g.tenant, &g.id]).await.map_err(db)?;
+        if held.is_none() {
+            return Ok(());
+        }
         let mut w = CredWrite::new(g.tenant, Uuid::nil()).function("generator");
-        w.lock(&*tx, &[g.id]).await?;
         // only an occurrence still open counts: a repeat of this note, or a run another
         // container completed meanwhile, changes nothing
-        let Some((_, failures)) = self.open_on(&*tx, g.tenant, g.id, due).await? else {
+        let Some(open) = self.open_on(&*tx, g.tenant, g.id, due).await? else {
             return Ok(());
         };
         let now = w.now(&*tx).await?;
         let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params});
         let mut changes = values([("lastRun", json!({"due": at(due), "doneAt": at(now), "result": result, "error": err.to_string()}))]);
-        change(failures, &mut changes);
+        change(open.g.failures, open.notices, &mut changes);
         w.set(&*tx, &self.model, GENERATOR, g.id, changes).await?;
         tx.commit().await.map_err(db)?;
         Ok(())
     }
 
-    /// A run that did not count: met a passing conflict (a lock, a newer version, a busy
-    /// tenant; `result` `conflict`) or was skipped because its module is not installed or not
-    /// active (`skipped`). Logged without a notice and without counting toward rest; the next
-    /// occurrence tries again.
+    /// A run that did not count: skipped because its module is not installed or not active
+    /// (`result` `skipped`). Logged without a notice and without counting toward rest; the next
+    /// occurrence tries again. (A passing conflict writes nothing: the occurrence stays open.)
     pub async fn note_generator_passed(&self, g: &Generator, due: DateTime<Utc>, result: &str, e: &BaseError) -> Result<()> {
-        self.note_run(g, due, result, e, |_, _| {}).await
+        self.note_run(g, due, result, e, |_, _, _| {}).await
     }
 
     /// A failed run: logged, a notice (one per generator, updated on later failures), and rest
     /// after three failures in a row. `notify` false: rest without a notice (inactive account
     /// of a user generator).
     pub async fn note_generator_failure(&self, g: &Generator, due: DateTime<Utc>, e: &BaseError, notify: bool, rest_now: bool) -> Result<()> {
-        let c = self.client().await?;
-        let old: Option<Value> = c.query_opt(&format!("SELECT notice FROM {GENS} g WHERE tenant_id=$1 AND id=$2"), &[&g.tenant, &g.id]).await.map_err(db)?.and_then(|r| r.get(0));
-        drop(c);
         let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params}).to_string();
-        let count = old.as_ref().and_then(|n| n.get("count")).and_then(Value::as_i64).unwrap_or(0);
-        self.note_run(g, due, &e.error_id, e, |failures, ch| {
+        self.note_run(g, due, &e.error_id, e, |failures, count, ch| {
             let failures = failures + 1;
             ch.insert("failures".into(), json!(failures));
             if rest_now || failures >= FAILURES_TO_REST {
@@ -1457,8 +1552,20 @@ impl Store {
                 ops.push(Op::Text { id: local.clone(), text_type: tt, content: text.as_str().map(str::to_string) });
             }
             if let Some(f) = from {
-                // the run's identity must still read the object the content is taken from
-                if !self.readable_on(c, ctx, f).await? {
+                // the object the content is taken from was deleted
+                let live = c
+                    .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&g.tenant, &f])
+                    .await
+                    .map_err(db)?
+                    .is_some();
+                if !live {
+                    return Err(BaseError::not_found("template.source_gone", "the object the template takes its content from was deleted")
+                        .with("id", f.to_string())
+                        .hint("replace the template with one that takes its content from another object (PUT /v1/generators/{id}/templates/{tid})"));
+                }
+                // the run's identity must still read it (content the kernel keeps for the
+                // template is the template's own)
+                if !kept_content(c, g.tenant, f).await? && !self.readable_on(c, ctx, f).await? {
                     return Err(BaseError::not_found("rights.denied", "the account this generator runs as cannot read the object the template takes its content from")
                         .with("id", f.to_string())
                         .hint("give the generator's account read access to that object, or replace the template"));
@@ -1506,8 +1613,8 @@ impl Store {
 
 // ---------------------------------------------------------------------- migration
 
-/// A row of the former tables that cannot become an object: kept in `generators_unmoved` and
-/// logged.
+/// A row of the former tables that cannot become an object: copied to `generators_unmoved` and
+/// logged; it stays in its table (renamed `*_moved` later) and is not tried again.
 async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &Value, why: &str) -> Result<()> {
     c.execute("INSERT INTO generators_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row]).await.map_err(db)?;
     tracing::warn!(tenant = %tenant, kind, id = ?row.get("id"), reason = why, "a row of the former generator tables could not become an object; kept in generators_unmoved");
@@ -1516,14 +1623,20 @@ async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &V
 
 const OLD_TABLES: [&str; 4] = ["generator", "generator_template", "generator_run", "generator_notice"];
 
+/// The record that a tenant's rows of the former tables were moved (they stay in the tables).
+fn moved_marker(tenant: Uuid) -> String {
+    format!("generators-moved:{tenant}")
+}
+
 impl Store {
-    /// Move the former tables `generator`, `generator_template`, `generator_run` and
-    /// `generator_notice` into objects (same ids; the latest run as `lastRun`, the notice as
-    /// `notice`; a template's content as the object it was taken from), each tenant in a
-    /// transaction of its own, the moved rows deleted with it. A tenant without the park room of
-    /// `base` yet waits for its module sync, which calls this again. When no row of an existing
-    /// tenant is left, the former tables are renamed `*_moved` for one release. At every start,
-    /// cheap once they are gone.
+    /// Move the rows of the former tables `generator`, `generator_template`, `generator_run` and
+    /// `generator_notice` into objects (same ids; the latest run with what it created as
+    /// `lastRun`, the notice as `notice`; a template's content as the object it was taken from,
+    /// or as content the kernel keeps for it when that object changed or went since), each
+    /// tenant in a transaction of its own, recorded in `kern_migration`. The rows stay in their
+    /// tables. A tenant without the park room of `base` yet waits for its module sync, which
+    /// calls this again. When every existing tenant is moved, the former tables are renamed
+    /// `*_moved` for one release, with all their rows. At every start, cheap once they are gone.
     pub(crate) async fn migrate_generators<C: GenericClient>(&self, c: &C) -> Result<()> {
         match self.migrate_generators_all(c).await {
             // another container renamed the former tables meanwhile: nothing left to do
@@ -1549,16 +1662,16 @@ impl Store {
         .get(0))
     }
 
+    /// Tenants with rows in the former tables that are not moved yet.
+    const UNMOVED_TENANTS: &'static str = "SELECT t.id FROM tenant t WHERE (EXISTS (SELECT 1 FROM generator x WHERE x.tenant_id=t.id) OR EXISTS (SELECT 1 FROM generator_template x WHERE x.tenant_id=t.id)) \
+         AND NOT EXISTS (SELECT 1 FROM kern_migration k WHERE k.name = 'generators-moved:' || t.id::text)";
+
     async fn migrate_generators_all<C: GenericClient>(&self, c: &C) -> Result<()> {
         if !Self::old_generator_tables(c).await? {
             return Ok(());
         }
         let tenants: Vec<Uuid> = c
-            .query(
-                "SELECT t.id FROM tenant t WHERE (EXISTS (SELECT 1 FROM generator x WHERE x.tenant_id=t.id) OR EXISTS (SELECT 1 FROM generator_template x WHERE x.tenant_id=t.id)) \
-                 AND EXISTS (SELECT 1 FROM module_room r WHERE r.tenant_id=t.id AND r.name='base:park') ORDER BY t.id",
-                &[],
-            )
+            .query(&format!("{} AND EXISTS (SELECT 1 FROM module_room r WHERE r.tenant_id=t.id AND r.name='base:park') ORDER BY t.id", Self::UNMOVED_TENANTS), &[])
             .await
             .map_err(db)?
             .iter()
@@ -1569,14 +1682,16 @@ impl Store {
             match self.migrate_generators_of(c, tenant).await {
                 Ok(n) => {
                     c.batch_execute("COMMIT").await.map_err(db)?;
-                    tracing::info!(tenant = %tenant, moved = n, "generators and their templates became objects");
+                    if let Some(n) = n {
+                        tracing::info!(tenant = %tenant, moved = n, "generators and their templates became objects");
+                    }
                 }
                 Err(e) if e.params.get("sqlstate").and_then(Value::as_str) == Some("42P01") => {
                     let _ = c.batch_execute("ROLLBACK").await;
                     return Err(e);
                 }
-                // one tenant's failure does not stop the others or the start; its rows stay and
-                // are tried again at the next start or module sync
+                // one tenant's failure does not stop the others or the start; it is tried again
+                // at the next start or module sync
                 Err(e) => {
                     let _ = c.batch_execute("ROLLBACK").await;
                     tracing::warn!(tenant = %tenant, error = %e, "generators of the tenant could not be moved");
@@ -1589,26 +1704,25 @@ impl Store {
             if !Self::old_generator_tables(c).await? {
                 return Ok(());
             }
-            let left: bool = c
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM generator x JOIN tenant t ON t.id=x.tenant_id) OR EXISTS (SELECT 1 FROM generator_template x JOIN tenant t ON t.id=x.tenant_id)",
-                    &[],
-                )
-                .await
-                .map_err(db)?
-                .get(0);
-            // kept under another name for one release (an operator may drop them)
-            if !left {
-                c.batch_execute("DROP TRIGGER IF EXISTS generator_template_blob_count ON generator_template").await.map_err(db)?;
-                for t in OLD_TABLES {
-                    let free: bool = c.query_one(&format!("SELECT to_regclass('{t}_moved') IS NULL"), &[]).await.map_err(db)?.get(0);
-                    if free {
-                        c.batch_execute(&format!("ALTER TABLE {t} RENAME TO {t}_moved")).await.map_err(db)?;
-                    } else {
-                        c.batch_execute(&format!("DROP TABLE {t}")).await.map_err(db)?;
-                    }
-                }
-                tracing::info!("the former generator tables are now generator_moved, generator_template_moved, generator_run_moved and generator_notice_moved");
+            let left = c.query_opt(&format!("{} LIMIT 1", Self::UNMOVED_TENANTS), &[]).await.map_err(db)?.is_some();
+            if left {
+                return Ok(());
+            }
+            // kept under another name for one release with all their rows (an operator may drop
+            // them); the templates of an earlier version no longer hold their blobs then (the
+            // content they were given is the object it was taken from, or kept for them)
+            c.batch_execute(
+                "SELECT tenant_blob_adjust(tenant_id, data->'content'->>'sha256', (data->'content'->>'size')::bigint, -1) FROM generator_template WHERE data->'content'->>'sha256' IS NOT NULL;
+                 DROP TRIGGER IF EXISTS generator_template_blob_count ON generator_template",
+            )
+            .await
+            .map_err(db)?;
+            let stamp: String = c.query_one("SELECT to_char(now(), 'YYYYMMDDHH24MISS')", &[]).await.map_err(db)?.get(0);
+            for t in OLD_TABLES {
+                let free: bool = c.query_one(&format!("SELECT to_regclass('{t}_moved') IS NULL"), &[]).await.map_err(db)?.get(0);
+                let to = if free { format!("{t}_moved") } else { format!("{t}_moved_{stamp}") };
+                c.batch_execute(&format!("ALTER TABLE {t} RENAME TO {to}")).await.map_err(db)?;
+                tracing::info!(table = t, renamed = %to, "a former generator table is kept under another name for one release");
             }
             Ok::<_, BaseError>(())
         }
@@ -1622,12 +1736,17 @@ impl Store {
         }
     }
 
-    /// The tenant's rows of the former tables, inside an open transaction.
-    async fn migrate_generators_of<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<usize> {
+    /// The tenant's rows of the former tables, inside an open transaction: how many became
+    /// objects (`None` if another container moved them meanwhile).
+    async fn migrate_generators_of<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Option<usize>> {
         // one mover at a time (a start and module syncs in several containers)
         c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-generators-migration', 0))", &[]).await.map_err(db)?;
         if !Self::old_generator_tables(c).await? {
-            return Ok(0);
+            return Ok(None);
+        }
+        let marker = moved_marker(tenant);
+        if c.query_opt("SELECT 1 FROM kern_migration WHERE name=$1", &[&marker]).await.map_err(db)?.is_some() {
+            return Ok(None);
         }
         let m = &self.model;
         let mut w = CredWrite::upgrade(tenant);
@@ -1648,10 +1767,10 @@ impl Store {
                 continue;
             }
             let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-            // the latest run done, as `lastRun`; the notice as it is
+            // the latest run done, with what it created, as `lastRun`; the notice as it is
             let last = c
                 .query_opt(
-                    "SELECT jsonb_strip_nulls(jsonb_build_object('due', to_jsonb(due), 'doneAt', to_jsonb(done_at), 'result', result, 'error', error::text)) \
+                    "SELECT jsonb_strip_nulls(jsonb_build_object('due', to_jsonb(due), 'doneAt', to_jsonb(done_at), 'result', result, 'error', error::text, 'created', created::text)) \
                      FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NOT NULL ORDER BY due DESC LIMIT 1",
                     &[&tenant, &id],
                 )
@@ -1682,13 +1801,6 @@ impl Store {
             ]);
             w.create_object(c, m, GENERATOR, id, vals).await?;
             c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
-            c.execute(
-                "INSERT INTO generator_created (tenant_id, object_id, due, created) SELECT tenant_id, generator_id, due, created FROM generator_run \
-                 WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NOT NULL AND created IS NOT NULL ON CONFLICT DO NOTHING",
-                &[&tenant, &id],
-            )
-            .await
-            .map_err(db)?;
             moved.insert(id);
             n += 1;
         }
@@ -1708,9 +1820,12 @@ impl Store {
                 keep_unmoved(c, tenant, "template", v, "an object has its id").await?;
                 continue;
             }
-            // the content becomes the object it was taken from (its hash is not kept)
             let mut data = v.get("data").and_then(Value::as_object).cloned().unwrap_or_default();
-            let from = data.remove("content").and_then(|ct| ct.get("from").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()));
+            let content = data.remove("content");
+            let from = match &content {
+                Some(ct) => self.template_source(c, &mut w, tenant, gid, id, ct).await?,
+                None => None,
+            };
             let vals = values([
                 ("generator", Value::String(gid.to_string())),
                 ("ord", v.get("ord").cloned().unwrap_or(json!(0))),
@@ -1720,12 +1835,53 @@ impl Store {
             w.create_object(c, m, TEMPLATE, id, vals).await?;
             n += 1;
         }
-        // the moved rows go; a template's row going releases the blob its hash named (the object
-        // it was taken from holds its content itself)
-        for t in OLD_TABLES {
-            c.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1"), &[&tenant]).await.map_err(db)?;
+        c.execute("INSERT INTO kern_migration (name) VALUES ($1)", &[&marker]).await.map_err(db)?;
+        Ok(Some(n))
+    }
+
+    /// The object a moved template takes its content from: the object it was taken from, if
+    /// that still holds the same content; else content the kernel keeps for the template, made
+    /// from what the template was given (the blob is still the tenant's), so that no run takes
+    /// other content than before. Each such case is logged.
+    async fn template_source<C: GenericClient>(&self, c: &C, w: &mut CredWrite, tenant: Uuid, gid: Uuid, tid: Uuid, ct: &Value) -> Result<Option<Uuid>> {
+        let from = ct.get("from").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+        let (Some(sha), Some(size)) = (ct.get("sha256").and_then(Value::as_str), ct.get("size").and_then(Value::as_i64)) else {
+            return Ok(from);
+        };
+        let same = match from {
+            Some(f) => c
+                .query_opt(
+                    "SELECT 1 FROM content k JOIN object_state s ON s.tenant_id=k.tenant_id AND s.object_id=k.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE k.tenant_id=$1 AND k.object_id=$2 AND k.valid_to IS NULL AND k.sha256=$3 AND k.size=$4",
+                    &[&tenant, &f, &sha, &size],
+                )
+                .await
+                .map_err(db)?
+                .is_some(),
+            None => false,
+        };
+        if same {
+            return Ok(from);
         }
-        Ok(n)
+        let have_blob = c.query_opt("SELECT 1 FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, &sha, &size]).await.map_err(db)?.is_some();
+        if !have_blob {
+            tracing::warn!(tenant = %tenant, generator = %gid, template = %tid, from = ?from, "the content a template was given is gone; its runs take the content of the object it was taken from as it is then");
+            return Ok(from);
+        }
+        let kept = Uuid::new_v4();
+        w.create_object(c, &self.model, TEMPLATE_CONTENT, kept, values([("template", Value::String(tid.to_string()))])).await?;
+        let txn: i64 = c.query_one("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &kept]).await.map_err(db)?.get(0);
+        let media = ct.get("mediaType").and_then(Value::as_str).unwrap_or("application/octet-stream");
+        let filename = ct.get("filename").and_then(Value::as_str);
+        c.execute(
+            "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            &[&tenant, &kept, &sha, &media, &size, &filename, &txn],
+        )
+        .await
+        .map_err(db)?;
+        tracing::warn!(tenant = %tenant, generator = %gid, template = %tid, from = ?from, kept = %kept,
+            "the object a template took its content from changed or went since; the content the template was given is kept for it as an object of the kernel");
+        Ok(Some(kept))
     }
 }
 

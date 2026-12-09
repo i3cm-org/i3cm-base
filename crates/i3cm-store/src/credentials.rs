@@ -130,6 +130,11 @@ impl CredWrite {
         CredWrite { txn: Some(txn), ..Self::new(tenant, by) }
     }
 
+    /// The tenant the write is in.
+    pub(crate) fn tenant(&self) -> Uuid {
+        self.tenant
+    }
+
     /// The transaction time of the write (`now()` of the database).
     pub(crate) async fn now<C: GenericClient>(&mut self, c: &C) -> Result<DateTime<Utc>> {
         if let Some(n) = self.now {

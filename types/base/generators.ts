@@ -1,4 +1,4 @@
-import { ns, indexed, noFreeze, Int, DateTime, Struct } from "../lib";
+import { ns, indexed, noFreeze, hasContent, Int, DateTime, Struct } from "../lib";
 
 /** A generator: after a recurrence rule (`rrule`) it runs an operation of a module or clones its
  * templates, as the account `identity`, with that account's rights at each run. Lies in the park
@@ -13,11 +13,13 @@ import { ns, indexed, noFreeze, Int, DateTime, Struct } from "../lib";
  * of the rules that set attributes of clones. `state` is `active` or `resting`; `since`: runs due
  * before it are not made up.
  *
- * Each run is a version: `lastRun` (`due`, `doneAt`, `result`: `ok`, `conflict`, `skipped` or an
- * error id, `error` as JSON text), `runs` (successful runs), `failures` (in a row) and `notice` (the
- * open notice of a failure, `error` as JSON text) change with it. The list of recent runs is read
- * from the versions; exactly once per occurrence is the comparison of `lastRun.due` under the lock
- * of the object. Who ran it (the container) and what a run created stay out of the object. */
+ * Each run is a version: `lastRun` (`due`, `doneAt`, `result`: `ok`, `skipped` or an error id,
+ * `error` as JSON text, `created`: the JSON text of what a successful run created, the clones'
+ * ids by their local names or `{"result": …}` with the operation's answer), `runs` (successful
+ * runs), `failures` (in a row) and `notice` (the open notice of a failure, `error` as JSON text)
+ * change with it. A passing conflict writes no version: the occurrence stays open. The list of
+ * recent runs is read from the versions; exactly once per occurrence is the comparison of
+ * `lastRun.due` under the lock of the object. Which container ran it stays out of the object. */
 @ns("base") @noFreeze
 export class Generator {
   origin!: string;
@@ -32,7 +34,7 @@ export class Generator {
   failures?: Int;
   runs?: Int;
   since!: DateTime;
-  lastRun?: Struct<{ due: DateTime; doneAt?: DateTime; result?: string; error?: string }>;
+  lastRun?: Struct<{ due: DateTime; doneAt?: DateTime; result?: string; error?: string; created?: string }>;
   notice?: Struct<{ error: string; count: Int; updatedAt: DateTime }>;
 }
 
@@ -48,4 +50,13 @@ export class GeneratorTemplate {
   ord!: Int;
   data!: string;
   contentFrom?: string;
+}
+
+/** The content a template of an earlier version was given, kept by the kernel when the object it
+ * was taken from changed or went before the template became an object, so that its runs take the
+ * same content as before. `template` is the id of the template; it goes with it. Lies in the park
+ * room of `base`, written only by the kernel; no profile reads it. */
+@ns("base") @noFreeze @hasContent()
+export class TemplateContent {
+  @indexed template!: string;
 }

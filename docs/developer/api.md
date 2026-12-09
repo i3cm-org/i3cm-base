@@ -58,7 +58,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
-| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device or invitation write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device, invitation, generator or tenant-settings write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait of a change to a generator for a run of it in progress (`RUNNING_WAIT_SECS`) | 5 s | a run holds its generator until it commits | 409 `generator.running` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
@@ -408,7 +409,9 @@ templates, in the identity it was made for, with that identity's rights at the t
 Generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`, see
 [types](types.md#generators-and-the-settings-of-the-tenant)) that only the kernel writes and no
 profile reads: these routes are the way to them, and every change and every run is a version with
-a commit number.
+a commit number. A change through these routes waits at most 5 seconds for a run of the generator
+in progress (`409 generator.running`), and like any write of the tenant it can answer
+`409 tenant.busy` or `409 order.retry`; repeat the request.
 
 * **Origin decides who changes it**, not rights: `user` (an own routine) only its user, `tenant`
   only tenant administrators (accounts that may grant rights at the root room), `module` only its
@@ -432,30 +435,39 @@ a commit number.
   "content": {"from": "<object id>"}, "links": [{"reference": "ns:Type.end", "to": "<id>"}]}`, `PUT`
   and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: no
   profile reads it, so it appears in no aspect, list, search, `grep`, FUSE view or export; required
-  attributes may be empty until a run. A run creates one object per template in the room, with the
-  texts, the content the object named in `content.from` has at the time of the run (no copy of the
-  file; none there: the run fails with `content.none`) and the links to objects outside the
-  templates; hooks run as for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
-  duration added to the run's date, for dates and date-times) or `{"title": "Closing {month}"}`
-  (`{date}`, `{month}`, `{year}`, `{run}`); a key `ns:Type.attr` limits a rule to one type.
+  attributes may be empty until a run. The object named in `content.from` must be readable by the
+  caller and by the account the generator runs as (`template.source_unreadable` otherwise). A run
+  creates one object per template in the room, with the texts, the content that object has at the
+  time of the run (no copy of the file) and the links to objects outside the templates; hooks run
+  as for any order. If that object has no content then, the run fails with `content.none`; if it
+  was deleted, with `template.source_gone`; if the generator's account can no longer read it, with
+  `rights.denied`. Each counts as a failure: after three in a row the generator rests. `rules` at
+  the generator set attributes per run: `{"due": "P3D"}` (an ISO duration added to the run's date,
+  for dates and date-times) or `{"title": "Closing {month}"}` (`{date}`, `{month}`, `{year}`,
+  `{run}`); a key `ns:Type.attr` limits a rule to one type.
 * `GET /v1/generators/{id}/preview[?count=5]` shows what the generator will do without writing:
   `next` (the next occurrences, at most 20), `run` (the number of the next run) and, for a
   generator that clones, `ops`: the operations of the next run with the rules applied (or
-  `{"error": …}` if the templates cannot be cloned). Rights are checked at the run, as its account.
+  `{"error": …}` if the templates cannot be cloned), with the rights of the account the generator
+  runs as, as the run will be.
 * `GET /v1/generators` lists what the caller may change or resume, `GET /v1/generators/{id}` adds
   the templates (`content` with the current `sha256`, `mediaType`, `size` and `filename` of the
-  object named in `from`), the last runs (`due`, `doneAt`, `result`, `error`, `created`; read from
-  the generator's versions, `created` kept for the last 100) and the open notice; `PATCH` changes
-  `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` deletes the generator with
-  its templates (a last version of each, marked deleted).
+  object named in `from`, for a caller who may read that object; otherwise, and when it has no
+  content, `from` alone), the last 100 runs (`due`, `doneAt`, `result`, `error`, `created`: the
+  clones' ids by their local names or `{"result": …}` with the operation's answer; read from the
+  generator's versions) and the open notice; `PATCH` changes `name`, `rrule`, `target`, `rules`
+  (never origin or identity); `DELETE` deletes the generator with its templates (a last version of
+  each, marked deleted).
 * **Errors**: a failed run is logged; the generator keeps one notice (`GET
   /v1/generators/notices`: own user generators, and for tenant administrators the tenant and module
   generators), updated by later failures; after three failures in a row it rests until `POST
   /v1/generators/{id}/resume` (rule, target and identity unchanged). A generator whose account is
   deactivated or deleted rests at its next run: user generators without a notice, the others with
   one for the tenant administrators. A run that meets a passing conflict (`lock.held`,
-  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) is logged with the result
-  `conflict` and does not count toward rest; the next occurrence tries again. Occurrences of a
+  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) writes nothing and counts
+  nothing: the occurrence stays open, and a later scheduler pass runs it while it is still the due
+  one. A tenant administrator does not see the runs and failures of other users' generators.
+  Occurrences of a
   module that is not installed or not active in the tenant are logged as `skipped` (not run, not
   counted, no notice) until it is back; a user generator whose module went missing therefore
   stays silent: its log shows it.
@@ -582,7 +594,7 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   per request; a `Range` header that is not a single `bytes=` range is ignored and the whole content
   is sent (as HTTP allows), an unsatisfiable one gives 416.
 * Bytes are kept per tenant; the same content in two tenants is stored twice. Content no row names
-  any more (no object, buffer, template or valid ticket) is removed by the collector after a grace
+  any more (no object, buffer or valid ticket) is removed by the collector after a grace
   period (see the operator documentation, `gc-blobs`). An autosave buffer past its time is removed
   as well, and its content with it.
 

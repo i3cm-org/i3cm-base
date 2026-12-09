@@ -262,6 +262,13 @@ impl Store {
             for r in tx.query("SELECT DISTINCT object_id FROM t_base_generatortemplate WHERE tenant_id=$1 AND \"generator\"::uuid = ANY($2)", &[&tenant, &gens]).await.map_err(db)? {
                 gen_objects.push(r.get(0));
             }
+            // with the content the kernel kept for their templates
+            let have_kept: bool = tx.query_one("SELECT to_regclass('t_base_templatecontent') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+            if have_kept {
+                for r in tx.query("SELECT DISTINCT object_id FROM t_base_templatecontent WHERE tenant_id=$1 AND \"template\"::uuid = ANY($2)", &[&tenant, &gen_objects]).await.map_err(db)? {
+                    gen_objects.push(r.get(0));
+                }
+            }
             gen_objects.sort();
             gen_objects.dedup();
             tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &gen_objects]).await.map_err(db)?;

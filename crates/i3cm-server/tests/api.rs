@@ -2160,12 +2160,11 @@ async fn tenant_sequence_is_gap_free_in_commit_order() {
     assert_eq!(missing, 0, "every writing transaction of a new tenant has a sequence number");
     let rows = c.query("SELECT seq, id FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&env.init.tenant]).await.unwrap();
     assert!(rows.len() >= 3);
-    let dbg_rows: Vec<String> = c.query("SELECT concat_ws(' ', seq, id, function, account) FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&env.init.tenant]).await.unwrap().iter().map(|r| r.get(0)).collect();
     for (i, r) in rows.iter().enumerate() {
         assert_eq!(r.get::<_, i64>(0), i as i64 + 1, "gap-free sequence");
     }
     for w in rows.windows(2) {
-        assert!(w[0].get::<_, i64>(1) < w[1].get::<_, i64>(1), "transaction numbers follow the sequence: {:?}", dbg_rows);
+        assert!(w[0].get::<_, i64>(1) < w[1].get::<_, i64>(1), "transaction numbers follow the sequence");
     }
 }
 

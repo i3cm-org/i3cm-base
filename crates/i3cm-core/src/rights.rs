@@ -59,7 +59,7 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Host",
     "base:Deployment", "base:RegistryEntry", "base:Install",
     "base:Token", "base:Invitation",
-    "base:Generator", "base:GeneratorTemplate", "base:TenantSettings",
+    "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
@@ -69,7 +69,7 @@ pub const STRUCTURAL: &[&str] = &[
 /// other write is `base.managed`.
 pub const MANAGED: &[&str] = &[
     "base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation", "base:Token", "base:Invitation",
-    "base:Generator", "base:GeneratorTemplate", "base:TenantSettings",
+    "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings",
 ];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any

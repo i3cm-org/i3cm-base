@@ -348,24 +348,32 @@ too.
 ## Generators and the settings of the tenant
 
 Generators, their templates and the settings of a tenant are objects in the park room of `base`,
-`@noFreeze`, written only by the kernel; any other write is `409 base.managed` and modules cannot
-derive types from them. Ids are id-valued text attributes; JSON is kept as text.
+`@noFreeze`, written only by the kernel; any other write, placement, removal, deletion or link is
+`409 base.managed`, and modules cannot derive types from them. Ids are id-valued text
+attributes; JSON is kept as text.
 
 | Type | Attributes |
 |---|---|
-| `base:Generator` | `origin` (`module`, `tenant`, `user`), `module` (`@indexed`), `name`, `identity` (`@indexed`, the account it runs as), `owner` (`@indexed`, user generators), `rrule`, `target` (JSON text: `{"op", "params"}` or `{"clone": true, "room"}`), `rules` (JSON text), `state` (`active`, `resting`), `failures` (in a row), `runs` (successful), `since`, `lastRun: Struct<{due, doneAt?, result?, error?}>`, `notice: Struct<{error, count, updatedAt}>` |
+| `base:Generator` | `origin` (`module`, `tenant`, `user`), `module` (`@indexed`), `name`, `identity` (`@indexed`, the account it runs as), `owner` (`@indexed`, user generators), `rrule`, `target` (JSON text: `{"op", "params"}` or `{"clone": true, "room"}`), `rules` (JSON text), `state` (`active`, `resting`), `failures` (in a row), `runs` (successful), `since` (occurrences before it are not run), `lastRun: Struct<{due, doneAt?, result?, error?, created?}>` (`result`: `ok`, `skipped` or an error id; `error` and `created` as JSON text), `notice: Struct<{error, count, updatedAt}>` (`error` as JSON text) |
 | `base:GeneratorTemplate` | `generator` (`@indexed`, its generator's id), `ord`, `data` (JSON text of `types`, `texts`, `links`), `contentFrom` (the object a clone takes its content from at the time of the run) |
+| `base:TemplateContent` | `template` (`@indexed`); with content: what a template of an earlier version was given, kept when the object it was taken from changed or went before the upgrade; it goes with its template |
 | `base:TenantSettings` | `timeZone`, `development`, `developmentSince`, `searchConfigs: string[]`; one per tenant, made with it |
 
 The routes of [generators](api.md#generators) write generators and templates, `PUT
 /v1/tenant/time-zone`, `PUT /v1/tenant/search-configs` and the switch to development mode the
-settings. Each run of a generator is a version (`lastRun`, `runs`, `failures`, `notice`), about
-600 bytes of rows: some 0.8 MB a day for a schedule that runs every minute. Which container ran it
-and what a run created are not versions. No profile reads generators and templates through the
-object API (users reach them through their routes, which check the origin); `base:admin` reads
-`base:TenantSettings`. The kernel keeps the columns of the tenant it reads on every request
+settings. Each run of a generator is a version (`lastRun`, `runs`, `failures`, `notice`), with
+what a successful run created; a passing conflict writes none. Versions are never trimmed: about
+2.4 KB a run with indexes and the run's transaction, some 3.5 MB a day for a module schedule that
+runs every minute (tenant and user generators run at most hourly). Which container ran it is not
+kept. No profile reads generators, templates and kept content through the object API: users
+reach them only through their routes, which check the origin, and otherwise they are seen only in
+a backup. Their versions carry the errors and parameters of runs: a profile that read the park
+room of `base` for them would see those. `base:admin` reads `base:TenantSettings`, and so does
+code of a module that reads the park room with such rights; module code takes the time zone from
+its context or `today()`. The kernel keeps the columns of the tenant it reads on every request
 (`time_zone`, `development`, `development_since`, `search_configs`) derived from the settings
-object and rebuilds them from it at every start.
+object, written with it and rebuilt from it at every start; development mode stays on once on,
+whatever an object restored from an earlier state says.
 
 `base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel

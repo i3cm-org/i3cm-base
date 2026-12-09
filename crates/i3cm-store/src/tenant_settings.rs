@@ -107,19 +107,69 @@ async fn from_columns<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Map<Strin
     ]))
 }
 
-/// The derived columns of `tenant` (or of every tenant) from its settings object.
-async fn derive_columns<C: GenericClient>(c: &C, tenant: Option<Uuid>) -> Result<u64> {
+/// The condition under which the derived columns of a tenant `t` differ from its settings `s`.
+/// Development mode is one way: a settings object that says `false` never switches a development
+/// tenant back (a restore of an earlier state, say).
+const DIFFERS: &str = "(t.time_zone IS DISTINCT FROM s.time_zone OR (s.development AND NOT t.development) \
+     OR (s.development AND t.development_since IS DISTINCT FROM s.development_since) OR t.search_configs IS DISTINCT FROM s.search_configs)";
+
+/// The derived columns of `tenant` from its settings object, inside the caller's transaction,
+/// which holds the tenant's row (the writers of the settings take it first too, so a value read
+/// here is never older than the row it is written into).
+async fn derive_columns<C: GenericClient>(c: &C, tenant: Uuid) -> Result<u64> {
     c.execute(
         &format!(
-            "UPDATE tenant t SET time_zone=s.time_zone, development=s.development, development_since=s.development_since, search_configs=s.search_configs \
-             FROM {CURRENT} s WHERE s.tenant_id=t.id AND ($1::uuid IS NULL OR t.id=$1) \
-             AND (t.time_zone IS DISTINCT FROM s.time_zone OR t.development IS DISTINCT FROM s.development \
-                  OR t.development_since IS DISTINCT FROM s.development_since OR t.search_configs IS DISTINCT FROM s.search_configs)"
+            "UPDATE tenant t SET time_zone=s.time_zone, development=(t.development OR s.development), \
+             development_since=CASE WHEN s.development THEN s.development_since ELSE t.development_since END, search_configs=s.search_configs \
+             FROM {CURRENT} s WHERE s.tenant_id=t.id AND t.id=$1 AND {DIFFERS}"
         ),
         &[&tenant],
     )
     .await
     .map_err(db)
+}
+
+/// The derived columns of every tenant whose columns differ from its settings object, each in a
+/// transaction of its own that takes the tenant's row first; how many changed. A settings object
+/// that says a development tenant is none is logged and left (one way).
+async fn derive_all<C: GenericClient>(c: &C) -> Result<u64> {
+    let tenants: Vec<Uuid> = c
+        .query(&format!("SELECT t.id FROM tenant t JOIN {CURRENT} s ON s.tenant_id=t.id WHERE {DIFFERS} ORDER BY t.id"), &[])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let mut n = 0;
+    for tenant in tenants {
+        c.batch_execute("BEGIN").await.map_err(db)?;
+        let res = async {
+            c.execute("SELECT 1 FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
+            derive_columns(c, tenant).await
+        }
+        .await;
+        match res {
+            Ok(k) => {
+                c.batch_execute("COMMIT").await.map_err(db)?;
+                n += k;
+            }
+            Err(e) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                return Err(e);
+            }
+        }
+    }
+    let off: Vec<Uuid> = c
+        .query(&format!("SELECT t.id FROM tenant t JOIN {CURRENT} s ON s.tenant_id=t.id WHERE t.development AND NOT s.development"), &[])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    for t in off {
+        tracing::warn!(tenant = %t, "the settings object of a development tenant says it is none; development mode stays on (it is never switched off)");
+    }
+    Ok(n)
 }
 
 /// Change the settings of `tenant` with `w` (`changes`: attribute names and values), creating the
@@ -144,7 +194,8 @@ pub(crate) async fn write<C: GenericClient>(
             w.create_object(c, m, SETTINGS, Uuid::new_v4(), v).await?;
         }
     }
-    derive_columns(c, Some(tenant)).await?;
+    c.execute("SELECT 1 FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
+    derive_columns(c, tenant).await?;
     Ok(true)
 }
 
@@ -159,6 +210,8 @@ pub(crate) async fn write_in(
     if !have_table(sess.client()).await? || !has_park(sess.client(), tenant).await? {
         return Ok(false);
     }
+    // the tenant's row first, as every writer of the settings and the derivation take it
+    sess.client().execute("SELECT 1 FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
     let id = settings_id(sess.client(), tenant).await?;
     let ids: Vec<Uuid> = id.into_iter().collect();
     let txn = sess
@@ -180,7 +233,7 @@ pub(crate) async fn write_in(
         }
     };
     sess.kernel_wrote(&[made]);
-    derive_columns(sess.client(), Some(tenant)).await?;
+    derive_columns(sess.client(), tenant).await?;
     Ok(true)
 }
 
@@ -233,7 +286,7 @@ impl crate::Store {
                 }
             }
         }
-        let n = derive_columns(c, None).await?;
+        let n = derive_all(c).await?;
         if n > 0 {
             tracing::warn!(
                 tenants = n,
