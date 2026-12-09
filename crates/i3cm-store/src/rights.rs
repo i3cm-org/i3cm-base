@@ -843,6 +843,13 @@ impl Store {
 
     /// Condition: the caller may read type part `owner` of the entry object `x` (built once per
     /// filter and owner).
+    ///
+    /// A test of this one row, not a set: the object carries a current part of that type, and the
+    /// rights clause of the part holds for `x` (it looks only at the object's placements and
+    /// hidden state, which all its type parts share). The callers join the current, not deleted
+    /// state of `x` already. A set of all readable objects of the other type (`x.object_id IN
+    /// (…)`) would be built in full before a query's limit could stop it: seconds on a tenant
+    /// with a hundred thousand such objects.
     pub(crate) fn readable_part(&self, q: &mut FilterSql, owner: &str, params: &mut Vec<Param>) -> Result<String> {
         if let Some(c) = q.readable.get(owner) {
             return Ok(c.clone());
@@ -853,10 +860,10 @@ impl Store {
         } else {
             let clause = self.rights_clause(&a, q.ctx, params)?;
             let tb = type_table(self.model.require_type(owner)?);
-            format!(
-                "x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {clause})"
-            )
+            let carries = format!(
+                "EXISTS (SELECT 1 FROM {tb} rp WHERE rp.tenant_id=x.tenant_id AND rp.object_id=x.object_id AND rp.valid_to IS NULL AND rp.deleted_at IS NULL)"
+            );
+            if clause == "true" { carries } else { format!("({carries} AND {clause})") }
         };
         q.readable.insert(owner.to_string(), c.clone());
         Ok(c)

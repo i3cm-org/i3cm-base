@@ -791,11 +791,37 @@ impl Store {
     /// reference paths inside it are allowed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn query_origin(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, origin: i3cm_core::paths::Origin, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
-        let def = self.model.require_type(t)?;
         let limit = limit.clamp(1, 500);
+        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit)? else {
+            return Ok((vec![], None));
+        };
+        let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let next = if ids.len() as i64 == limit { ids.last().copied() } else { None };
+        let mut out = vec![];
+        for id in ids {
+            if let Ok(v) = self.view(c, ctx, id, None, lang).await {
+                out.push(v);
+            }
+        }
+        Ok((out, next))
+    }
+
+    /// The statement of [`Store::query_in`] (ids in id order, at most `limit`, after `after`) with
+    /// its parameters; none when the caller may read no object of the type. For tests and
+    /// diagnosis (`EXPLAIN`).
+    #[doc(hidden)]
+    pub fn query_sql(&self, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
+        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500))
+    }
+
+    /// The statement of [`Store::query_origin`]. Each rights branch walks the type in id order
+    /// and stops at the limit, and so does their union: a query with a limit reads only as many
+    /// rows as it takes to find that many hits.
+    fn query_origin_sql(&self, ctx: &Ctx, t: &str, expr: &str, origin: i3cm_core::paths::Origin, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
+        let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
         if access.is_empty() {
-            return Ok((vec![], None));
+            return Ok(None);
         }
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = String::new();
@@ -816,15 +842,7 @@ impl Store {
         let branches = self.rights_branches(&access, ctx, &mut params)?;
         let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id LIMIT {limit})")).collect();
         let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
-        let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
-        let next = if ids.len() as i64 == limit { ids.last().copied() } else { None };
-        let mut out = vec![];
-        for id in ids {
-            if let Ok(v) = self.view(c, ctx, id, None, lang).await {
-                out.push(v);
-            }
-        }
-        Ok((out, next))
+        Ok(Some((sql, params)))
     }
 
     /// How many current objects of type `t` match a catalog filter for the caller, counted up to
