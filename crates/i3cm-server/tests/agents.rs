@@ -27,32 +27,44 @@ extern "C" fn stop_pg() {
 
 /// The database of these tests on the shared embedded server.
 fn db_url() -> String {
-    static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| {
-        std::thread::spawn(|| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let db = *DB.get_or_init(|| {
-                    std::thread::spawn(|| {
-                        let rt = tokio::runtime::Runtime::new().unwrap();
-                        rt.block_on(async {
-                            let db = EmbeddedDb::start(None).await.expect("embedded postgres");
-                            let st = db.pg.settings();
-                            *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
-                            unsafe { atexit(stop_pg) };
-                            &*Box::leak(Box::new(db))
-                        })
+    db_named("agents_test")
+}
+
+/// A database of the shared embedded server, created once.
+fn db_named(name: &'static str) -> String {
+    static URLS: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut urls = URLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, u)) = urls.iter().find(|(n, _)| *n == name) {
+        return u.clone();
+    }
+    let url = create_db(name);
+    urls.push((name, url.clone()));
+    url
+}
+
+fn create_db(name: &'static str) -> String {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = *DB.get_or_init(|| {
+                std::thread::spawn(|| {
+                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(async {
+                        let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                        let st = db.pg.settings();
+                        *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                        unsafe { atexit(stop_pg) };
+                        &*Box::leak(Box::new(db))
                     })
-                    .join()
-                    .unwrap()
-                });
-                db.database("agents_test").await.unwrap()
-            })
+                })
+                .join()
+                .unwrap()
+            });
+            db.database(name).await.unwrap()
         })
-        .join()
-        .unwrap()
     })
-    .clone()
+    .join()
+    .unwrap()
 }
 
 fn root() -> PathBuf {
@@ -95,6 +107,38 @@ fn setup() -> &'static (PathBuf, PathBuf) {
     })
 }
 
+/// The example component built against `i3cm:module@0.11.0` as `crew.wasm` and `crew2.wasm`, and
+/// a catalog with the modules `crew` and `crew2`; returns (catalog, modules directory).
+fn crew_setup() -> &'static (PathBuf, PathBuf) {
+    static S: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    S.get_or_init(|| {
+        unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") };
+        let root = root();
+        let ex = root.join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v11-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v11", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "building the example component against 0.11.0 failed");
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.11.0".len()).any(|w| w == b"i3cm:module/host@0.11.0"), "built against 0.11.0");
+        let out = std::env::temp_dir().join(format!("i3cm-crew-test-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let cat = out.join("catalog.json");
+        typecat(&cat, &[root.join("tests/modules/crew"), root.join("tests/modules/crew2")]);
+        for m in ["crew", "crew2"] {
+            std::fs::copy(&wasm, out.join(format!("{m}.wasm"))).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&target);
+        (cat, out)
+    })
+}
+
 fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
@@ -116,13 +160,24 @@ struct Env {
 impl Env {
     async fn new() -> Env {
         let (cat, dir) = setup();
+        Env::with(cat, dir, &db_url(), &["agents"]).await
+    }
+
+    /// The modules `crew` and `crew2` (the example component built against 0.11.0), on a database of
+    /// their own.
+    async fn crew() -> Env {
+        let (cat, dir) = crew_setup();
+        Env::with(cat, dir, &db_named("crew_test"), &["crew", "crew2"]).await
+    }
+
+    async fn with(cat: &Path, dir: &Path, url: &str, modules: &[&str]) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-agents-data-{}", Uuid::new_v4()));
-        let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
+        let store = Store::connect(url, i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         let init = store.init_tenant(&format!("p-{}", Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let e = Env { base: format!("http://{addr}"), token: init.token, store, tenant: init.tenant, root: init.root_room, http: reqwest::Client::new() };
-        for m in ["agents"] {
+        for m in modules {
             let (code, v) = e.call("POST", &e.token.clone(), &format!("/v1/modules/{m}/activate"), Some(json!({}))).await;
             assert_eq!(code, 200, "{v}");
         }
@@ -944,5 +999,371 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.invite(&pt, json!({"label": "after revoking", "mode": "read"})).await;
         assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// An operation of the module `crew` by the holder of `token`.
+async fn crew(e: &Env, token: &str, op: &str, body: Value) -> (u16, Value) {
+    e.call("POST", token, &format!("/v1/modules/crew/ops/{op}"), Some(body)).await
+}
+
+/// An operation of the module `crew2` by the holder of `token`.
+async fn crew2(e: &Env, token: &str, op: &str, body: Value) -> (u16, Value) {
+    e.call("POST", token, &format!("/v1/modules/crew2/ops/{op}"), Some(body)).await
+}
+
+fn uuid_at(v: &Value, key: &str) -> Uuid {
+    Uuid::parse_str(v[key].as_str().unwrap_or_else(|| panic!("no {key}: {v}"))).unwrap()
+}
+
+fn refused_with(code: u16, v: &Value, status: u16, error: &str) {
+    assert_eq!((code, v["error_id"].as_str()), (status, Some(error)), "{v}");
+}
+
+/// A module makes an agent account for the person who asks, as its carrier: in a room of its own
+/// tree, `origin` `module:crew`, that person its sponsor, no assignment. Redemption codes go to
+/// the sponsor only, from an operation marked `secretResult` (a repeat with the same key gets
+/// `idempotency.secret_result`, the store keeps only a marker); a new code ends the open one;
+/// the codes do not show in the invitation dialog. The module reads the account's state,
+/// switches it off and on, revokes its tokens and, in an operation of the guardian role, passes
+/// it to another sponsor. The kernel alone sets `origin`.
+#[test]
+fn a_module_makes_agent_accounts_for_the_person_who_asks() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let n = Uuid::new_v4().simple().to_string();
+        let (p, pt) = e.person(&format!("p-{n}"), &[]).await;
+        let (q, qt) = e.person(&format!("q-{n}"), &[]).await;
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "helper", "room": "crew/agents"})).await;
+        assert_eq!(code, 200, "{v}");
+        let a = uuid_at(&v, "account");
+        let origin: Option<String> = e.sql_one("SELECT \"origin\" FROM t_base_agentaccount WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await;
+        assert_eq!(origin.as_deref(), Some("module:crew"));
+        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew/agents'", &[&e.tenant]).await;
+        let lies: Uuid = e.sql_one("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await;
+        assert_eq!(lies, room);
+        let held: i64 = e.sql_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &a]).await;
+        assert_eq!(held, 0);
+        assert!(e.audit("agent.create").await.iter().any(|(_, t)| t.as_deref() == Some(a.to_string().as_str())));
+        // a room outside the module's tree; not as the carrier; a failure the module catches
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "x", "room": e.root.to_string()})).await;
+        refused_with(code, &v, 400, "agent.bad_room");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "x", "room": "crew/agents", "carrier": false})).await;
+        refused_with(code, &v, 400, "module.not_carrier");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "createCaught", "room": "crew/agents"})).await;
+        refused_with(code, &v, 400, "agent.bad_name");
+        let made: i64 = e.sql_one("SELECT count(*) FROM t_base_agentaccount WHERE tenant_id=$1 AND \"origin\"='module:crew' AND valid_to IS NULL", &[&e.tenant]).await;
+        assert_eq!(made, 1);
+
+        // redemption codes: once, for the sponsor, from a secretResult operation
+        let code_req = |key: &'static str| e.http.post(format!("{}/v1/modules/crew/ops/agentCode", e.base)).bearer_auth(&pt).header("Idempotency-Key", key).json(&json!({"action": "code", "account": a, "ttl": 30})).send();
+        let r = code_req("code-1").await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let c1: Value = r.json().await.unwrap();
+        assert!(c1["secret"].as_str().is_some_and(|s| !s.is_empty()) && c1["invitation"].is_string() && c1["expires"].is_string(), "{c1}");
+        let r = code_req("code-1").await.unwrap();
+        let again: Value = r.json().await.unwrap();
+        assert_eq!(again["error_id"].as_str(), Some("idempotency.secret_result"), "{again}");
+        let kept: Value = e.sql_one("SELECT response FROM idempotency WHERE tenant_id=$1 AND key='code-1'", &[&e.tenant]).await;
+        assert_eq!(kept, json!({"secretResult": true}));
+        assert!(e.audit("agent.code").await.iter().all(|(_, t)| t.as_deref() == Some(a.to_string().as_str())), "the audit names the account, never the secret");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "code", "account": a})).await;
+        refused_with(code, &v, 400, "module.secret_result_needed");
+        let (code, v) = crew(&e, &qt, "agentCode", json!({"action": "code", "account": a})).await;
+        refused_with(code, &v, 404, "agent.not_sponsor");
+        let (code, v) = crew(&e, &pt, "agentCode", json!({"action": "code", "account": a, "ttl": 61})).await;
+        refused_with(code, &v, 400, "invitation.ttl");
+        let (code, c2) = crew(&e, &pt, "agentCode", json!({"action": "code", "account": a, "ttl": 5})).await;
+        assert_eq!(code, 200, "{c2}");
+        let (code, v) = e.redeem(c1["secret"].as_str().unwrap()).await;
+        refused_with(code, &v, 401, "invitation.revoked");
+        let (code, r) = e.redeem(c2["secret"].as_str().unwrap()).await;
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(uuid_at(&r, "account"), a);
+        let ta = r["token"].as_str().unwrap().to_string();
+        let (code, v) = e.call("GET", &pt, "/v1/agent-invitations", None).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(0)), "not in the invitation dialog: {v}");
+
+        // the state of the account: for the sponsor (on the caller's handle), the guardian role and the carrier
+        let info = |token: String| {
+            let e = &e;
+            async move { crew(e, &token, "agentData", json!({"action": "info", "account": a, "carrier": false})).await }
+        };
+        let (code, v) = info(pt.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["active"].as_bool(), v["tokens"].as_i64(), v["attemptsAfterUse"].as_i64()), (Some(true), Some(1), Some(0)), "{v}");
+        assert!(v["redeemedAt"].is_string() && v["tokenExpires"].is_string(), "{v}");
+        assert_eq!(uuid_at(&v, "sponsor"), p);
+        let (code, v) = info(qt.clone()).await;
+        refused_with(code, &v, 404, "agent.not_found");
+        let (code, v) = info(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.redeem(c2["secret"].as_str().unwrap()).await;
+        assert_eq!(code, 401);
+        let (code, v) = crew(&e, &pt, "agentData", json!({"action": "info", "account": a})).await;
+        assert_eq!((code, v["attemptsAfterUse"].as_i64()), (200, Some(1)), "{v}");
+
+        // the agent acts with its token, but makes no agent account (no person's request)
+        let (code, v) = crew(&e, &ta, "echo", json!({})).await;
+        assert_eq!((code, v["me"].as_str()), (200, Some(a.to_string().as_str())), "{v}");
+        let (code, v) = crew(&e, &ta, "agent", json!({"action": "create", "name": "x", "room": "crew/agents"})).await;
+        refused_with(code, &v, 409, "agent.not_requested");
+
+        // off and on, then its tokens revoked
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": false})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(crew(&e, &ta, "echo", json!({})).await.0, 401);
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": true})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(crew(&e, &ta, "echo", json!({})).await.0, 200);
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "revoke", "account": a})).await;
+        assert_eq!((code, v["revoked"].as_i64()), (200, Some(1)), "{v}");
+        assert_eq!(crew(&e, &ta, "echo", json!({})).await.0, 401);
+
+        // another sponsor: only in an operation of the guardian role, only an active person
+        let (code, v) = crew(&e, &pt, "agentData", json!({"action": "sponsor", "account": a, "carrier": false})).await;
+        assert_eq!((code, v["sponsor"].as_str()), (200, Some(p.to_string().as_str())), "{v}");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "setSponsor", "account": a, "sponsor": q})).await;
+        refused_with(code, &v, 404, "rights.denied");
+        let (code, v) = crew(&e, &e.token, "agent", json!({"action": "setSponsor", "account": a, "sponsor": a})).await;
+        refused_with(code, &v, 400, "agent.bad_sponsor");
+        let (code, v) = crew(&e, &e.token, "agent", json!({"action": "setSponsor", "account": a, "sponsor": q})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = crew(&e, &e.token, "agentData", json!({"action": "sponsor", "account": a})).await;
+        assert_eq!((code, v["sponsor"].as_str()), (200, Some(q.to_string().as_str())), "{v}");
+        let (code, v) = info(pt.clone()).await;
+        refused_with(code, &v, 404, "agent.not_found");
+        let (code, v) = crew(&e, &pt, "agentCode", json!({"action": "code", "account": a})).await;
+        refused_with(code, &v, 404, "agent.not_sponsor");
+        let (code, v) = crew(&e, &qt, "agentCode", json!({"action": "code", "account": a})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // only the kernel sets `origin`
+        let (code, v) = e.admin("PATCH", &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"origin": "module:other"}}}))).await;
+        refused_with(code, &v, 409, "base.managed");
+        let (code, v) = e.order(&e.token, json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake-{n}"), "origin": "module:crew"}}}])).await;
+        refused_with(code, &v, 409, "base.managed");
+    });
+}
+
+/// An agent account of a module never grants: only the module's carrier and its sponsor make its
+/// assignments and memberships (not the administrator, not another person who may grant), never
+/// of a profile that moves, blocks, grants or administers (also with `profileRooms`); a granting
+/// or blocking profile through a group gives it nothing, and it issues no token for others. The
+/// administrator ends its assignments. The kernel records who switched it off: module code
+/// switches on only what it switched off, in a request of the sponsor; the administrator switches
+/// on the rest, never while the sponsor is inactive. When its sponsor is deactivated or deleted,
+/// so is it.
+#[test]
+fn an_agent_account_of_a_module_never_grants() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let n = Uuid::new_v4().simple().to_string();
+        // the sponsor holds the guardian role too: so the kernel's own limits let it reach the
+        // limits of a module agent
+        let (p, pt) = e.person(&format!("p-{n}"), &["crew:granter", "crew:worker", "base:admin"]).await;
+        let (q, qt) = e.person(&format!("q-{n}"), &["crew:granter", "crew:worker"]).await;
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "worker", "room": "crew/agents"})).await;
+        assert_eq!(code, 200, "{v}");
+        let a = uuid_at(&v, "account");
+        let (code, c) = crew(&e, &pt, "agentCode", json!({"action": "code", "account": a})).await;
+        assert_eq!(code, 200, "{c}");
+        let (code, r) = e.redeem(c["secret"].as_str().unwrap()).await;
+        assert_eq!(code, 200, "{r}");
+        let ta = r["token"].as_str().unwrap().to_string();
+        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew'", &[&e.tenant]).await;
+        let assign = |profile: &str, holder: Uuid| json!([{"op": "create", "ref": "x", "room": room, "types": {"base:Assignment": {"profile": profile}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": holder}]);
+        let carrier = |ops: Value| {
+            let (e, pt) = (&e, pt.clone());
+            async move { crew(e, &pt, "orderAsSystem", json!({"order": ops})).await }
+        };
+        // who: not another person who holds the profile and may grant
+        let (code, v) = e.order(&qt, assign("crew:worker", a)).await;
+        refused_with(code, &v, 404, "grant.agent_reserved");
+        assert_eq!(v["params"]["reason"].as_str(), Some("notSponsor"), "{v}");
+        let (code, v) = carrier(assign("crew:worker", a)).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(&pt, assign("crew:reader", a)).await;
+        assert_eq!(code, 200, "{v}");
+        let ra = Env::created(&v, "x");
+        // `profileRooms` from the sponsor in the guardian role, at the root: a permitted profile
+        // goes, a moving one does not
+        let at_root = |profile: &str| json!([{"op": "create", "ref": "x", "types": {"base:Assignment": {"profile": profile, "profileRooms": true}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": a}]);
+        let (code, v) = e.order(&pt, at_root("crew:reader")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(&pt, at_root("crew:mover")).await;
+        refused_with(code, &v, 404, "grant.agent_reserved");
+        // what: no moving, blocking or granting profile, also not from the carrier; no
+        // administration, also not from a sponsor in the guardian role
+        for profile in ["crew:mover", "crew:keeper", "crew:deputy", "crew:granter"] {
+            let (code, v) = carrier(assign(profile, a)).await;
+            refused_with(code, &v, 404, "grant.agent_reserved");
+            assert_eq!(v["params"]["reason"].as_str(), Some("reserved"), "{profile}: {v}");
+        }
+        let (code, v) = e.order(&pt, json!([{"op": "create", "ref": "x", "types": {"base:Assignment": {"profile": "base:admin"}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": a}])).await;
+        refused_with(code, &v, 404, "grant.agent_reserved");
+        assert_eq!(v["params"]["reason"].as_str(), Some("admin"), "{v}");
+        // memberships: the carrier, not the administrator; a granting profile of the group gives nothing
+        let g = e.group(&format!("g-{n}"), &[]).await;
+        let (code, v) = e.add_member(&e.token, g, a).await;
+        refused_with(code, &v, 404, "grant.agent_reserved");
+        let (code, v) = carrier(json!([
+            {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
+            {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": g},
+            {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": a}
+        ]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        e.assign("crew:granter", g, None, false).await;
+        // a block through the group gives nothing either: the agent deletes what it may delete
+        e.assign("crew:keeper", g, Some(room), false).await;
+        let (code, v) = e.order(&ta, json!([{"op": "create", "ref": "t", "room": room, "types": {"crew:Task": {"title": "kept?"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(&ta, json!([{"op": "delete", "id": Env::created(&v, "t")}])).await;
+        assert_eq!(code, 200, "a block through a group does not act for a module agent: {v}");
+        let (code, v) = e.order(&ta, assign("crew:reader", q)).await;
+        assert_eq!(code, 404, "the agent grants nothing: {v}");
+        let (code, v) = e.call("POST", &ta, "/v1/tokens", Some(json!({"account": q}))).await;
+        assert_eq!(code, 404, "no token for others: {v}");
+        // it works where it is assigned
+        let (code, v) = e.order(&ta, json!([{"op": "create", "room": room, "types": {"crew:Task": {"title": "done by the agent"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // the administrator ends one of its assignments
+        let (code, v) = e.order(&e.token, json!([{"op": "delete", "id": ra}])).await;
+        assert_eq!(code, 200, "{v}");
+
+        // switched off by the administrator: module code does not switch it on again, the
+        // administrator does
+        let active = || {
+            let e = &e;
+            async move {
+                let (code, v) = crew(e, &e.token, "agentData", json!({"action": "info", "account": a})).await;
+                assert_eq!(code, 200, "{v}");
+                v["active"].as_bool().unwrap()
+            }
+        };
+        let off_by = || {
+            let e = &e;
+            async move { e.sql_one::<Option<String>>("SELECT \"deactivatedBy\" FROM t_base_agentaccount WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await }
+        };
+        e.deactivate(a, true).await;
+        assert_eq!(off_by().await.as_deref(), Some("admin"));
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": true})).await;
+        refused_with(code, &v, 409, "agent.deactivated_outside");
+        e.deactivate(a, false).await;
+        assert!(active().await);
+        // only the sponsor's request switches it on, and only what the module switched off
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": false})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(off_by().await.as_deref(), Some("module"));
+        let (code, v) = crew(&e, &qt, "agent", json!({"action": "switch", "account": a, "active": true})).await;
+        refused_with(code, &v, 404, "agent.not_sponsor");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": true})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // its sponsor deactivated: so is it; neither the module nor the administrator switches
+        // it on while the sponsor is off, and afterwards only the administrator
+        e.deactivate(p, true).await;
+        assert!(!active().await);
+        assert_eq!(off_by().await.as_deref(), Some("sponsor"));
+        let (code, v) = e.admin("PATCH", &format!("/v1/objects/{a}"), Some(json!({"types": {"base:Account": {"deactivated": false}}}))).await;
+        refused_with(code, &v, 409, "agent.sponsor_inactive");
+        let (code, v) = e.admin("PATCH", &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"deactivatedBy": "module"}}}))).await;
+        refused_with(code, &v, 409, "base.managed");
+        e.deactivate(p, false).await;
+        assert!(!active().await, "stays off when the sponsor comes back");
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": true})).await;
+        refused_with(code, &v, 409, "agent.deactivated_outside");
+        e.deactivate(a, false).await;
+        assert!(active().await);
+        assert_eq!(crew(&e, &ta, "echo", json!({})).await.0, 200);
+
+        // its sponsor deleted: so is it switched off
+        let (code, v) = crew(&e, &qt, "agent", json!({"action": "create", "name": "of q", "room": "crew/agents"})).await;
+        assert_eq!(code, 200, "{v}");
+        let b = uuid_at(&v, "account");
+        let (code, v) = e.admin("DELETE", &format!("/v1/objects/{q}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = crew(&e, &e.token, "agentData", json!({"action": "info", "account": b})).await;
+        assert_eq!((code, v["active"].as_bool()), (200, Some(false)), "{v}");
+    });
+}
+
+/// Only a person's own request, with a token not made in a browser session, makes an agent
+/// account or gets its code: not the device cookie, not a hook, not a schedule, not a call from
+/// another module (either way), not a data source. A second module's carrier reads, switches,
+/// revokes, hands out and assigns nothing of the first module's accounts. A person sponsors at
+/// most 20 agent accounts of one module.
+#[test]
+fn only_the_persons_own_request_makes_agent_accounts() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let n = Uuid::new_v4().simple().to_string();
+        let (_p, pt) = e.person(&format!("p-{n}"), &["crew:worker"]).await;
+        let create = json!({"action": "create", "name": "x", "room": "crew/agents"});
+        // the device cookie, or a token made through it
+        let cookie = e.cookie(&pt).await;
+        let (code, v) = e.with_cookie("POST", &cookie, "/v1/modules/crew/ops/agent", Some(create.clone())).await;
+        refused_with(code, &v, 403, "agent.token_required");
+        let (code, v) = e.with_cookie("POST", &cookie, "/v1/tokens", Some(json!({"label": "from the browser"}))).await;
+        assert_eq!(code, 200, "{v}");
+        let tainted = v["token"].as_str().unwrap_or_else(|| panic!("no token: {v}")).to_string();
+        let (code, v) = crew(&e, &tainted, "agent", create.clone()).await;
+        refused_with(code, &v, 403, "agent.token_required");
+        // a hook of the person's own order
+        let (code, v) = e.order(&pt, json!([{"op": "create", "types": {"crew:Trigger": {"title": "hook"}}}])).await;
+        refused_with(code, &v, 409, "agent.not_requested");
+        // a call from another module, either way
+        let (code, v) = crew2(&e, &pt, "callAny", json!({"op": "crew:agent", "params": create})).await;
+        refused_with(code, &v, 409, "agent.not_requested");
+        let (code, v) = crew(&e, &pt, "callAny", json!({"op": "crew2:agent", "params": create})).await;
+        assert_eq!(code, 409, "{v}");
+        // a data source (and so a view provider) has a handle that only reads
+        let (code, v) = crew(&e, &pt, "agentData", create.clone()).await;
+        refused_with(code, &v, 400, "module.read_only");
+        let made: i64 = e.sql_one("SELECT count(*) FROM t_base_agentaccount WHERE tenant_id=$1 AND \"origin\" LIKE 'module:%' AND valid_to IS NULL", &[&e.tenant]).await;
+        assert_eq!(made, 0, "nothing was made");
+
+        // the person's own request makes it; the second module touches none of it
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let a = uuid_at(&v, "account");
+        for (op, body) in [
+            ("agent", json!({"action": "info", "account": a})),
+            ("agent", json!({"action": "sponsor", "account": a})),
+            ("agent", json!({"action": "switch", "account": a, "active": false})),
+            ("agent", json!({"action": "revoke", "account": a})),
+            ("agentCode", json!({"action": "code", "account": a})),
+            ("agent", json!({"action": "setSponsor", "account": a, "sponsor": a})),
+        ] {
+            let (code, v) = crew2(&e, &pt, op, body.clone()).await;
+            assert_eq!(code, 404, "{body}: {v}");
+            assert!(matches!(v["error_id"].as_str(), Some("agent.not_found") | Some("rights.denied")), "{body}: {v}");
+        }
+        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew2'", &[&e.tenant]).await;
+        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": [{"op": "create", "ref": "x", "room": room, "types": {"base:Assignment": {"profile": "crew2:helper"}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": a}]})).await;
+        refused_with(code, &v, 404, "grant.agent_reserved");
+        assert_eq!(v["params"]["reason"].as_str(), Some("notSponsor"), "{v}");
+
+        // at most 20 per person and module
+        for i in 1..20 {
+            let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": format!("x{i}"), "room": "crew/agents"})).await;
+            assert_eq!(code, 200, "{i}: {v}");
+        }
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        refused_with(code, &v, 409, "agent.module_limit");
+    });
+}
+
+/// A schedule runs as the module's carrier, never for a person: it makes no agent account.
+#[test]
+fn a_schedule_makes_no_agent_account() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let dev = e.store.init_tenant_with(&format!("dev-{}", Uuid::new_v4()), "admin", true).await.unwrap();
+        let (code, v) = e.call("POST", &dev.token, "/v1/modules/crew/activate", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.call("POST", &dev.token, "/v1/modules/crew/schedules/agentTick/run", Some(json!({}))).await;
+        refused_with(code, &v, 409, "agent.not_requested");
     });
 }

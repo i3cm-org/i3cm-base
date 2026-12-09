@@ -15,6 +15,8 @@ v06 = []
 v09 = []
 # build against i3cm:module@0.10.0 (wit-0.10), with `search`, `qr` and `may` with a fallback room
 v10 = []
+# build against i3cm:module@0.11.0 (wit-0.11): as v10, with the agent accounts of the module
+v11 = ["v10"]
 
 [dependencies]
 wit-bindgen = "0.63"

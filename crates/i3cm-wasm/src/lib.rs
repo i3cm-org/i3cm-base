@@ -37,8 +37,20 @@ wasmtime::component::bindgen!({
 
 use i3cm::module::host::{Host, HostConnection, WorkerInput};
 
+/// The world `i3cm:module@0.10.0` (`wit/compat`): components built against 0.10 keep running.
+/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
+mod v10 {
+    wasmtime::component::bindgen!({
+        path: "../../wit/compat/module-0.10.0.wit",
+        world: "module",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: { "i3cm:module/host.connection": super::ConnRep },
+    });
+}
+
 /// The world `i3cm:module@0.9.0` (`wit/compat`): components built against 0.9 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
 mod v09 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.9.0.wit",
@@ -50,7 +62,7 @@ mod v09 {
 }
 
 /// The world `i3cm:module@0.8.0` (`wit/compat`): components built against 0.8 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
 mod v08 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.8.0.wit",
@@ -62,7 +74,7 @@ mod v08 {
 }
 
 /// The world `i3cm:module@0.7.0` (`wit/compat`): components built against 0.7 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.10 implementation
+/// Their `connection` is the same host resource; every function goes to the 0.11 implementation
 /// (the strings `put-upload` and `run-worker` answer are tickets there too).
 mod v07 {
     wasmtime::component::bindgen!({
@@ -75,7 +87,7 @@ mod v07 {
 }
 
 /// The world `i3cm:module@0.6.6` (`wit/compat`): components built against 0.6 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.10 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
 mod v06 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.6.6.wit",
@@ -113,6 +125,19 @@ pub struct ConnRep {
     /// Why the handle may only read: a hook before the write, or a data source (or a frame it
     /// called).
     read_only: &'static str,
+    /// What the request the frame runs in brings (the person who made it, and whether its
+    /// operation keeps no answer), for the agent accounts of the module.
+    asked: Asked,
+}
+
+/// What the request a frame runs in brings to module code: the person who made it (only for the
+/// operation the request started and what it calls of its own module, as itself or as its
+/// carriers; never for hooks, schedules, generators or other modules), and whether that operation
+/// is marked `secretResult`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asked {
+    requester: Option<i3cm_store::module_agents::Requester>,
+    secret: bool,
 }
 
 /// The order shared by all frames.
@@ -264,6 +289,29 @@ pub struct Runtime {
     workers: Arc<worker::Workers>,
 }
 
+/// An account id given to a host function.
+fn account_id(s: &str) -> Option<Uuid> {
+    Uuid::parse_str(s.trim()).ok()
+}
+
+fn bad_account(s: &str) -> BaseError {
+    BaseError::invalid("object.bad_id", "not a UUID").with("id", s.to_string())
+}
+
+/// The end of a writing function for the agent accounts of a module: an audit line `action`
+/// naming its target (an account, never a secret); a failure aborts the whole order, as a failed
+/// `order` does (what was written stays in the open transaction).
+async fn agent_done<T>(order: &Shared, sess: &mut Session, c: &ConnRep, action: &str, res: IResult<(T, Option<String>)>) -> std::result::Result<T, String> {
+    let res = match res {
+        Ok((out, target)) => sess.audit(&c.ctx, c.depth as i32, Some(&c.module), Some(&c.op), action, target.as_deref()).await.map(|()| out),
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| {
+        order.fail(&e);
+        err(e)
+    })
+}
+
 /// A kernel error handed to module code, with the status it answers with (so it keeps it when
 /// the module passes it on unchanged).
 fn err(e: BaseError) -> String {
@@ -295,6 +343,8 @@ impl Runtime {
         let mut linker: Linker<HostState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+        v10::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.10): {e}")))?;
         v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
         v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
         v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
@@ -379,6 +429,12 @@ impl Runtime {
         self.inner.compiled
     }
 
+    /// Whether operation `op` of `module` is marked `secretResult`: its answer is never kept
+    /// (idempotency store, generator runs).
+    pub fn secret_result(&self, module: &str, op: &str) -> bool {
+        op_def(&self.inner.model, module, op).is_some_and(|d| d.secret_result)
+    }
+
     fn declared(&self, module: &str, op: &str) -> bool {
         self.inner.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op))
     }
@@ -450,7 +506,9 @@ impl Runtime {
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
     /// The answer is the module's own; what the order wrote stays out of it.
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
-        Ok(self.run_in_reporting(session, ctx, module, op, params).await?.0)
+        let v = self.run_in_reporting(session, ctx, module, op, params).await?.0;
+        // a schedule or generator keeps no secret: nobody asked for it
+        Ok(if self.secret_result(module, op) { i3cm_store::uploads::secret_result_answer() } else { v })
     }
 
     /// Run an operation inside an already open session; also returns what the order wrote.
@@ -503,8 +561,9 @@ impl Runtime {
         }
         let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, true).await?;
         let mut c = ctx.clone();
-        // the answer is recorded with the data: a repeat after a crash finds it
-        session.set_answer(v.clone());
+        // the answer is recorded with the data: a repeat after a crash finds it; an answer with a
+        // secret only as the marker (a repeat answers `idempotency.secret_result`)
+        session.set_answer(if self.secret_result(module, op) { i3cm_store::uploads::secret_result_answer() } else { v.clone() });
         let done = session.finish(&self.store, &mut c, true).await?;
         Ok((v, done.written))
     }
@@ -596,8 +655,12 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
 /// `grant`: the frame is the operation a request started (not a hook); kept for callers, tickets
 /// need no grant.
 async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value, grant: bool) -> IResult<(Session, Value)> {
+    let _ = grant;
     let order = shared_with(inner, store, session);
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), grant).await;
+    // the person who made the request (not an agent a person invited, not the kernel)
+    let requester = (ctx.requested && ctx.delegated.is_none() && !ctx.me().is_nil()).then(|| i3cm_store::module_agents::Requester { account: ctx.me(), guardian: ctx.subject.guardian, session: ctx.session });
+    let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), asked).await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
@@ -765,7 +828,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         return Err(e.with("op", name));
     }
     let order = shared_within(inner, store, session, budget, Some(PROVIDER_MEMORY));
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), false).await;
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), Asked::default()).await;
     if let Some(session) = order.session.lock().await.take() {
         session.discard_staged(store);
         session.abort().await;
@@ -1544,7 +1607,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), false)).await {
+    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), Asked::default())).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
@@ -1553,7 +1616,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, grant: bool) -> wasmtime::Result<std::result::Result<String, String>> {
+async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, asked: Asked) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let limits = match order.memory {
         Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
@@ -1579,12 +1642,10 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     let source = rt.model.catalog.modules.iter().any(|m| m.name == module && m.operations.iter().any(|o| o.name == op && o.data_source));
     let read_only = if source { "data source" } else { reason };
     let writable = writable && !source;
-    // tickets need no grant: whoever holds one may attach it, the rights on the object decide
-    let _ = grant;
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
     ctx.subject = ctx.subject.for_module(&module);
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only })?;
+    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -1807,9 +1868,11 @@ impl HostState {
             return Ok(Err(err(e.with("op", op.clone()))));
         }
         let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
+        // the request's person reaches only operations of the same module
+        let asked = if module == c.module { c.asked } else { Asked::default() };
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params, false)).await
+        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params, asked)).await
     }
 
     async fn call_data_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1892,6 +1955,47 @@ impl HostState {
         let mut v = out.value;
         v["files"] = Value::Array(files);
         Ok(v.to_string())
+    }
+
+    /// A failure of one of the writing functions for the agent accounts of the module: it aborts
+    /// the whole order, as a failed `order` does, also when module code catches it.
+    fn abort(&self, e: BaseError) -> String {
+        self.order.fail(&e);
+        err(e)
+    }
+
+    /// The handle for one of the writing functions for the agent accounts of the module: it may
+    /// write (`module.read_only` otherwise, which aborts the order).
+    fn writer(&self, s: &Resource<ConnRep>) -> wasmtime::Result<std::result::Result<ConnRep, String>> {
+        let c = self.conn(s)?;
+        if !c.writable {
+            let e = BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only);
+            return Ok(Err(self.abort(e)));
+        }
+        Ok(Ok(c))
+    }
+
+    /// An account id given to a writing function (`object.bad_id` otherwise, which aborts the
+    /// order).
+    fn account_arg(&self, s: &str) -> std::result::Result<Uuid, String> {
+        account_id(s).ok_or_else(|| self.abort(bad_account(s)))
+    }
+
+    /// `deactivate-account` and `activate-account`.
+    async fn set_agent_active(&mut self, s: Resource<ConnRep>, account: String, active: bool) -> wasmtime::Result<std::result::Result<(), String>> {
+        let c = match self.writer(&s)? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let order = self.order.clone();
+        let mut g = order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_set_agent_active(sess, &c.ctx, &c.module, c.asked.requester, account, active).await.map(|_| ((), Some(account.to_string())));
+        Ok(agent_done(&order, sess, &c, if active { "agent.activate" } else { "agent.deactivate" }, res).await)
     }
 
     /// The handle.
@@ -2096,8 +2200,8 @@ impl HostConnection for HostState {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
-        let read_only = c.read_only;
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only })?))
+        let (read_only, asked) = (c.read_only, c.asked);
+        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only, asked })?))
     }
 
     async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -2253,6 +2357,97 @@ impl HostConnection for HostState {
         let g = order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
         Ok(order.store.settings_for_code(sess.client(), &c.ctx, &c.module).await.map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn create_agent_account(&mut self, s: Resource<ConnRep>, name: String, room: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = match self.writer(&s)? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let order = self.order.clone();
+        let mut g = order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_create_agent_account(sess, &c.ctx, &c.module, c.asked.requester, &name, &room).await.map(|id| (id.to_string(), Some(id.to_string())));
+        Ok(agent_done(&order, sess, &c, "agent.create", res).await)
+    }
+
+    async fn issue_redeem_code(&mut self, s: Resource<ConnRep>, account: String, ttl_minutes: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = match self.writer(&s)? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        if !c.asked.secret {
+            let e = BaseError::invalid("module.secret_result_needed", "a redemption code is issued only in an operation marked secretResult, whose answer the kernel never keeps")
+                .with("op", format!("{}:{}", c.module, c.op))
+                .hint("mark the operation the request starts `secretResult: true`");
+            return Ok(Err(self.abort(e)));
+        }
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let order = self.order.clone();
+        let mut g = order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        // the audit line names the account, never the secret
+        let res = order.store.module_issue_redeem_code(sess, &c.ctx, &c.module, c.asked.requester, account, i64::from(ttl_minutes)).await.map(|v| (v.to_string(), Some(account.to_string())));
+        Ok(agent_done(&order, sess, &c, "agent.code", res).await)
+    }
+
+    async fn deactivate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
+        self.set_agent_active(s, account, false).await
+    }
+
+    async fn activate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
+        self.set_agent_active(s, account, true).await
+    }
+
+    async fn revoke_tokens(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<u32, String>> {
+        let c = match self.writer(&s)? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let order = self.order.clone();
+        let mut g = order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_revoke_agent_tokens(sess, &c.ctx, &c.module, account).await.map(|n| (u32::try_from(n).unwrap_or(u32::MAX), Some(account.to_string())));
+        Ok(agent_done(&order, sess, &c, "agent.revoke_tokens", res).await)
+    }
+
+    async fn account_info(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let Some(account) = account_id(&account) else { return Ok(Err(err(bad_account(&account)))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        Ok(self.order.store.module_agent_info(sess.client(), &c.ctx, &c.module, account).await.map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn sponsor_of(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<Option<String>, String>> {
+        let c = self.conn(&s)?;
+        let Some(account) = account_id(&account) else { return Ok(Err(err(bad_account(&account)))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        Ok(self.order.store.module_sponsor_of(sess.client(), &c.ctx, &c.module, account).await.map(|o| o.map(|u| u.to_string())).map_err(err))
+    }
+
+    async fn set_sponsor(&mut self, s: Resource<ConnRep>, account: String, sponsor: String) -> wasmtime::Result<std::result::Result<(), String>> {
+        let c = match self.writer(&s)? {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (account, sponsor) = match (self.account_arg(&account), self.account_arg(&sponsor)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
+        let order = self.order.clone();
+        let mut g = order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_set_sponsor(sess, &c.ctx, &c.module, c.asked.requester, account, sponsor).await.map(|_| ((), Some(format!("{account} -> {sponsor}"))));
+        Ok(agent_done(&order, sess, &c, "agent.set_sponsor", res).await)
     }
 
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
@@ -2510,6 +2705,90 @@ impl v09::i3cm::module::host::HostConnection for HostState {
     }
     async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::search(self, s, request).await
+    }
+    async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
+        HostConnection::drop(self, rep).await
+    }
+}
+
+impl v10::i3cm::module::host::Host for HostState {}
+
+/// 0.10 components: the same functions as 0.11, without the agent accounts of the module.
+impl v10::i3cm::module::host::HostConnection for HostState {
+    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
+        HostConnection::me(self, s).await
+    }
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::get(self, s, id).await
+    }
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::query(self, s, t, filter).await
+    }
+    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::ends(self, s, id, end, offset, limit).await
+    }
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::order(self, s, ops).await
+    }
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call(self, s, op, params).await
+    }
+    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+        HostConnection::impersonate(self, s, carrier).await
+    }
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::rooms(self, s).await
+    }
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::content(self, s, id).await
+    }
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::text(self, s, id, text_type).await
+    }
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::upload(self, s, handle).await
+    }
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::put_upload(self, s, data).await
+    }
+    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::content_ticket(self, s, id).await
+    }
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::generator(self, s, request).await
+    }
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
+        HostConnection::may(self, s, id, art, fallback).await
+    }
+    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::room_children(self, s, room, limit, cursor).await
+    }
+    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call_data(self, s, op, params).await
+    }
+    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v10::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs
+            .into_iter()
+            .map(|i| WorkerInput {
+                name: i.name,
+                object: i.object,
+                ticket: i.ticket,
+                media_type: i.media_type,
+            })
+            .collect();
+        HostConnection::run_worker(self, s, name, task, inputs).await
+    }
+    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::aspect_data(self, s, aspect, node).await
+    }
+    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::search(self, s, request).await
+    }
+    async fn qr(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::qr(self, s, request).await
+    }
+    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::person_settings(self, s).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await

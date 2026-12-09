@@ -1065,7 +1065,10 @@ impl Exec<'_> {
     ///   `read` (`agent.read_only`);
     /// - nobody adds a delegated account to a group (`grant.reserved`);
     /// - `origin` and the sponsor of an agent are the kernel's to set (`base.managed`); `mask` is
-    ///   `read` or nothing.
+    ///   `read` or nothing; `origin` of any agent account is the kernel's alone;
+    /// - an assignment or membership for an agent account a module made (`origin` `module:<m>`) is
+    ///   made by that module's carrier or the account's sponsor only, never of a profile that
+    ///   administers, grants, places, removes or blocks (`grant.agent_reserved`).
     async fn check_delegated(&self, op: &Op) -> Result<()> {
         let kernel = self.ctx.subject.kernel();
         let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g));
@@ -1077,6 +1080,56 @@ impl Exec<'_> {
                     .with("reason", "delegated"),
             }
         };
+        // `origin` and `deactivatedBy` of an agent account are the kernel's to set: a create
+        // leaves them empty, an update or attach leaves them as they are
+        if !kernel {
+            const MANAGED: [&str; 2] = ["origin", "deactivatedBy"];
+            let empty = |v: &Value| v.is_null() || v.as_str() == Some("");
+            let agent = |t: &str| self.m.is_a(t, crate::module_agents::AGENT_ACCOUNT_TYPE);
+            let changes: Vec<(Option<&str>, &str, &Map<String, Value>)> = match op {
+                Op::Create { types, .. } => types.iter().filter(|(t, _)| agent(t)).map(|(t, v)| (None, t.as_str(), v)).collect(),
+                Op::Update { id, types } => types.iter().filter(|(t, _)| agent(t)).map(|(t, v)| (Some(id.as_str()), t.as_str(), v)).collect(),
+                Op::Attach { id, type_name, values } if agent(type_name) => vec![(Some(id.as_str()), type_name.as_str(), values)],
+                _ => vec![],
+            };
+            for (id, t, v) in changes {
+                for attr in MANAGED {
+                    let Some(given) = v.get(attr) else { continue };
+                    let same = match id.map(|i| self.resolve(i)) {
+                        None => empty(given),
+                        Some(Ok(obj)) => {
+                            let stored = self.agent_attr(obj, attr).await?;
+                            match given.as_str() {
+                                Some(g) if !g.is_empty() => stored.as_deref() == Some(g),
+                                _ => empty(given) && stored.as_deref().is_none_or(str::is_empty),
+                            }
+                        }
+                        Some(Err(_)) => empty(given),
+                    };
+                    if !same {
+                        return Err(managed(t).with("attribute", attr));
+                    }
+                }
+            }
+            // an agent account of a module comes back only while its sponsor is active
+            if let Op::Update { id, types } = op
+                && types.iter().any(|(t, v)| self.m.is_a(t, "base:Account") && v.get("deactivated").is_some_and(|d| d == &Value::Bool(false) || d.is_null()))
+                && let Ok(obj) = self.resolve(id)
+                && self.store.agent_origin(self.tx, self.tenant(), obj).await?.is_some()
+                && !self.store.account_active(self.tx, self.tenant(), obj).await?
+            {
+                let sponsor = self.store.sponsor_on(self.tx, self.tenant(), obj).await?;
+                let active = match sponsor {
+                    Some(sp) => self.store.is_human(self.tx, self.tenant(), sp).await?,
+                    None => false,
+                };
+                if !active {
+                    return Err(BaseError::conflict("agent.sponsor_inactive", "an agent account of a module comes back only while its sponsor is active")
+                        .with("account", obj.to_string())
+                        .hint("activate the sponsor first, or have the module pass the account to another sponsor (set-sponsor)"));
+                }
+            }
+        }
         match op {
             Op::Create { types, .. } => {
                 if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| self.ctx.delegated.is_some()) {
@@ -1110,7 +1163,14 @@ impl Exec<'_> {
                     return Err(managed("base:AgentAccount").with("reference", reference.clone()));
                 }
                 if reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER {
-                    let Some(target) = self.resolve(to).ok().filter(|t| !self.new_objects.contains(t)) else { return Ok(()) };
+                    let Ok(target) = self.resolve(to) else { return Ok(()) };
+                    // an agent account of a module (also one made in this order)
+                    if let Some(origin) = self.store.agent_origin(self.tx, self.tenant(), target).await? {
+                        return self.check_module_agent_grant(reference, from, target, &origin).await;
+                    }
+                    if self.new_objects.contains(&target) {
+                        return Ok(());
+                    }
                     let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
                     let reserved = |why: &str| {
                         BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
@@ -1136,6 +1196,50 @@ impl Exec<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// An assignment or membership for an agent account a module made (`origin` `module:<m>`):
+    /// only a carrier of that module or the account's sponsor (a person acting as such) makes it,
+    /// not even a tenant administrator; an assignment never of a profile that carries `grant`,
+    /// `place`, `remove`, a block or the guardian role, or of administration
+    /// (`grant.agent_reserved`).
+    async fn check_module_agent_grant(&self, reference: &str, from: &str, target: Uuid, origin: &str) -> Result<()> {
+        let module = origin.strip_prefix(crate::module_agents::ORIGIN_PREFIX).unwrap_or_default();
+        if !self.ctx.subject.kernel() {
+            let me = self.ctx.me();
+            let carrier = self.ctx.order.as_module && self.store.is_carrier_of(self.tx, self.tenant(), module, me).await?;
+            let sponsor = self.ctx.delegated.is_none() && !me.is_nil() && self.store.sponsor_on(self.tx, self.tenant(), target).await? == Some(me);
+            if !carrier && !sponsor {
+                return Err(crate::module_agents::agent_reserved(target, "notSponsor")
+                    .with("module", module.to_string())
+                    .hint("a carrier of the module or the sponsor of the agent account makes its assignments and memberships"));
+            }
+        }
+        if reference == ASSIGNMENT_HOLDER {
+            let a = self.resolve(from)?;
+            if let Some(g) = self.grant_of_any(a).await?
+                && let Some(why) = self.store.module_agent_excluded(self.tx, self.tenant(), &g.profile).await?
+            {
+                return Err(crate::module_agents::agent_reserved(target, why).with("profile", g.profile.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A text attribute of agent account `id` as it is in this order (`None`: empty or no account).
+    async fn agent_attr(&self, id: Uuid, attr: &str) -> Result<Option<String>> {
+        let Some(t) = self.m.type_def(crate::module_agents::AGENT_ACCOUNT_TYPE) else { return Ok(None) };
+        if !t.attributes.iter().any(|a| a.name == attr) {
+            return Ok(None);
+        }
+        let at = type_table(t);
+        Ok(self
+            .tx
+            .query_opt(&format!("SELECT \"{attr}\" FROM {at} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1"), &[&self.tenant(), &id])
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get::<_, Option<String>>(0))
+            .filter(|v| !v.is_empty()))
     }
 
     /// The mask of assignment `id` as it is in this order.

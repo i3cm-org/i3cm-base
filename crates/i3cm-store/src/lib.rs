@@ -16,6 +16,7 @@ pub mod hosts;
 pub mod installs;
 pub mod invitations;
 pub mod leases;
+pub mod module_agents;
 pub mod context;
 pub mod credentials;
 pub mod defaultview;

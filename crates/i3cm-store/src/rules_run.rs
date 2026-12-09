@@ -588,6 +588,7 @@ impl Store {
             requested: false,
             delegated: None,
             pane_op: None,
+            session: false,
             token: None,
         })
     }

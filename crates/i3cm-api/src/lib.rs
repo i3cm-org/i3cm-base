@@ -103,6 +103,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
     // the account asks itself (not module code in its name)
     ctx.requested = true;
+    ctx.session = auth.taints();
     // what the order writes names the token (id and label)
     ctx.token = Some(auth.token);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
@@ -243,7 +244,9 @@ struct Mods {
 /// controller's long poll `GET /v1/operator/hosts/me/events`), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
-/// (`/v1/agent-invitations`: agents a person invites with a copy of their rights).
+/// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
+/// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
+/// operations marked `secretResult`).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -258,6 +261,7 @@ pub const FEATURES: &[&str] = &[
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
+    "module-agents",
     "operator-tenant",
     "solo-http",
     "ui-pages",
@@ -1039,7 +1043,9 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     if let files::Idem::Key(k) = &idem {
         ctx.order.idem = Some(k.clone());
     }
-    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+    // an answer with a secret is not kept for a repeat
+    let secret = rt.secret_result(&name, &op);
+    files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
         match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
             other => other,
@@ -2133,7 +2139,8 @@ async fn aspect_function(State(m): State<Mods>, h: HeaderMap, Path(a): Path<Stri
         ctx.order.idem = Some(k.clone());
     }
     let (module, name) = (module.to_string(), name.to_string());
-    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+    let secret = rt.secret_result(&module, &name);
+    files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
         match rt.run_op(&ctx, &module, &name, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &module, &name, &params, Some("api")).await,
             other => other,

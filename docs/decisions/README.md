@@ -47,7 +47,8 @@ New records start from [the template](0000-template.md).
 | [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) | Unsigned packages need a switch of their own; module code is precompiled like workers | proposed |
 | [0038](0038-command-line-and-controller-contract.md) | The command line and the controller's routes are a contract with fixed codes and an audit trail | proposed |
 | [0039](0039-development-mode-later-per-tenant-and-one-way.md) | Development mode can be switched on later, per tenant, and never off | proposed |
+| [0040](0040-modules-make-agent-accounts-for-the-person-who-asks.md) | Modules make agent accounts for the person who asks; secret answers are never kept | proposed |
 
-@14 to 0022, 0024 to 0035 and 0037 to 0039 (0036 is reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0035 and 0037 to 0040 (0036 is reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

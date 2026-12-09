@@ -470,6 +470,8 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("typecat.foreign_carrier", "an operation may only impersonate carriers of its own module", { module: mod.name, operation: o.name, carrier: c });
         if (o.hookOnly === true && o.dataSource === true)
           throw new CatError("typecat.hook_only_data_source", "an operation for hooks only is no data source", { module: mod.name, operation: o.name });
+        if (o.secretResult === true && (o.dataSource === true || o.hookOnly === true))
+          throw new CatError("typecat.secret_result", "an operation marked secretResult answers a request: it is no data source and not for hooks only", { module: mod.name, operation: o.name });
         if ((o.directOnly === true || o.humanOnly === true) && o.hookOnly === true)
           throw new CatError("typecat.direct_only_hook", "an operation only a request starts is not for hooks only", { module: mod.name, operation: o.name });
         const out = { name: o.name, impersonates: imp };
@@ -477,6 +479,7 @@ export function buildCatalog(typesDir, opts = {}) {
         if (o.hookOnly === true) out.hookOnly = true;
         if (o.directOnly === true) out.directOnly = true;
         if (o.humanOnly === true) out.humanOnly = true;
+        if (o.secretResult === true) out.secretResult = true;
         return out;
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
@@ -524,6 +527,8 @@ export function buildCatalog(typesDir, opts = {}) {
         for (const op of [p.show, p.keys]) {
           if (!opNames.has(op)) throw new CatError("pane.unknown_operation", "show and keys of a pane provider name operations of its module", { module: mod.name, op });
           if (!direct(op)) throw new CatError("pane.not_direct", "the operations behind a pane are directOnly (or humanOnly)", { module: mod.name, op });
+          if (mod.operations.some((o) => o.name === op && o.secretResult === true))
+            throw new CatError("typecat.secret_result", "the operations behind a pane are not marked secretResult: what a pane answers is shown, not handed over once", { module: mod.name, op });
         }
         mod.pane = { type, show: p.show, keys: p.keys };
       }
