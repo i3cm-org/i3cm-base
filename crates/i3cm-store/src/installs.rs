@@ -734,7 +734,8 @@ impl Store {
         let mut w = self.begin_in(ctx.tenant, ctx.root, &actor, ctx.tenant == op).await?;
         let (_, v) = self.live_rows(w.sess.client(), ctx.tenant, INSTALL, "x.object_id=$2", &[&uid]).await?.into_iter().next().ok_or_else(|| install_not_found(id))?;
         let name = text(&v, "name");
-        if self.model.catalog.modules.iter().any(|m| m.name == name && m.mandatory.in_tenant(ctx.development)) {
+        // a mandatory module, or one a mandatory module requires
+        if self.model.catalog.modules.iter().any(|m| m.name == name) && self.model.is_default_module_in(&name, ctx.development) {
             return Err(BaseError::conflict("install.mandatory", "a mandatory module stays").with("name", name));
         }
         if text(&v, "state") == "active" {

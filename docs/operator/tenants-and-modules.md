@@ -269,6 +269,25 @@ business data matters.
 Source checks (`POST /v1/catalog/check`) run a Node process each; at most 2 run at the same time per
 tenant and 4 per instance, one more is answered with 429 `check.busy`.
 
+### Mandatory modules
+
+A module that declares `mandatory: true` is active in every tenant without activation, and so is
+every module it requires, directly or through other modules (its `requires` chain), also one that
+is not mandatory itself. A new tenant has them from its creation. When a module becomes mandatory
+(the image or an install brings a version that declares it, or a mandatory module starts to
+require another module), the module sync activates it in every existing tenant at the next start,
+with its chain: its rooms, profiles and carriers are created and its `activate` hooks run, as for
+an activation by the tenant administrator. A tenant in which that fails opens with the module held
+and does not keep the others waiting ([When a sync fails](#when-a-sync-fails)). Such a module stays
+active: activating it by hand answers `module.active`, and an install of it cannot be withdrawn
+(`install.mandatory`). A module only for development tenants is never brought into another tenant
+this way, not even when a mandatory module requires it.
+
+From 0.12 the mandatory modules of the image are `tasks`, `dms`, `mail`, `text` and the colour
+schemes (`colors`); the last three come as published packages in `deploy/modules.lock.json`
+([deploy/modules/README.md](../../deploy/modules/README.md)) and are activated by the sync as
+described, so an upgrade needs no step of its own for them.
+
 ## Installing modules
 
 Installing is the operator's job and applies to the whole instance; activating is the tenant
@@ -481,9 +500,10 @@ Every sync of a tenant, whoever asks for it (the start pass, a request, the sche
 operator, a new tenant), takes one of the container's slots and then the tenant's sync lock, which
 it holds to the end, its record included.
 
-* **Slots** (`I3CM_MODULE_SYNC_SLOTS`): a sync holds up to three database connections, and three
+* **Slots** (`I3CM_SYNC_PARALLEL`, default 4; the older name `I3CM_MODULE_SYNC_SLOTS` is read
+  when the new one is not set): a sync holds up to three database connections, and three
   connections of the pool stay for requests, so the slots are at most (`--pool` − 3) / 3, at least
-  1. That is the default; a larger setting is lowered to it.
+  1; a larger setting, and the default, are lowered to it. Each slot syncs one tenant at a time.
 * **Queue:** tenants asked for by a request, a new tenant and the operator's come first, then the
   background pass, which gets at least every fourth turn. A tenant is queued once; whoever waits
   for a tenant whose sync is under way gets a fresh sync after it.
@@ -501,6 +521,12 @@ it holds to the end, its record included.
 
 `I3CM_MODULE_SYNC_BUDGET` and `I3CM_MODULE_SYNC_PARALLEL` are no longer used (no released version
 read them); a start that still sets one logs a warning.
+
+While the start's pass runs, `GET /health` (no token, always 200) names it with the tenants of the
+pass that are done, still waiting (running ones included) and failed (the sync failed as a whole,
+or a module failed and is held): `{"status": "ok", "syncing": {"done": 3, "waiting": 9, "failed":
+0}}`. Once the pass is over it answers `{"status": "ok"}`; the details stay in
+`GET /v1/operator/modules/sync`.
 
 ### When a sync fails
 

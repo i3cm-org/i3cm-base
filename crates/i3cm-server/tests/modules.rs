@@ -1270,6 +1270,105 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
     });
 }
 
+/// A module that a new catalog makes mandatory is activated by the module sync in every existing
+/// tenant, with the modules it requires: their rooms and profiles are written and the module's
+/// `activate` hooks run. While the start's sync runs, the server takes requests, `GET /health`
+/// names it with tenants done, waiting and failed, and a tenant not yet synced answers
+/// `503 tenant.syncing`; a tenant in which the activation fails holds up no other.
+#[test]
+fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_requires() {
+    rt().block_on(async {
+        let (model, dir) = example();
+        let url = db_named("newmand_test");
+        // before: example and fibu are optional, two tenants have neither
+        let before = Store::connect(&url, i3cm_server::load_catalog(model).unwrap(), 8).await.unwrap();
+        let a = before.init_tenant(&format!("nm-a-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let b = before.init_tenant(&format!("nm-b-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        for t in [a.tenant, b.tenant] {
+            for m in ["example", "fibu"] {
+                assert!(!before.module_active(t, m).await.unwrap(), "{m}");
+            }
+        }
+        // in b, writing the profiles of fibu fails (a CHECK violation raised by a trigger)
+        let c = before.client().await.unwrap();
+        c.batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION test_refuse_fibu() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.tenant_id = '{}' AND NEW.name LIKE 'fibu:%' THEN RAISE EXCEPTION 'refused by a test' USING ERRCODE = '23514'; END IF;
+               RETURN NEW; END $$;
+             DROP TRIGGER IF EXISTS test_refuse_fibu ON profile;
+             CREATE TRIGGER test_refuse_fibu BEFORE INSERT ON profile FOR EACH ROW EXECUTE FUNCTION test_refuse_fibu();",
+            b.tenant
+        ))
+        .await
+        .unwrap();
+        // after: example is mandatory and requires fibu, which stays optional itself
+        let after_cat = example_catalog_variant("newmand", |ex| ex["requires"] = json!(["base", "fibu"]));
+        let after = Store::connect(&url, i3cm_server::load_catalog(&after_cat).unwrap(), 16).await.unwrap();
+        assert_eq!(after.model.catalog.modules.iter().find(|m| m.name == "fibu").unwrap().mandatory, i3cm_core::catalog::Mandatory::No);
+        let rt2 = i3cm_server::runtime(&after, dir).unwrap();
+        let (addr, _t) = serve_with(after.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let health = || {
+            let http = http.clone();
+            async move { http.get(format!("http://{addr}/health")).send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        assert_eq!(health().await, json!({"status": "ok"}));
+        // the start's sync of all tenants; a's sync waits for its lock
+        let hold = after.client().await.unwrap();
+        hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&a.tenant]).await.unwrap();
+        let pass = tokio::spawn({
+            let s = after.clone();
+            async move { s.sync_modules_all_with(false).await }
+        });
+        let want = json!({"status": "ok", "syncing": {"done": 0, "waiting": 1, "failed": 1}});
+        let mut seen = Value::Null;
+        for _ in 0..300 {
+            seen = health().await;
+            if seen == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, want, "b failed (fibu held), a still waits");
+        // a is not synced yet: it answers 503 while the server takes requests
+        let r = http.get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&a.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "tenant.syncing");
+        hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
+        let all = pass.await.unwrap().unwrap();
+        assert_eq!(health().await, json!({"status": "ok"}), "the pass is over");
+        // a: example and fibu are active, set up, and example's activate hook ran
+        let sa = all.iter().find(|s| s.tenant == a.tenant).unwrap_or_else(|| panic!("{all:?}"));
+        assert!(sa.failed.is_empty(), "{sa:?}");
+        assert!(sa.changes.iter().any(|c| c.starts_with("fibu: profile fibu:")), "{sa:?}");
+        assert!(sa.changes.contains(&"example: version 1.1.0 recorded".to_string()), "{sa:?}");
+        for m in ["example", "fibu"] {
+            assert!(after.module_active(a.tenant, m).await.unwrap(), "{m}");
+        }
+        let r = http.get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&a.token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        // b: fibu failed and is held, example is active, b is open
+        let sb = all.iter().find(|s| s.tenant == b.tenant).unwrap_or_else(|| panic!("{all:?}"));
+        assert!(sb.failed.iter().any(|e| e.params.get("module") == Some(&json!("fibu")) && e.params.get("sqlstate") == Some(&json!("23514"))), "{sb:?}");
+        assert!(sb.changes.contains(&"example: version 1.1.0 recorded".to_string()), "{sb:?}");
+        assert!(after.tenant_synced(b.tenant).await.unwrap(), "b opens with fibu held");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='fibu'", &[&b.tenant]).await.unwrap().get(0);
+        assert_eq!(held, 1);
+        c.batch_execute("DROP TRIGGER test_refuse_fibu ON profile; DROP FUNCTION test_refuse_fibu();").await.unwrap();
+        // a new tenant has both from the start
+        let n = after.init_tenant(&format!("nm-n-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        for m in ["example", "fibu"] {
+            assert!(after.module_active(n.tenant, m).await.unwrap(), "{m}");
+        }
+        let fibu_profiles: i64 = c.query_one("SELECT count(*) FROM profile WHERE tenant_id=$1 AND name LIKE 'fibu:%'", &[&n.tenant]).await.unwrap().get(0);
+        assert!(fibu_profiles > 0);
+        // fibu stays with example: activating it by hand finds it active
+        let r = http.post(format!("http://{addr}/v1/modules/fibu/activate")).bearer_auth(&n.token).json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 409);
+        assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "module.active");
+    });
+}
+
 #[test]
 fn hooks_run_on_every_write_path_not_only_orders() {
     rt().block_on(async {

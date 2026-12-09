@@ -409,6 +409,7 @@ impl Store {
     pub(crate) async fn inactive_modules_in<C: GenericClient>(&self, c: &C, tenant: Uuid, development: bool) -> Result<std::collections::BTreeSet<String>> {
         let active: std::collections::BTreeSet<String> =
             c.query("SELECT name FROM module_active WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let defaults = self.model.default_modules_in(development);
         Ok(self
             .model
             .catalog
@@ -416,19 +417,20 @@ impl Store {
             .iter()
             .filter(|m| {
                 let only_development = m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development;
-                !self.model.is_default_module_in(&m.name, development) && (!active.contains(&m.name) || (only_development && !development))
+                !defaults.contains(&m.name) && (!active.contains(&m.name) || (only_development && !development))
             })
             .map(|m| m.name.clone())
             .collect())
     }
 
     /// Whether the kernel keeps a module active in the tenant by itself: `base`, a module
-    /// mandatory everywhere, or one mandatory in development tenants when the tenant is one.
+    /// mandatory everywhere, one mandatory in development tenants when the tenant is one, or a
+    /// module one of those requires.
     pub(crate) async fn default_module_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
-        Ok(match self.model.mandatory_of(module) {
-            i3cm_core::catalog::Mandatory::Development => self.development_on(c, tenant).await?,
-            _ => self.model.is_default_module(module),
-        })
+        if self.model.is_default_module(module) {
+            return Ok(true);
+        }
+        Ok(self.model.is_default_module_in(module, true) && self.development_on(c, tenant).await?)
     }
 
     /// Whether the tenant is a development tenant; asked only when the catalog has a module only

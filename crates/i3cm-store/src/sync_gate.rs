@@ -87,6 +87,9 @@ pub const BACKGROUND_EVERY: u32 = 4;
 /// Rows of catalogs not synced for this long are removed when the tenant is synced.
 const KEEP_DAYS: i32 = 30;
 
+/// Syncs at a time in a process unless `I3CM_SYNC_PARALLEL` says otherwise (and the pool allows).
+pub const SYNC_PARALLEL: usize = 4;
+
 /// Connections of the pool a sync never takes (requests and the gate check keep these).
 pub const SYNC_POOL_RESERVE: usize = 3;
 
@@ -171,6 +174,16 @@ struct Failing {
     error: BaseError,
 }
 
+/// The pass that syncs every tenant not yet synced for the running catalog (`GET /health` names
+/// it while it runs): the tenants still waiting, those done, those failed (the sync failed as a
+/// whole, or a module of it failed and is held).
+#[derive(Default)]
+struct Pass {
+    waiting: HashSet<Uuid>,
+    done: usize,
+    failed: usize,
+}
+
 /// Per process: the catalog's fingerprint, its start, what was seen open, the queue, the slots.
 pub(crate) struct SyncGate {
     pub(crate) catalog: String,
@@ -206,6 +219,8 @@ pub(crate) struct SyncGate {
     items: Arc<tokio::sync::Semaphore>,
     workers: AtomicBool,
     background_done: AtomicBool,
+    /// The start pass under way: the tenants it still waits for, and how many it finished.
+    pass: Mutex<Option<Pass>>,
     slots: Arc<tokio::sync::Semaphore>,
     pub(crate) slot_count: usize,
     active: AtomicUsize,
@@ -237,6 +252,7 @@ impl SyncGate {
             items: Arc::new(tokio::sync::Semaphore::new(0)),
             workers: AtomicBool::new(false),
             background_done: AtomicBool::new(false),
+            pass: Mutex::new(None),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             slot_count: slots,
             active: AtomicUsize::new(0),
@@ -269,10 +285,18 @@ fn env_secs(name: &str, default: u64) -> u64 {
 }
 
 /// How many syncs may run at a time with a pool of `pool_size` connections: a sync holds up to
-/// three, and `SYNC_POOL_RESERVE` stay for requests. A configured number is capped to that.
+/// three, and `SYNC_POOL_RESERVE` stay for requests. Without a configured number at most
+/// `SYNC_PARALLEL`; a configured number is capped to what the pool allows.
 pub(crate) fn slots_for(pool_size: usize, configured: Option<usize>) -> usize {
     let most = (pool_size.saturating_sub(SYNC_POOL_RESERVE) / 3).max(1);
-    configured.unwrap_or(most).clamp(1, most)
+    configured.unwrap_or(SYNC_PARALLEL).clamp(1, most)
+}
+
+/// The configured number of syncs at a time: `I3CM_SYNC_PARALLEL`, or the older name
+/// `I3CM_MODULE_SYNC_SLOTS` when only that is set.
+pub(crate) fn configured_parallel() -> Option<usize> {
+    let read = |n: &str| std::env::var(n).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    read("I3CM_SYNC_PARALLEL").or_else(|| read("I3CM_MODULE_SYNC_SLOTS"))
 }
 
 /// The running catalog: kernel version and build revision (when the build names one), every
@@ -845,6 +869,7 @@ impl Store {
                         (t, force, q.waiters.remove(&t).unwrap_or_default())
                     };
                     let res = store.sync_modules_with(tenant, force).await;
+                    store.count_in_pass(tenant, &res);
                     match &res {
                         Err(e) => tracing::error!(%tenant, error = %e.error_id, description = %e.description, "module sync failed as a whole; the tenant stays closed and is tried again"),
                         Ok(s) => {
@@ -887,8 +912,10 @@ impl Store {
                 let c = self.client().await?;
                 c.query("SELECT tenant_id FROM tenant_sync WHERE catalog=$1 AND state='complete'", &[&self.gate.catalog]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
             };
+            let todo: Vec<Uuid> = tenants.into_iter().filter(|t| !done.contains(t)).collect();
+            *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pass { waiting: todo.iter().copied().collect(), ..Default::default() });
             let mut waits = vec![];
-            for t in tenants.into_iter().filter(|t| !done.contains(t)) {
+            for t in todo {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.enqueue(t, false, force, Some(tx));
                 waits.push((t, rx));
@@ -915,8 +942,31 @@ impl Store {
             Ok(out)
         }
         .await;
+        *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.gate.background_done.store(true, Ordering::SeqCst);
         res
+    }
+
+    /// A tenant of the start pass finished its sync: done, or failed (as a whole, or with a
+    /// module held).
+    fn count_in_pass(&self, tenant: Uuid, res: &Result<ModuleSync>) {
+        let mut p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pass) = p.as_mut() else { return };
+        if !pass.waiting.remove(&tenant) {
+            return;
+        }
+        match res {
+            Ok(s) if s.failed.is_empty() => pass.done += 1,
+            _ => pass.failed += 1,
+        }
+    }
+
+    /// While the start pass runs: how many of its tenants are synced (`done`), still waiting
+    /// (`waiting`, the running ones included) and failed (`failed`); `None` once it is over.
+    /// Read from this process's memory only (`GET /health` never touches the database).
+    pub fn sync_progress(&self) -> Option<Value> {
+        let p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map(|p| json!({ "done": p.done, "waiting": p.waiting.len(), "failed": p.failed }))
     }
 
     /// A new tenant's first sync: through the queue, at the front.
@@ -1244,5 +1294,8 @@ mod tests {
         assert_eq!(slots_for(4, None), 1);
         assert_eq!(slots_for(16, Some(10)), 4, "capped");
         assert_eq!(slots_for(16, Some(2)), 2);
+        // a large pool: at most SYNC_PARALLEL unless configured
+        assert_eq!(slots_for(64, None), SYNC_PARALLEL);
+        assert_eq!(slots_for(64, Some(8)), 8);
     }
 }

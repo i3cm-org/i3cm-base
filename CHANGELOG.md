@@ -6,6 +6,31 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Breaking for operators: two images, new names, no volumes in the image.** Each release
+  publishes `ghcr.io/i3cm-org/i3cm-kernel` (server and command line) and `ghcr.io/i3cm-org/i3cm-ui`
+  (nginx without root on port 8080 with the browser UI, passing the API to `I3CM_KERNEL_URL`), each
+  for linux/amd64 and linux/arm64 in one index, tagged with the release tag and signed with cosign.
+  0.12.4 also publishes the kernel as `ghcr.io/i3cm-org/i3cm-base:v0.12.4` (same digest, signed),
+  the last release under that name. The kernel image no longer declares
+  `VOLUME /var/lib/i3cm/modules /var/lib/i3cm/data`: a `docker run` that relied on the anonymous
+  volumes must mount named ones before upgrading. Labels name version, revision, source, license,
+  `org.i3cm.role` and, on the kernel, `org.i3cm.kernel.features` (the list of `GET /v1/version`).
+  The compose files run both images with a read-only root file system, no capabilities,
+  `no-new-privileges` and a tmpfs on `/tmp`; the web container of `deploy/compose.ui.yaml` is the
+  UI image (container port 8080 instead of 80). Every push builds both images, and a CI job runs
+  the kernel image that way. See [upgrades](docs/operator/README.md#upgrades) and
+  [0036](docs/decisions/0036-two-images-and-mandatory-modules-bring-what-they-require.md).
+- **Mandatory modules bring what they require:** every module in the `requires` chain of a
+  mandatory module is active wherever that module is, without activation. A module that becomes
+  mandatory (or a mandatory module that starts to require another one) is activated by the module
+  sync in every existing tenant at the next start, with its chain, its `activate` hooks included; a
+  tenant where that fails holds the module and does not keep the others waiting. Activating such a
+  module by hand answers `module.active`, withdrawing its install `install.mandatory`.
+- **`GET /health` answers JSON** (`{"status": "ok"}`, still 200 and without a token) and, while the
+  start's module sync runs, names the tenants of that pass done, waiting and failed (`syncing`).
+- **`I3CM_SYNC_PARALLEL`:** tenants synced at a time per container, by default 4 (at most what the
+  pool allows, as before); `I3CM_MODULE_SYNC_SLOTS` is still read when it is not set. Large pools
+  now sync 4 tenants at a time unless told otherwise.
 - **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
   development tenants only. Module packages (command line, operator routes, loading at the start),
   worker packages and catalog entries of the source `dev` without a trusted signature are accepted

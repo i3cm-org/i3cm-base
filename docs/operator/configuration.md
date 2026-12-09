@@ -17,7 +17,7 @@ Changeable by the operator:
 | daily run of the collector in a serving instance, stray files included (local time of the server) | 03:30 | `I3CM_BLOB_GC_AT` (`HH:MM`; empty turns it off) |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`) | 500 | `I3CM_GENERATORS_PER_TENANT` |
 | a container trusts a tenant it saw open (`OPEN_TTL`) | 5 seconds | — (a row changed by another container is seen within this time) |
-| module syncs at a time per container | (`--pool` − 3) / 3, at least 1; a larger setting is lowered to it | `I3CM_MODULE_SYNC_SLOTS` |
+| module syncs at a time per container | 4, at most (`--pool` − 3) / 3 and at least 1; a larger setting is lowered to it | `I3CM_SYNC_PARALLEL` (older name `I3CM_MODULE_SYNC_SLOTS`) |
 | a module sync waits for the tenant's sync lock | 30 seconds | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` (seconds; then `module_sync.lock_timeout`: the sync is tried again, not counted as a failure) |
 | heartbeat of a serving instance | 10 seconds | `I3CM_INSTANCE_HEARTBEAT` (seconds) |
 | a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
@@ -107,7 +107,9 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_SOLO_PEERS` | unset | only with a local `I3CM_PUBLIC_URL`: addresses or CIDR ranges a sign-in by the device cookie may come from, comma separated (`signin.not_local` otherwise; entries that do not parse allow nothing; `*`: any peer). Unset: loopback outside a container, nothing inside one (see [README.md](README.md#single-user-installation)) |
 | — | `I3CM_WOPI_DISCOVERY` | unset (online office off) | discovery URL of the online office (`https://office.example.com/hosting/discovery`); the server reads the office's proof keys and pages from it at start (retrying from 5 s up to every 5 minutes until it answers), then every 5 minutes, taking it over only when it changed (another office behind the same URL after switching offers, new keys), and early after a failed proof (new keys; at most once a minute). A call refused for its proof more than a minute after the last read waits for that read (at most 12 seconds) and its proof is checked once more with what the read found, so new keys need no restart of the server; within that minute the call is refused at once; no redirects, at most 1 MiB, no document type declarations. With it, `I3CM_PUBLIC_URL` is required |
 | — | `I3CM_OFFICE_ORIGIN` (read by the server) | the discovery URL's origin | the office origin the browser uses (`https://office.example.com`): the server keeps only the discovery's pages (actions) on this origin, the one the content security policy allows; actions on any other origin are left out, and a discovery without one counts as failed (read again). Needed when the discovery is read elsewhere: the offers read it on the proxy's unpublished port `web:9981` and set this to the office URL. Origins compare by scheme, host and port (case and the default port do not count); an IPv6 host must be in brackets (`http://[2001:db8::1]:9980`) and is compared exactly, a bare IPv6 address is refused; a URL with user information or an invalid port (not 1–65535) gives no origin |
-| — | `I3CM_OFFICE_ORIGIN` (read by the web proxy of `compose.ui.yaml`, not by the server) | empty | the same origin for the web proxy (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
+| — | `I3CM_OFFICE_ORIGIN` (read by the UI image, the web proxy of `compose.ui.yaml`, not by the server) | empty | the same origin for the web proxy (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
+| — | `I3CM_KERNEL_URL` (read by the UI image) | `http://server:8480` | the kernel the UI image passes `/v1`, `/wopi`, `/health`, the self-description and `/modules/` to |
+| — | `I3CM_LISTEN_PORT` (read by the UI image) | `8080` | the port the UI image listens on (nginx runs without root: keep it above 1024) |
 | — | `I3CM_WOPI_PROOF` | `enforce` | `enforce`: WOPI calls without a valid proof of the office are refused; `log`: in development tenants a bad proof is only logged (other tenants: as `enforce`) |
 | — | `I3CM_TRUSTED_PROXIES` | unset | addresses or CIDR ranges of proxies whose `X-Real-IP` names the client (redeem limit per address); unset: the peer address counts |
 | — | `I3CM_DEV_HTTP` | off | `true`, `1` or `yes`: plain-HTTP development instance, device cookies of development tenants go without `Secure` (warning at start); never on a production instance; other values as for `I3CM_ALLOW_DEVELOPMENT` |
@@ -115,7 +117,8 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
 | — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own and of the clock time `TIME()` in display texts: an IANA name (`Europe/Berlin`, with summer time) or a fixed offset `±HH:MM` (`+01:00`, no summer time). Anything else (`+1`, a misspelt name, names only PostgreSQL knows such as `posix/…`) stops the start (`config.bad_value`) |
-| — | `I3CM_MODULE_SYNC_SLOTS` | (`--pool` − 3) / 3, at least 1 | module syncs of tenants at the same time in this container; a larger value is lowered to the default (see [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)) |
+| — | `I3CM_SYNC_PARALLEL` | 4, at most (`--pool` − 3) / 3, at least 1 | module syncs of tenants at the same time in this container; a larger value is lowered to what the pool allows (see [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)) |
+| — | `I3CM_MODULE_SYNC_SLOTS` | — | older name of `I3CM_SYNC_PARALLEL`, read only when that is not set |
 | — | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` | `30` | seconds a module sync waits for the tenant's sync lock |
 | — | `I3CM_INSTANCE_HEARTBEAT` | `10` | seconds between the heartbeats of a serving container |
 | — | `I3CM_INSTANCE_ALIVE` | `60` | seconds after its last heartbeat a container counts as live; keep it several heartbeats long |
@@ -129,7 +132,7 @@ the default. The image sets the variables marked "image".
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that
 says what to change. The exceptions are named in the table ("keeps the default"), and the sync and
-instance settings (`I3CM_MODULE_SYNC_SLOTS`, `I3CM_MODULE_SYNC_LOCK_TIMEOUT`, `I3CM_INSTANCE_HEARTBEAT`,
+instance settings (`I3CM_SYNC_PARALLEL`, `I3CM_MODULE_SYNC_LOCK_TIMEOUT`, `I3CM_INSTANCE_HEARTBEAT`,
 `I3CM_INSTANCE_ALIVE`, `I3CM_INSTANCE_GRACE`): a value that is not a number takes the default.
 
 Build only: `I3CM_REV` (`docker build --build-arg I3CM_REV=$(git rev-parse --short=12 HEAD)`) stamps the

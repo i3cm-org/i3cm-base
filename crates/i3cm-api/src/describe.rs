@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 /// (method, path, summary) for every route of the API.
 pub const ROUTES: &[(&str, &str, &str)] = &[
-    ("get", "/health", "Liveness"),
+    ("get", "/health", "Liveness: {status: ok}, while the start syncs the tenants also syncing: {done, waiting, failed}"),
     ("get", "/", "Entry page (Markdown)"),
     ("get", "/guide/agents", "Guide for agents (Markdown)"),
     ("get", "/openapi.json", "This description"),

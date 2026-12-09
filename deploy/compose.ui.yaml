@@ -16,28 +16,38 @@ services:
       retries: 30
     restart: unless-stopped
   server:
+    # the kernel image built from this checkout; or the published image of a release instead:
+    #   image: ghcr.io/i3cm-org/i3cm-kernel:v0.12.4
     build: { context: .., dockerfile: deploy/Dockerfile }
     environment:
       I3CM_DATABASE_URL: postgresql://postgres:i3cm@db:5432/i3cm
     # installed modules and the file store (contents, uploads) are state: they survive a new
     # container only on volumes
     volumes: [modules:/var/lib/i3cm/modules, data:/var/lib/i3cm/data]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     init: true
     depends_on:
       db: { condition: service_healthy }
   web:
-    image: nginx:1.27-alpine
-    volumes:
-      - ../ui:/usr/share/nginx/html:ro
-      - ./ui/nginx.conf:/etc/nginx/templates/default.conf.template:ro
+    # the UI image (nginx without root, port 8080) built from this checkout; or the published
+    # image of a release instead:
+    #   image: ghcr.io/i3cm-org/i3cm-ui:v0.12.4
+    build: { context: .., dockerfile: deploy/ui/Dockerfile }
     environment:
       # origin of an online office for the content security policy (empty: none; see
       # i3cm-server offers)
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_ORIGIN:-}
-      # only this variable is replaced in the template (nginx variables stay)
-      NGINX_ENVSUBST_FILTER: ^I3CM_
-    ports: ["${I3CM_UI_PORT:-8090}:80"]
+      # the kernel (the default of the image)
+      I3CM_KERNEL_URL: http://server:8480
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["${I3CM_UI_PORT:-8090}:8080"]
     restart: unless-stopped
     depends_on:
       server: { condition: service_healthy }

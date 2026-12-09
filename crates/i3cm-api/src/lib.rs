@@ -414,7 +414,7 @@ fn base_router(store: Store) -> Router {
     let metrics = Arc::new(Metrics::default());
     let m = metrics.clone();
     Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], describe::ENTRY) }))
         .route("/guide/agents", get(|| async { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], describe::GUIDE) }))
         .route("/openapi.json", get(|| async { Json(describe::openapi()) }))
@@ -598,6 +598,17 @@ fn svg_policy(resp: &mut Response) {
 
 /// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
 /// over the caller's list (`If-None-Match` answers 304).
+/// Liveness, without a token: always 200 while the server runs. `{"status": "ok"}`, and while
+/// the start's module sync of the tenants runs, `syncing` with how many are done, waiting and
+/// failed (from memory, never from the database: it answers also with the pool exhausted).
+async fn health(State(s): State<Store>) -> Json<Value> {
+    let mut v = json!({"status": "ok"});
+    if let Some(p) = s.sync_progress() {
+        v["syncing"] = p;
+    }
+    Json(v)
+}
+
 async fn ui_pages(State(s): State<Store>, h: HeaderMap) -> R<Response> {
     let r = auth(&s, &h).await?;
     let facts = s.page_facts(&r.ctx).await?;
@@ -669,6 +680,20 @@ fn ui_file_allowed(model: &i3cm_core::Model, path: &str, data: &[u8]) -> bool {
             }
             ok
         }
+    }
+}
+
+#[cfg(test)]
+mod image_label_tests {
+    /// The kernel image names the features of GET /v1/version in its label
+    /// `org.i3cm.kernel.features` (deploy/Dockerfile): the two lists stay equal.
+    #[test]
+    fn the_image_label_names_the_features_of_this_kernel() {
+        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/Dockerfile")).unwrap();
+        let label = file.split("org.i3cm.kernel.features=\"").nth(1).and_then(|r| r.split('"').next()).expect("label org.i3cm.kernel.features in deploy/Dockerfile");
+        assert_eq!(label, super::FEATURES.join(","), "deploy/Dockerfile: org.i3cm.kernel.features");
+        // the image declares no volume (operators mount them; no anonymous volumes)
+        assert!(!file.lines().any(|l| l.trim_start().starts_with("VOLUME")), "deploy/Dockerfile declares a VOLUME");
     }
 }
 

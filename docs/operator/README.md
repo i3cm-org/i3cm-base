@@ -15,9 +15,12 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 
 ## Install
 
-The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
+The kernel image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
 kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). The build
+module `office` (not mandatory: tenants activate it when an online office is set up). The
+mandatory modules `mail`, `text` and the colour schemes (`colors`) join them as published packages
+once those are released; the module sync then activates them in every tenant by itself
+([tenants-and-modules.md](tenants-and-modules.md#mandatory-modules)). The build
 takes the bundled modules from two places: published packages named with version and SHA-256 in
 `deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
 modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
@@ -37,23 +40,69 @@ data. The operator tenant is where you work as the operator: its first person ho
 hosts that run drones and approve the deployments modules ask for
 ([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)).
 
-Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
-(linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
-elsewhere) against `cosign.pub` from the tagged state of the repository before running it:
+### Published images
+
+Each release publishes two images, each for `linux/amd64` and `linux/arm64` in one index and
+signed with cosign:
+
+| Image | Content |
+|---|---|
+| `ghcr.io/i3cm-org/i3cm-kernel:<tag>` | the server and the command line (entry point `i3cm-server`, command `serve`), catalog, typecat, bundled modules; port 8480 |
+| `ghcr.io/i3cm-org/i3cm-ui:<tag>` | the browser UI: nginx without root (uid 101) with the files of `ui/`, port 8080, the API passed to the kernel |
+
+The tag is the release's tag (`v0.12.4`); there is no `latest`, and a published tag never
+changes. Releases 0.12.1 to 0.12.3 published the kernel as `ghcr.io/i3cm-org/i3cm-base` (amd64
+only). **0.12.4 is the last release under that name:** it publishes the same image (same digest,
+signed) as `ghcr.io/i3cm-org/i3cm-base:v0.12.4` too; later releases only as `i3cm-kernel`. Change
+`image:` lines and scripts to `i3cm-kernel` when you upgrade to 0.12.4.
+
+Check an image with cosign v2 (v3 looks for the signature elsewhere) against `cosign.pub` from the
+tagged state of the repository before running it:
 
 ```sh
-cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-kernel:v0.12.4
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-ui:v0.12.4
 ```
 
-To run the published image instead of building, replace `build:` of the service `server` in
-`deploy/compose.yaml` by `image: ghcr.io/i3cm-org/i3cm-base:<version>`.
+To run the published images instead of building, replace `build:` of the service `server` in
+`deploy/compose.yaml` (and of `web` in `deploy/compose.ui.yaml`) by the `image:` line given in a
+comment there. The labels of an image name its version, revision, source and license
+(`org.opencontainers.image.*`), its role (`org.i3cm.role`: `kernel` or `ui`) and, on the kernel,
+the features of `GET /v1/version` (`org.i3cm.kernel.features`, comma-separated).
+
+### Running the kernel image
 
 The server runs as user `i3cm` (uid 10001). Installed modules and contents are state: the compose files
-keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`) and the file store on the
-volume `data` (`/var/lib/i3cm/data`), so both survive a new container. When you run the image
-yourself, mount volumes there that uid 10001 can write; the server refuses to start otherwise. A volume created earlier by root (or restored from a backup) gets the
-right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. The image has a health check (`i3cm-server health`, which asks the
-local `GET /health`); compose restarts the server unless it was stopped.
+keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`, with the precompile
+cache) and the file store on the volume `data` (`/var/lib/i3cm/data`), so both survive a new
+container. The image declares no volume (from 0.12.4 on): when you run it yourself, mount volumes
+there that uid 10001 can write; the server refuses to start otherwise, and nothing else is kept. A volume created earlier by root (or restored from a backup) gets the
+right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. Nothing else is
+written: the image runs with a read-only root file system, no capabilities and
+`no-new-privileges`, with a tmpfs on `/tmp` for temporary files. The compose files run it that
+way; by hand:
+
+```sh
+docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --user 10001:10001 --tmpfs /tmp \
+  -v modules:/var/lib/i3cm/modules -v data:/var/lib/i3cm/data \
+  -e I3CM_DATABASE_URL=postgresql://… -p 8480:8480 ghcr.io/i3cm-org/i3cm-kernel:v0.12.4
+# the same image as the command line, with the same mounts
+docker run --rm --read-only … ghcr.io/i3cm-org/i3cm-kernel:v0.12.4 init-tenant acme
+```
+
+The image has a health check (`i3cm-server health`, which asks the
+local `GET /health`); compose restarts the server unless it was stopped. `GET /health` needs no
+token and answers 200 while the server runs, also during the start's module sync: then it names
+the tenants done, waiting and failed (`{"status": "ok", "syncing": {"done": 3, "waiting": 9,
+"failed": 0}}`; [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)).
+
+### Running the UI image
+
+The UI image serves the files of `ui/` and passes `/v1`, `/wopi`, `/health` and the
+self-description to the kernel at `I3CM_KERNEL_URL` (default `http://server:8480`). It listens on
+`I3CM_LISTEN_PORT` (default 8080) and writes only to `/tmp`, so it runs with
+`--read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs /tmp`. `I3CM_OFFICE_ORIGIN`
+names an online office for the content security policy ([office.md](office.md)).
 
 The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
 fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
@@ -76,7 +125,7 @@ proxy in `I3CM_TRUSTED_PROXIES` (addresses or CIDR ranges, for compose the netwo
 container, e.g. `172.16.0.0/12`): only from there does the server believe the `X-Real-IP` the bundled
 nginx sets; otherwise every request counts for the proxy's own address.
 
-`deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
+`deploy/compose.ui.yaml` adds the browser UI: the UI image (nginx) delivers `ui/` at `/` and
 passes everything under `/v1`, `/health`, `/guide/agents`, `/openapi.json` and `/skill.zip` to the server under the
 same origin, `http://localhost:8090` by default (`I3CM_UI_PORT`). The server's own entry page `/` is
 not reachable there (it is the UI). In this setup the server port 8480 is not published: call the API
@@ -112,7 +161,7 @@ tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature
 
   ```sh
   docker run -p 127.0.0.1:8480:8480 -e I3CM_PUBLIC_URL=http://localhost:8480 \
-    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-base:<version>
+    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-kernel:<tag>
   ```
 
   With Docker's default port forwarding every connection through the published port arrives from
@@ -136,6 +185,18 @@ same switches as every command: it accepts unsigned packages only with both `I3C
 and `I3CM_ALLOW_UNSIGNED_PACKAGES`.
 
 ## Upgrades
+
+> **To 0.12.4: new image names, no volumes in the image.** The kernel image is now
+> `ghcr.io/i3cm-org/i3cm-kernel`, the UI image `ghcr.io/i3cm-org/i3cm-ui` (nginx without root on
+> port 8080 instead of 80: a proxy or port mapping that pointed at port 80 of the web container
+> points at 8080). 0.12.4 also publishes the kernel as `ghcr.io/i3cm-org/i3cm-base:v0.12.4` (same
+> digest), the last release under that name; change your compose files and scripts to
+> `i3cm-kernel` now. The image no longer declares `VOLUME /var/lib/i3cm/modules /var/lib/i3cm/data`:
+> a setup that relied on the anonymous volumes Docker created for it (a `docker run` without `-v`
+> for these paths) loses the modules directory and the file store with the next container.
+> Before the upgrade, find them with `docker inspect <container> --format '{{json .Mounts}}'` and
+> mount them by name (`-v <volume name>:/var/lib/i3cm/modules`, the same for `data`). The compose
+> files always mounted named volumes and are not affected.
 
 > **To 0.12.4: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` alone no longer
 > admits packages without a trusted signature. On a development instance that runs unsigned (or

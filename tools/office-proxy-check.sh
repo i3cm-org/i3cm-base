@@ -47,6 +47,20 @@ services:
       test: ["CMD", "/usr/local/bin/i3cm-server", "health"]
       interval: 2s
       retries: 60
+  # the proxy: the plain nginx image (no image build) with this checkout's files, on port 80
+  web:
+    build: !reset null
+    image: nginx:1.27-alpine
+    read_only: !reset null
+    tmpfs: !reset null
+    cap_drop: !reset null
+    security_opt: !reset null
+    volumes:
+      - ../ui:/usr/share/nginx/html:ro
+      - ./ui/nginx.conf:/etc/nginx/templates/default.conf.template:ro
+    environment:
+      I3CM_LISTEN_PORT: "80"
+      NGINX_ENVSUBST_FILTER: ^I3CM_
 EOF
 OFFER=onlyoffice
 dc() {

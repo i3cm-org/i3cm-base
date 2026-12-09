@@ -194,10 +194,12 @@ impl Store {
                     sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
                     let mut have: HashMap<String, Uuid> =
                         sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                    // base, the mandatory modules and the modules they require
+                    let defaults = self.model.default_modules_in(development);
+                    for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
                         self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
                     }
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                    for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
                         for profile in &m.profiles {
                             let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
                             if exists {
@@ -208,7 +210,8 @@ impl Store {
                         }
                     }
                     // their records as objects (the module sync that follows adds versions and carriers)
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                    let everywhere = self.model.default_modules_in(false);
+                    for m in self.model.catalog.modules.iter().filter(|m| everywhere.contains(&m.name)) {
                         self.mirror_module(&mut sess, &mut ctx, m).await?;
                     }
                     sess.mark_wrote();

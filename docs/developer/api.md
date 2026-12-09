@@ -629,7 +629,7 @@ fresh key with every order.
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`); see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
-| `GET /health` | liveness, no token |
+| `GET /health` | liveness, no token; always 200 while the server runs: `{"status": "ok"}`, and while the start's module sync runs also `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "syncing": {"done": 3, "waiting": 9, "failed": 0}}`) |
 | `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
