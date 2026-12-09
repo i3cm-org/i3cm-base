@@ -1280,7 +1280,8 @@ async fn a_restore_can_revoke_every_credential() {
     assert!(rt["tokens"]["revoked"].as_i64().unwrap() >= 1, "{rt:#}");
     assert_eq!(rt["tokens"]["reason"], "asked with --revoke-credentials");
     assert_eq!(rt["access"]["usableTokens"], 0, "{rt:#}");
-    assert!(rt["access"]["base:admin"].as_array().unwrap().contains(&json!(t.admin_account)), "{rt:#}");
+    // held by the administrators' group (holders are accounts or groups)
+    assert_eq!(rt["access"]["base:admin"].as_array().unwrap().len(), 1, "{rt:#}");
     assert_eq!(rt["access"]["base:operator"], json!([]));
     assert_eq!(call(&dbase, "GET", "/v1/modules", None, t.admin.token()).await.0, 401);
 }

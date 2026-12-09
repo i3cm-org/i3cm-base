@@ -193,8 +193,8 @@ belong to `--phase contents`, `--until` to `rows` and `all`.
   (`restore.option_invalid`).
 - `--revoke-credentials` revokes every token and open invitation of the restored tenants, also
   under their own id (`tokens.reason`: `asked with --revoke-credentials`). Each tenant's report
-  has `access`: `usableTokens` and the holders of `base:operator`, `base:admin` and
-  `base:backupReader`; standard error repeats it as one line per tenant. Without `--as` the tenant keeps its id and name. A tenant named twice by `--as` is
+  has `access`: `usableTokens` and the holders (accounts or groups) of `base:operator`,
+  `base:admin` and `base:backupReader`; standard error repeats it as one line per tenant. Without `--as` the tenant keeps its id and name. A tenant named twice by `--as` is
   refused.
 - A tenant whose id (without `--as`) or name already exists in the instance is refused with
   `restore.tenant_exists`; nothing is written for it, the others go on. The report (JSON) names
