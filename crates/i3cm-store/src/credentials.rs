@@ -151,7 +151,10 @@ impl CredWrite {
         }
         // the tenant's write turn first, then the number: numbers rise in commit order within the
         // tenant (a turn held too long by another writer is `tenant.busy`)
+        // (inside an order its own wait limit for locks stays as it was)
+        let before: String = c.query_one("SELECT current_setting('lock_timeout')", &[]).await.map_err(db)?.get(0);
         let (txn, seq) = clock(c, self.tenant).await?;
+        c.execute("SELECT set_config('lock_timeout', $1, true)", &[&before]).await.map_err(db)?;
         c.execute("INSERT INTO txn (tenant_id, id, account, function, seq) VALUES ($1,$2,$3,$4,$5)", &[&self.tenant, &txn, &self.by, &self.function, &seq]).await.map_err(db)?;
         self.txn = Some(txn);
         Ok(txn)
