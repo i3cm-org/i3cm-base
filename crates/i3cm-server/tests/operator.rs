@@ -757,3 +757,146 @@ async fn cli_audits_labels_json_exit_codes_and_url_file() {
     assert_eq!(code(&run(&["init-tenant", "cli-dev", "--development"])), 6);
     assert!(s.tenant_by_name("cli-dev").await.is_err());
 }
+
+/// An existing tenant switched to development mode through the operator route: only where the
+/// instance allows development tenants, only with its name as confirmation, never the operator
+/// tenant, and never back; audited in both tenants and shown in the tenant's info.
+#[tokio::test]
+async fn the_operator_switches_a_tenant_to_development_for_good() {
+    let e = env("op_devswitch").await;
+    let acme = e.store.init_tenant("acme", "bob").await.unwrap();
+    let path = format!("/v1/operator/tenants/{}/development", acme.tenant);
+    let on = |confirm: Option<&str>| json!({"development": true, "confirm": confirm});
+    // the instance does not allow development tenants: refused, nothing changed
+    e.store.set_development_allowed(false);
+    let (st, v) = e.req("PUT", &path, Some(on(Some("acme"))), Some(&e.ops.token), None).await;
+    assert_eq!((st, err(&v)), (409, "tenant.development_not_allowed"), "{v}");
+    assert!(v["hint"].as_str().unwrap_or("").contains("I3CM_ALLOW_DEVELOPMENT"), "{v}");
+    assert!(!e.store.tenant_is_development(acme.tenant).await.unwrap());
+    e.store.set_development_allowed(true);
+    // without the profile: refused
+    let (st, v) = e.req("PUT", &path, Some(on(Some("acme"))), Some(&acme.token), None).await;
+    assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
+    // without confirmation, with another name: refused
+    for c in [None, Some("other")] {
+        let (st, v) = e.req("PUT", &path, Some(on(c)), Some(&e.ops.token), None).await;
+        assert_eq!((st, err(&v)), (400, "tenant.development_not_confirmed"), "{v}");
+    }
+    assert!(!e.store.tenant_is_development(acme.tenant).await.unwrap());
+    // the tenant's info before: an ordinary tenant
+    let (_, me) = e.req("GET", "/v1/me", None, Some(&acme.token), None).await;
+    assert_eq!((me["_tenant"]["development"].as_bool(), me["_tenant"]["developmentSince"].is_null()), (Some(false), true), "{me}");
+    // switched
+    let (st, v) = e.req("PUT", &path, Some(on(Some("acme"))), Some(&e.ops.token), None).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["id"].as_str(), v["name"].as_str(), v["development"].as_bool(), v["unchanged"].as_bool()), (Some(acme.tenant.to_string().as_str()), Some("acme"), Some(true), Some(false)), "{v}");
+    let since: chrono::DateTime<chrono::Utc> = v["developmentSince"].as_str().unwrap().parse().unwrap();
+    assert!(e.store.tenant_is_development(acme.tenant).await.unwrap());
+    // shown in the tenant's info: /v1/me and the operator's list
+    let (_, me) = e.req("GET", "/v1/me", None, Some(&acme.token), None).await;
+    assert_eq!(me["_tenant"]["development"].as_bool(), Some(true), "{me}");
+    assert_eq!(me["_tenant"]["developmentSince"].as_str().map(|s| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap()), Some(since), "{me}");
+    let (_, list) = e.req("GET", "/v1/operator/tenants", None, Some(&e.ops.token), None).await;
+    let row = |n: &str| list.as_array().unwrap().iter().find(|t| t["name"] == n).cloned().unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((row("acme")["development"].as_bool(), row("acme")["developmentSince"].is_string()), (Some(true), true), "{list}");
+    assert_eq!((row("ops")["development"].as_bool(), row("ops").get("developmentSince").is_none()), (Some(false), true), "{list}");
+    // never back: false in the body, DELETE; refused even where development is allowed
+    let (st, v) = e.req("PUT", &path, Some(json!({"development": false, "confirm": "acme"})), Some(&e.ops.token), None).await;
+    assert_eq!((st, err(&v)), (409, "tenant.development_one_way"), "{v}");
+    assert!(v["hint"].as_str().unwrap_or("").contains("create a new one"), "{v}");
+    let (st, v) = e.req("DELETE", &path, None, Some(&e.ops.token), None).await;
+    assert_eq!((st, err(&v)), (409, "tenant.development_one_way"), "{v}");
+    let (st, v) = e.req("DELETE", &path, None, Some(&acme.token), None).await;
+    assert_eq!((st, err(&v)), (404, "rights.denied"), "the caller is checked first: {v}");
+    assert!(e.store.tenant_is_development(acme.tenant).await.unwrap());
+    // again: unchanged, the first time kept, no confirmation needed
+    let (st, v) = e.req("PUT", &path, Some(on(None)), Some(&e.ops.token), None).await;
+    assert_eq!((st, v["unchanged"].as_bool()), (200, Some(true)), "{v}");
+    assert_eq!(v["developmentSince"].as_str().unwrap().parse::<chrono::DateTime<chrono::Utc>>().unwrap(), since, "{v}");
+    // a tenant created as a development tenant: unchanged, since its creation
+    let dev = e.store.init_tenant_with("born-dev", "carl", true).await.unwrap();
+    let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{}/development", dev.tenant), Some(on(None)), Some(&e.ops.token), None).await;
+    assert_eq!((st, v["unchanged"].as_bool(), v["developmentSince"].is_string()), (200, Some(true), true), "{v}");
+    // the operator tenant, an unknown tenant, a bad body
+    let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{}/development", e.ops.tenant), Some(on(Some("ops"))), Some(&e.ops.token), None).await;
+    assert_eq!((st, err(&v)), (409, "tenant.development_operator"), "{v}");
+    for id in [Uuid::new_v4().to_string(), "nope".to_string()] {
+        let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{id}/development"), Some(on(Some("x"))), Some(&e.ops.token), None).await;
+        assert_eq!((st, err(&v)), (404, "tenant.not_found"), "{v}");
+    }
+    let (st, v) = e.req("PUT", &path, Some(json!({"confirm": "acme"})), Some(&e.ops.token), None).await;
+    assert_eq!((st, err(&v)), (400, "operator.bad_request"), "{v}");
+    // the audit: in the tenant with the operator as actor, in the operator tenant with alice
+    let target = format!("{} acme", acme.tenant);
+    let lines = e.audit(acme.tenant).await;
+    let switched: Vec<_> = lines.iter().filter(|(_, a, _, _)| a == "tenant.development_on").collect();
+    assert_eq!(switched.len(), 2, "the switch and the unchanged repeat: {lines:?}");
+    assert_eq!((switched[0].2.as_deref(), switched[0].3.as_deref()), (Some(target.as_str()), Some("operator:alice")), "{lines:?}");
+    let alice = e.ops.admin_account;
+    let ops = e.audit(e.ops.tenant).await;
+    assert!(ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(target.as_str())), "{ops:?}");
+}
+
+/// `set-development` on the command line: the instance's switch, the confirmation, `--off`
+/// refused, exit codes, an audit line per call.
+#[tokio::test]
+async fn set_development_on_the_command_line() {
+    let url = db_named("op_cli_devswitch");
+    let s = store(&url).await;
+    let plain = s.init_tenant("cli-plain", "root").await.unwrap();
+    let run = |allow: bool, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_i3cm-server"));
+        c.args(args).env("I3CM_CATALOG", i3cm_server::test_catalog()).env("USER", "ops-test").env("I3CM_DATABASE_URL", &url).env_remove("I3CM_DATABASE_URL_FILE").env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES");
+        if allow {
+            c.env("I3CM_ALLOW_DEVELOPMENT", "true");
+        } else {
+            c.env_remove("I3CM_ALLOW_DEVELOPMENT");
+        }
+        c.output().unwrap()
+    };
+    let code = |o: &std::process::Output| o.status.code().unwrap_or(-1);
+    let json_of = |o: &std::process::Output| serde_json::from_slice::<Value>(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+    let stderr = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    // not allowed on the instance: exit 6, nothing changed
+    let out = run(false, &["set-development", "cli-plain", "--confirm", "cli-plain", "--json"]);
+    assert_eq!((code(&out), json_of(&out)["error"]["errorId"].as_str()), (6, Some("tenant.development_not_allowed")), "{out:?}");
+    assert!(!s.tenant_is_development(plain.tenant).await.unwrap());
+    // without confirmation: exit 2, the hint names --confirm
+    let out = run(true, &["set-development", "cli-plain"]);
+    assert_eq!(code(&out), 2, "{out:?}");
+    assert!(stderr(&out).contains("tenant.development_not_confirmed"), "{out:?}");
+    assert!(!s.tenant_is_development(plain.tenant).await.unwrap());
+    // unknown tenant: exit 4
+    assert_eq!(code(&run(true, &["set-development", "nobody", "--confirm", "nobody"])), 4);
+    // switched
+    let out = run(true, &["set-development", "cli-plain", "--confirm", "cli-plain"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v = json_of(&out);
+    assert_eq!((v["development"].as_bool(), v["unchanged"].as_bool(), v["developmentSince"].is_string()), (Some(true), Some(false), true), "{v}");
+    assert!(s.tenant_is_development(plain.tenant).await.unwrap());
+    // never back: --off is refused, with or without the instance's switch
+    for allow in [true, false] {
+        let out = run(allow, &["set-development", "cli-plain", "--off", "--json"]);
+        assert_eq!((code(&out), json_of(&out)["error"]["errorId"].as_str()), (6, Some("tenant.development_one_way")), "{out:?}");
+    }
+    assert!(s.tenant_is_development(plain.tenant).await.unwrap());
+    // again: unchanged, exit 0
+    let out = run(true, &["set-development", "cli-plain"]);
+    assert_eq!((code(&out), json_of(&out)["unchanged"].as_bool()), (0, Some(true)), "{out:?}");
+    assert!(stderr(&out).contains("unchanged"), "{out:?}");
+    // the audit: one line per call that reached the tenant, by the host's user
+    let c = s.client().await.unwrap();
+    let lines: Vec<(String, String, String)> = c
+        .query(
+            "SELECT a.action, a.target, t.tool FROM txn_audit a JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn WHERE a.tenant_id=$1 AND a.function='cli' ORDER BY a.txn, a.seq",
+            &[&plain.tenant],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get::<_, Option<String>>(1).unwrap_or_default(), r.get::<_, Option<String>>(2).unwrap_or_default()))
+        .collect();
+    let target = format!("{} cli-plain", plain.tenant);
+    let tool = "cli:ops-test".to_string();
+    assert_eq!(lines, vec![("tenant.development_on".to_string(), target.clone(), tool.clone()), ("tenant.development_on".to_string(), format!("{target} unchanged"), tool)]);
+}

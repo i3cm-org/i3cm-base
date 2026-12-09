@@ -1762,7 +1762,8 @@ async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
+        let since = if r.ctx.development { s.development_since(r.ctx.tenant).await? } else { None };
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "developmentSince": since, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
     }
     Ok(Json(v))
 }

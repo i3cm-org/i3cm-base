@@ -17,6 +17,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `I3CM_ALLOW_UNSIGNED_PACKAGES` without `I3CM_ALLOW_DEVELOPMENT` stops the start and every
   command. See [upgrades](docs/operator/README.md#upgrades) and
   [0037](docs/decisions/0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md).
+- **Development mode later, per tenant, one way:** an existing tenant can be switched to a
+  development tenant with `i3cm-server set-development <tenant> --confirm <tenant>` or
+  `PUT /v1/operator/tenants/{id}/development` (`{"development": true, "confirm": "<name>"}`), only on
+  an instance with `I3CM_ALLOW_DEVELOPMENT=true` and never for the operator tenant. It never goes
+  back: `--off`, `"development": false` and `DELETE` answer `tenant.development_one_way`, because
+  data written under development mode cannot be trusted as production data. The switch is audited
+  (`tenant.development_on`, in the tenant and, through the route, in the operator tenant), syncs the
+  modules mandatory in development tenants at once, and shows as `development` and
+  `developmentSince` in `GET /v1/operator/tenants` and in `_tenant` of `GET /v1/me`. Unsigned
+  packages still need `I3CM_ALLOW_UNSIGNED_PACKAGES` as well. See
+  [development tenants](docs/operator/tenants-and-modules.md#development-tenants) and
+  [0039](docs/decisions/0039-development-mode-later-per-tenant-and-one-way.md).
 - **Built-in key of i3cm-org:** `deploy/keys/i3cm-org.pub` now holds the public ed25519 key of
   i3cm-org, `5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0`, trusted on every
   instance; operator keys add to it.

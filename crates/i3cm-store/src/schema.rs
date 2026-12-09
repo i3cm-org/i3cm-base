@@ -60,6 +60,9 @@ pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS time_zone text;
+-- since when a tenant is a development tenant (its creation, or the one-way switch)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS development_since timestamptz;
+UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;
 -- the operator tenant of the instance: at most one (created with `init-tenant --operator`)
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'operator') THEN ALTER TABLE tenant ADD COLUMN operator boolean NOT NULL DEFAULT false; END IF; END $$;
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'tenant_one_operator') THEN CREATE UNIQUE INDEX tenant_one_operator ON tenant ((true)) WHERE operator; END IF; END $$;

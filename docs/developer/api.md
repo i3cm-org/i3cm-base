@@ -608,7 +608,7 @@ fresh key with every order.
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
 | `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
@@ -1769,6 +1769,13 @@ that declares `mandatory: "development"` is active in every development tenant w
 and never elsewhere. `GET /v1/modules` gives `mandatory` as `true`, `false` or `"development"`
 (a string, so a client that only tests it for truth reads it as mandatory everywhere).
 
+An existing tenant can be switched to development mode later, for good (`i3cm-server
+set-development <tenant> --confirm <tenant>`, or `PUT /v1/operator/tenants/{id}/development`
+below); it never goes back (409 `tenant.development_one_way`). `_tenant.development` of
+`GET /v1/me` turns `true` with the next request, and `developmentSince` says when; modules mandatory
+in development tenants are active right after the switch. What the mode unlocks and why it is one
+way: [the operator documentation](../operator/tenants-and-modules.md#development-tenants).
+
 `POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
 ```json
@@ -1823,9 +1830,11 @@ These routes take a person holding `base:operator`, and the operator secret wher
 |---|---|
 | `POST /v1/operator/session` | with the person's own token (not the secret): `{"token", "id", "expiresAt"}`, an operator session |
 | `DELETE /v1/operator/session` | with the session itself: it ends; `{"ended": "<id>"}` |
-| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator`, `development`, and `developmentSince` for development tenants |
 | `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
 | `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
+| `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
+| `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
@@ -1843,9 +1852,19 @@ These routes take a person holding `base:operator`, and the operator secret wher
   concurrent call), is 400 `claim.bad_hash`. Tenant, claim and audit stand or fall together: when
   one fails, the tenant is removed again. The administrator redeems the secret with
   `POST /v1/invitations/redeem`, once and within 7 days; every failure is 409 `claim.invalid`.
-* **Audit.** Opening and ending a session, creating a tenant, a new claim and listing the tenants
+* **Development mode.** `PUT /v1/operator/tenants/{id}/development` needs an instance that allows
+  development tenants (409 `tenant.development_not_allowed`) and the tenant's name in `confirm`
+  (400 `tenant.development_not_confirmed`); the operator tenant is 409
+  `tenant.development_operator`, an unknown id 404 `tenant.not_found`, a body without `development`
+  400 `operator.bad_request`. `"development": false` and `DELETE` are always 409
+  `tenant.development_one_way`. A development tenant answers `"unchanged": true` without a
+  confirmation. After the switch the modules mandatory in development tenants are synced into the
+  tenant; what failed is listed in `warnings` and repeated at the next start.
+* **Audit.** Opening and ending a session, creating a tenant, a new claim, switching a tenant to
+  development mode (`tenant.development_on`, also when unchanged) and listing the tenants
   write a line in `txn_audit` of the operator tenant (`function` `operator`, the person as identity);
-  creating a tenant and a new claim write one in that tenant as well, with the target
+  creating a tenant, a new claim and the switch write one in that tenant as well (the switch in the
+  same transaction as the change, with the target `<id> <name>`), otherwise with the target
   `operator:<login>` (the transaction's `tool` names it too). Listing the operator pages writes
   nothing. With the operator secret the actor is `operator:secret`, from the host `operator:host`.
 

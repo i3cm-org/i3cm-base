@@ -69,11 +69,11 @@ Exit codes are fixed:
 |---|---|---|
 | 0 | done, including a repeat that changed nothing (`module install` and `worker install` of an installed package say `unchanged`) | |
 | 1 | any other failure, among them a malformed `I3CM_TRUSTED_KEYS_FILE` and an unhealthy server (`health`) | `failed`, `health.failed` |
-| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing` |
+| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory, `set-development` without `--confirm <tenant>` | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing`, `tenant.development_not_confirmed` |
 | 3 | what the command would create exists already: `init-tenant` for an existing tenant or a second operator tenant; nothing changed | `tenant.exists`, `operator.exists` |
 | 4 | something named does not exist: tenant, login, or a file the command reads (package, catalog, key file) | `tenant.not_found`, `account.not_found`, `file.not_found` |
 | 5 | the database is not configured, both `I3CM_DATABASE_URL` and `I3CM_DATABASE_URL_FILE` are set, or the database cannot be reached | `database.not_configured`, `database.unreachable` |
-| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed` |
+| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, switching development mode off or switching the operator tenant, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed`, `tenant.development_one_way`, `tenant.development_operator` |
 
 Other errors of the kernel keep their own ids and take the code of their class (not found 4,
 invalid 2, conflict or refusal 6, anything else 1).
@@ -265,6 +265,60 @@ new one from its creation, in an existing one after the module sync at the next 
 tenants it is never active and cannot be activated (`module.development_only`). `developmentOnly`
 is a convenience, not a security boundary: run development tenants on an instance of their own when the
 business data matters.
+
+**Switching an existing tenant, for good.** A tenant created as an ordinary one can be made a
+development tenant later, one tenant at a time, and only in that direction:
+
+```sh
+I3CM_ALLOW_DEVELOPMENT=true i3cm-server set-development acme --confirm acme
+```
+
+or `PUT /v1/operator/tenants/{id}/development` with `{"development": true, "confirm": "acme"}`
+(routes for people, [below](#the-operator-surface-over-http)). Both answer `id`, `name`,
+`development`, `developmentSince`, `unchanged` and any `warnings`.
+
+* Only where the instance allows development tenants: otherwise `tenant.development_not_allowed`
+  (exit code 6, 409), nothing changed. The operator tenant is never switched
+  (`tenant.development_operator`).
+* The tenant's name as confirmation (`--confirm`, `"confirm"`), since the switch cannot be undone:
+  without it `tenant.development_not_confirmed` (exit code 2, 400).
+* Never back: `set-development <tenant> --off`, `"development": false` and
+  `DELETE /v1/operator/tenants/{id}/development` are always refused with
+  `tenant.development_one_way` (exit code 6, 409). An ordinary tenant again means a new tenant into
+  which you move the data you still trust.
+* A tenant that is a development tenant already stays as it is: exit code 0, `"unchanged": true`,
+  no confirmation needed.
+* Audited: a line `tenant.development_on` in the tenant (`function` `cli` with the tool
+  `cli:<user>`, or `operator` with `operator:<login>`), written in the same transaction as the
+  switch; through the operator route also one in the operator tenant.
+* Right after the switch, the modules mandatory in development tenants are synced into the tenant
+  (rooms, profiles, carriers), as for a tenant created as one. A sync that fails is named in
+  `warnings` and repeated at the next start; repeating the switch syncs again.
+* Shown in the tenant's info: `development` and `developmentSince` in `GET /v1/operator/tenants` and
+  in `_tenant` of `GET /v1/me` (for a tenant created as a development tenant, `developmentSince` is
+  its creation).
+
+What development mode unlocks in the tenant, from the moment of the switch:
+
+* Modules with `developmentOnly: true` can be activated; those with `mandatory: "development"` are
+  active.
+* The source check (`POST /v1/catalog/check`) for any signed-in account of the tenant, and the
+  sources of every installed module, not only of active ones (`GET /v1/modules/{name}/sources`).
+* Tenant administrators can run a schedule on demand (`POST /v1/modules/{name}/schedules/{op}/run`).
+* `purge-tenant` and `purge-object` (and `POST /v1/operator/purge/object`) no longer ask for the
+  tenant's name as confirmation.
+* On a plain-HTTP development instance (`I3CM_DEV_HTTP`), device cookies go without `Secure`; with
+  the office's proof check in log mode, office calls with a bad proof are let through with a warning.
+* Not unsigned packages by itself: packages without a trusted signature and catalog entries of the
+  source `dev` are an instance-wide matter and need `I3CM_ALLOW_UNSIGNED_PACKAGES` as well (below).
+  On such an instance, `dev` entries the operator offers can be requested by every tenant,
+  development tenant or not; the switch of one tenant changes nothing about that.
+
+Why there is no way back: from the switch on, data in the tenant may have been written by modules
+or schedules nobody reviewed, by an office whose proof was not checked, or under looser checks of
+sources, and the kernel cannot tell those writes apart from the ones before. Switching back would
+present that data as production data again. The tenant keeps its history, and `developmentSince`
+says from when on its data cannot be trusted as such.
 
 Source checks (`POST /v1/catalog/check`) run a Node process each; at most 2 run at the same time per
 tenant and 4 per instance, one more is answered with 429 `check.busy`.
@@ -654,9 +708,10 @@ operator session. The routes for people, marked below, are also open to a person
 | `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) | |
 | `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) | |
 | `GET /v1/operator/ui/pages` | the operator pages the loaded modules declare: `module`, `moduleTitle`, `name`, `title` ([api.md](../developer/api.md#pages-of-the-user-interface)) | yes |
-| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` | yes |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator`, `development`, `developmentSince` (development tenants only) | yes |
 | `POST /v1/operator/tenants` | create a tenant with a claim (above) | yes |
 | `POST /v1/operator/tenants/{id}/claim` | a new claim for a tenant nobody claimed (above) | yes |
+| `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<name>"}`: switch the tenant to development mode for good; `DELETE` is always `tenant.development_one_way` ([above](#development-tenants)) | yes |
 | `GET`, `POST /v1/operator/hosts`, `GET`, `PATCH /v1/operator/hosts/{id}`, `POST /v1/operator/hosts/{id}/account` | hosts and their controller's account ([above](#hosts-and-deployments)) | yes |
 | `GET`, `POST /v1/operator/deployments`, `GET`, `PATCH /v1/operator/deployments/{id}` | deployments: approve, stop, host, outbound targets, `recoverAllowed` ([above](#hosts-and-deployments)) | yes |
 | `PATCH /v1/operator/registry/{source}/{name}/{version}` | offer an entry of the catalog, or take the offer back ([above](#installs-requested-by-tenants)) | yes |

@@ -173,6 +173,17 @@ enum Cmd {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Switch an existing tenant to development mode for good: it never goes back. Only if the
+    /// operator allows development tenants with I3CM_ALLOW_DEVELOPMENT=true; needs --confirm <tenant>
+    SetDevelopment {
+        tenant: String,
+        /// The tenant's name again: the switch cannot be undone
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Switch development mode off: always refused (tenant.development_one_way)
+        #[arg(long)]
+        off: bool,
+    },
     /// Remove one object with its history and parts for good (recorded without content)
     PurgeObject {
         tenant: String,
@@ -797,6 +808,32 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let who = format!("cli:{}", cli_user(std::env::var("USER").ok().as_deref()));
             let r = store.purge_tenant(&name, confirm.as_deref(), &who).await.map_err(be)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::SetDevelopment { tenant, confirm, off } => {
+            if off {
+                return Err(be(i3cm_store::development::one_way().with("name", tenant.as_str()).hint("development mode is one way; for an ordinary tenant create a new one and move the data you trust into it")));
+            }
+            if !development_allowed()? {
+                return Err(be(i3cm_store::development::not_allowed().with("name", tenant.as_str())));
+            }
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            store.set_development_allowed(true);
+            let t = store.tenant_by_name(&tenant).await.map_err(be)?;
+            let user = cli_user(std::env::var("USER").ok().as_deref());
+            let r = store
+                .switch_to_development(i3cm_store::development::SwitchBy::Cli { user: &user }, t, true, confirm.as_deref())
+                .await
+                .map_err(|e| if e.error_id == "tenant.development_not_confirmed" { be(e.hint(format!("repeat with --confirm {tenant}: the switch cannot be undone"))) } else { be(e) })?;
+            if r.unchanged {
+                eprintln!("{tenant}: unchanged (a development tenant already)");
+            }
+            for w in &r.warnings {
+                eprintln!("warning: {w}");
+            }
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::PurgeObject { tenant, id, confirm } => {
