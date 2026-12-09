@@ -259,6 +259,8 @@ async fn the_check_of_a_0_11_3_stock_writes_nothing() {
     for m in ["schema", "rooms-0.12", "blob-count-0.12", "assignment-objects"] {
         assert!(strs(&r["startPending"]).contains(&m.to_string()), "{m}: {r}");
     }
+    // the generator tables are renamed only once every tenant is moved
+    assert!(!strs(&r["startPending"]).contains(&"generator-tables".to_string()), "{r}");
     let legacy = r["modules"]["notLoaded"].as_array().unwrap().iter().find(|m| m["module"] == json!("legacy")).unwrap_or_else(|| panic!("{r}"));
     assert_eq!(legacy["errorId"], json!("module.conditions_unsupported"));
     assert_eq!(strs(&legacy["activeIn"]), vec!["acme", "beta"]);
@@ -267,9 +269,11 @@ async fn the_check_of_a_0_11_3_stock_writes_nothing() {
         let t = tenant(&r, name);
         assert_eq!(t["state"], json!("pending"), "{t}");
         let out = strs(&t["outstanding"]);
-        for want in ["start", "sync", "object_change", "token.waiting", "invitation.waiting"] {
+        for want in ["start", "sync", "object_change", "token.waiting", "invitation.waiting", "generator.waiting"] {
             assert!(out.contains(&want.to_string()), "{name} {want}: {t}");
         }
+        // one generator with its template per tenant, waiting for the start's move
+        assert_eq!((t["waitingMove"]["generator"].clone(), t["waitingMove"]["generator_template"].clone()), (json!(1), json!(1)), "{t}");
         assert!(strs(&t["attention"]).contains(&"module.not_loaded:legacy".to_string()), "{t}");
         assert!(t["objects"].as_i64().unwrap() > 10, "{t}");
         // the profile with the condition blocks too: its assignment gives nothing, and what it
@@ -383,7 +387,16 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
         // reported by the sync and kept
         assert!(t["partsWidened"].as_array().unwrap().contains(&widened), "{t}");
         assert!(t["unmoved"]["credentials_unmoved"].as_i64().is_some(), "{t}");
+        assert_eq!(t["unmoved"]["generators_unmoved"], json!(0), "{t}");
     }
+    // the generators became objects with the tenants' syncs, and the former tables were renamed
+    let renamed: bool = c
+        .query_one("SELECT to_regclass('generator') IS NULL AND to_regclass('generator_template') IS NULL AND to_regclass('generator_moved') IS NOT NULL AND to_regclass('generator_notice_moved') IS NOT NULL", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(renamed, "{r}");
+    assert_eq!((r["generatorMove"]["ran"].clone(), r["generatorMove"].get("error")), (json!(true), None), "{r}");
     // a third run finds nothing to do
     let (code, again) = upgrade(&url, &modules, &data, &["--apply"]);
     assert_eq!(code, 0, "{again}");
@@ -398,6 +411,16 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert_eq!(code, 0, "{r}");
     assert_eq!(r["ready"], json!(true), "{r}");
     assert!(r["oldTables"].as_array().unwrap().iter().any(|t| t["table"] == json!("token_moved")), "{r}");
+    // a generator table the start renamed with a time stamp (its plain name was taken) goes too;
+    // a table whose name only looks like one stays
+    c.batch_execute("CREATE TABLE generator_run_moved_20261209120000 (x int); CREATE TABLE generator_run_moved_2026 (x int)").await.unwrap();
+    let (code, r) = upgrade(&url, &modules, &data, &[]);
+    assert_eq!(code, 0, "{r}");
+    let old: Vec<&str> = r["oldTables"].as_array().unwrap().iter().filter_map(|t| t["table"].as_str()).collect();
+    for t in ["generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved", "generator_run_moved_20261209120000"] {
+        assert!(old.contains(&t), "{t}: {r}");
+    }
+    assert!(!old.contains(&"generator_run_moved_2026"), "{r}");
     let (code, r) = upgrade(&url, &modules, &data, &["--finish"]);
     assert_eq!(code, 0, "{r}");
     assert!(r["oldTables"].as_array().unwrap().is_empty(), "{r}");
@@ -408,6 +431,16 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert!(live, "the table of the type legacy:Moved stays");
     let gone: bool = c.query_one("SELECT to_regclass('token_moved') IS NULL AND to_regclass('invitation_moved') IS NULL AND to_regclass('assignment') IS NULL", &[]).await.unwrap().get(0);
     assert!(gone, "{r}");
+    let gone: bool = c
+        .query_one(
+            "SELECT to_regclass('generator_moved') IS NULL AND to_regclass('generator_template_moved') IS NULL AND to_regclass('generator_run_moved') IS NULL \
+             AND to_regclass('generator_notice_moved') IS NULL AND to_regclass('generator_run_moved_20261209120000') IS NULL AND to_regclass('generator_run_moved_2026') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(gone, "the generator tables kept for one release are dropped, the look-alike stays: {r}");
     // every content row has its tenant's file, with its bytes
     let fs = i3cm_store::files::FileStore::at(&data);
     for row in c.query("SELECT tenant_id, sha256, size FROM content", &[]).await.unwrap() {

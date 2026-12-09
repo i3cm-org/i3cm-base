@@ -2,20 +2,21 @@
 //! makes at its start.
 //!
 //! The start stays the way in: `Store::connect` brings the schema up to date, turns rooms into
-//! placements, counts blobs per tenant, moves assignments, tokens and invitations (and, with
-//! later versions, generators) into objects, and the module sync brings every tenant to the
-//! installed modules. This module adds what the start does not do and says what it did:
+//! placements, counts blobs per tenant, moves assignments, tokens, invitations and generators
+//! (with their templates, runs and notices) into objects, and the module sync brings every tenant
+//! to the installed modules. This module adds what the start does not do and says what it did:
 //!
 //! * [`check`] reads, never writes (one read-only transaction on a connection of its own, no
 //!   schema change): what the start would do or has done, per tenant its state, what is left;
 //! * [`Store::upgrade_apply`] completes what the start leaves out, each step idempotent and per
 //!   tenant in a transaction of its own: the `seq` of transactions written before it was
 //!   counted, the history index `object_change` for old versions, and the module sync of tenants
-//!   not yet synced for the running catalog (its `frozenSkipped` and `partsWidened` kept);
+//!   not yet synced for the running catalog (its `frozenSkipped` and `partsWidened` kept), and
+//!   the move of the generators the start makes, for tenants it left (the same code);
 //! * [`Store::upgrade_finish`] removes what one release kept: the renamed tables (by exact
-//!   name), the former table `assignment`, and the blob files of the shared layout once every
-//!   blob a tenant names has its own checked file; it cannot be undone (only a backup brings
-//!   them back);
+//!   name, and the generator tables renamed with a time stamp by a strict pattern), the former
+//!   table `assignment`, and the blob files of the shared layout once every blob a tenant names
+//!   has its own checked file; it cannot be undone (only a backup brings them back);
 //! * [`Store::upgrade_accept`] records the operator's consent to profiles whose assignments give
 //!   another set of rights than before (`--accept-dropped`).
 
@@ -40,11 +41,24 @@ pub const START_MIGRATIONS: &[&str] = &["rooms-0.12", "blob-count-0.12", "assign
 const MOVED_AT_START: &[(&str, &str)] = &[("token", "base:Token"), ("invitation", "base:Invitation")];
 
 /// The tables the start renamed after moving their rows into objects, kept for one release to
-/// look rows up: by exact name, nothing else is ever dropped.
-const KEPT_TABLES: &[&str] = &["token_moved", "invitation_moved"];
+/// look rows up: by exact name (and the generator tables renamed with a time stamp, by the strict
+/// pattern of [`stamped_generator_table`]); nothing else is ever dropped.
+const KEPT_TABLES: &[&str] = &["token_moved", "invitation_moved", "generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved"];
 
 /// The tables of rows a move could not take, by exact name.
-const UNMOVED_TABLES: &[&str] = &["credentials_unmoved"];
+const UNMOVED_TABLES: &[&str] = &["credentials_unmoved", "generators_unmoved"];
+
+/// The type the start moves the former generator tables into: they count as waiting only when
+/// the loaded catalog has it.
+const GENERATOR_TYPE: &str = "base:Generator";
+
+/// A former generator table the start renamed with a time stamp because `<t>_moved` was taken:
+/// exactly `^generator(_template|_run|_notice)?_moved_[0-9]{14}$`.
+fn stamped_generator_table(name: &str) -> bool {
+    crate::generators::OLD_TABLES.iter().any(|t| {
+        name.strip_prefix(t).and_then(|r| r.strip_prefix("_moved_")).is_some_and(|stamp| stamp.len() == 14 && stamp.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 /// Error id of `--apply`, `--finish` and `--accept-dropped` while a serving instance of the
 /// database is live.
@@ -112,9 +126,12 @@ fn legacy(name: &str, mapped: &BTreeSet<String>) -> bool {
     !name.starts_with("t_") && !name.starts_with("r_") && !mapped.contains(name)
 }
 
-/// The renamed tables one release keeps that exist (exact names only).
+/// The renamed tables one release keeps that exist: the exact names, then the generator tables
+/// renamed with a time stamp ([`stamped_generator_table`]).
 fn moved_tables(have: &BTreeSet<String>, mapped: &BTreeSet<String>) -> Vec<String> {
-    KEPT_TABLES.iter().filter(|t| have.contains(**t) && legacy(t, mapped)).map(|t| t.to_string()).collect()
+    let exact = KEPT_TABLES.iter().filter(|t| have.contains(**t) && legacy(t, mapped)).map(|t| t.to_string());
+    let stamped = have.iter().filter(|t| stamped_generator_table(t) && legacy(t, mapped)).cloned();
+    exact.chain(stamped).collect()
 }
 
 /// The tables of rows a move could not take that exist (exact names only).
@@ -529,6 +546,24 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         }
     }
     let names: BTreeMap<Uuid, String> = c.query("SELECT id, name FROM tenant", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    // the former generator tables: tenants with rows and no record of their move wait for it
+    // (at the start, or after the tenant's sync when it has no park room yet); once none waits,
+    // the start renames the tables
+    let generators_old = have.contains("generator") && have.contains("generator_template") && model.type_def(GENERATOR_TYPE).is_some();
+    let generators_waiting: BTreeSet<Uuid> = if generators_old {
+        c.query("SELECT tenant_id FROM generator UNION SELECT tenant_id FROM generator_template", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, Uuid>(0))
+            .filter(|t| !done_names.contains(&crate::generators::moved_marker(*t)))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    if generators_old && !generators_waiting.iter().any(|t| names.contains_key(t)) {
+        start_pending.push("generator-tables".into());
+    }
     let loaded: BTreeSet<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
     let not_loaded: Vec<Value> = model
         .not_loaded
@@ -578,6 +613,15 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             if n > 0 {
                 outstanding.push(format!("{tb}.waiting"));
                 moves.insert(tb.to_string(), json!(n));
+            }
+        }
+        if generators_waiting.contains(id) {
+            outstanding.push("generator.waiting".into());
+            for tb in ["generator", "generator_template"] {
+                let n = count(c, &format!("SELECT count(*) FROM {tb} WHERE tenant_id=$1"), &[id]).await?;
+                if n > 0 {
+                    moves.insert(tb.to_string(), json!(n));
+                }
             }
         }
         let mut unmoved_here = Map::new();
@@ -936,8 +980,10 @@ impl Store {
     /// The run with `--apply` on a store that has made the start migration (`Store::connect`):
     /// per tenant (all, or `scope.tenant`) the numbering of old transactions, the history index
     /// for old versions and the module sync if the tenant is not synced for the running catalog
-    /// (module code must be loaded for its hooks). Every step finds what an earlier, aborted run
-    /// wrote and does only the rest. A step that fails in a tenant is reported with it
+    /// (module code must be loaded for its hooks); then the move of the generators the start
+    /// makes (`migrate_generators`, the same code) for tenants it left (all tenants, whatever the
+    /// scope; `generators`, with its `error` if it failed). Every step finds what an earlier,
+    /// aborted run wrote and does only the rest. A step that fails in a tenant is reported with it
     /// (`error`, or the sync's `failed`) and the run goes on with the next tenant; `failed` lists
     /// such tenants. Returns per tenant what it did and how long it took; `progress` gets one
     /// line per tenant.
@@ -1029,7 +1075,19 @@ impl Store {
             entry.insert("seconds".into(), json!(secs));
             out.insert(name, Value::Object(entry));
         }
-        Ok(json!({"tenants": out, "failed": failed, "seconds": started.elapsed().as_secs_f64()}))
+        // the move of the generators the start makes, with the same code: tenants it left (one
+        // whose park room came with its sync above has been moved by that sync already), and the
+        // renaming of the former tables once no tenant waits; a tenant that fails stays waiting
+        // and is named by the check
+        let g0 = Instant::now();
+        let generators = match self.migrate_generators_now().await {
+            Ok(()) => json!({"ran": true, "seconds": g0.elapsed().as_secs_f64()}),
+            Err(e) => {
+                progress(&format!("generators: the move failed ({}: {})", e.error_id, e.description));
+                json!({"ran": true, "error": e, "seconds": g0.elapsed().as_secs_f64()})
+            }
+        };
+        Ok(json!({"tenants": out, "failed": failed, "generators": generators, "seconds": started.elapsed().as_secs_f64()}))
     }
 
     /// Record the operator's consent for a tenant (by name): every profile the check lists for it
@@ -1227,10 +1285,57 @@ mod tests {
     #[test]
     fn only_the_known_tables_are_kept_or_dropped() {
         let mapped: BTreeSet<String> = ["t_sample_moved".to_string()].into();
-        let have: BTreeSet<String> = ["token_moved", "invitation_moved", "generator_moved", "t_sample_moved", "r_sample_foo_moved", "credentials_unmoved", "x_unmoved", "object"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(moved_tables(&have, &mapped), vec!["token_moved", "invitation_moved"]);
-        assert_eq!(unmoved_tables(&have, &mapped), vec!["credentials_unmoved"]);
+        let have: BTreeSet<String> = [
+            "token_moved",
+            "invitation_moved",
+            "generator_moved",
+            "generator_template_moved",
+            "generator_run_moved",
+            "generator_notice_moved",
+            "generator_run_moved_20261209120000",
+            "generator_moved_2026120912000",
+            "generator_other_moved",
+            "t_sample_moved",
+            "r_sample_foo_moved",
+            "credentials_unmoved",
+            "generators_unmoved",
+            "x_unmoved",
+            "object",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            moved_tables(&have, &mapped),
+            vec!["token_moved", "invitation_moved", "generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved", "generator_run_moved_20261209120000"]
+        );
+        assert_eq!(unmoved_tables(&have, &mapped), vec!["credentials_unmoved", "generators_unmoved"]);
         assert!(!legacy("t_sample_moved", &mapped) && !legacy("r_sample_foo_moved", &mapped) && legacy("token_moved", &mapped));
         assert!(!legacy("token_moved", &["token_moved".to_string()].into()), "a table the catalog maps is never dropped");
+    }
+
+    #[test]
+    fn generator_tables_with_a_stamp_match_strictly() {
+        for yes in ["generator_moved_20261209120000", "generator_template_moved_20261209120000", "generator_run_moved_00000000000000", "generator_notice_moved_99991231235959"] {
+            assert!(stamped_generator_table(yes), "{yes}");
+        }
+        for no in [
+            "generator_moved",
+            "generator_moved_",
+            "generator_moved_2026120912000",
+            "generator_moved_202612091200000",
+            "generator_moved_2026120912000a",
+            "generator_moved_20261209120000_x",
+            "xgenerator_moved_20261209120000",
+            "generator_other_moved_20261209120000",
+            "generators_moved_20261209120000",
+            "token_moved_20261209120000",
+            "generator_moved_\u{ff12}0261209120000",
+        ] {
+            assert!(!stamped_generator_table(no), "{no}");
+        }
+        // a table the catalog maps is never kept or dropped, whatever its name
+        let have: BTreeSet<String> = ["generator_moved_20261209120000".to_string()].into();
+        assert!(moved_tables(&have, &have).is_empty());
     }
 }

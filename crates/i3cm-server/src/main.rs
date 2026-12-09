@@ -1305,6 +1305,9 @@ async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&
             for n in applied["failed"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
                 incomplete.push(format!("tenant {n}: a step failed"));
             }
+            if applied["generators"].get("error").is_some() {
+                incomplete.push("the move of the generators failed".into());
+            }
         }
         report = upgrade::check(url, &store.model, data_dir, &scope).await.map_err(be)?;
         if u.finish && incomplete.is_empty() {
@@ -1336,6 +1339,7 @@ async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&
         report["mode"] = serde_json::json!(if u.finish { "finish" } else if u.apply { "apply" } else { "accept" });
         if !applied.is_null() {
             report["applySeconds"] = applied["seconds"].clone();
+            report["generatorMove"] = applied["generators"].clone();
             let objects = report["objects"].as_f64().unwrap_or(0.0);
             let secs = applied["seconds"].as_f64().unwrap_or(0.0);
             if objects > 0.0 {

@@ -459,9 +459,10 @@ Checks that became stricter (a module that passed before may be refused on insta
   - The rows of the tables `generator`, `generator_template`, `generator_run` and
     `generator_notice` stay where they are; once every tenant is moved, the tables are renamed
     `generator_moved`, `generator_template_moved`, `generator_run_moved` and
-    `generator_notice_moved`, with all their rows. They are dropped in a later release, and you may
-    drop them yourself: dropping `generator_run_moved` drops the runs from before 0.12.5 for good
-    (only the latest run of each generator is in the objects). The unused table `schedule_run` is
+    `generator_notice_moved`, with all their rows (if such a name is taken already, the table is
+    renamed `<name>_moved_<YYYYMMDDHHMMSS>` instead). `upgrade-012 --finish` drops them, the ones
+    with a time stamp too; you may also drop them yourself. Dropping `generator_run_moved` drops
+    the runs from before 0.12.5 for good (only the latest run of each generator is in the objects). The unused table `schedule_run` is
     no longer created; you may drop it. A tenant from a version before park rooms is moved after its
     first module sync; until then its generators do not run, and the tables keep their names.
   - A tenant whose move fails keeps its rows and logs "generators of the tenant could not be
@@ -710,30 +711,38 @@ JSON on stdout and a short summary on stderr.
   of its own, makes no schema change and writes no file. It can run against a running instance;
   the numbers are then one snapshot and can change while servers write. It loads the modules as a
   serving instance would and reports:
-  * `startPending`: what the start still has to do (`schema`, the one-time data migrations);
+  * `startPending`: what the start still has to do (`schema`, the one-time data migrations, and
+    `generator-tables` when every tenant's generators are moved but the former generator tables
+    are not renamed yet);
   * `modules.notLoaded`: modules left out (a package with a condition, `module.conditions_unsupported`,
     an untrusted signature, …) and the tenants they are active in (activated, or brought in by a
     sync, as mandatory modules are);
   * `servingInstances` and `heartbeats`: see *Servers* below;
   * per tenant (`tenants[]`):
     * `state`: `done`, `pending` or `attention`;
-    * `outstanding`: `start`, `sync`, `seq`, `object_change`, and `token.waiting` and the like for
-      rows waiting to be moved into objects;
+    * `outstanding`: `start`, `sync`, `seq`, `object_change`, and `token.waiting`,
+      `invitation.waiting` and `generator.waiting` for rows waiting to be moved into objects, with
+      their number per table in `waitingMove` (for generators: `generator` and
+      `generator_template`). A tenant's generators wait until the start or, for a tenant without
+      the park room of `base` yet, its module sync moves them;
     * `attention`: `module.not_loaded:<m>`, `module.held:<m>`, `dropped:<profile>`;
     * the number of objects and transactions;
     * `withoutSeq`: transactions without a number. `seqShifted`: how many transactions that have a
       number get another one when `--apply` numbers the old ones first;
     * `objectChangeMissing`: missing rows of the history index for versions written before 0.12;
-    * `unmoved`: rows that could not be moved, per table (`credentials_unmoved`);
+    * `unmoved`: rows that could not be moved, per table (`credentials_unmoved`,
+      `generators_unmoved`);
     * `partsWidened`: parts whose whole's rights now reach them, from the next sync and as the last
       sync reported them;
     * `frozenSkipped`: writes of `upgrade` hooks to frozen objects that were left out, as the last
       sync reported them;
     * `dropped` (below), and the `seconds` the check took for the tenant;
   * `partsWidened` for the whole catalog;
-  * `oldTables`: tables kept for one release, with their rows. `token_moved` and
-    `invitation_moved` keep the former rows for looking single rows up; nothing reads them to go
-    back;
+  * `oldTables`: tables kept for one release, with their rows. `token_moved`,
+    `invitation_moved`, `generator_moved`, `generator_template_moved`, `generator_run_moved` and
+    `generator_notice_moved` (and generator tables renamed with a time stamp,
+    `generator_moved_<YYYYMMDDHHMMSS>` and the like) keep the former rows for looking single rows
+    up; nothing reads them to go back;
   * `unmoved` per table;
   * `blobs`: files of the shared layout, blobs without a file of their tenant (`linkable` from a
     shared file of the right size, `missing` otherwise), contents still in the database;
@@ -748,6 +757,11 @@ JSON on stdout and a short summary on stderr.
   * adds the missing rows of the history index;
   * runs the module sync where the tenant is not synced for the installed modules, with the module
     code, so `upgrade` hooks run.
+
+  After the tenants it moves the generators the start left (the same code as at the start, for
+  every tenant whatever `--tenant` says) and renames the former generator tables once no tenant
+  waits; `generatorMove` in the JSON says whether that failed. A tenant whose generators could not
+  be moved stays `pending` with `generator.waiting`, and its reason is in the log.
 
   Each step runs in transactions of its own and finds what an earlier run wrote, so a run that was
   cut off is simply started again. One line per tenant on stderr names what it did and how long it
@@ -789,8 +803,12 @@ JSON on stdout and a short summary on stderr.
   * gives every blob a tenant names the file of its tenant (a link to the shared file), and
     checks each by its SHA-256 and size and makes the link durable;
   * only when every blob has its checked file, and no server came up meanwhile: removes the files
-    of the shared layout and drops `token_moved`, `invitation_moved`, the former `assignment` and
-    the empty `credentials_unmoved`. Other tables are never dropped.
+    of the shared layout and drops `token_moved`, `invitation_moved`, `generator_moved`,
+    `generator_template_moved`, `generator_run_moved`, `generator_notice_moved` (by these exact
+    names), the generator tables renamed with a time stamp (only names of exactly the form
+    `generator_moved_`, `generator_template_moved_`, `generator_run_moved_` or
+    `generator_notice_moved_` followed by 14 digits), the former `assignment` and the empty
+    `credentials_unmoved` and `generators_unmoved`. Other tables are never dropped.
 
   A blob without a file, or with other bytes, stops it after the check: nothing is removed, no
   table is dropped, `finished.blobs.missing` and `damaged` name them, and the run ends with exit

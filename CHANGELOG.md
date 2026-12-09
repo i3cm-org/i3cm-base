@@ -18,7 +18,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   run is no longer kept. Versions are never trimmed: measured at about 2.4 KB a run, some 3.5 MB a
   day per module schedule that runs every minute (tenant and user generators run at most hourly).
   At the first start existing rows move with their ids; only the latest run of each generator
-  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release.
+  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release
+  (`upgrade-012 --finish` drops it with the other renamed generator tables).
   No rolling update across this change
   ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
 - **Changed: templates take their content when the run happens.** A template names the object it
@@ -50,14 +51,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the start stays; the command reports it ([0044](docs/decisions/0044-upgrade-012-checks-and-completes-the-start-migration.md)).
   Without options it only reads (one read-only transaction, no schema change, nothing written):
   what the start still has to do, modules left out and where they are active, per tenant its state
-  and what is left, `partsWidened`, `frozenSkipped`, rows that could not be moved
-  (`credentials_unmoved`), profiles whose assignments give other rights than before (`dropped`),
+  and what is left (generators waiting for their move among it), `partsWidened`, `frozenSkipped`,
+  rows that could not be moved (`credentials_unmoved`, `generators_unmoved`), profiles whose assignments give other rights than before (`dropped`),
   and `ready`. `--apply` numbers transactions written before they were counted (the numbers of
   the others move: take a new full backup afterwards, backup readers start over), fills the
-  history index for old versions and syncs tenants not yet synced, repeatable after an abort;
+  history index for old versions, syncs tenants not yet synced and moves the generators the start
+  left (with the start's own code), repeatable after an abort;
   `--accept-dropped <tenant>` records the operator's consent; `--finish` links every content file
   into its tenant's place after checking it, then removes the files of the shared layout and drops
-  the tables kept for one release. **`--finish` cannot be undone**: only a backup taken before
+  the tables kept for one release: `token_moved`, `invitation_moved` and the four renamed generator
+  tables by exact name, generator tables renamed with a time stamp by a strict pattern, nothing
+  else. **`--finish` cannot be undone**: only a backup taken before
   brings back what it removes. **`--apply`, `--accept-dropped` and `--finish` need every server of
   the instance stopped**; while they run a server does not start (`upgrade.running`). A run that
   did not do everything exits with the new code 7. See the order of steps in
