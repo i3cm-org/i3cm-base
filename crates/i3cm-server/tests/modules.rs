@@ -2813,8 +2813,7 @@ fn g_catalog() -> PathBuf {
             }
         }
         let mods = cat["modules"].as_array_mut().unwrap();
-        let ex = mods.iter_mut().find(|m| m["name"] == "example").unwrap();
-        let _profiles = ex["profiles"].as_array_mut().unwrap();
+        assert!(mods.iter().any(|m| m["name"] == "example"));
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
             "profiles": [{"name": "second:reader", "includes": [], "guardian": false, "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}]}));
