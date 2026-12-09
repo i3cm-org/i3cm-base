@@ -414,7 +414,8 @@ async fn spawn_search_builds(store: &i3cm_store::Store) {
     store.spawn_reindexer();
 }
 
-/// The operator allows development tenants (and unsigned module packages) on this instance.
+/// The operator allows development tenants on this instance (unsigned packages need
+/// I3CM_ALLOW_UNSIGNED_PACKAGES as well).
 fn development_allowed() -> Result<bool> {
     flag("I3CM_ALLOW_DEVELOPMENT")
 }
@@ -472,8 +473,10 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tokio_postgres=warn".into()))
         .init();
     let cli = Cli::parse();
-    // a yes/no setting with another value stops every command instead of reading as "no"
+    // a yes/no setting with another value stops every command instead of reading as "no", and
+    // I3CM_ALLOW_UNSIGNED_PACKAGES without I3CM_ALLOW_DEVELOPMENT stops it as well
     flag("I3CM_ALLOW_DEVELOPMENT")?;
+    let unsigned = i3cm_server::install::unsigned_packages_allowed()?;
     let catalog = cli.catalog.clone().unwrap_or_else(default_catalog);
     let db = || cli.db.clone().ok_or_else(|| anyhow::anyhow!("--db or I3CM_DATABASE_URL required"));
     match cli.cmd {
@@ -481,6 +484,9 @@ async fn main() -> Result<()> {
             // settings that would otherwise switch something off silently are checked first
             flag("I3CM_ALLOW_DEVELOPMENT")?;
             flag("I3CM_DEV_HTTP")?;
+            if unsigned {
+                tracing::warn!("I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance");
+            }
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }

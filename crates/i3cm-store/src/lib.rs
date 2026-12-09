@@ -119,8 +119,9 @@ pub struct Store {
     zone: Arc<std::sync::RwLock<Zone>>,
     /// The tenant sync gate of this process (see [`sync_gate`]).
     pub(crate) gate: Arc<sync_gate::SyncGate>,
-    /// The instance's key for precompiled workers (`instance_secret`), loaded when connecting.
-    worker_cache_key: [u8; 32],
+    /// The instance's key for precompiled module code and workers (`instance_secret`
+    /// `wasm_cache`), loaded when connecting.
+    wasm_cache_key: [u8; 32],
     /// Committed orders since the planner statistics were last refreshed, and when that was.
     stats: Arc<std::sync::Mutex<(u64, u64, std::time::Instant)>>,
     /// Seed of the Ed25519 key upload tokens are signed with (`instance_secret` `upload_signing`).
@@ -285,7 +286,7 @@ impl Store {
             clock: Default::default(),
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
             gate,
-            worker_cache_key: [0; 32],
+            wasm_cache_key: [0; 32],
             stats: Arc::new(std::sync::Mutex::new((0, 0, std::time::Instant::now()))),
             upload_seed: [0; 32],
             blob_limits: Arc::new(std::sync::RwLock::new(blobs::BlobLimits::from_env()?)),
@@ -300,7 +301,7 @@ impl Store {
         })?;
         (store.trigram, store.search_ok, store.compound) = store.migrate().await?;
         store.ts_configs = Arc::new(store.known_ts_configs().await);
-        store.worker_cache_key = store.instance_secret("worker_cache").await?;
+        store.wasm_cache_key = store.instance_secret("wasm_cache").await?;
         store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {
             store
@@ -324,9 +325,9 @@ impl Store {
         v.try_into().map_err(|_| BaseError::internal("instance secret has the wrong length").with("name", name.to_string()))
     }
 
-    /// The HMAC key the runtime signs and checks precompiled workers with.
-    pub fn worker_cache_key(&self) -> [u8; 32] {
-        self.worker_cache_key
+    /// The HMAC key the runtime signs and checks precompiled module code and workers with.
+    pub fn wasm_cache_key(&self) -> [u8; 32] {
+        self.wasm_cache_key
     }
 
     /// Guardian profiles come only from `base`: rows of an earlier version marking a module's

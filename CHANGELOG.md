@@ -4,6 +4,32 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.4 (unreleased)
+
+- **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
+  development tenants only. Module packages (command line, operator routes, loading at the start),
+  worker packages and catalog entries of the source `dev` without a trusted signature are accepted
+  only when `I3CM_ALLOW_UNSIGNED_PACKAGES=true` is set as well, with a warning. On an existing
+  development instance, unsigned (or foreign-signed) modules and workers that are already installed
+  stay out from the first start after the upgrade (`module.untrusted` in `GET /v1/modules`,
+  `loadError` in `GET /v1/workers`, their browser files no longer served), and new unsigned
+  packages are refused, until the second switch is set; every refusal names both switches.
+  `I3CM_ALLOW_UNSIGNED_PACKAGES` without `I3CM_ALLOW_DEVELOPMENT` stops the start and every
+  command. See [upgrades](docs/operator/README.md#upgrades) and
+  [0037](docs/decisions/0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md).
+- **Built-in key of i3cm-org:** `deploy/keys/i3cm-org.pub` now holds the public ed25519 key of
+  i3cm-org, `5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0`, trusted on every
+  instance; operator keys add to it.
+- **Precompiled module code:** module code is compiled once and kept in `<modules dir>/.cache`
+  (named after the code's SHA-256, the wasmtime version and the kernel version; signed with the
+  instance's secret like the worker cache, shared by containers of the same user on one volume),
+  so later starts skip the compilation (`module loaded` with `precompiled=true`). A damaged file is
+  compiled again, never a start error. `I3CM_WASM_CACHE=off` turns off the caches of module code
+  and workers (nothing is read, written or cleaned up). `I3CM_WASM_CACHE_MAX_MB` (default 2048)
+  bounds each cache directory in all; above it, the oldest files unused for an hour go at the
+  start, files in use stay even above the bound. The cache files now take a stable name and a key
+  of their own, so every module and worker compiles once more after the upgrade.
+
 ## 0.12.3 (2026-12-08)
 
 - **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
