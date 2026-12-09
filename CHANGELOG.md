@@ -41,6 +41,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
   `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
   the due one. Real failures are logged and counted as before.
+- **Fixed: lists in a tenant with many hidden objects stay fast once Postgres has statistics of
+  the part links.** With statistics, Postgres expected the set of hidden objects (the parts below
+  hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
+  row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
+  the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
 
 ## 0.12.4 (2026-12-09)
 
