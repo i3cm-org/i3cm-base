@@ -283,6 +283,7 @@ text-unknown_type = nimm eine Textart, die der Katalog erklärt
 ticket-invalid = lade die Datei neu hoch, oder lass dir mit POST /v1/objects/{id}/content/ticket einen neuen Abholschein für vorhandenen Inhalt geben
 ticket-too_many = hänge offene Abholscheine in Aufträgen an oder lass sie verfallen
 token-bad_ttl = wähle eine Lebensdauer innerhalb der dokumentierten Grenze
+token-bad_label = gib ein Etikett mit höchstens 200 Zeichen ohne Steuerzeichen (Tabulatoren, Zeilenumbrüche) an
 token-not_an_account = stelle Tokens nur für Konten aus
 token-not_found = liste deine Tokens und nimm eine ihrer Kennungen
 tool-unknown = nimm eines der Werkzeuge, die die Doku nennt

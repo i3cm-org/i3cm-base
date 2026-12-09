@@ -412,6 +412,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("text.not_utf8", "send texts as UTF-8"),
     ("text.unknown_type", "use a text type the catalog defines"),
     ("token.bad_ttl", "choose a lifetime within the documented limit"),
+    ("token.bad_label", "give a label of at most 200 characters without control characters (tabs, line breaks)"),
     ("token.not_an_account", "issue tokens for accounts only"),
     ("token.not_found", "list your tokens and use one of their ids"),
     ("tool.unknown", "use one of the tools the documentation lists"),
