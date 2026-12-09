@@ -260,6 +260,9 @@ DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_sche
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
+-- purges and redactions name their transaction (the backup reads them as events of the tenant)
+ALTER TABLE purge_log ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS purge_log_txn ON purge_log (tenant_id, txn) WHERE txn IS NOT NULL;
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;

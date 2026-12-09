@@ -295,7 +295,11 @@ impl Store {
         }
         tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
-        tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'object',$2,$3,$4)", &[&tenant, &id.to_string(), &who, &summary])
+        // a transaction of its own, numbered in the tenant (the clock last, after the objects):
+        // the backup reads the purge as an event of the tenant
+        let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
+        tx.execute("INSERT INTO txn (tenant_id, id, seq, function, tool) VALUES ($1,$2,$3,'purge',$4)", &[&tenant, &txn, &seq, &who]).await.map_err(db)?;
+        tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary, txn) VALUES ($1,'object',$2,$3,$4,$5)", &[&tenant, &id.to_string(), &who, &summary, &txn])
             .await
             .map_err(db)?;
         tx.commit().await.map_err(db)?;

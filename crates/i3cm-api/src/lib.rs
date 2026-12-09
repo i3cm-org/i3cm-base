@@ -246,7 +246,8 @@ struct Mods {
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
-/// operations marked `secretResult`).
+/// operations marked `secretResult`), `redact` (`i3cm-server redact` and
+/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -263,6 +264,7 @@ pub const FEATURES: &[&str] = &[
     "keys-reload",
     "module-agents",
     "operator-tenant",
+    "redact",
     "solo-http",
     "ui-pages",
 ];

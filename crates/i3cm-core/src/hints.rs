@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists", "redact.bad_request", "redact.reason_required", "redact.who_required", "redact.required", "redact.unknown_attribute", "redact.invalid_value", "redact.freeze_structure"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -368,6 +368,13 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
     ("purge.room_in_use", "purge the objects inside the room, not the root room or a module room"),
+    ("redact.bad_request", "write the redaction as {\"object\", \"reason\", \"attributes\"?, \"texts\"?, \"content\"?: {\"ticket\", \"deleteBlob\"?}} and name at least one replacement"),
+    ("redact.reason_required", "say why the object is redacted in \"reason\" (1 to 2000 characters)"),
+    ("redact.who_required", "name who is responsible with --who"),
+    ("redact.required", "give the required attribute a replacement value instead of null"),
+    ("redact.unknown_attribute", "name attributes as ns:Type.attribute of a type, texts by text type and the content only where the object carried them"),
+    ("redact.invalid_value", "give a replacement that fits the attribute's value type, or a string or null for a text"),
+    ("redact.freeze_structure", "the object stays unchangeable for good after the redaction; confirm with --freeze-structure (operator surface: \"freezeStructure\": true) or leave it"),
     ("purge.carrier_in_use", "carriers belong to their module; remove the module from the tenant instead"),
     ("qr.bad_amount", "give the amount in euros as a decimal with a point and at most two decimals, 0.01 to 999999999.99"),
     ("qr.bad_bic", "give the BIC with 8 or 11 letters and digits, or leave it out"),

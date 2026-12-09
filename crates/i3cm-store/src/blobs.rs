@@ -825,33 +825,7 @@ impl Store {
                         mismatches += 1;
                         continue;
                     }
-                    if let Some(fs) = self.files_opt() {
-                        let p = fs.tenant_blob_path(t, &sha, size);
-                        match std::fs::remove_file(&p) {
-                            Ok(()) => bytes += size as u64,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(BaseError::internal(format!("file store: remove blob: {e}"))),
-                        }
-                    }
-                    tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size]).await.map_err(db)?;
-                    // without a file store the bytes are in the old table, shared by tenants
-                    if self.files_opt().is_none() {
-                        // the row first, then a new statement sees every writer that committed
-                        // meanwhile; any row of any tenant that names the bytes keeps them
-                        // (also rows written before blobs were counted per tenant)
-                        tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
-                        tx.execute(
-                            "DELETE FROM blob WHERE sha256=$1 \
-                             AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
-                            &[&sha],
-                        )
-                        .await
-                        .map_err(db)?;
-                    }
+                    bytes += self.remove_blob_in(&*tx, t, &sha, size).await?;
                     tx.commit().await.map_err(db)?;
                     removed += 1;
                 }
@@ -864,6 +838,78 @@ impl Store {
         .await;
         let _ = guard.rollback().await;
         res
+    }
+
+    /// Remove a blob whose row the open transaction holds locked and that nothing names (the
+    /// caller checked both): its file (or, without a file store, its bytes in the shared table
+    /// when no tenant names them) and its row. Returns the bytes freed in the file store.
+    async fn remove_blob_in<C: GenericClient>(&self, tx: &C, t: Uuid, sha: &str, size: i64) -> Result<u64> {
+        let mut bytes = 0;
+        if let Some(fs) = self.files_opt() {
+            let p = fs.tenant_blob_path(t, sha, size);
+            match std::fs::remove_file(&p) {
+                Ok(()) => bytes += size as u64,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(BaseError::internal(format!("file store: remove blob: {e}"))),
+            }
+        }
+        tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size]).await.map_err(db)?;
+        // without a file store the bytes are in the old table, shared by tenants
+        if self.files_opt().is_none() {
+            // the row first, then a new statement sees every writer that committed
+            // meanwhile; any row of any tenant that names the bytes keeps them
+            // (also rows written before blobs were counted per tenant)
+            tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
+            tx.execute(
+                "DELETE FROM blob WHERE sha256=$1 \
+                 AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
+                 AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                 AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
+                 AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
+                 AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
+                &[&sha],
+            )
+            .await
+            .map_err(db)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Remove a blob of a tenant at once, without the collector's grace period (a redaction with
+    /// `deleteBlob`): only while its counter is 0 and, as the collector checks again, no row names
+    /// it. A counter of 0 with rows naming the blob is corrected (`blob.refs_mismatch` in the log)
+    /// and nothing removed. Answers whether the blob is gone; `false` means it is still in use.
+    pub(crate) async fn delete_blob_now(&self, t: Uuid, sha: &str, size: i64) -> Result<bool> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let row = tx
+            .query_opt("SELECT refs FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3 FOR UPDATE", &[&t, &sha, &size])
+            .await
+            .map_err(db)?;
+        let Some(row) = row else {
+            // no row: gone already, unless rows written before blobs were counted still name it;
+            // a file left behind goes too
+            if Self::blob_users(&*tx, t, sha, size).await? > 0 {
+                return Ok(false);
+            }
+            if let Some(fs) = self.files_opt() {
+                let _ = std::fs::remove_file(fs.tenant_blob_path(t, sha, size));
+            }
+            return Ok(true);
+        };
+        if row.get::<_, i64>(0) > 0 {
+            return Ok(false);
+        }
+        let users = Self::blob_users(&*tx, t, sha, size).await?;
+        if users > 0 {
+            tx.execute("UPDATE tenant_blob SET refs=$4, unref_at=NULL WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size, &users]).await.map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            tracing::error!(error_id = "blob.refs_mismatch", tenant = %t, "a blob counted no references but is still named; its counter was corrected and nothing removed");
+            return Ok(false);
+        }
+        self.remove_blob_in(&*tx, t, sha, size).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     /// Files below a tenant's directory without a `tenant_blob` row, older than `grace` seconds
