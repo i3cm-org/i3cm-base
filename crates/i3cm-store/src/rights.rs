@@ -396,13 +396,18 @@ impl Store {
     /// hidden objects (the parts below hidden wholes included) is an uncorrelated subquery:
     /// Postgres builds it once per statement and probes it as a hash per row (measured with ten
     /// thousand hidden objects: faster than a probe of `object_hidden` per row, and far faster
-    /// than `= ANY` of an array, which compares each row with every element).
+    /// than `= ANY` of an array, which compares each row with every element). The set ends in
+    /// `DISTINCT`: Postgres hashes such a subquery only if it expects it to fit in `work_mem`, and
+    /// once the link tables have statistics it guesses a recursive union at ten rounds of the
+    /// first (a third of a million rows for ten thousand hidden objects); it would then scan the
+    /// set again for every row (seconds instead of milliseconds). The distinct ids of a set without
+    /// statistics are guessed at a few hundred, so the set is hashed whatever its size.
     pub(crate) fn is_hidden_sql(&self) -> String {
         match self.part_links_sql() {
             None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
             Some(links) => format!(
                 "x.object_id IN (WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
-                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT id FROM hd)"
+                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT DISTINCT id FROM hd)"
             ),
         }
     }
