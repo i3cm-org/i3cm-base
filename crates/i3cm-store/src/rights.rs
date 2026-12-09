@@ -392,24 +392,33 @@ impl Store {
         if parts.is_empty() { None } else { Some(parts.join(" UNION ALL ")) }
     }
 
-    /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole. The set of
-    /// hidden objects (the parts below hidden wholes included) is an uncorrelated subquery:
-    /// Postgres builds it once per statement and probes it as a hash per row (measured with ten
-    /// thousand hidden objects: faster than a probe of `object_hidden` per row, and far faster
-    /// than `= ANY` of an array, which compares each row with every element). The set ends in
-    /// `DISTINCT`: Postgres hashes such a subquery only if it expects it to fit in `work_mem`, and
-    /// once the link tables have statistics it guesses a recursive union at ten rounds of the
-    /// first (a third of a million rows for ten thousand hidden objects); it would then scan the
-    /// set again for every row (seconds instead of milliseconds). The distinct ids of a set without
-    /// statistics are guessed at a few hundred, so the set is hashed whatever its size.
-    pub(crate) fn is_hidden_sql(&self) -> String {
+    /// The set of hidden objects of tenant `$1` (the parts below hidden wholes included) as a
+    /// query of one column; an id may come more than once.
+    fn hidden_set_sql(&self) -> String {
         match self.part_links_sql() {
-            None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
+            None => "SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1".to_string(),
             Some(links) => format!(
-                "x.object_id IN (WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
-                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT DISTINCT id FROM hd)"
+                "WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
+                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT id FROM hd"
             ),
         }
+    }
+
+    /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole.
+    ///
+    /// The set is built once per statement (an InitPlan into an array) and every row is probed in
+    /// a hash of it, whatever Postgres expects of the set's size and whatever `work_mem` is.
+    /// Postgres hashes an uncorrelated `IN` only if it expects the set to fit in `work_mem`, and it
+    /// guesses a recursive union at ten rounds of the first (a third of a million rows for ten
+    /// thousand hidden objects): over the set itself it may then read the whole set again for
+    /// every row (seconds instead of milliseconds). Over `unnest` of an array it always guesses 10
+    /// rows, which fit in the smallest `work_mem`; the hash then holds the real set in memory (a few
+    /// dozen bytes per hidden object). An anti join (`NOT EXISTS`) is no remedy: with the same guess
+    /// Postgres expects it to keep few rows and, below a `LIMIT`, runs it again for every row of
+    /// another table (measured: 10 s for a list of a thousand parts, 5 ms with this form). The ids
+    /// are never `NULL`, so `NOT (… IN …)` is a plain negation, as before.
+    pub(crate) fn is_hidden_sql(&self) -> String {
+        format!("x.object_id IN (SELECT unnest(ARRAY({})))", self.hidden_set_sql())
     }
 
     /// ` AND …` on object `x` for a read access: not hidden, or (lists asked with

@@ -1375,7 +1375,7 @@ read.
 * A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
   is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
   of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
-  row.
+  row, whatever its size and whatever `work_mem` is.
 
 ### Derived texts
 

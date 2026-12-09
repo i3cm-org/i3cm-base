@@ -565,33 +565,86 @@ async fn many_hidden_objects_stay_cheap() {
     let found = listed(&r, "/search", &[("q", "m1"), ("all", "true")]).await.len();
     let search_ms = t.elapsed().as_millis();
     let _ = found;
+    // a caller who may hide mails, asking for the hidden ones as well (`NOT hidden OR may`)
+    let (_, v) = e.user("h:reviewer").await;
+    let shown = [("hidden", "true"), ("limit", "100")];
+    let _ = listed(&v, "/types/h:Mail/objects", &shown).await;
+    let t = std::time::Instant::now();
+    let n_shown = listed(&v, "/types/h:Mail/objects", &shown).await.len();
+    let shown_ms = t.elapsed().as_millis();
+    assert_eq!(n_shown, 100, "the hidden mails count for who may hide them");
     // the predicate forms over the whole table: an array, a probe per row plus a hashed set of
-    // the parts, and one hashed set of everything (the form in use)
+    // the parts, the distinct set under `IN` (the form before 0.12.5, hashed only if Postgres
+    // expects it to fit in `work_mem`), and `unnest` of the set as an array (the form in use, as
+    // `Store::is_hidden_sql` writes it)
     let links = "SELECT a_id, b_id FROM r_h_att_mail WHERE tenant_id=$1 AND valid_to IS NULL";
     let all = format!("WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
     let parts = format!("WITH RECURSIVE hd(id, d) AS (SELECT l.a_id, 1 FROM object_hidden h JOIN ({links}) l ON l.b_id = h.object_id WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
+    let set_in = format!("NOT (x.object_id IN ({}))", all.replace("SELECT id FROM hd", "SELECT DISTINCT id FROM hd"));
+    let in_use = format!("NOT (x.object_id IN (SELECT unnest(ARRAY({all}))))");
     let forms = [
         ("array", format!("NOT (x.object_id = ANY(ARRAY({all})))")),
         ("probe+hashed parts", format!("NOT (EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1 AND h.object_id=x.object_id) OR x.object_id IN ({parts}))")),
-        ("hashed all", format!("NOT (x.object_id IN ({}))", all.replace("SELECT id FROM hd", "SELECT DISTINCT id FROM hd"))),
+        ("set under in", set_in.clone()),
+        ("hashed unnest", in_use.clone()),
     ];
-    let mut report = format!("{hidden_n} hidden, {visible_n} visible, {parts_n} parts: list of 100 {list_ms} ms (before hiding {list0_ms} ms), list of parts {parts_ms} ms, search {search_ms} ms");
+    let mut report = format!(
+        "{hidden_n} hidden, {visible_n} visible, {parts_n} parts: list of 100 {list_ms} ms (before hiding {list0_ms} ms), list of parts {parts_ms} ms, search {search_ms} ms, list of 100 with hidden {shown_ms} ms"
+    );
+    let count = |pred: &str| format!("SELECT count(*) FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND {pred}");
     for (name, pred) in &forms {
-        let q = format!("SELECT count(*) FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND {pred}");
+        let q = count(pred);
         let _ = db.query_one(&q, &[&e.tenant]).await.unwrap();
         let t = std::time::Instant::now();
         let c: i64 = db.query_one(&q, &[&e.tenant]).await.unwrap().get(0);
         report.push_str(&format!("; {name}: {} ms", t.elapsed().as_millis()));
         assert_eq!(c as usize, visible_n, "{name}");
     }
+    // the plans with statistics and the smallest `work_mem`: the set is read once and probed as a
+    // hash (or joined by hash or merge), never read again per row. The form before is shown for
+    // comparison: whether Postgres hashes it depends on its guess of the set's size. Also the list of parts as the
+    // store asks it (ordered, below a `LIMIT`), where a plan may repeat its inner side per row
+    let ta = i3cm_store::schema::type_table(model().type_def("h:Att").unwrap());
+    let parts_list = |pred: &str| {
+        format!(
+            "SELECT x.object_id FROM {ta} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+             WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {pred} ORDER BY x.object_id LIMIT 1000"
+        )
+    };
+    db.batch_execute("SET work_mem = '64kB'").await.unwrap();
+    let plan_of = |rows: Vec<tokio_postgres::Row>| rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<String>>();
+    let old_plan = plan_of(db.query(&format!("EXPLAIN {}", count(&set_in)), &[&e.tenant]).await.unwrap());
+    let plan = plan_of(db.query(&format!("EXPLAIN {}", count(&in_use)), &[&e.tenant]).await.unwrap());
+    let parts_plan = plan_of(db.query(&format!("EXPLAIN {}", parts_list(&in_use)), &[&e.tenant]).await.unwrap());
+    let t = std::time::Instant::now();
+    let c: i64 = db.query_one(&count(&in_use), &[&e.tenant]).await.unwrap().get(0);
+    report.push_str(&format!("; hashed unnest with 64 kB: {} ms", t.elapsed().as_millis()));
+    assert_eq!(c as usize, visible_n, "hashed unnest with 64 kB");
+    let t = std::time::Instant::now();
+    let n = db.query(&parts_list(&in_use), &[&e.tenant]).await.unwrap().len();
+    report.push_str(&format!("; list of parts with 64 kB: {} ms", t.elapsed().as_millis()));
+    assert_eq!(n, 0, "every part lies under a hidden mail");
+    db.batch_execute("RESET work_mem").await.unwrap();
     println!("{report}");
+    println!("set under in, 64 kB:\n{}", old_plan.join("\n"));
+    println!("hashed unnest, 64 kB:\n{}", plan.join("\n"));
+    println!("list of parts, 64 kB:\n{}", parts_plan.join("\n"));
     assert!(list_ms < 2000, "{report}");
-    let plan: Vec<String> = db
-        .query(&format!("EXPLAIN SELECT count(*) FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND {}", forms[2].1), &[&e.tenant])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert!(plan.iter().any(|l| l.contains("hashed SubPlan")), "the set is probed as a hash: {plan:?}");
+    assert!(parts_ms < 2000, "{report}");
+    assert!(shown_ms < 2000, "{report}");
+    assert!(single_pass(&plan), "the set is probed as a hash: {plan:?}");
+    assert!(single_pass(&parts_plan), "the set is probed as a hash in the list of parts: {parts_plan:?}");
+}
+
+/// Whether a plan reads the set of hidden objects once: probed as a hash (`hashed SubPlan`) or
+/// joined by hash or merge, with no subplan in a condition that is not hashed (the set read
+/// again per row; the headings `SubPlan 1`, `SubPlan any_1` are not conditions) and no nested
+/// loop anti join (its inner side read again per row).
+fn single_pass(plan: &[String]) -> bool {
+    let once = plan.iter().any(|l| ["hashed SubPlan", "Hash Anti Join", "Hash Right Anti Join", "Merge Anti Join", "Merge Right Anti Join"].iter().any(|k| l.contains(k)));
+    let per_row = plan.iter().any(|l| {
+        let t = l.trim_start().trim_start_matches("->").trim_start();
+        l.contains("Nested Loop Anti Join") || (!t.starts_with("SubPlan") && l.replace("hashed SubPlan", "").contains("SubPlan"))
+    });
+    once && !per_row
 }

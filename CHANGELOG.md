@@ -45,7 +45,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the part links.** With statistics, Postgres expected the set of hidden objects (the parts below
   hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
   row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
-  the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
+  the type several seconds.
+- **Fixed: hidden objects no longer slow down lists, counts and search, whatever Postgres
+  estimates.** Postgres could still decide to read the whole set of hidden objects again for every
+  row when it expected the set to be large or memory to be short, which made such queries take
+  seconds in a tenant with many hidden objects. The set is now built once per query and always
+  looked up through a hash, independent of estimates and of `work_mem`.
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
