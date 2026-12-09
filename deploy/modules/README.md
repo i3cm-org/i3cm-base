@@ -8,8 +8,10 @@ They come from two places, both read by the image build (`deploy/Dockerfile`, st
 
 - **Published packages**, named in [`deploy/modules.lock.json`](../modules.lock.json): one entry
   per module, `{ "name", "version", "sha256", "url" }`, for example
-  `{ "name": "dms", "version": "0.5.0", "sha256": "<64 hex digits>", "url":
-  "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.0/dms-0.5.0.tar.gz" }`. `url` is
+  `{ "name": "dms", "version": "0.5.0", "sha256": "75ce6561…", "url":
+  "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.0/dms-0.5.0.tar.gz" }`. Today the
+  lock names `dms` 0.5.0 and `mail` 0.13.0 (which requires `dms`), both mandatory, each from its
+  signed release package (the signature is the asset at the same URL with `.sig`). `url` is
   the package's release asset (`<name>-<version>.tar.gz`, https only); `sha256` is the SHA-256 of
   that `.tar.gz` file itself (`sha256sum dms-0.5.0.tar.gz`), not a line of the package's
   `SHA256SUMS`, which lists the files inside it. The build fetches each package (it needs https
@@ -22,12 +24,12 @@ They come from two places, both read by the image build (`deploy/Dockerfile`, st
   and the start after it. A bundled module is active in tenants only when it is mandatory (or a
   mandatory module requires it); otherwise tenant administrators activate it. A module that the
   new image brings as mandatory for the first time is activated by the module sync in every
-  existing tenant at that start, with the modules it requires. The mandatory modules `mail`,
-  `text` and the colour schemes (`colors`) get their entries here in a later release, once their
-  signed packages are published; the transport modules of mail (`mail-smtp`, `mail-imap`, …) are
+  existing tenant at that start, with the modules it requires. The mandatory modules `text` and
+  the colour schemes (`colors`) get their entries here in a later release, once their signed
+  packages are published; the transport modules of mail (`mail-smtp`, `mail-imap`, …) are
   not bundled.
-- **Modules kept in this directory** until they have a published package: `tasks`, `dms` and
-  `office`. `SOURCES` names where each comes from; `tools/bundle-modules.sh` exports them from
+- **Modules kept in this directory** until they have a published package: `tasks` and `office`.
+  `SOURCES` names where each comes from; `tools/bundle-modules.sh` exports them from
   their repositories and writes the files here (`<name>.json`, `<name>.wasm`, `ui/`, `src/`). Once
   a module has a published package, its files here are removed and it gets an entry in the lock
   file instead. A module is in one place only: the build stops when both name it.

@@ -1,1 +1,14 @@
-[]
+[
+  {
+    "name": "dms",
+    "version": "0.5.0",
+    "sha256": "75ce65618217535589008b9b1f1fd3b61b817010a4a4be9b78149bb4478812c7",
+    "url": "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.0/dms-0.5.0.tar.gz"
+  },
+  {
+    "name": "mail",
+    "version": "0.13.0",
+    "sha256": "7ae65d2ff1193e10d5ea7d77899cc34221fa0a7dd49e3a087baa7bc287e96a2b",
+    "url": "https://github.com/i3cm-org/i3cm-mail/releases/download/v0.13.0/mail-0.13.0.tar.gz"
+  }
+]

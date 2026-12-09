@@ -4,6 +4,16 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.5 (unreleased)
+
+- **Bundled dms and mail from their packages:** The image bundles dms 0.5.0 and mail 0.13.0 from
+  their signed release packages. `deploy/modules.lock.json` names them with their SHA-256; the
+  copy of dms in `deploy/modules` is gone, and the modules still kept there are `tasks` and
+  `office`. mail is mandatory and requires dms: the module sync activates it, with dms, in every
+  existing tenant at the first start of the new image. The image build needs https access to
+  github.com to fetch the packages. dms 0.5.0 brings module code (`dms.wasm`), which the former
+  copy did not.
+
 ## 0.12.4 (2026-12-09)
 
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
