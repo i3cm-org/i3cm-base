@@ -41,7 +41,7 @@ What the start does not do, and what an operator cannot see from it:
 3. `--apply` runs the start migration (it opens the store) and then, per tenant, in transactions of
    their own: numbers for the transactions without one (those first, in the order of their id,
    then the others in their order; the tenant's counter to the last), the missing rows of the
-   history index (from the creation and every versioned row opened or closed, placements as their
+   history index for transactions written before 0.12 first started on the database (from the creation and every versioned row opened or closed, placements as their
    own kind), and the module sync where the tenant is not synced for the running catalog, with the
    module code loaded. Every step finds what an earlier run wrote; a run cut off is simply run
    again. It refuses before writing when a module active in a tenant is not loaded

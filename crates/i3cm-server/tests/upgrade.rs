@@ -276,6 +276,11 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     let d = acme["dropped"].as_array().unwrap().iter().find(|d| d["profile"] == json!("legacy:limited")).unwrap_or_else(|| panic!("{acme}"));
     assert_eq!((d["reason"].clone(), d["afterSync"].clone(), d["needsAcceptance"].clone()), (json!("condition"), json!("acts_without_condition"), json!(true)), "{d}");
 
+    // the server started first (the start migration, with the same modules), as on an instance
+    // that runs 0.12 already; its schema changes would wait for the lock held below
+    let trust = i3cm_server::install::Trust { keys: vec![], bound: vec![], allow_unsigned: true };
+    let model = i3cm_server::serving_model(&url, &i3cm_server::test_catalog(), &modules, None, &trust).await.unwrap();
+    drop(i3cm_server::connect_model(&url, model, 2).await.unwrap());
     // cut off: the run waits for the second tenant's transactions (held here) and is killed
     let beta = ids[1].1;
     let mut hold = client(&url).await;
@@ -376,10 +381,11 @@ async fn the_rate_per_million_objects_is_measured() {
     let s = Store::connect(&url, model, 8).await.unwrap();
     let init = s.init_tenant("rate", "admin").await.unwrap();
     let c = client(&url).await;
-    // one object per transaction, each with its state, type, attributes and placement
+    // one object per transaction of an earlier version (written before this database first ran
+    // 0.12), each with its state, type, attributes and placement
     c.execute(
         "WITH x AS (SELECT gen_random_uuid() AS id, nextval('txn_seq') AS txn FROM generate_series(1, $2::bigint)),
-              t AS (INSERT INTO txn (tenant_id, id) SELECT $1, txn FROM x),
+              t AS (INSERT INTO txn (tenant_id, id, at) SELECT $1, txn, now() - interval '30 days' FROM x),
               o AS (INSERT INTO object (tenant_id, id, created_txn) SELECT $1, id, txn FROM x),
               st AS (INSERT INTO object_state (tenant_id, object_id, valid_from) SELECT $1, id, txn FROM x),
               ty AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, id, 'sample:Document', false, txn FROM x),

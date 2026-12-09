@@ -140,18 +140,30 @@ fn change_sources(model: &Model, have: &BTreeSet<String>) -> String {
     parts.join(" UNION ")
 }
 
+/// The transactions of a tenant (`$1`) written before 0.12 first started on the database (its
+/// first migration, `rooms-0.12`; all while it has not run): the kernel since then names in the
+/// history index what it needs itself, so only these are completed.
+fn before_012(have: &BTreeSet<String>) -> &'static str {
+    if have.contains("kern_migration") {
+        "x.t IN (SELECT id FROM txn WHERE tenant_id=$1 AND at < coalesce((SELECT done_at FROM kern_migration WHERE name='rooms-0.12'), 'infinity'::timestamptz))"
+    } else {
+        "true"
+    }
+}
+
 /// Pairs of [`change_sources`] missing in `object_change` (without its column `kind`, a database
 /// of an earlier version, by object and transaction alone).
 async fn changes_missing<C: GenericClient>(c: &C, model: &Model, have: &BTreeSet<String>, kind: bool, tenant: Uuid) -> Result<i64> {
     if !have.contains("object_change") {
-        return count(c, &format!("SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL", change_sources(model, have)), &[&tenant]).await;
+        return count(c, &format!("SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL AND {}", change_sources(model, have), before_012(have)), &[&tenant]).await;
     }
     let k = if kind { " AND c.kind=x.k" } else { "" };
     count(
         c,
         &format!(
-            "SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL AND NOT EXISTS (SELECT 1 FROM object_change c WHERE c.tenant_id=$1 AND c.object_id=x.o AND c.txn=x.t{k})",
-            change_sources(model, have)
+            "SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL AND {} AND NOT EXISTS (SELECT 1 FROM object_change c WHERE c.tenant_id=$1 AND c.object_id=x.o AND c.txn=x.t{k})",
+            change_sources(model, have),
+            before_012(have)
         ),
         &[&tenant],
     )
@@ -434,12 +446,14 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         }
         None => json!({"inDatabase": db_blobs, "files": "not checked: no data directory given"}),
     };
-    // modules: loaded, left out (and where they are active)
-    let active: Vec<(Uuid, String)> = if have.contains("module_active") {
-        c.query("SELECT tenant_id, name FROM module_active", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect()
-    } else {
-        vec![]
-    };
+    // modules: loaded, left out (and where they are active: activated, or brought in by a sync,
+    // as a mandatory module is without an activation of its own)
+    let mut active: BTreeSet<(Uuid, String)> = BTreeSet::new();
+    for t in ["module_active", "module_version"] {
+        if have.contains(t) {
+            active.extend(c.query(&format!("SELECT tenant_id, name FROM {t}"), &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))));
+        }
+    }
     let names: BTreeMap<Uuid, String> = c.query("SELECT id, name FROM tenant", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let loaded: BTreeSet<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
     let not_loaded: Vec<Value> = model
@@ -719,13 +733,13 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<i64> {
 }
 
 /// Per tenant in a transaction of its own: the rows of `object_change` missing for versions
-/// written before the index named every version. Returns how many were added.
+/// written before 0.12 (see [`before_012`]). Returns how many were added.
 async fn backfill<C: GenericClient>(c: &C, model: &Model, tenant: Uuid) -> Result<u64> {
     let have = tables(c).await?;
     c.batch_execute("BEGIN").await.map_err(db)?;
     let res = c
         .execute(
-            &format!("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x.o, x.t, x.k FROM ({}) x WHERE x.t IS NOT NULL ON CONFLICT DO NOTHING", change_sources(model, &have)),
+            &format!("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x.o, x.t, x.k FROM ({}) x WHERE x.t IS NOT NULL AND {} ON CONFLICT DO NOTHING", change_sources(model, &have), before_012(&have)),
             &[&tenant],
         )
         .await
