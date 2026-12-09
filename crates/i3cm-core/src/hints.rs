@@ -278,6 +278,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("order.empty", "send at least one operation"),
     ("order.no_types", "create objects with at least one type"),
     ("order.retry", "repeat the request; it collided with a parallel one"),
+    ("database.schema_busy", "try again when the servers of the database are idle, or stop them for the upgrade"),
     ("order.too_many_events", "split the order into smaller ones"),
     ("order.unknown_ref", "refer only to refs created earlier in the same order"),
     ("order.unlink_form", "unlink one link by `reference` and its `id`, or all links at an end by `id` and `end`"),

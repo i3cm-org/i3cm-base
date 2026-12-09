@@ -392,6 +392,15 @@ the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI tem
 the modules directory. The module is in force after the next start of the main containers; then tenants
 can activate it.
 
+Installing next to running servers is safe. The installer and every server start run only the schema
+statements the database has not applied yet (each applied statement is recorded by its fingerprint), so
+a current schema takes no table locks and the installer does not wait for, or deadlock with, a
+running server's orders or search index build. When statements are to run (a new module's tables, or a
+kernel upgrade), they hold one advisory lock, so several installers and starting containers apply them
+one after the other, and each statement waits at most 5 seconds for its table lock. It is tried three
+times; then the command or start fails with `database.schema_busy` (exit code 6) and changes nothing
+that it did not finish. Repeat it when the servers are idle, or stop them for the upgrade.
+
 **Updates reach existing tenants after a start.** A started server brings every tenant to the
 installed version of each module that is active there (mandatory or activated): missing module rooms,
 profiles and carriers are created, the rights and includes of the module's profiles are set to those of

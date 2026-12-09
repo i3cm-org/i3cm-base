@@ -949,7 +949,17 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     let (mut client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await?;
     tokio::spawn(conn);
     let tx = client.transaction().await?;
-    tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
+    // only statements not applied before run (see `i3cm_store::schema_ensure`): a current schema
+    // takes no table lock, so the install does not deadlock with a running server. When some are
+    // to run, the advisory lock of migrations is taken before this transaction reads any table.
+    use i3cm_store::schema_ensure::{self as ensure, Mode};
+    let system = i3cm_store::schema::statements(i3cm_store::schema::SYSTEM);
+    let ddl = i3cm_store::schema::catalog_ddl(&model);
+    let all: Vec<String> = system.iter().chain(&ddl).cloned().collect();
+    if !ensure::pending(&tx, &all).await.map_err(anyhow::Error::new)?.is_empty() {
+        ensure::lock_xact(&tx).await.map_err(anyhow::Error::new)?;
+    }
+    ensure::ensure(&tx, &system, Mode::Transaction).await.map_err(anyhow::Error::new)?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
     let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
@@ -972,10 +982,7 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
             );
         }
     }
-    let ddl = i3cm_store::schema::catalog_ddl(&model);
-    for stmt in &ddl {
-        tx.batch_execute(stmt).await?;
-    }
+    ensure::ensure(&tx, &ddl, Mode::Transaction).await.map_err(anyhow::Error::new)?;
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],

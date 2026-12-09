@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.5 (unreleased)
 
+- **Fixed: installing a module next to a running server no longer deadlocks with the search index
+  build.** The schema setup at every open (`module install`, every command that opens the store,
+  every server start) ran its DDL even when the schema was current, and `ALTER TABLE … ADD COLUMN
+  IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` take table locks even when they change nothing.
+  Now each applied statement is recorded by its fingerprint and only new ones run, under the
+  advisory lock of migrations; a current schema takes no table locks. A statement that cannot get
+  its table lock within 5 seconds is tried three times, then the command or start fails with
+  `database.schema_busy` (exit code 6 on the command line) instead of hanging. A database whose
+  schema an earlier version set up for the same catalog is taken over as it is, without DDL.
+
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
