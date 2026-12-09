@@ -61,12 +61,15 @@ def fill(api, root, name, n):
     """What a tenant holds: rooms, persons, documents with content and versions, sheets in
     folders (parts), a task with links, assignments, a token, an invitation, a generator."""
     rooms = []
+    def room(parent, label):
+        return api.order([{"op": "create", "ref": "r", "room": parent, "types": {"base:Room": {"name": label}}},
+                          {"op": "link", "reference": "base:Room.parent", "from": "r", "to": parent}])["created"]["r"]
     for i in range(3):
-        rooms.append(api.create(root, {"base:Room": {"name": f"{name} room {i}"}}))
-    sub = api.create(rooms[0], {"base:Room": {"name": f"{name} sub"}})
+        rooms.append(room(root, f"{name} room {i}"))
+    sub = room(rooms[0], f"{name} sub")
     people = {}
     for login in ["lea", "max", "ina"]:
-        people[login] = api.order([{"op": "create", "ref": "p", "room": None,
+        people[login] = api.order([{"op": "create", "ref": "p", "room": root,
                                     "types": {"base:Person": {"firstName": login.title(), "lastName": f"{login}-{name}"}, "base:PersonAccount": {"login": login}}}])["created"]["p"]
     docs = []
     for i in range(n):

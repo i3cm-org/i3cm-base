@@ -1,0 +1,12 @@
+{
+  "acme": {
+    "tenant": "31645ff0-b5b5-438c-8eab-1d1395ace669",
+    "admin": "cb0be1ae-0649-4a2b-b6a8-284f550250c8",
+    "root": "8e38ab7e-55e2-4082-82a2-e681381d4820"
+  },
+  "beta": {
+    "tenant": "da0ae25c-6db5-4a1a-b7e5-4805534eb2ed",
+    "admin": "83113ad4-2a04-46f0-af4a-eed74d6a4765",
+    "root": "93645813-4996-4793-a88f-8acd9ba2bba9"
+  }
+}
