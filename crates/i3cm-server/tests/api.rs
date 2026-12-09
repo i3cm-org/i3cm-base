@@ -868,6 +868,7 @@ async fn operator_lists_the_operator_pages() {
         modules_dir: data_dir(),
         registry: None,
         trust: i3cm_server::install::Trust::keys(&[]),
+        reload_trust: false,
     };
     let (addr, _t) = i3cm_server::serve_full(env.store.clone(), None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let http = reqwest::Client::new();

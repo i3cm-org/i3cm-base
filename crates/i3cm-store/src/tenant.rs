@@ -28,6 +28,9 @@ pub struct TenantInit {
     pub admin_account: Uuid,
     pub admin_group: Uuid,
     pub token: String,
+    /// The id of `token` (to revoke it with `DELETE /v1/tokens/{id}`); nil while there is none.
+    #[serde(skip_serializing_if = "Uuid::is_nil", default)]
+    pub token_id: Uuid,
     /// Problems that did not stop the creation (e.g. a module sync to be repeated at server start).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -66,7 +69,17 @@ impl Store {
         time_zone: Option<&str>,
     ) -> Result<TenantInit> {
         let made = self.setup_tenant(name, admin_login, development, time_zone, false).await?;
-        self.with_start_token_or_undo(name, made).await
+        self.with_start_token_or_undo(name, made, None).await
+    }
+
+    /// Create a tenant from the command line (`init-tenant`): an ordinary or development tenant,
+    /// or with `operator` the operator tenant; the start token carries `label` (default
+    /// `command line`). A tenant of that name existing already answers `tenant.exists` and nothing
+    /// changes.
+    pub async fn init_tenant_cli(&self, name: &str, admin_login: &str, development: bool, operator: bool, time_zone: Option<&str>, label: Option<&str>) -> Result<TenantInit> {
+        let label = check_label(label)?;
+        let made = self.setup_tenant(name, admin_login, development && !operator, time_zone, operator).await?;
+        self.with_start_token_or_undo(name, made, label.as_deref()).await
     }
 
     /// Create the operator tenant of the instance (`init-tenant --operator`): a tenant like any
@@ -74,15 +87,16 @@ impl Store {
     /// `base:operator`. A second one is `operator.exists`.
     pub async fn init_operator_tenant(&self, name: &str, admin_login: &str, time_zone: Option<&str>) -> Result<TenantInit> {
         let made = self.setup_tenant(name, admin_login, false, time_zone, true).await?;
-        self.with_start_token_or_undo(name, made).await
+        self.with_start_token_or_undo(name, made, None).await
     }
 
     /// The first token of a new tenant: a start key, valid for one day. Without it nobody gets in:
     /// when it cannot be issued, the tenant is removed again.
-    async fn with_start_token_or_undo(&self, name: &str, mut made: TenantInit) -> Result<TenantInit> {
-        match self.create_token_unchecked(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS)).await {
+    async fn with_start_token_or_undo(&self, name: &str, mut made: TenantInit, label: Option<&str>) -> Result<TenantInit> {
+        match self.create_token_labeled(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS), label).await {
             Ok(t) => {
                 made.token = t.token;
+                made.token_id = t.id;
                 Ok(made)
             }
             Err(e) => {
@@ -152,6 +166,7 @@ impl Store {
                 requested: false,
                 delegated: None,
                 pane_op: None,
+                token: None,
             };
             let mut ops = vec![];
             ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
@@ -236,7 +251,7 @@ impl Store {
                 Ok(w) => warnings.extend(w.into_iter().filter(|w| !operator || !w.starts_with("operator.no_tenant"))),
                 Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the mandatory modules: {}", e.error_id, e.description)),
             }
-            Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), warnings })
+            Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), token_id: Uuid::nil(), warnings })
         }
         .await;
         if res.is_err() {
@@ -320,8 +335,15 @@ impl Store {
     /// Issue a token without rights check (command line, bootstrap). `ttl_days`: default 90,
     /// at most 365; every token expires.
     pub async fn create_token_unchecked(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>) -> Result<Issued> {
+        self.create_token_labeled(tenant, account, ttl_days, None).await
+    }
+
+    /// Like [`Self::create_token_unchecked`], the token labelled `label` (default `command line`;
+    /// at most [`MAX_LABEL_CHARS`] characters, no control characters: `token.bad_label`).
+    pub async fn create_token_labeled(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>, label: Option<&str>) -> Result<Issued> {
         let days = check_ttl(ttl_days)?;
-        self.issue_token(tenant, account, Some("command line"), Some(Utc::now() + Duration::days(days))).await
+        let label = check_label(label)?;
+        self.issue_token(tenant, account, Some(label.as_deref().unwrap_or("command line")), Some(Utc::now() + Duration::days(days))).await
     }
 
     /// Issue a token without rights check.
@@ -364,6 +386,8 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
         }
         let days = check_ttl(ttl_days)?;
+        let label = check_label(label)?;
+        let label = label.as_deref();
         let mut expires = Utc::now() + Duration::days(days);
         let account = match account {
             Some(a) if a != ctx.me() => {
@@ -429,6 +453,19 @@ impl Store {
 pub const TOKEN_TTL_DAYS: i64 = 90;
 /// Lifetime of the first token of a new tenant (start key).
 pub const INIT_TOKEN_TTL_DAYS: i64 = 1;
+
+/// Characters a token's label may have (command line and `POST /v1/tokens`).
+pub const MAX_LABEL_CHARS: usize = 200;
+
+/// A token's label as given (command line, `POST /v1/tokens`): trimmed, empty is none; too long or
+/// with control characters `token.bad_label`.
+pub fn check_label(label: Option<&str>) -> Result<Option<String>> {
+    let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) else { return Ok(None) };
+    if l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control) {
+        return Err(BaseError::invalid("token.bad_label", format!("a label has at most {MAX_LABEL_CHARS} characters and no control characters")).with("maxChars", MAX_LABEL_CHARS as i64));
+    }
+    Ok(Some(l.to_string()))
+}
 /// Longest lifetime of a token.
 pub const TOKEN_TTL_MAX_DAYS: i64 = 365;
 
@@ -1137,6 +1174,7 @@ impl Store {
             requested: false,
             delegated: None,
             pane_op: None,
+            token: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an

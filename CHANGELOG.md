@@ -29,6 +29,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   bounds each cache directory in all; above it, the oldest files unused for an hour go at the
   start, files in use stay even above the bound. The cache files now take a stable name and a key
   of their own, so every module and worker compiles once more after the upgrade.
+- **Upgrade note, trusted key file:** check `I3CM_TRUSTED_KEYS_FILE` before upgrading. A line that
+  is not a key (a stray word, a key of the wrong length) now stops the server start and the
+  commands, and so does a file whose last line has no newline. A line `<key> <word>` without `#`,
+  which earlier gave an unusable key, is now read as a key bound to the prefix `<word>`: turn such
+  words into comments (`<key> # word`). Replace the file by renaming a complete copy over it.
+- **Command line for scripts and controllers:** `init-tenant`, `create-token`, `invite`, `module
+  install` and `worker install` each write an audit line (`function` `cli`, tool `cli:<user>`, never
+  the secret; installations in the operator tenant). `init-tenant` and `create-token` take
+  `--label`; a label, also one given to `POST /v1/tokens`, has at most 200 characters and no
+  control characters (`token.bad_label`). `init-tenant` names the start token's id (`token_id`).
+  `--json` answers with one JSON object, errors included, also for a call that cannot be parsed
+  (`usage`); `upload-key` and `health` answer JSON with it too. An installation whose audit line
+  cannot be written stays done and says so (`auditFailed`). Exit codes are fixed: 2 wrong call or input, 3 exists already
+  (`init-tenant` of an existing tenant changes nothing), 4 not found, 5 database not configured or
+  not reachable, 6 refused (untrusted package, a package that is both a module and a worker
+  package, development not allowed), 1 anything else. Scripts
+  that treated every non-zero code alike are not affected; `create-token` without `--out` now also
+  prints `id: …` on stderr. Features `cli-audit`, `cli-json`
+  ([0038](docs/decisions/0038-command-line-and-controller-contract.md)).
+- **`I3CM_DATABASE_URL_FILE`** (`--db-file`): the database URL from a file, so the password is not
+  in the container's environment; both set stops the command (exit code 5). Feature `db-url-file`.
+- **Transactions name their token:** every transaction of an order, of the operator routes and of a
+  host's controller records the token's id and label (`txn.token_id`, `txn.token_label`, new
+  columns filled from the next start). Feature `audit-token`.
+- **Long poll for controllers:** `GET /v1/operator/hosts/me/events?after=<generation>&wait=60`
+  answers as soon as the desired state changes, or with `changed: false` after the wait. Feature
+  `events`.
+- **Host reports audited for changes of trust:** a report naming other trusted lists, or another
+  kind of runtime, mode or development flag than the previous one, writes `host.trust_changed` or
+  `host.runtime_changed` in the operator tenant. Feature `host-trust-audit`.
+- **Trusted keys bound to a name prefix:** a line `<key> <prefix>` in `I3CM_TRUSTED_KEYS_FILE`
+  trusts the key only for module and worker packages whose name is the prefix or continues it after
+  a separator (`acme` covers `acme-x`, never `acmeevil`; refused otherwise as `package.untrusted`; an
+  instance that allows unsigned packages accepts it with a warning). A malformed line in the file now stops the
+  command instead of being taken as a key. The file is read at every check, so installations
+  through the operator surface use a changed file without a restart (a file that cannot be read
+  there answers 500 `operator.trust_unreadable`); a removed key stops nothing already loaded until
+  the next start. Features `keys-by-prefix`, `keys-reload`.
 
 ## 0.12.3 (2026-12-08)
 

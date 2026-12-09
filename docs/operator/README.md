@@ -65,7 +65,7 @@ line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](t
 TLS belongs to a reverse proxy in front of it.
 
 People sign in through invitations, not tokens. The first administrator gets the first link from the
-command line, `i3cm-server invite <tenant> <login> [--ttl <hours>] [--out <file>]`; set `I3CM_PUBLIC_URL` to the
+command line, `i3cm-server invite <tenant> <login> [--ttl <hours>] [--out <file>] [--json]`; set `I3CM_PUBLIC_URL` to the
 address of the web interface (for example `https://erp.example.org`) so that links are complete. The
 link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
 interface must be reached over HTTPS. There are two exceptions. On a development instance on plain

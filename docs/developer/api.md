@@ -52,6 +52,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
 | request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | 413 `request.too_large` (`POST /v1/qr`), `qr.too_large` (module code) |
 | payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
+| wait of a host controller's long poll `GET /v1/operator/hosts/me/events` (`MAX_EVENTS_WAIT_SECS`) | 60 s; a larger `wait` counts as 60 | the request ends before proxies cut it | — (`changed: false`) |
+| label of a token (`MAX_LABEL_CHARS`), command line and `POST /v1/tokens` | 200 characters, no control characters | it is copied into every transaction written with the token | `token.bad_label` (400; exit code 2) |
+| host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
@@ -623,11 +626,11 @@ fresh key with every order.
 | `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>", "mask"?: "read"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)); with `mask` `read` only the profile's `read` acts, required for an agent invited read only (`agent.read_only`) |
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null) and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) (`?carrier=` filters), end one (an order deleting it) |
-| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
+| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`); see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1332,7 +1335,7 @@ issues a token for itself; it needs no right and never expires later than the to
 request. A token for another account needs the right to grant rights; a module's carrier account
 gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days
 (default 90, at most 365). Tokens created on the command line expire as well:
-`i3cm-server create-token <tenant> <login> [--ttl <days>]` (default 90, at most 365); the first
+`i3cm-server create-token <tenant> <login> [--ttl <days>] [--label <label>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the
 tenant with the right to grant rights (`?account=` filters). The list holds the device tokens of
 signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
@@ -1343,6 +1346,15 @@ own. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
 reactivation they work again.
+
+**Every transaction names its token.** A writing order (and every audit line the operator routes
+and the controller of a host write) records the token the request came with in its transaction:
+`txn.token_id` and `txn.token_label`, the label as it was then; an audit line in `txn_audit` names
+them through its transaction (`txn_audit.txn`). The kernel's own work (schedules, module syncs,
+generators) and the command line name none (the command line writes its own audit lines with the
+tool `cli:<user>`, see the operator documentation). So a step taken with a controller's start
+token is told apart from one the same person took in the browser. Transactions written before
+0.12.4 name no token.
 
 **The last administrator is protected.** An order, or the end of an assignment, that would leave the
 tenant without an active account able to grant rights at the root room is refused with 409
@@ -1898,7 +1910,8 @@ else is 404 `rights.denied`, a person included):
 | `PUT /v1/operator/hosts/me/lock` | `{"holder"?}`: take or extend the host's lock for 5 minutes; another holder while it lasts is 409 `host.locked` with `params.holder`. Send a `holder` that differs per controller process (a boot id, at most 200 characters): without it the holder is the token, so two processes with one token share the lock. Replacing the host's account ends the lock |
 | `POST /v1/operator/hosts/me/token/renew` | a new token for the controller's account, 90 days: `{"token", "tokenId", "expires", "provisional": true}`, once; the token it was asked with ends at the first use of the new one; once per host in 24 hours (429 `host.renew_limit`) |
 | `GET /v1/operator/hosts/me/desired` | the desired state of this host (below) |
-| `POST /v1/operator/hosts/me/report` | the host's report, a JSON object of at most 256 KiB, kept as the last report; never secrets (a value that looks like a token of this kernel is 400 `report.secret`) |
+| `GET /v1/operator/hosts/me/events?after=<generation>&wait=<seconds>` | the long poll: answers `{"host", "generation", "changed": true}` as soon as the generation of the desired state is above `after` (default 0, so at once), or after `wait` seconds (default and at most 60) `{"host", "generation", "changed": false}`; a query that does not parse is 400 `operator.bad_request`. It holds no database connection while it waits; a change in the same container wakes it at once, one in another container within a second. The generation is the instance's: a change for another host wakes it as well, and the controller reads `desired` |
+| `POST /v1/operator/hosts/me/report` | the host's report, a JSON object of at most 256 KiB, kept as the last report; never secrets (a value that looks like a token of this kernel is 400 `report.secret`). Compared with the previous report, a change of the trusted lists (by `name` in `host.lists`: `url`, `registries`, `rootSha256`, `moduleKeys`; not `version`, expiry or state) writes the audit line `host.trust_changed` (target: host id and `added=`, `removed=`, `changed=` with the list names), a change of `host.runtime.kind`, `host.mode` or `host.development` the line `host.runtime_changed` (target: host id and `runtime=old->new` and so on), in the operator tenant with the controller's account as identity; the first report and an unchanged one write none |
 | `POST /v1/operator/hosts/me/deployments/{id}/token` | the bridge: `{"reason": "start" \| "due" \| "replace" \| "recover", "note"?}`; answers once `{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}` |
 | `POST /v1/operator/hosts/me/deployments/{id}/token/ack` | `{"tokenId"}`: acknowledges a provisional token |
 

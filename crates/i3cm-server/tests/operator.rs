@@ -543,7 +543,7 @@ async fn version_names_the_features() {
     let (addr, _t) = serve(s, "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let v: Value = reqwest::get(format!("http://{addr}/v1/version")).await.unwrap().json().await.unwrap();
     let f: Vec<&str> = v["features"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
-    for want in ["solo-http", "cli-out", "operator-tenant", "ui-pages"] {
+    for want in ["solo-http", "cli-out", "operator-tenant", "ui-pages", "audit-token", "cli-audit", "cli-json", "db-url-file", "events", "host-trust-audit", "keys-by-prefix", "keys-reload"] {
         assert!(f.contains(&want), "{v}");
     }
     assert!(v["version"].is_string() && v["revision"].is_string());
@@ -619,4 +619,141 @@ async fn out_writes_the_secret_to_a_private_file_only() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["id"].as_str(), Some(made.id.to_string().as_str()), "{v}");
     assert!(v["claimExpiresAt"].is_string());
+}
+
+/// The command line: an audit line per command (never the secret), `--label`, `--json`, fixed
+/// exit codes, a repeated `init-tenant` that changes nothing, and the database URL from a file.
+#[tokio::test]
+async fn cli_audits_labels_json_exit_codes_and_url_file() {
+    let url = db_named("op_cli_o");
+    let s = store(&url).await;
+    let dir = std::env::temp_dir().join(format!("i3cm-op-cli-o-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url_file = dir.join("db.url");
+    std::fs::write(&url_file, format!("\n{url}\n")).unwrap();
+    // `how`: the URL in the environment, in a file, in both, or nowhere
+    let run_with = |how: &str, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_i3cm-server"));
+        c.args(args).env("I3CM_CATALOG", i3cm_server::test_catalog()).env("I3CM_PUBLIC_URL", "https://example.org").env("USER", "ops-test").env_remove("I3CM_ALLOW_DEVELOPMENT").env_remove("I3CM_DATABASE_URL").env_remove("I3CM_DATABASE_URL_FILE");
+        match how {
+            "env" => {
+                c.env("I3CM_DATABASE_URL", &url);
+            }
+            "file" => {
+                c.env("I3CM_DATABASE_URL_FILE", &url_file);
+            }
+            "both" => {
+                c.env("I3CM_DATABASE_URL", &url).env("I3CM_DATABASE_URL_FILE", &url_file);
+            }
+            _ => {}
+        }
+        c.output().unwrap()
+    };
+    let run = |args: &[&str]| run_with("env", args);
+    let code = |o: &std::process::Output| o.status.code().unwrap_or(-1);
+    let json_of = |o: &std::process::Output| serde_json::from_slice::<Value>(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+    let audit = |tenant: Uuid| {
+        let s = s.clone();
+        async move {
+            let c = s.client().await.unwrap();
+            c.query(
+                "SELECT a.action, a.target, t.tool, a.identity FROM txn_audit a JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn WHERE a.tenant_id=$1 AND a.function='cli' ORDER BY a.txn, a.seq",
+                &[&tenant],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1).unwrap_or_default(), r.get::<_, Option<String>>(2).unwrap_or_default(), r.get::<_, Uuid>(3)))
+            .collect::<Vec<_>>()
+        }
+    };
+
+    // init-tenant with a label, the URL from a file: the token's id in the answer, the label on
+    // the token, an audit line with id and label but not the token
+    let f = dir.join("start.token");
+    let out = run_with("file", &["init-tenant", "cli-o", "--operator", "--admin", "root", "--label", "start of h1", "--out", f.to_str().unwrap(), "--json"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v = json_of(&out);
+    let token = std::fs::read_to_string(&f).unwrap().trim().to_string();
+    let a = s.authenticate(&token).await.unwrap();
+    assert_eq!(v["token_id"], json!(a.token), "{v}");
+    let tokens = s.ctx(a.tenant, a.account).await.unwrap();
+    let list = s.tokens(&tokens, None).await.unwrap();
+    assert!(list.iter().any(|t| t.id == a.token && t.label.as_deref() == Some("start of h1")), "{list:?}");
+    let lines = audit(a.tenant).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, "cli.init_tenant");
+    assert!(lines[0].1.contains(&a.token.to_string()) && lines[0].1.contains("start of h1") && !lines[0].1.contains(&token), "{lines:?}");
+    assert_eq!((lines[0].2.as_str(), lines[0].3), ("cli:ops-test", Uuid::nil()));
+
+    // again: nothing changes, exit code 3, the error as JSON with --json
+    let out = run(&["init-tenant", "cli-o", "--operator", "--json"]);
+    assert_eq!(code(&out), 3, "{out:?}");
+    let v = json_of(&out);
+    assert_eq!(v["error"]["exitCode"].as_i64(), Some(3), "{v}");
+    assert!(["operator.exists", "tenant.exists"].contains(&v["error"]["errorId"].as_str().unwrap_or("")), "{v}");
+    let out = run(&["init-tenant", "cli-o"]);
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tenant.exists"), "{out:?}");
+    assert_eq!(audit(a.tenant).await.len(), 1);
+
+    // create-token: --json without --out holds the token; the line names id and label
+    let out = run(&["create-token", "cli-o", "root", "--label", "robot", "--json"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v = json_of(&out);
+    let t2 = v["token"].as_str().unwrap().to_string();
+    assert_eq!(v["label"], "robot");
+    assert_eq!(v["id"], json!(s.authenticate(&t2).await.unwrap().token));
+    let lines = audit(a.tenant).await;
+    assert_eq!(lines[1].0, "cli.create_token");
+    assert_eq!(lines[1].1, format!("root {} robot", v["id"].as_str().unwrap()));
+    // plain output: the token alone on stdout, its id on stderr
+    let out = run(&["create-token", "cli-o", "root"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().starts_with("bt_") && String::from_utf8_lossy(&out.stderr).contains("id: "), "{out:?}");
+    // invite: --json holds the link, the line names the invitation
+    let out = run(&["invite", "cli-o", "root", "--json"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v = json_of(&out);
+    assert!(v["link"].as_str().unwrap().starts_with("https://example.org/#invite=inv_"), "{v}");
+    let lines = audit(a.tenant).await;
+    assert_eq!((lines.len(), lines[3].0.as_str(), lines[3].1.clone()), (4, "cli.invite", format!("root {}", v["id"].as_str().unwrap())));
+
+    // exit codes: not found, bad input, database
+    let out = run(&["create-token", "nobody", "root", "--json"]);
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert_eq!(json_of(&out)["error"]["errorId"], "tenant.not_found");
+    assert_eq!(code(&run(&["create-token", "cli-o", "ghost"])), 4);
+    let out = run(&["create-token", "cli-o", "root", "--label", "tab\there"]);
+    assert_eq!(code(&out), 2, "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("token.bad_label"), "{out:?}");
+    assert_eq!(code(&run(&["create-token", "cli-o", "root", "--ttl", "999"])), 2);
+    assert_eq!(code(&run(&["create-token", "cli-o"])), 2, "usage (clap)");
+    let out = run(&["create-token", "cli-o", "--json"]);
+    assert_eq!((code(&out), json_of(&out)["error"]["errorId"].as_str()), (2, Some("usage")), "{out:?}");
+    let out = run_with("both", &["create-token", "cli-o", "root", "--json"]);
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(json_of(&out)["error"]["errorId"], "database.not_configured");
+    assert_eq!(code(&run_with("none", &["create-token", "cli-o", "root"])), 5);
+    let missing = dir.join("missing.url");
+    let out = Command::new(env!("CARGO_BIN_EXE_i3cm-server"))
+        .args(["create-token", "cli-o", "root"])
+        .env("I3CM_CATALOG", i3cm_server::test_catalog())
+        .env_remove("I3CM_DATABASE_URL")
+        .env("I3CM_DATABASE_URL_FILE", &missing)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&url), "the URL is never shown");
+    let out = Command::new(env!("CARGO_BIN_EXE_i3cm-server"))
+        .args(["create-token", "cli-o", "root"])
+        .env("I3CM_CATALOG", i3cm_server::test_catalog())
+        .env("I3CM_DATABASE_URL", "postgres://nobody:secret@127.0.0.1:1/none")
+        .env_remove("I3CM_DATABASE_URL_FILE")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 5, "{out:?}");
+    // a development tenant on an instance that does not allow them: refused
+    assert_eq!(code(&run(&["init-tenant", "cli-dev", "--development"])), 6);
+    assert!(s.tenant_by_name("cli-dev").await.is_err());
 }
