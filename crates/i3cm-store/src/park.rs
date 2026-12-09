@@ -23,7 +23,8 @@ pub const RATE_PER_MINUTE: usize = 60;
 const SAME_LOOK_MINUTES: i32 = 10;
 
 /// Looks per (tenant, account) in the last minute, in this process.
-static LOOKS: Mutex<Option<HashMap<(Uuid, Uuid), VecDeque<Instant>>>> = Mutex::new(None);
+static LOOKS: Mutex<Option<Looks>> = Mutex::new(None);
+type Looks = HashMap<(Uuid, Uuid), VecDeque<Instant>>;
 
 fn count_look(tenant: Uuid, account: Uuid) -> Result<()> {
     let now = Instant::now();

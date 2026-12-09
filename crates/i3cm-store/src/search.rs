@@ -683,8 +683,8 @@ impl Store {
         else {
             return Ok(false);
         };
-        let (tenant, scope, types, cfgs, cursor, total): (Uuid, String, Option<Vec<String>>, Vec<String>, Option<Uuid>, i64) =
-            (job.get(0), job.get(1), job.get(2), job.get(3), job.get(4), job.get(5));
+        type Job = (Uuid, String, Option<Vec<String>>, Vec<String>, Option<Uuid>, i64);
+        let (tenant, scope, types, cfgs, cursor, total): Job = (job.get(0), job.get(1), job.get(2), job.get(3), job.get(4), job.get(5));
         let res = self.reindex_batch(&*tx, tenant, &scope, types.as_deref(), &cfgs, cursor, total).await;
         match res {
             Ok(finished) => {

@@ -15,27 +15,25 @@ pub fn check(m: &Model) -> Result<()> {
     let known = |t: &str| t == ANY || m.type_def(t).is_some();
 
     for t in &c.types {
-        if let Some(p) = &t.extends {
-            if m.type_def(p).is_none() {
-                return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
-            }
+        if let Some(p) = &t.extends
+            && m.type_def(p).is_none()
+        {
+            return Err(err("type.unknown_supertype", "unknown supertype").with("type", t.name.clone()).with("supertype", p.clone()));
         }
         // rooms, groups, memberships, assignments and accounts shape rights, and the module records
         // are the kernel's: only the base defines their kinds, so `rights::STRUCTURAL` names them all
-        if Model::module_of(&t.name) != "base" {
-            if let Some(p) = &t.extends {
-                if crate::rights::STRUCTURAL.contains(&p.as_str())
-                    || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str()))
-                {
-                    return Err(err(
-                        "type.structural_subtype",
-                        "a module cannot derive a type from a room, group, membership, assignment, account or module record type",
-                    )
-                    .with("type", t.name.clone())
-                    .with("supertype", p.clone())
-                    .hint("attach an own type with @requires to the base type instead of deriving from it"));
-                }
-            }
+        if Model::module_of(&t.name) != "base"
+            && let Some(p) = &t.extends
+            && (crate::rights::STRUCTURAL.contains(&p.as_str())
+                || m.ancestors(p).iter().any(|a| crate::rights::STRUCTURAL.contains(&a.name.as_str())))
+        {
+            return Err(err(
+                "type.structural_subtype",
+                "a module cannot derive a type from a room, group, membership, assignment, account or module record type",
+            )
+            .with("type", t.name.clone())
+            .with("supertype", p.clone())
+            .hint("attach an own type with @requires to the base type instead of deriving from it"));
         }
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
@@ -190,10 +188,10 @@ pub fn check(m: &Model) -> Result<()> {
         if r.inherit_rights && r.target.type_name == ANY {
             return Err(err("reference.inherits_any", "inheritRights needs a named target type, not *").with("reference", r.name.clone()));
         }
-        if let Some(max) = r.target.max {
-            if max < r.target.min {
-                return Err(err("reference.bad_cardinality", "max below min").with("reference", r.name.clone()));
-            }
+        if let Some(max) = r.target.max
+            && max < r.target.min
+        {
+            return Err(err("reference.bad_cardinality", "max below min").with("reference", r.name.clone()));
         }
     }
 
@@ -688,12 +686,12 @@ fn check_aspect(m: &Model, a: &crate::catalog::AspectDef) -> Result<()> {
         }
         for x in &n.sub_nodes {
             check_path(m, &a.name, Some(t), &x.path)?;
-            if let Some(d) = &x.drop_type {
-                if m.type_def(d).is_none() || !x.folder || crate::paths::step(m, t, &x.path).is_err() {
-                    return Err(err("aspect.bad_drop", "dropType needs a folder over one reference end and a known type")
-                        .with("aspect", a.name.clone())
-                        .with("folder", x.label.clone()));
-                }
+            if let Some(d) = &x.drop_type
+                && (m.type_def(d).is_none() || !x.folder || crate::paths::step(m, t, &x.path).is_err())
+            {
+                return Err(err("aspect.bad_drop", "dropType needs a folder over one reference end and a known type")
+                    .with("aspect", a.name.clone())
+                    .with("folder", x.label.clone()));
             }
         }
         for x in &n.tabs {

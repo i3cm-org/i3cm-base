@@ -293,23 +293,26 @@ async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String
         }
     }
     // the server's catalog checker on what typecat built
-    if !v["catalog"].is_null() {
-        if let Err(e) = Model::from_json(&v["catalog"].to_string()) {
-            let mut issue = json!({ "severity": "error", "source": "checker", "error_id": e.error_id, "description": e.description, "params": e.params });
-            // place it at the type or aspect it names, when known
-            for key in ["type", "aspect"] {
-                if let Some(n) = e.params.get(key).and_then(|x| x.as_str()) {
-                    if let Some(p) = v["positions"].get(format!("{key}:{n}")) {
-                        for f in ["file", "line", "column"] {
-                            issue[f] = p[f].clone();
-                        }
-                        break;
-                    }
+    if !v["catalog"].is_null()
+        && let Err(e) = Model::from_json(&v["catalog"].to_string())
+    {
+        let mut issue =
+            json!({ "severity": "error", "source": "checker", "error_id": e.error_id, "description": e.description, "params": e.params });
+        // place it at the type or aspect it names, when known
+        for key in ["type", "aspect"] {
+            if let Some(n) = e.params.get(key).and_then(|x| x.as_str())
+                && let Some(p) = v["positions"].get(format!("{key}:{n}"))
+            {
+                for f in ["file", "line", "column"] {
+                    issue[f] = p[f].clone();
                 }
+                break;
             }
-            v["issues"].as_array_mut().map(|a| a.push(issue));
-            v["catalog"] = Value::Null;
         }
+        if let Some(a) = v["issues"].as_array_mut() {
+            a.push(issue)
+        }
+        v["catalog"] = Value::Null;
     }
     Ok(v)
 }

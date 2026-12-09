@@ -343,6 +343,7 @@ impl Cache {
             if name == "." || name == ".." {
                 continue;
             }
+            #[allow(clippy::unnecessary_cast)] // st_mtime is not i64 on every target
             let (age, size) = rustix::fs::statat(&fd, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
                 .map(|st| (Duration::from_secs((now - st.st_mtime as i64).max(0) as u64), st.st_size.max(0) as u64))
                 .unwrap_or_default();

@@ -102,7 +102,7 @@ fn base64_like(w: &str) -> bool {
     use base64::Engine as _;
     let body = w.trim_end_matches('=');
     let pad = w.len() - body.len();
-    if w.len() < 8 || w.len() % 4 != 0 || pad > 2 || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
+    if w.len() < 8 || !w.len().is_multiple_of(4) || pad > 2 || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
         return false;
     }
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(w) else { return false };
@@ -591,6 +591,7 @@ impl Store {
     /// along. A create right under a `_room` condition counts for the room; under any other
     /// condition it is not counted (conservative, as for one type): the order decides at its end
     /// state.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn may_create_together<C: GenericClient>(
         &self,
         c: &C,
@@ -914,10 +915,8 @@ impl Store {
                         return Ok(false);
                     }
                     let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
-                    if ex.is_empty() {
-                        if !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
-                            return Ok(false);
-                        }
+                    if ex.is_empty() && !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
+                        return Ok(false);
                     }
                     for t in ex {
                         if !ctx.subject.may(Art::Remove, t, &p) && !self.may_obj(c, ctx, Art::Remove, t, &p, x).await? {
@@ -1612,7 +1611,7 @@ impl Store {
             }
             let n = match view.as_ref().expect("set above") {
                 Err(e) => Err(e.clone()),
-                Ok((c, dctx)) => self.queue_count(&**c, dctx, f).await.map_err(|e| (e.error_id, e.description)),
+                Ok((c, dctx)) => self.queue_count(c, dctx, f).await.map_err(|e| (e.error_id, e.description)),
             };
             let mut m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
             if m.len() > 10_000 {

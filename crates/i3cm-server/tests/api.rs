@@ -3073,6 +3073,7 @@ async fn list_display_names_from_hosts_without_a_query_per_object() {
 
 /// A raw request: bearer token and/or device cookie, `X-I3cm-Request` on demand, a source
 /// address of its own (the redeem limit counts per address).
+#[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
 async fn raw(
     env: &Env,
     method: &str,
@@ -3519,6 +3520,7 @@ impl Office {
     }
 
     /// A WOPI call on `/wopi/files/{id}{suffix}` with proof (`proof: None` = sign correctly).
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn call(
         &self,
         method: reqwest::Method,
@@ -4431,20 +4433,6 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     let _ = t;
 }
 
-/// A project with its own room and one member (who holds `profile`), for the room-step tests.
-async fn project_room(env: &Env, profile: &str) -> (Uuid, Uuid, Client) {
-    let root = env.rooms["root"];
-    let (member, cm) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[]).await;
-    env.admin.assign(profile, member).await.unwrap();
-    let mut o = Order::new();
-    o.create("room", None, json!({"base:Room": {"name": format!("project-{}", Uuid::new_v4().simple())}}));
-    o.link("base:Room.parent", "room", root);
-    o.create("p", None, json!({"t:Project": {"name": "A"}}));
-    o.link("t:Project.room", "p", "room").link("t:Project.members", "p", member);
-    let r = env.admin.order(&o).await.unwrap();
-    (r.created["room"], member, cm)
-}
-
 /// Runs an order as `account` through the store, so the error keeps its hint.
 async fn order_as(env: &Env, account: Uuid, o: &Order) -> Result<i3cm_store::OrderResult, i3cm_core::BaseError> {
     let mut ctx = env.store.ctx(env.init.tenant, account).await.unwrap();
@@ -4569,16 +4557,6 @@ async fn parent_of(env: &Env, room: Uuid) -> Option<Uuid> {
         .await
         .unwrap()
         .map(|r| r.get(0))
-}
-
-/// The id of the live link of `reference` held by `holder`.
-async fn link_id(env: &Env, reference: &str, holder: Uuid) -> Uuid {
-    let table = i3cm_store::schema::ref_table(env.store.model.ref_def(reference).unwrap());
-    let c = env.store.client().await.unwrap();
-    c.query_one(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &holder])
-        .await
-        .unwrap()
-        .get(0)
 }
 
 /// Every room lies in its parent (one created without a room lies in the root): moving it needs
@@ -5956,7 +5934,8 @@ async fn tokens_and_invitations_are_objects_with_their_hash_not_their_secret() {
     assert!(text.contains("objects") && !text.contains(&t.token) && text.contains(&hash), "{text}");
     env.admin.revoke_token(t.id).await.unwrap();
     let c = env.store.client().await.unwrap();
-    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>)> = c
+    type Version = (Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>);
+    let versions: Vec<Version> = c
         .query(
             "SELECT x.\"revokedAt\", t.seq, x.\"hash\" FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
             &[&t.id],

@@ -519,6 +519,7 @@ impl Store {
     /// The entry of object `x` under the frozen object `f` (`frozen_version`): `None` when `x`
     /// hangs at no datum end of `f` (it is shown as it is now); `Some(None)` when it does but the
     /// caller cannot read it so; else the pinned entry, with `x` read in its state then into `nav`.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn pinned_out_on(
         &self,
         nav: &StoreNav<'_>,
@@ -1337,6 +1338,7 @@ impl Store {
     /// (numbers by value, other values as text, empty cells last), `limit: None` returns all
     /// rows (export). Every row carries
     /// the object's display name and type, so a tab without columns can be shown as a list.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     pub async fn aspect_tab(
         &self,
         ctx: &Ctx,
@@ -1465,10 +1467,10 @@ impl Store {
             return Err(no_tab());
         }
         let t = a.entry.group_tabs.get(keys.len() - 1).and_then(|l| l.iter().find(|t| t.label == tab)).ok_or_else(no_tab)?.clone();
-        if let Some((col, _)) = sort {
-            if col >= t.columns.len() {
-                return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
-            }
+        if let Some((col, _)) = sort
+            && col >= t.columns.len()
+        {
+            return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
         }
         let Some((ids_sql, params)) = self.group_ids_sql(ctx, a, keys)? else { return Err(Self::no_group(keys)) };
         let def = self.model.require_type(&a.entry.type_name)?;

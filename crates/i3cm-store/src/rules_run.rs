@@ -217,25 +217,25 @@ impl Store {
             .filter(|t| self.model.rules().assurances.iter().any(|a| a.module == module && self.model.set_is_a([&t.name], &a.def.per)))
             .map(|t| t.name.clone())
             .collect();
-        if !per.is_empty() {
-            if let Err(e) = self.assure_sweep(&mut ctx, module, &per).await {
-                let c = self.client().await?;
-                if e.error_id == "assurance.violated" {
-                    c.execute(
+        if !per.is_empty()
+            && let Err(e) = self.assure_sweep(&mut ctx, module, &per).await
+        {
+            let c = self.client().await?;
+            if e.error_id == "assurance.violated" {
+                c.execute(
                         "INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,$3,'module.assurance_failed') ON CONFLICT DO NOTHING",
                         &[&tenant, &self.gate.catalog, &module],
                     )
                     .await
                     .map_err(db)?;
-                    return Err(BaseError::conflict(
-                        "module.assurance_failed",
-                        "the tenant's stock breaks an assurance of the module; it stays held until a sync finds it kept",
-                    )
-                    .with("module", module)
-                    .with("cause", serde_json::to_value(&e).unwrap_or_default()));
-                }
-                return Err(e);
+                return Err(BaseError::conflict(
+                    "module.assurance_failed",
+                    "the tenant's stock breaks an assurance of the module; it stays held until a sync finds it kept",
+                )
+                .with("module", module)
+                .with("cause", serde_json::to_value(&e).unwrap_or_default()));
             }
+            return Err(e);
         }
         self.record_hash(tenant, module, &hash).await?;
         Ok(seen)

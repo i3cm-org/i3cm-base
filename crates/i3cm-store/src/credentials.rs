@@ -143,10 +143,10 @@ impl CredWrite {
             )
             .await
             .map_err(db)?;
-        if let Some(txn) = self.txn {
-            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > txn) {
-                return Err(retry(r.get(0)));
-            }
+        if let Some(txn) = self.txn
+            && let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > txn)
+        {
+            return Err(retry(r.get(0)));
         }
         Ok(())
     }

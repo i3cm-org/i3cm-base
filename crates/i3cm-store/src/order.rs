@@ -2001,8 +2001,8 @@ impl Exec<'_> {
     async fn set_content(
         &mut self,
         id: &str,
-        sha256: &String,
-        media_type: &String,
+        sha256: &str,
+        media_type: &str,
         size: i64,
         filename: &Option<String>,
         staged: Option<&str>,
@@ -2017,8 +2017,8 @@ impl Exec<'_> {
     async fn insert_content(
         &mut self,
         id: Uuid,
-        sha256: &String,
-        media_type: &String,
+        sha256: &str,
+        media_type: &str,
         size: i64,
         filename: &Option<String>,
         staged: Option<&str>,
@@ -2032,7 +2032,7 @@ impl Exec<'_> {
         self.tx
             .execute(
                 "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[&tenant, &id, sha256, media_type, &size, filename, &self.txn],
+                &[&tenant, &id, &sha256, &media_type, &size, filename, &self.txn],
             )
             .await
             .map_err(db)?;
@@ -2135,12 +2135,12 @@ impl Exec<'_> {
     }
 
     /// Link `from` to `to` over `reference` (operation `link`).
-    async fn link(&mut self, reference: &String, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
+    async fn link(&mut self, reference: &str, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
         let tenant = self.tenant();
         let def = self
             .m
             .ref_def(reference)
-            .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?
+            .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference))?
             .clone();
         self.check_managed([&def.holder.type_name])?;
         let a = self.resolve(from)?;
@@ -2153,15 +2153,15 @@ impl Exec<'_> {
             for x in [a, b] {
                 if !types_of(self.tx, tenant, x, None).await?.contains_key(ROOM) {
                     return Err(BaseError::invalid("reference.wrong_type", "both ends of a room's parent link are rooms")
-                        .with("reference", reference.clone())
+                        .with("reference", reference)
                         .with("type", ROOM));
                 }
             }
             self.move_room(a, b).await?;
-            if let Some(rid) = self.parent_link_id(a, b).await? {
-                if !self.links.contains(&rid) {
-                    self.links.push(rid);
-                }
+            if let Some(rid) = self.parent_link_id(a, b).await?
+                && !self.links.contains(&rid)
+            {
+                self.links.push(rid);
             }
             return Ok(());
         }
@@ -2184,12 +2184,12 @@ impl Exec<'_> {
         let tb = types_of(self.tx, tenant, b, None).await?;
         if !self.m.set_is_a(ta.keys(), &def.holder.type_name) {
             return Err(BaseError::invalid("reference.wrong_type", "holder lacks the required type")
-                .with("reference", reference.clone())
+                .with("reference", reference)
                 .with("type", def.holder.type_name.clone()));
         }
         if !self.m.set_is_a(tb.keys(), &def.target.type_name) {
             return Err(BaseError::invalid("reference.wrong_type", "target lacks the required type")
-                .with("reference", reference.clone())
+                .with("reference", reference)
                 .with("type", def.target.type_name.clone()));
         }
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
@@ -2403,10 +2403,10 @@ impl Exec<'_> {
         match op {
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
-                if let Some(l) = local {
-                    if self.local.insert(l.clone(), id).is_some() {
-                        return Err(BaseError::invalid("order.duplicate_ref", "local reference used twice").with("ref", l.clone()));
-                    }
+                if let Some(l) = local
+                    && self.local.insert(l.clone(), id).is_some()
+                {
+                    return Err(BaseError::invalid("order.duplicate_ref", "local reference used twice").with("ref", l.clone()));
                 }
                 // the rooms: given, those of a model object (never named in an answer), or the root
                 let (rooms, hidden) = match (room, same_rooms_as) {
@@ -2669,14 +2669,13 @@ impl Exec<'_> {
                         self.hidden(id, r).await?;
                         // taking a member out of a group: the limits of granting for what the
                         // group gives
-                        if t == GROUP_MEMBERSHIP {
-                            if let Some(g) = self.group_of_membership(id).await?
-                                && !self.limits_checked.contains(&g)
-                            {
-                                let r = self.check_membership_limits(g).await;
-                                self.hidden(id, r).await?;
-                                self.limits_checked.insert(g);
-                            }
+                        if t == GROUP_MEMBERSHIP
+                            && let Some(g) = self.group_of_membership(id).await?
+                            && !self.limits_checked.contains(&g)
+                        {
+                            let r = self.check_membership_limits(g).await;
+                            self.hidden(id, r).await?;
+                            self.limits_checked.insert(g);
                         }
                     }
                 } else if self.check(Art::Delete, ANY, &path).is_err() {
@@ -3454,6 +3453,7 @@ impl Exec<'_> {
     ///   or groups), nothing to unlink;
     /// - technical group memberships need the right to grant rights on the membership, and read
     ///   on the member.
+    ///
     /// Writing data never grants rights: profiles at rooms decide who may write which object,
     /// and the tenant administrator who gets a profile.
     async fn check_link_rights(&self, def: &RefDef, a: End3<'_>, b: End3<'_>, unlink: bool) -> Result<()> {
@@ -3622,16 +3622,6 @@ impl Exec<'_> {
     }
 }
 
-#[cfg(test)]
-mod media_type_tests {
-    #[test]
-    fn media_types_are_stored_lower_case_without_parameters() {
-        assert_eq!(super::normalize_media_type("Text/Plain; charset=UTF-8"), "text/plain");
-        assert_eq!(super::normalize_media_type(" application/PDF "), "application/pdf");
-        assert_eq!(super::normalize_media_type(""), "application/octet-stream");
-    }
-}
-
 /// One uniqueness check (`@uniqueIn("room")`): object `id`, attribute `attr` of table type `t`
 /// in `room`; with `carrier` among the objects carrying that type only. `key` is the lock key.
 pub(crate) struct UniqueCheck {
@@ -3732,4 +3722,14 @@ pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ct
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod media_type_tests {
+    #[test]
+    fn media_types_are_stored_lower_case_without_parameters() {
+        assert_eq!(super::normalize_media_type("Text/Plain; charset=UTF-8"), "text/plain");
+        assert_eq!(super::normalize_media_type(" application/PDF "), "application/pdf");
+        assert_eq!(super::normalize_media_type(""), "application/octet-stream");
+    }
 }

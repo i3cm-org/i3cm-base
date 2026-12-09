@@ -924,21 +924,19 @@ impl Store {
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
                     // the module's placement rules, once, over the stock it finds
-                    if self.rules_pending_on(&**self.client().await?, tenant, name).await? {
-                        if let Err(e) = self.run_rules(tenant, name).await {
-                            // the tenant's sync record is no longer complete: the next start or
-                            // retry runs the rules again
-                            let c = self.client().await?;
-                            c.execute(
-                                "UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2",
-                                &[&tenant, &self.gate.catalog],
-                            )
-                            .await
-                            .map_err(db)?;
-                            return Err(
-                                e.hint("the module is active; it waits until its placement rules are applied at the next module sync")
-                            );
-                        }
+                    if self.rules_pending_on(&**self.client().await?, tenant, name).await?
+                        && let Err(e) = self.run_rules(tenant, name).await
+                    {
+                        // the tenant's sync record is no longer complete: the next start or
+                        // retry runs the rules again
+                        let c = self.client().await?;
+                        c.execute(
+                            "UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2",
+                            &[&tenant, &self.gate.catalog],
+                        )
+                        .await
+                        .map_err(db)?;
+                        return Err(e.hint("the module is active; it waits until its placement rules are applied at the next module sync"));
                     }
                 }
                 // a module with drone forms: a deployment per form waits for an operator
@@ -1174,13 +1172,13 @@ impl Store {
         let tenant = kctx.tenant;
         let mut made = vec![];
         let park_key = room_key(&m.name, "park");
-        if !have.contains_key(&park_key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = have.entry(park_key) {
             let id = self.create_park_room(sess, tenant).await?;
             sess.client()
-                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &park_key, &id])
+                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, e.key(), &id])
                 .await
                 .map_err(db)?;
-            have.insert(park_key, id);
+            e.insert(id);
             made.push("park".to_string());
         }
         let mut paths: Vec<&String> = m.rooms.iter().filter(|p| p.as_str() != "park").collect();

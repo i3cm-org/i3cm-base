@@ -455,6 +455,7 @@ fn wopi_error(e: BaseError) -> Response {
 }
 
 /// Resolve the pass and check the proof. The access token never goes to a log.
+#[allow(clippy::result_large_err)] // the error is the finished response
 async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &TokenQ) -> Result<(Pass, Ctx), Response> {
     let token = q.access_token.clone().unwrap_or_default();
     let cfg = config().map_err(wopi_error)?;

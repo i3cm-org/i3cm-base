@@ -588,10 +588,10 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
             let t = args.first().and_then(type_name_arg).ok_or_else(|| BaseError::invalid("path.arguments", "ofType needs a type name"))?;
             let mut out = vec![];
             for it in base {
-                if let Item::Obj(id) = it {
-                    if nav.is_type(id, &t).await? {
-                        out.push(it);
-                    }
+                if let Item::Obj(id) = it
+                    && nav.is_type(id, &t).await?
+                {
+                    out.push(it);
                 }
             }
             out

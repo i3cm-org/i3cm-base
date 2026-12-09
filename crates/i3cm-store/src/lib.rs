@@ -112,6 +112,10 @@ pub trait OrderRunner: Send + Sync {
 /// Seconds a request waits for a database connection before it fails.
 pub const POOL_WAIT_SECS: u64 = 30;
 
+/// Queue counts per (tenant, drone, filter) with the time they were taken.
+type QueueCache =
+    std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>;
+
 #[derive(Clone)]
 pub struct Store {
     pub pool: Pool,
@@ -141,11 +145,7 @@ pub struct Store {
     /// Queue counts of the control panel per (tenant, drone, filter), kept for a short while.
     /// Installed workers as the runtime loaded them (for the control panel).
     pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
-    pub(crate) queue_cache: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>,
-        >,
-    >,
+    pub(crate) queue_cache: Arc<std::sync::Mutex<QueueCache>>,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
@@ -429,10 +429,10 @@ impl Store {
                 tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), r#type = %ty, live = r.get::<_, i64>(1),
                     "two or more live configurations of one type in a tenant: one per tenant is not enforced for this type until all but one are deleted");
             }
-            if rows.is_empty() {
-                if let Err(e) = made {
-                    tracing::warn!(r#type = %ty, error = %e, "the index keeping one live configuration per tenant could not be made");
-                }
+            if rows.is_empty()
+                && let Err(e) = made
+            {
+                tracing::warn!(r#type = %ty, error = %e, "the index keeping one live configuration per tenant could not be made");
             }
         }
         Ok(())

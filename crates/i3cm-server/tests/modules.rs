@@ -2814,7 +2814,7 @@ fn g_catalog() -> PathBuf {
         }
         let mods = cat["modules"].as_array_mut().unwrap();
         let ex = mods.iter_mut().find(|m| m["name"] == "example").unwrap();
-        let profiles = ex["profiles"].as_array_mut().unwrap();
+        let _profiles = ex["profiles"].as_array_mut().unwrap();
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
             "profiles": [{"name": "second:reader", "includes": [], "guardian": false, "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}]}));
@@ -3215,32 +3215,6 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
     });
 }
 
-/// Catalog of the 0.10.a checks: notes below a note are its parts and take its rights
-/// (`inheritRights`); a profile reads open notes, never sealed ones (a block with a condition), and
-/// may read rooms; a second profile writes notes but not final ones; an aspect over all notes; a
-/// reference of the example module to carriers (for the type info while it is inactive).
-fn k_catalog() -> PathBuf {
-    catalog_variant("k", |cat| {
-        for r in cat["references"].as_array_mut().unwrap() {
-            if r["name"] == "example:Note.parent" {
-                r["partOf"] = json!(true);
-                r["inheritRights"] = json!(true);
-            }
-        }
-        cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.assignee",
-            "holder": {"type": "example:Note", "end": "assignee", "min": 0, "max": 1},
-            "target": {"type": "base:Carrier", "end": "assignedNotes", "min": 0, "max": null}, "partOf": false, "ordered": false}));
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-        ex["aspects"] = json!([{"name": "example:allNotes", "entry": {"type": "example:Note", "groupBy": []},
-            "nodes": {"example:Note": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}]);
-    })
-}
-
-fn k_db() -> String {
-    static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| db_named("k_test")).clone()
-}
-
 /// Catalog with a profile that writes rooms below the example room (for the module's carrier).
 fn r_catalog() -> PathBuf {
     catalog_variant("r", |cat| {
@@ -3568,6 +3542,7 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
 }
 
 #[path = "../../../examples/worker-mdplain/src/plain.rs"]
+#[allow(dead_code)] // the worker reads all of the verdict, the tests only part of it
 mod plain;
 
 /// Workers (0.11.b): installed only signed (unsigned only on development instances), previewed
@@ -4128,7 +4103,7 @@ fn filter_events_long_run_with_gone_loses_nothing() {
             if let Some(s) = self.segments.last_mut() {
                 s.1 = Some((id.clone(), kind.to_string()));
             }
-            if drop && self.received % 97 == 0 {
+            if drop && self.received.is_multiple_of(97) {
                 return;
             }
             match kind {
@@ -4504,12 +4479,6 @@ fn module_query_without_where_pages_and_equals_compares() {
         let (code, v) = q(json!({"title": "eq9"})).await;
         assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
     });
-}
-
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
 }
 
 /// A signed package of the example module in `work/dist` (key in `work`); returns the package

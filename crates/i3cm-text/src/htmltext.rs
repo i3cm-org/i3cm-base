@@ -50,6 +50,7 @@ const SKIP: [&str; 13] =
 
 /// Why HTML was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // the Debug names go into the error message
 pub(crate) enum Refused {
     TooManyTags,
     TooDeep,

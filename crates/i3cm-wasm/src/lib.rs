@@ -719,6 +719,7 @@ async fn module_gate_in(inner: &Inner, shared: &Shared, tenant: Uuid, module: &s
 /// commits or aborts it); on an error the session is aborted.
 /// `grant`: the frame is the operation a request started (not a hook); kept for callers, tickets
 /// need no grant.
+#[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
 async fn run_open(
     inner: &Arc<Inner>,
     store: &Store,
@@ -766,10 +767,10 @@ async fn run_open(
         // the module passed on the error of a failed order or call: the kernel's own error
         // keeps its status
         Ok(Err(e)) => {
-            if let Some(f) = order.failure() {
-                if module_error(e).error_id == f.error_id {
-                    kernel = Some(f);
-                }
+            if let Some(f) = order.failure()
+                && module_error(e).error_id == f.error_id
+            {
+                kernel = Some(f);
             }
         }
         Err(_) => {}
@@ -861,15 +862,14 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
     }
     .await;
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
-    let out = match res {
+    match res {
         Ok(()) => session.finish(store, ctx, !order.dry_run).await,
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
             Err(e)
         }
-    };
-    out
+    }
 }
 
 /// Sections a lifecycle hook may ask for (`{"more": true, "state": …}`), per hook and run.

@@ -385,10 +385,10 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 }
                 let tenant = b.as_ref().and_then(|b| b["tenant"].as_str().map(str::to_string));
                 // a named tenant must exist: refused at once, not in the job
-                if let Some(t) = &tenant {
-                    if let Err(e) = st.store.tenant_by_name(t).await {
-                        return fail(e);
-                    }
+                if let Some(t) = &tenant
+                    && let Err(e) = st.store.tenant_by_name(t).await
+                {
+                    return fail(e);
                 }
                 // ids sort by time: the oldest finished jobs are dropped first
                 let job = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"), uuid::Uuid::new_v4().simple());

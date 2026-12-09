@@ -43,27 +43,29 @@ fn strip_inline(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'!' && i + 1 < b.len() && b[i + 1] == b'[' {
-            if let Some(end) = link_end(line, i + 1) {
-                i = end;
-                continue;
-            }
+        if b[i] == b'!'
+            && i + 1 < b.len()
+            && b[i + 1] == b'['
+            && let Some(end) = link_end(line, i + 1)
+        {
+            i = end;
+            continue;
         }
-        if b[i] == b'[' {
-            if let Some(end) = link_end(line, i) {
-                let close = line[i..].find("](").map(|k| i + k).unwrap();
-                out.push_str(&line[i + 1..close]);
-                i = end;
-                continue;
-            }
+        if b[i] == b'['
+            && let Some(end) = link_end(line, i)
+        {
+            let close = line[i..].find("](").map(|k| i + k).unwrap();
+            out.push_str(&line[i + 1..close]);
+            i = end;
+            continue;
         }
-        if b[i] == b'<' {
-            if let Some(k) = line[i..].find('>') {
-                let tag = &line[i + 1..i + k];
-                if looks_like_tag(tag) {
-                    i += k + 1;
-                    continue;
-                }
+        if b[i] == b'<'
+            && let Some(k) = line[i..].find('>')
+        {
+            let tag = &line[i + 1..i + k];
+            if looks_like_tag(tag) {
+                i += k + 1;
+                continue;
             }
         }
         let ch = line[i..].chars().next().unwrap();

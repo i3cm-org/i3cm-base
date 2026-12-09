@@ -251,10 +251,10 @@ impl I18n {
         for l in langs {
             for t in chain {
                 let t = t.replace(':', "-");
-                if let Some(a) = aspect {
-                    if let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs) {
-                        return x;
-                    }
+                if let Some(a) = aspect
+                    && let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs)
+                {
+                    return x;
                 }
                 if let Some(x) = self.render_markdown(l, &format!("{t}--view-description"), attrs) {
                     return x;

@@ -698,10 +698,10 @@ impl Exec<'_> {
                         return Err(denied(Art::Grant, t)
                             .hint("deleting this ends groups, memberships or assignments, which needs `grant` on them"));
                     }
-                    if t == GROUP_MEMBERSHIP {
-                        if let Some(g) = self.group_of_membership(*id).await? {
-                            self.check_membership_limits(g).await?;
-                        }
+                    if t == GROUP_MEMBERSHIP
+                        && let Some(g) = self.group_of_membership(*id).await?
+                    {
+                        self.check_membership_limits(g).await?;
                     }
                 }
             }

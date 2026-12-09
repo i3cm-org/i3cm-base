@@ -106,6 +106,9 @@ pub fn provider_slots(pool_size: usize) -> usize {
     (pool_size / 4).max(1)
 }
 
+/// Objects per (provider, type) with what the provider gets for each.
+type ProviderGroups = BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>;
+
 /// What a provider gave for one object.
 #[derive(Debug, Clone, Default)]
 struct Provided {
@@ -600,7 +603,7 @@ impl Store {
             }
         }
         // the view providers: per provider and type one call for the objects not cached
-        let mut groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>> = BTreeMap::new();
+        let mut groups: ProviderGroups = BTreeMap::new();
         for (id, list) in found.iter_mut() {
             for p in list.iter_mut() {
                 // asked for the declared views: the provider does not run
@@ -690,7 +693,7 @@ impl Store {
         &self,
         caller: &Ctx,
         seq: i64,
-        groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>,
+        groups: ProviderGroups,
         aspect: Option<&str>,
         lang: &str,
     ) -> Result<HashMap<(String, Uuid), (Option<Provided>, ProviderState)>> {
@@ -827,10 +830,10 @@ impl Store {
         attrs: &Map<String, Value>,
     ) -> String {
         let url = |module: &str, file: &str| format!("/v1/ui/modules/{module}/icons/{file}");
-        if let Some(a) = aspect.and_then(|a| self.model.aspect(a)) {
-            if let Some(f) = self.model.ancestors(t).iter().find_map(|x| a.icons.get(&x.name)) {
-                return url(Model::module_of(&a.name), f);
-            }
+        if let Some(a) = aspect.and_then(|a| self.model.aspect(a))
+            && let Some(f) = self.model.ancestors(t).iter().find_map(|x| a.icons.get(&x.name))
+        {
+            return url(Model::module_of(&a.name), f);
         }
         let file =
             dv.icon_rule.as_ref().and_then(|r| attrs.get(&r.attr).and_then(Value::as_str).and_then(|v| r.map.get(v))).unwrap_or(&dv.icon);

@@ -715,12 +715,12 @@ impl Session {
                 return Err(e);
             }
         }
-        if self.state.rules_dirty {
-            if let Err(e) = self.settle_rules(store, ctx).await {
-                self.discard_staged(store);
-                self.abort().await;
-                return Err(e);
-            }
+        if self.state.rules_dirty
+            && let Err(e) = self.settle_rules(store, ctx).await
+        {
+            self.discard_staged(store);
+            self.abort().await;
+            return Err(e);
         }
         let movements = self.state.movements;
         let st = std::mem::take(&mut self.state);

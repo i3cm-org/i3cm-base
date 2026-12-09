@@ -363,7 +363,7 @@ impl Store {
         let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         Ok(wholes.iter().any(|w| {
             let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
-            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(&vec![path.clone()]);
+            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
             mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
                 && !w.block.contains(&ctx.root)
                 && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
@@ -444,18 +444,18 @@ impl Store {
         }
         let mut may = self.may_hide_sql(ctx, &a.t, params)?;
         // a carrier lists hidden objects only of the types its caller may hide
-        if let Some(limit) = &ctx.hide_limit {
-            if !limit.iter().any(|t| t == i3cm_core::catalog::ANY) {
-                let mut names: Vec<String> =
-                    limit.iter().filter(|t| self.model.type_def(t).is_some()).flat_map(|t| self.model.subtypes_closure(t)).collect();
-                names.sort();
-                names.dedup();
-                params.push(Box::new(names));
-                may = format!(
-                    "({may} AND EXISTS (SELECT 1 FROM object_type lt WHERE lt.tenant_id=x.tenant_id AND lt.object_id=x.object_id AND lt.type_name = ANY(${}) AND lt.valid_to IS NULL AND lt.deleted_at IS NULL))",
-                    params.len()
-                );
-            }
+        if let Some(limit) = &ctx.hide_limit
+            && !limit.iter().any(|t| t == i3cm_core::catalog::ANY)
+        {
+            let mut names: Vec<String> =
+                limit.iter().filter(|t| self.model.type_def(t).is_some()).flat_map(|t| self.model.subtypes_closure(t)).collect();
+            names.sort();
+            names.dedup();
+            params.push(Box::new(names));
+            may = format!(
+                "({may} AND EXISTS (SELECT 1 FROM object_type lt WHERE lt.tenant_id=x.tenant_id AND lt.object_id=x.object_id AND lt.type_name = ANY(${}) AND lt.valid_to IS NULL AND lt.deleted_at IS NULL))",
+                params.len()
+            );
         }
         Ok(format!(" AND ({not_hidden} OR {may})"))
     }

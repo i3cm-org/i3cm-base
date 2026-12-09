@@ -663,22 +663,22 @@ impl Exec<'_> {
         let mut groups: Vec<Uuid> = vec![];
         let written: Vec<Uuid> =
             types.iter().filter(|(id, ts)| ts.contains(ROOM) && !self.new_objects.contains(*id)).map(|(id, _)| *id).collect();
-        if !written.is_empty() {
-            if let Some(def) = self.m.ref_def(super::ROOM_PARENT) {
-                for r in self
-                    .tx
-                    .query(
-                        &format!(
-                            "SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND (valid_from=$3 OR valid_to=$3)",
-                            ref_table(def)
-                        ),
-                        &[&tenant, &written, &self.txn],
-                    )
-                    .await
-                    .map_err(db)?
-                {
-                    rooms.insert(r.get(0));
-                }
+        if !written.is_empty()
+            && let Some(def) = self.m.ref_def(super::ROOM_PARENT)
+        {
+            for r in self
+                .tx
+                .query(
+                    &format!(
+                        "SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND (valid_from=$3 OR valid_to=$3)",
+                        ref_table(def)
+                    ),
+                    &[&tenant, &written, &self.txn],
+                )
+                .await
+                .map_err(db)?
+            {
+                rooms.insert(r.get(0));
             }
         }
         for (id, ts) in types {
@@ -834,9 +834,9 @@ impl Exec<'_> {
             if held.contains(&a.module) {
                 continue;
             }
-            if !scopes.contains_key(&i) {
+            if let std::collections::hash_map::Entry::Vacant(e) = scopes.entry(i) {
                 let s = self.assurance_scope(a).await?;
-                scopes.insert(i, s);
+                e.insert(s);
             }
             self.check_assurance(a, v, &scopes[&i]).await?;
         }

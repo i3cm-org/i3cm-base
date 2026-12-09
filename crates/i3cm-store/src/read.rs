@@ -585,10 +585,10 @@ impl Store {
         all.sort();
         all.dedup();
         for tt in all {
-            if let Some(def) = self.model.text_type(&tt) {
-                if readable.contains_key(&def.owner) {
-                    texts.push(tt);
-                }
+            if let Some(def) = self.model.text_type(&tt)
+                && readable.contains_key(&def.owner)
+            {
+                texts.push(tt);
             }
         }
         let version: i64 = match at {
@@ -1000,6 +1000,7 @@ impl Store {
 
     /// Ids (with link id) of the objects at the named end of an object, without checking that
     /// they are readable; `None` when the object has no such end.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn end_rows<C: GenericClient>(
         &self,
         c: &C,
@@ -2073,7 +2074,7 @@ impl Store {
         Ok(out)
     }
 
-    pub(crate) async fn type_with<'a, C: GenericClient>(
+    pub(crate) async fn type_with<C: GenericClient>(
         &self,
         c: &C,
         ctx: &Ctx,

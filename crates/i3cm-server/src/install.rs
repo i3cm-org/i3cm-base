@@ -1365,7 +1365,7 @@ async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
 /// Read the registry (URL or file) and return its module entries.
 pub async fn registry(src: &str) -> Result<Vec<RegistryEntry>> {
     let v: serde_json::Value = serde_json::from_slice(&fetch(src).await?).context("registry is not JSON")?;
-    Ok(serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")?)
+    serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")
 }
 
 /// Install `name@version` from the registry: download package and signature, check the checksum
@@ -1579,7 +1579,9 @@ fn module_hash(dir: &Path, name: &str) -> Result<Option<String>> {
 fn copy_module(from: &Path, to: &Path, name: &str) -> Result<()> {
     // unique per run, not only per process (containers often all run as process 1)
     let tag = format!(".sync-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-    let stage = || -> Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
+    // (staged copy, target) pairs and the files removed
+    type Staged = (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>);
+    let stage = || -> Result<Staged> {
         let mut staged = vec![];
         let mut removed = vec![];
         for f in [format!("{name}.wasm"), format!("ui/{name}.html")] {

@@ -737,7 +737,7 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
         let pin = OFFICE_TAGS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t).unwrap_or_default();
         match get("I3CM_OFFICE_IMAGE") {
             Some(img) if moving_image(&img) => out.push(found(Fail, format!("I3CM_OFFICE_IMAGE={img} names no fixed version: give a tag (not latest) or a digest"))),
-            Some(img) => out.push(found(Warn, format!("image {img} (I3CM_OFFICE_IMAGE): not the image this version of i3cm was checked with ({}); check editing and saving by hand{}", format!("{}:{pin}", if name == "collabora" { "collabora/code" } else { "onlyoffice/documentserver" }), if name == "onlyoffice" { ", and that the office becomes healthy (the health check follows the start script of the checked version)" } else { "" }))),
+            Some(img) => out.push(found(Warn, format!("image {img} (I3CM_OFFICE_IMAGE): not the image this version of i3cm was checked with ({}:{pin}); check editing and saving by hand{}", if name == "collabora" { "collabora/code" } else { "onlyoffice/documentserver" }, if name == "onlyoffice" { ", and that the office becomes healthy (the health check follows the start script of the checked version)" } else { "" }))),
             None if yaml_sets("image:") => out.push(found(Warn, "offers/office.local.yaml sets the image: it wins over the pinned version and I3CM_OFFICE_TAG; give it as I3CM_OFFICE_IMAGE in offers/office.local.env instead (offers check then checks it)")),
             None => match get("I3CM_OFFICE_TAG") {
                 None => out.push(found(Fail, format!("I3CM_OFFICE_TAG is empty: {again}"))),
@@ -1218,7 +1218,7 @@ mod tests {
         dir
     }
 
-    fn levels<'a>(f: &'a [Finding], l: Level) -> Vec<&'a str> {
+    fn levels(f: &[Finding], l: Level) -> Vec<&str> {
         f.iter().filter(|x| x.level == l).map(|x| x.text.as_str()).collect()
     }
 

@@ -611,13 +611,13 @@ impl Store {
             dv.insert("hostChange".into(), json!(now.to_rfc3339()));
             w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), dv)].into() }).await?;
             if let Some(drone) = d.drone {
-                if !creds.contains_key(&d.tenant) {
+                if let std::collections::btree_map::Entry::Vacant(e) = creds.entry(d.tenant) {
                     let cw = if d.tenant == tenant {
                         CredWrite::in_order(&mut w.sess, tenant, Uuid::nil())
                     } else {
                         CredWrite::new(d.tenant, Uuid::nil())
                     };
-                    creds.insert(d.tenant, cw);
+                    e.insert(cw);
                 }
                 if let Some(cw) = creds.get_mut(&d.tenant) {
                     cw.revoke_tokens_where(w.sess.client(), &self.model, "t.account=$2", &[&drone]).await?;

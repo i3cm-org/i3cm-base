@@ -12,6 +12,7 @@ use std::process::{Child, Command};
 fn mount(env: &Env, name: &str, ttl: &str) -> (PathBuf, Child) {
     let mp = env.home.join(name);
     std::fs::create_dir_all(&mp).unwrap();
+    #[allow(clippy::zombie_processes)] // the caller waits for it; a mount that never appears fails the test
     let child = Command::new(env.home.join("bin/i3cm-mount"))
         .arg(&mp)
         .args(["--ttl", ttl])

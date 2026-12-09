@@ -985,6 +985,7 @@ mod tests {
         let missing: Vec<_> = ids.iter().filter(|i| hint_for(i).is_none()).collect();
         assert!(missing.is_empty(), "errors without a hint: {missing:?}");
         let mut seen = BTreeSet::new();
+        let flag = regex::Regex::new(r"(^|\s)--[a-z]").unwrap();
         for (id, h) in HINTS {
             assert!(seen.insert(*id), "{id} twice in the table");
             assert!(!h.trim().is_empty(), "{id}: empty hint");
@@ -994,7 +995,6 @@ mod tests {
                     "{id}: command line hint names an HTTP request: {h}"
                 );
             } else {
-                let flag = regex::Regex::new(r"(^|\s)--[a-z]").unwrap();
                 // purge is answered on the command line and the operator surface alike
                 let shell = h.contains("i3cm-server ") || h.contains("sudo ") || h.contains("$ ") || flag.is_match(h);
                 assert!(!shell, "{id}: API hint names a shell command: {h}");

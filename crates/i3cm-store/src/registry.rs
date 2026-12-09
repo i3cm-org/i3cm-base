@@ -113,6 +113,7 @@ impl Store {
     }
 
     /// Link `holder` at `end` of `reference` to `target` alone; `true` when it changed.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn link_alone(
         &self,
         sess: &mut Session,

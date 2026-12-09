@@ -232,10 +232,10 @@ pub fn module_code(source: &str) -> ModuleCode {
     let source = &strip_comments(source);
     let mut code = ModuleCode::default();
     for item in export_block(source, "operations").map(items).unwrap_or_default() {
-        if let Some(n) = field(item, "name") {
-            if !code.operations.contains(&n) {
-                code.operations.push(n);
-            }
+        if let Some(n) = field(item, "name")
+            && !code.operations.contains(&n)
+        {
+            code.operations.push(n);
         }
     }
     for item in export_block(source, "hooks").map(items).unwrap_or_default() {
