@@ -111,7 +111,10 @@ pub async fn connect(url: &str, catalog: &Path, pool: usize) -> Result<Store> {
 /// Connect with the base catalog plus the module parts installed in `modules_dir`.
 pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>, pool: usize) -> Result<Store> {
     let model = install::load_model(catalog, modules_dir)?;
-    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    Store::connect(url, model, pool).await.map_err(|e| {
+        let detail = format!("{:?}", e.params);
+        anyhow::Error::new(e).context(detail)
+    })
 }
 
 /// Connect for serving: the module parts are checked one by one (guardian profiles only from
@@ -123,7 +126,10 @@ pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bund
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
     model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
-    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    Store::connect(url, model, pool).await.map_err(|e| {
+        let detail = format!("{:?}", e.params);
+        anyhow::Error::new(e).context(detail)
+    })
 }
 
 /// Serve the API; returns the bound address and the server task.
@@ -178,6 +184,16 @@ pub struct Operator {
     pub registry: Option<String>,
     /// Keys and whether unsigned packages are accepted ([`install::Trust::from_env`]).
     pub trust: install::Trust,
+    /// Read the trust from the instance's settings at every installation instead of `trust`: a
+    /// changed `I3CM_TRUSTED_KEYS_FILE` is in force without a restart.
+    pub reload_trust: bool,
+}
+
+impl Operator {
+    /// The trust an installation is checked with now.
+    pub fn trust_now(&self) -> Result<install::Trust> {
+        if self.reload_trust { install::Trust::from_env(&[]) } else { Ok(self.trust.clone()) }
+    }
 }
 
 /// `GET /v1/operator/registry`, `POST /v1/operator/modules/install` (`{"name", "version"?}` from
@@ -219,7 +235,16 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 }
                 let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
                 let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
-                match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &op.trust).await {
+                // the key file as it is now (changed keys hold without a restart)
+                let trust = match op.trust_now() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // the details (path, line) go to the log, not to the caller
+                        tracing::error!("trusted keys unreadable: {e:#}");
+                        return fail(StatusCode::INTERNAL_SERVER_ERROR, "operator.trust_unreadable", "the trusted keys of this instance cannot be read; see the server log".into());
+                    }
+                };
+                match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &trust).await {
                     Ok(r) => {
                         // the note in the caller's language (Accept-Language), English otherwise
                         let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));

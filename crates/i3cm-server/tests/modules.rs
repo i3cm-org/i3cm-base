@@ -120,14 +120,26 @@ impl Env {
         // a directory with workers was filled from the test packages: trust their key, whichever
         // test runs first
         let keys = if dir.join("workers").is_dir() { vec![worker_packages().1.clone()] } else { WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default() };
-        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true }).await
+        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true, bound: vec![] }).await
     }
 
     async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
-        let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        // tests run side by side on one database: a collision with another test's writes answers
+        // `order.retry`, and like any client the harness repeats the request then
+        let mut attempt = 0;
+        let init = loop {
+            match store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await {
+                Err(e) if e.error_id == "order.retry" && attempt < 5 => {
+                    attempt += 1;
+                    eprintln!("init_tenant collided with another test (order.retry), attempt {attempt}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+                }
+                r => break r.unwrap(),
+            }
+        };
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
     }
@@ -609,6 +621,9 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         let bob = v["created"]["bob"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomReader", "carrier": bob})).await;
         assert_eq!(code, 200, "{v}");
+        // a label is held to the same limit as on the command line (it is copied into the audit)
+        let (code, v) = e.post("/v1/tokens", json!({"account": bob, "label": "x".repeat(201), "ttl": 1})).await;
+        assert!(code == 400 && v.to_string().contains("token.bad_label"), "{code} {v}");
         let (code, t) = e.post("/v1/tokens", json!({"account": bob, "label": "test", "ttl": 1})).await;
         assert_eq!(code, 200, "{t}");
         let r = e.http.post(format!("{}/v1/modules/example/ops/refs", e.base)).bearer_auth(t["token"].as_str().unwrap()).json(&json!({"id": p})).send().await.unwrap();
@@ -738,6 +753,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
             modules_dir: mods2.clone(),
             registry: Some(reg.display().to_string()),
             trust: i3cm_server::install::Trust::keys(std::slice::from_ref(&pubkey)),
+            reload_trust: false,
         };
         let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let http = reqwest::Client::new();
@@ -772,7 +788,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
 
 #[test]
 fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instances() {
-    use i3cm_server::install::{verify_with, Trust};
+    use i3cm_server::install::{check_key_file, verify_with, Refused, Trust};
     let (_, _) = example();
     let root = root();
     let work = std::env::temp_dir().join(format!("i3cm-trust-test-{}", std::process::id()));
@@ -818,9 +834,21 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     assert!(verify_with(&org_pkg, Some(&org_sig), &with_file).is_ok(), "operator keys add to the built-in key");
     let with_list = Trust::build(&builtin, &[], &format!(" {own} ,"), None, false);
     assert!(verify_with(&own_pkg, Some(&own_sig), &with_list).is_ok());
-    // unsigned: refused, except on a development instance (with a warning); checksums still count
+    // unsigned: refused, except with both switches (with a warning); checksums still count; the
+    // refusal names the second switch
     let e = verify_with(&own_pkg, None, &plain).unwrap_err();
     assert!(format!("{e:#}").contains("no signature"), "{e:#}");
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    let e = verify_with(&own_pkg, Some(&own_sig), &plain).unwrap_err();
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    // the real built-in key file: the key of i3cm-org; an operator key adds to it, a package
+    // signed by another key (here the test's "org" key) and an unsigned one are refused
+    let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+    let real = Trust::build(&shipped, &[], &own, None, false);
+    assert!(real.keys.contains(&I3CM_ORG_KEY.to_string()) && real.keys.contains(&own), "{:?}", real.keys);
+    assert!(verify_with(&own_pkg, Some(&own_sig), &real).is_ok(), "the operator's key adds to the built-in one");
+    assert!(verify_with(&org_pkg, Some(&org_sig), &real).is_err(), "signed by a key nobody trusts");
+    assert!(verify_with(&own_pkg, None, &real).is_err(), "unsigned");
     let dev = Trust::build(&builtin, &[], "", None, true);
     let (files, warnings) = verify_with(&own_pkg, None, &dev).unwrap();
     assert!(files.contains_key("module.wasm"));
@@ -833,6 +861,42 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     let n = bad.len() / 2;
     bad[n] ^= 0xff;
     assert!(verify_with(&bad, None, &dev).is_err(), "a damaged package fails even on a development instance");
+    // a key bound to a name prefix holds only for packages whose name begins with it
+    let bound_ok = Trust::build(&builtin, &[], "", Some(&format!("{own} example # own example modules\n")), false);
+    assert_eq!(bound_ok.bound, vec![(own.clone(), "example".to_string())]);
+    assert!(!bound_ok.keys.contains(&own));
+    assert!(verify_with(&own_pkg, Some(&own_sig), &bound_ok).is_ok());
+    // a prefix holds only up to a separator: `exam` does not cover `example`
+    let bound_short = Trust::build(&builtin, &[], "", Some(&format!("{own} exam\n")), false);
+    let e = verify_with(&own_pkg, Some(&own_sig), &bound_short).unwrap_err();
+    assert!(e.downcast_ref::<Refused>().is_some(), "{e:#}");
+    use i3cm_server::install::prefix_matches;
+    for (name, prefix, ok) in [("acme", "acme", true), ("acme-x", "acme", true), ("acme.x", "acme", true), ("acme:x", "acme", true), ("acmeevil", "acme", false), ("acme-x", "acme-", true), ("acme", "acme-", false), ("acmeevil", "acme-", false), ("x", "", false)] {
+        assert_eq!(prefix_matches(name, prefix), ok, "{name} under {prefix}");
+    }
+    let bound_other = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), false);
+    let e = verify_with(&own_pkg, Some(&own_sig), &bound_other).unwrap_err();
+    assert!(format!("{e:#}").contains("acme-") && e.downcast_ref::<Refused>().is_some(), "{e:#}");
+    // on a development instance the same package is accepted, with a warning
+    let bound_dev = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), true);
+    let (_, warnings) = verify_with(&own_pkg, Some(&own_sig), &bound_dev).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // the same key also given for every package: no binding
+    let both = Trust::build(&builtin, &[], &own, Some(&format!("{own} acme-\n")), false);
+    assert!(both.bound.is_empty() && verify_with(&own_pkg, Some(&own_sig), &both).is_ok());
+    assert_eq!(bound_other.keys_for("acme-mail"), [vec![org.clone()], vec![own.clone()]].concat());
+    assert_eq!(bound_other.keys_for("example"), vec![org.clone()]);
+    // a key file of comments only is valid; a malformed line is refused
+    assert!(check_key_file("# no own keys yet\n\n").is_ok());
+    assert!(check_key_file(&format!("{own} acme-\n{org}\n")).is_ok());
+    assert!(check_key_file(&format!("{own} acme- extra\n")).is_err());
+    assert!(check_key_file(&format!("{own} acme/\n")).is_err());
+    assert!(check_key_file("abc\n").is_err());
+    // a file without a final newline may be read half written: refused, never read as wider trust
+    assert!(check_key_file("").is_ok());
+    let e = check_key_file(&format!("{own} acme-\n{org}")).unwrap_err();
+    assert!(e.contains("newline"), "{e}");
+    assert!(check_key_file(&format!("{own} ac")).is_err());
     // the shipped key file parses (no key until i3cm-org publishes one)
     let _ = Trust::builtin();
 }
@@ -3271,6 +3335,12 @@ fn workers_install_signed_and_preview_without_tools() {
         let e2 = install_worker(&mods, &signed, &Trust::keys(&["00".repeat(32)])).unwrap_err();
         assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
         assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
+        // a package that is both a worker and a module package is refused, even on development
+        let both = work.join(format!("both-{}.tar.gz", uuid::Uuid::new_v4()));
+        std::fs::write(&both, repack_with(&std::fs::read(&unsigned).unwrap(), "module.json", br#"{"modules":[{"name":"acme-x"}]}"#)).unwrap();
+        let e3 = install_worker(&mods, &both, &Trust { allow_unsigned: true, ..Default::default() }).unwrap_err();
+        assert_eq!(e3.downcast_ref::<i3cm_server::install::Refused>().map(|r| r.id), Some("package.ambiguous"), "{e3:#}");
+        assert!(!mods.join("workers/mdplain").exists());
         let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
         assert!(r.signed && r.signature_kept && r.tools.is_empty() && !r.unchanged, "{r:?}");
         // the same package again: nothing to do, said so
@@ -3285,9 +3355,9 @@ fn workers_install_signed_and_preview_without_tools() {
                 std::fs::copy(f.path(), umods.join(f.file_name())).unwrap();
             }
         }
-        let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).unwrap();
+        let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: true }).unwrap();
         assert!(!ru.signed && ru.signature_kept && !ru.warnings.is_empty(), "{ru:?}");
-        let ue = Env::with_dir_trust(&cat, &db_url(), &umods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).await;
+        let ue = Env::with_dir_trust(&cat, &db_url(), &umods, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: true }).await;
         let (code, w) = ue.get("/v1/workers").await;
         assert_eq!(code, 200, "{w}");
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
@@ -3312,18 +3382,18 @@ fn workers_install_signed_and_preview_without_tools() {
             .output()
             .unwrap();
         assert!(o.status.success());
-        let dev = Trust { keys: vec![key.clone()], allow_unsigned: true };
+        let dev = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true };
         let r2 = install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &dev).unwrap();
         assert!(!r2.signed && !r2.warnings.is_empty(), "{r2:?}");
 
         // a key given only on the command line: the server would not load the worker, so a
         // production instance refuses the install, a development instance warns
-        let cli = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        let cli = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false };
         let elsewhere = work.join(format!("modules-cli-{}", uuid::Uuid::new_v4()));
-        let err = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: false }).unwrap_err();
+        let err = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], bound: vec![], allow_unsigned: false }).unwrap_err();
         assert!(err.to_string().contains("--trusted"), "{err}");
         assert!(!elsewhere.join("workers/mdplain").exists());
-        let r3 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: true }).unwrap();
+        let r3 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         assert!(r3.warnings.iter().any(|w| w.contains("--trusted")), "{r3:?}");
         let r4 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &cli).unwrap();
         assert!(r4.warnings.is_empty(), "{r4:?}");
@@ -3352,7 +3422,7 @@ fn workers_install_signed_and_preview_without_tools() {
         let mut rec: Value = serde_json::from_slice(&std::fs::read(bad.join("workers/mdplain/installed.json")).unwrap()).unwrap();
         rec["wasmSha256"] = json!(i3cm_wasm::worker::sha256_hex(&std::fs::read(bad.join("workers/mdplain/worker.wasm")).unwrap()));
         std::fs::write(bad.join("workers/mdplain/installed.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
-        let forged = Env::with_dir_trust(&cat, &db_url(), &bad, &Trust { keys: vec![key.clone()], allow_unsigned: false }).await;
+        let forged = Env::with_dir_trust(&cat, &db_url(), &bad, &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false }).await;
         let (_, w) = forged.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("differ from the installed package")), "{w}");
@@ -3360,13 +3430,13 @@ fn workers_install_signed_and_preview_without_tools() {
         // trust is checked at every load: with the key gone from the trust list, the worker
         // installed as trusted is not loaded on a production instance and is untrusted on a
         // development instance
-        let prod = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: false }).await;
+        let prod = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false }).await;
         let (_, w) = prod.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("trust")), "{w}");
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "ocr-probe").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("unsigned")), "{w}");
-        let devk = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec![], allow_unsigned: true }).await;
+        let devk = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { allow_unsigned: true, ..Default::default() }).await;
         let (_, w) = devk.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert_eq!((m["signature"]["signed"].as_bool(), m["signature"]["trusted"].as_bool(), m["loadError"].is_null()), (Some(true), Some(false), true), "{w}");
@@ -3927,7 +3997,7 @@ fn guardian_profiles_only_from_base() {
         let work = std::env::temp_dir().join(format!("i3cm-guard-test-{}", uuid::Uuid::new_v4()));
         let (pkg, _) = example_package(&work, "0.9.0");
         // a package whose catalog part brings a guardian profile, marked mandatory
-        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { keys: vec![], allow_unsigned: true }).unwrap().0;
+        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { allow_unsigned: true, ..Default::default() }).unwrap().0;
         let mut part: Value = serde_json::from_slice(&files["module.json"]).unwrap();
         part["modules"][0]["mandatory"] = json!(true);
         part["modules"][0]["profiles"].as_array_mut().unwrap().push(json!({"name": "example:boss", "guardian": true, "includes": [], "rights": []}));
@@ -3936,7 +4006,7 @@ fn guardian_profiles_only_from_base() {
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let base = i3cm_server::default_catalog();
-        let e = install_with(&db, &base, &mods, &bad, &Trust { keys: vec![], allow_unsigned: true }).await.unwrap_err();
+        let e = install_with(&db, &base, &mods, &bad, &Trust { allow_unsigned: true, ..Default::default() }).await.unwrap_err();
         assert!(format!("{e:#}").contains("profile.guardian_not_allowed"), "{e:#}");
         assert!(!mods.join("example.json").exists(), "nothing written");
         // placed past the installer: left out at start, with a module that requires it; another
@@ -4112,7 +4182,7 @@ fn a_container_keeps_an_earlier_installed_package() {
         // the later version (other contents) signed by another trusted key of the publisher
         let (v2, key2) = example_package_changed(&work.join("v2"), "1.0.1");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key1, key2], allow_unsigned: false };
+        let prod = Trust { keys: vec![key1, key2], bound: vec![], allow_unsigned: false };
         // container A installs 0.9.0 on its own modules volume
         let mods_a = work.join("modules-a");
         std::fs::create_dir_all(&mods_a).unwrap();
@@ -4137,7 +4207,7 @@ fn a_container_keeps_an_earlier_installed_package() {
         assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
         assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
         // the key no longer trusted: dropped all the same
-        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        let nokey = Trust { keys: vec![], bound: vec![], allow_unsigned: false };
         assert!(matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted"));
         // A reports the package it loaded (version from the history), with the latest beside it
         let sha = |p: &std::path::Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
@@ -4177,7 +4247,7 @@ fn a_reinstall_under_another_version_updates_the_history() {
         let work = std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
         let (v1, key) = example_package(&work.join("v1"), "0.9.0");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key], allow_unsigned: false };
+        let prod = Trust { keys: vec![key], bound: vec![], allow_unsigned: false };
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         install_with(&db, &base, &mods, &v1, &prod).await.unwrap();
@@ -4208,7 +4278,7 @@ fn module_packages_are_checked_at_every_start() {
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        let prod = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false };
         install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
         let installed = installed_packages(&db).await.unwrap();
         let (kp, ks) = kept_package(&mods, "example");
@@ -4219,13 +4289,13 @@ fn module_packages_are_checked_at_every_start() {
         let verified = |v: Verdict| matches!(v, Verdict::Verified(c) if c.wasm.is_some());
         assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
         // the key removed: production leaves the module out, the server starts with the rest
-        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        let nokey = Trust { keys: vec![], bound: vec![], allow_unsigned: false };
         assert!(matches!(trust_check(&mods, None, &nokey, &installed)(&p, &bytes, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
         let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey, &installed)).unwrap();
         assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted" && !n.fetch));
         assert!(model.catalog.modules.iter().any(|m| m.name == "base"));
         // development loads it marked untrusted; the key back, it loads trusted again
-        let dev = Trust { keys: vec![], allow_unsigned: true };
+        let dev = Trust { allow_unsigned: true, ..Default::default() };
         let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev, &installed)).unwrap();
         assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()] && model.code.is_empty());
         assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
@@ -5309,7 +5379,7 @@ fn modules_with_workers(tag: &str) -> PathBuf {
         .output()
         .unwrap();
     assert!(o.status.success());
-    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], allow_unsigned: true }).unwrap();
+    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true }).unwrap();
     mods
 }
 
@@ -5479,7 +5549,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         w.cache_key = Some([7u8; 32]);
         w
     };
-    let trusted = Trust { keys: vec![key.clone()], allow_unsigned: true };
+    let trusted = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true };
     let load = |t: &i3cm_wasm::worker::WorkerTrust| i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap();
     let cache = mods.join("workers/.cache");
     let files = |d: &Path| {
@@ -5585,7 +5655,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         let saved = mods.join("cache-saved");
         std::fs::rename(&cache, &saved).unwrap();
         std::os::unix::fs::symlink(&real, &cache).unwrap();
-        let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+        let prod = Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false };
         drop(load(&with_key(&prod)));
         drop(load(&with_key(&trusted)));
         for v in &victims {
@@ -5596,7 +5666,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     }
     // the key withdrawn on a production instance: the signed worker does not load and its file
     // goes at once (also the unsigned one's, which production refuses); the other engine's stays
-    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+    let prod = Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false };
     let w = load(&with_key(&prod));
     assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
     assert!(cwasm().is_empty(), "untrusted: removed at once: {:?}", files(&cache));
@@ -6502,5 +6572,202 @@ fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
         assert_eq!(code, 200, "{v}");
         let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
         assert_eq!(o["frozen"], json!(true), "{o}");
+    });
+}
+
+/// The public ed25519 key of i3cm-org built into the server.
+const I3CM_ORG_KEY: &str = "5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0";
+
+/// The built-in key file holds exactly the key of i3cm-org, a valid ed25519 public key.
+#[test]
+fn built_in_key_is_the_key_of_i3cm_org() {
+    use i3cm_server::install::Trust;
+    assert_eq!(Trust::builtin(), vec![I3CM_ORG_KEY.to_string()]);
+    let bytes: [u8; 32] = hex::decode(I3CM_ORG_KEY).unwrap().try_into().unwrap();
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&bytes).is_ok(), "a valid ed25519 point");
+    // operator keys (command line, list, file) add to it, never replace it
+    let shipped = std::fs::read_to_string(root().join("deploy/keys/i3cm-org.pub")).unwrap();
+    let own = "11".repeat(32);
+    for t in [Trust::build(&shipped, std::slice::from_ref(&own), "", None, false), Trust::build(&shipped, &[], &own, None, false), Trust::build(&shipped, &[], "", Some(&format!("{own}\n")), false)] {
+        assert_eq!(t.keys.len(), 2, "{:?}", t.keys);
+        assert!(t.keys.contains(&I3CM_ORG_KEY.to_string()) && t.keys.contains(&own));
+    }
+}
+
+/// `I3CM_ALLOW_DEVELOPMENT` allows development tenants only; unsigned packages also need
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES`, which alone stops every command (the start included).
+#[test]
+fn unsigned_packages_need_both_switches() {
+    use i3cm_server::install::unsigned_switches;
+    assert!(!unsigned_switches(false, false).unwrap());
+    assert!(!unsigned_switches(true, false).unwrap(), "development alone: no unsigned packages");
+    assert!(unsigned_switches(true, true).unwrap());
+    let e = unsigned_switches(false, true).unwrap_err();
+    assert!(format!("{e:#}").contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{e:#}");
+    let (_, _, _, unsigned) = worker_packages().clone();
+    let unsigned = unsigned.to_str().unwrap().to_string();
+    let mods = std::env::temp_dir().join(format!("i3cm-switches-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mods).unwrap();
+    let run = |envs: &[(&str, &str)], args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_i3cm-server"))
+            .args(args)
+            .env_remove("I3CM_ALLOW_DEVELOPMENT")
+            .env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES")
+            .env_remove("I3CM_TRUSTED_KEYS")
+            .env_remove("I3CM_TRUSTED_KEYS_FILE")
+            .env("I3CM_MODULES_DIR", &mods)
+            // never reached: the package is refused before the database is opened
+            .env("I3CM_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let stderr = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let dev = [("I3CM_ALLOW_DEVELOPMENT", "true")];
+    let both = [("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")];
+    // the second switch alone: the start stops with a message, as does any other command
+    for args in [&["serve"][..], &["worker", "install", &unsigned][..]] {
+        let o = run(&[("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")], args);
+        assert!(!o.status.success(), "{o:?}");
+        assert!(stderr(&o).contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{}", stderr(&o));
+    }
+    // a malformed value of the second switch stops it too
+    let o = run(&[("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "maybe")], &["serve"]);
+    assert!(!o.status.success() && stderr(&o).contains("not a yes/no value"), "{}", stderr(&o));
+    // development alone: an unsigned worker package is refused, the message names the switch
+    let o = run(&dev, &["worker", "install", &unsigned]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    assert!(!mods.join("workers/mdplain").exists());
+    // development alone: an unsigned module package (no .sig beside it) is refused as well
+    let fake = mods.join("example-0.1.0.tar.gz");
+    std::fs::write(&fake, b"not even a package").unwrap();
+    let o = run(&dev, &["module", "install", fake.to_str().unwrap()]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // without any switch: the same
+    let o = run(&[], &["worker", "install", &unsigned]);
+    assert!(!o.status.success() && stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // both: the unsigned worker installs, with a warning
+    let o = run(&both, &["worker", "install", &unsigned]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES"))), "{v}");
+    assert!(mods.join("workers/mdplain").is_dir());
+}
+
+/// The second start takes the module code from the precompile cache (`<modules dir>/.cache`),
+/// a damaged cache file is compiled again and replaced, two runtimes (containers) on one modules
+/// directory share the files.
+#[test]
+fn module_code_is_precompiled_once() {
+    rt().block_on(async {
+        let (cat, src) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-precompile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(src.join("example.wasm"), dir.join("example.wasm")).unwrap();
+        let trust = i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() };
+        let cache = dir.join(".cache");
+        let cwasm = || {
+            let mut v: Vec<String> = std::fs::read_dir(&cache).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect()).unwrap_or_default();
+            v.sort();
+            v
+        };
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let first = i3cm_server::runtime_with(&store, &dir, &trust).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(first.modules_compiled(), 1, "compiled at the first start");
+        let files = cwasm();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(dir.join("example.wasm")).unwrap()));
+        assert!(files[0].starts_with(&format!("{sha}-")), "named after the code's sha256: {files:?}");
+        // a second container on the same directory and database (another store, same key)
+        let other = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let second = i3cm_server::runtime_with(&other, &dir, &trust).unwrap();
+        let warm = started.elapsed();
+        assert_eq!(second.modules_compiled(), 0, "the second start loads from the cache");
+        eprintln!("module code: compiled {cold:?}, precompiled {warm:?}");
+        assert_eq!(cwasm(), files, "the same file, shared");
+        // a damaged file: compiled again, replaced, then a hit again
+        let f = cache.join(&files[0]);
+        let mut b = std::fs::read(&f).unwrap();
+        let n = b.len();
+        b[n / 2] ^= 0xff;
+        std::fs::write(&f, &b).unwrap();
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 1, "the damaged file is compiled again");
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 0);
+        drop((first, second));
+    });
+}
+
+/// With `I3CM_ALLOW_DEVELOPMENT` alone the operator route refuses a module package without a
+/// trusted signature and names the second switch; with both switches a real module package
+/// without a signature, and one signed by a key nobody trusts, install with a warning.
+#[test]
+fn operator_route_and_module_install_follow_both_switches() {
+    rt().block_on(async {
+        use i3cm_server::install::{install_with, unsigned_switches, Trust};
+        let (_, _) = example();
+        let db = db_named("pkg_switches");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-pkg-switches-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let pack = root.join("tools/typecat/pack.mjs");
+        // a key nobody trusts
+        let out = Command::new("node").arg(&pack).arg("keygen").arg(&work).output().unwrap();
+        assert!(out.status.success());
+        let wasm = root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm");
+        let build = |out: &str, signed: bool| {
+            let mut c = Command::new("node");
+            c.arg(&pack).arg(root.join("types")).arg(root.join("examples/example-module")).arg("--wasm").arg(&wasm).args(["--version", "0.6.0", "--out"]).arg(work.join(out)).env_remove("I3CM_SIGNING_KEY");
+            if signed {
+                c.arg("--key").arg(work.join("signing.pem"));
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            work.join(out).join("example-0.6.0.tar.gz")
+        };
+        let foreign = build("foreign", true);
+        let unsigned = build("unsigned", false);
+        assert!(!std::path::PathBuf::from(format!("{}.sig", unsigned.display())).exists());
+        let base = i3cm_server::default_catalog();
+        let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+        // the operator route on an instance with the development switch alone
+        let dev_only = Trust::build(&shipped, &[], "", None, unsigned_switches(true, false).unwrap());
+        assert!(!dev_only.allow_unsigned);
+        let entry: Value = serde_json::from_slice(&std::fs::read(work.join("foreign/example-0.6.0.json")).unwrap()).unwrap();
+        let reg = work.join("registry.json");
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": foreign.display().to_string(), "signature": format!("{}.sig", foreign.display())
+        }]}).to_string()).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let store = Store::connect(&db, i3cm_server::load_catalog(&base).unwrap(), 4).await.unwrap();
+        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone(), reload_trust: false };
+        let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new().post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let body = r.text().await.unwrap();
+        assert_ne!(code, 200, "{body}");
+        assert!(body.contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{body}");
+        assert!(!mods.join("example.wasm").exists());
+        // the command line's way, development alone: both refused, the switch named
+        for pkg in [&foreign, &unsigned] {
+            let e = install_with(&db, &base, &mods, pkg, &dev_only).await.unwrap_err();
+            assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+        }
+        // both switches: the unsigned package installs, with a warning, and so does the foreign one
+        let both = Trust::build(&shipped, &[], "", None, unsigned_switches(true, true).unwrap());
+        let r = install_with(&db, &base, &mods, &unsigned, &both).await.unwrap();
+        assert_eq!(r.module, "example");
+        assert!(r.warnings.iter().any(|w| w.contains("I3CM_ALLOW_UNSIGNED_PACKAGES")), "{:?}", r.warnings);
+        assert!(mods.join("example.wasm").exists() && mods.join("example.json").exists());
+        let mods2 = work.join("modules2");
+        std::fs::create_dir_all(&mods2).unwrap();
+        let r = install_with(&db_named("pkg_switches2"), &base, &mods2, &foreign, &both).await.unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("does not match any trusted key")), "{:?}", r.warnings);
     });
 }

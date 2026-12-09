@@ -120,5 +120,5 @@ carriers and only for operations marked for it. Hooks run around the operations 
 identity: `before` hooks only read and may reject, `after` hooks may write in the same transaction.
 Every transaction records the caller, module, function, identity and tool. Schedules run per tenant,
 exactly once per period even with several main containers. Packages are signed (ed25519); the key of
-i3cm-org is built in, operators add their own keys, development instances also accept unsigned
-packages.
+i3cm-org is built in, operators add their own keys, and only an instance with both
+`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` also accepts unsigned packages.

@@ -43,6 +43,7 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/deployments/{id}", get(deployment).patch(patch_deployment))
         .route("/v1/operator/hosts/me/lock", put(host_lock))
         .route("/v1/operator/hosts/me/desired", get(host_desired))
+        .route("/v1/operator/hosts/me/events", get(host_events))
         .route("/v1/operator/hosts/me/report", post(host_report))
         .route("/v1/operator/hosts/me/token/renew", post(host_token_renew))
         .route("/v1/operator/hosts/me/deployments/{id}/token", post(bridge_token))
@@ -248,6 +249,25 @@ async fn host_lock(State(st): State<St>, h: HeaderMap, body: Option<Json<Value>>
 async fn host_desired(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
     let c = host_caller(&st, &h).await?;
     Ok(Json(st.store.host_desired(&c).await?))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// The generation the controller knows (default 0: answers at once).
+    #[serde(default)]
+    after: i64,
+    /// Seconds to wait at most (default and limit 60).
+    wait: Option<u64>,
+}
+
+/// `GET /v1/operator/hosts/me/events?after=<generation>&wait=<seconds>`: the long poll. Answers
+/// `{"host", "generation", "changed"}` once the desired state's generation is above `after`, or
+/// after `wait` seconds with `changed: false`.
+async fn host_events(State(st): State<St>, h: HeaderMap, q: Result<axum::extract::Query<EventsQuery>, axum::extract::rejection::QueryRejection>) -> R<Json<Value>> {
+    let c = host_caller(&st, &h).await?;
+    let axum::extract::Query(q) = q.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the query is ?after=<generation>&wait=<seconds>").with("detail", e.body_text())))?;
+    let wait = q.wait.unwrap_or(i3cm_store::hosts::MAX_EVENTS_WAIT_SECS);
+    Ok(Json(st.store.host_events(&c, q.after, wait).await?))
 }
 
 /// `POST /v1/operator/hosts/me/report`: the host's report (never secrets).

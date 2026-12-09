@@ -15,7 +15,7 @@ New records start from [the template](0000-template.md).
 | [0004](0004-rights-from-profiles.md) | Rights come from profiles; data only decides where a right applies | superseded by 0014 |
 | [0005](0005-references-without-direction.md) | References have no direction | superseded by 0015 |
 | [0006](0006-files-only-through-uploads.md) | Files travel only through upload ids | superseded by 0016 |
-| [0007](0007-signed-module-packages.md) | Module packages are signed; development instances accept unsigned ones | accepted |
+| [0007](0007-signed-module-packages.md) | Module packages are signed; development instances accept unsigned ones | accepted; point 3 superseded by [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) |
 | [0008](0008-ui-frame-template-per-module.md) | The user interface is the kernel's frame, one template per module, and module code in the browser | accepted |
 | [0009](0009-optimistic-writes-and-leases.md) | Optimistic writes with the version in the object, conflicts as results, and leases | accepted |
 | [0010](0010-errors-name-the-next-step.md) | Every error names the next step | accepted |
@@ -43,7 +43,9 @@ New records start from [the template](0000-template.md).
 | [0032](0032-agents-a-person-invites-get-a-copy-of-their-rights.md) | Agents a person invites get a copy of the person's rights, never administration | proposed |
 | [0033](0033-catalog-and-installs-through-objects.md) | The catalog and installs are objects; a new package waits for the operator's window | proposed |
 | [0034](0034-earlier-states-need-history-and-frozen-objects-pin-what-they-point-to.md) | Earlier states need the right `history`; a frozen object pins what it points to | proposed |
+| [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) | Unsigned packages need a switch of their own; module code is precompiled like workers | proposed |
+| [0038](0038-command-line-and-controller-contract.md) | The command line and the controller's routes are a contract with fixed codes and an audit trail | proposed |
 
-Records 0014 to 0022 and 0024 to 0034 belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0034, 0037 and 0038 (0035 and 0036 are reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

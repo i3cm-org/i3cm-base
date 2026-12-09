@@ -3,12 +3,16 @@
 ## Tokens from the command line
 
 ```sh
-i3cm-server create-token <tenant> <login> [--ttl <days>] [--out <file>]
+i3cm-server create-token <tenant> <login> [--ttl <days>] [--label <label>] [--out <file>] [--json]
 ```
 
-prints a token and its expiry (default 90 days, at most 365). With `--out` the token goes into a new
-file with mode 0600 and the output names only its id, expiry and the file; an existing file is never
-overwritten (non-zero exit code). A token from the command line also opens the operator routes for
+prints a token on stdout and its expiry and id (`id: …`) on stderr (default lifetime 90 days, at
+most 365). `--label` names the token (at most 200 characters, default `command line`). With `--out`
+the token goes into a new file with mode 0600 and the output names only its id, expiry and the
+file; an existing file is never overwritten (exit code 2, `out.exists`). With `--json` the answer is
+one object (`id`, `expiresAt`, `label`, and `token` or `tokenFile`). The command writes a line in
+the tenant's audit trail (`cli.create_token`, never the token); see
+[tenants-and-modules.md](tenants-and-modules.md#commands-for-scripts-and-controllers) for exit codes. A token from the command line also opens the operator routes for
 a person holding `base:operator` ([tenants-and-modules.md](tenants-and-modules.md#the-operator-surface-over-http));
 one issued through a browser session never does. Tenant administrators issue and revoke
 tokens over the API ([../tenant-admin/](../tenant-admin/README.md)). Only hashes are stored. A token unused
@@ -57,12 +61,13 @@ modules that are active there by themselves; do not restore a development instan
 into a production instance.
 
 The database holds the instance's secrets (table `instance_secret`), among them the key that
-signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains
+signs precompiled workers and module code on the modules volume (`workers/.cache`, `.cache`).
+Every database dump contains
 it: whoever has a dump and write access to the modules volume can make cache files the server
 loads as native code. Keep dumps as protected as the server itself. If the key is missing after a
 restore (a dump without it, a new database), the server creates a new one at the start; every cache
-file then fails its check, is removed and its worker compiled again once.
-`I3CM_WORKER_CACHE=off` runs without the cache.
+file then fails its check, is removed and its worker or module compiled again once.
+`I3CM_WASM_CACHE=off` runs without the caches (`I3CM_WORKER_CACHE=off`: without the workers' only).
 
 ## FUSE and containers
 
