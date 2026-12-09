@@ -159,7 +159,7 @@ impl Store {
             tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &new]).await.map_err(db)?;
             locked.extend(new);
         }
-        let ids: Vec<Uuid> = all.iter().copied().collect();
+        let mut ids: Vec<Uuid> = all.iter().copied().collect();
         let rooms: i64 = tx.query_one("SELECT (SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)) + (SELECT count(*) FROM person_room WHERE tenant_id=$1 AND room_id = ANY($2) AND NOT (account = ANY($2)))", &[&tenant, &ids]).await.map_err(db)?.get(0);
         let root: Option<Uuid> = tx.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if rooms > 0 || root.is_some_and(|r| all.contains(&r)) {
@@ -232,6 +232,16 @@ impl Store {
             return Err(BaseError::invalid("purge.carrier_in_use", "a carrier account of a module cannot be purged")
                 .hint("carriers belong to their module; remove the module from the tenant instead"));
         }
+        // the tokens and invitations of a purged account go with it: their objects and hashes
+        let creds: Vec<Uuid> = tx
+            .query("SELECT object_id FROM token_hash WHERE tenant_id=$1 AND account = ANY($2) AND NOT (object_id = ANY($2)) ORDER BY object_id", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &creds]).await.map_err(db)?;
+        ids.extend(creds);
         let mut counts = BTreeMap::new();
         // the room tree and placements in purged rooms (of objects deleted earlier) go with them
         tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
@@ -253,12 +263,10 @@ impl Store {
         if n > 0 {
             counts.insert("room_grant".into(), n);
         }
-        tx.execute("DELETE FROM token WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let n = tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         if n > 0 {
             counts.insert("person_room".into(), n);
         }
-        tx.execute("DELETE FROM invitation WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         // what a purged account still held or left: locks, uploads (files after the commit),
         // drone errors, idempotent answers
         let uploads: Vec<String> =

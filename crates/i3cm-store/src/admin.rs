@@ -2,6 +2,7 @@
 //! that can grant rights at the root room.
 
 use crate::context::db;
+use crate::credentials::TOKENS;
 use crate::schema::{ref_table, type_table};
 use crate::Store;
 use i3cm_core::catalog::{Art, ANY};
@@ -11,6 +12,7 @@ use uuid::Uuid;
 
 /// A token or device that still lets its account in (an operator session does not: it opens only
 /// operator routes).
+/// On [`crate::credentials::TOKENS`].
 pub(crate) const VALID_TOKEN: &str = "kind <> 'operator' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
 
 /// The error for an order that would remove the last administrator.
@@ -41,7 +43,7 @@ impl Store {
         if admins.is_empty() {
             return Ok(false);
         }
-        Ok(c.query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
+        Ok(c.query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
     }
 
     /// The active person accounts (no agent or drone) that may grant rights on all types at the

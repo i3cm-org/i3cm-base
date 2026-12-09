@@ -4,13 +4,13 @@ export const module = { name: "base", requires: [] as string[] };
 export const rooms: string[] = [];
 /** The park room of `base` keeps what the kernel writes about the modules of the tenant and its
  * invited agents, and in the operator tenant the hosts, deployments and catalog entries of the
- * instance; installs in each tenant. */
-export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install"] };
+ * instance; installs, tokens and invitations in each tenant. */
+export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
     { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant", "history"], types: ["*"], room: "root" },
     // the guardian role does not reach park rooms: the modules of the tenant are read here
-    { sign: "+", art: ["read"], types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install"], room: "park" } ] },
+    { sign: "+", art: ["read"], types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation"], room: "park" } ] },
   // the operator of the instance: assigned only in the operator tenant, at its root, to person
   // accounts, by a person who holds it (the kernel checks); it gives no rights on objects, it opens
   // the operator routes

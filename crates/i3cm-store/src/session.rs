@@ -144,7 +144,7 @@ pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: 
 /// token's label is kept.
 fn token_settings_sql() -> String {
     format!(
-        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(label, {}) FROM token WHERE id=$1::uuid), ''), true)",
+        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(x.\"label\", {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
         crate::tenant::MAX_LABEL_CHARS
     )
 }
