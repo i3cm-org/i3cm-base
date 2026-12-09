@@ -4632,6 +4632,94 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
 }
 
+/// Reads of many objects (a batch, a page of an end, of a room, of a list with `where`) read the
+/// placements of the whole page in one query, and show each object exactly as a read of it alone
+/// does: rooms in the same order, origins, and no room the caller may not read.
+#[tokio::test]
+async fn pages_of_objects_read_their_placements_at_once() {
+    let env = env().await;
+    let rooms = rooms_under(&env, env.rooms["root"], &["ra", "rb", "rc"]).await;
+    let (ra, rb, rc) = (rooms[0], rooms[1], rooms[2]);
+    // a scan in ra; its pages lie in rb (own), in ra (through the scan), every third also in rc
+    let mut o = Order::new();
+    o.create("s", Some(ra), json!({"t:Scan": {"label": "many"}}));
+    let scan = env.admin.order(&o).await.unwrap().created["s"];
+    let mut pages = vec![];
+    for chunk in 0..3 {
+        let mut o = Order::new();
+        for i in 0..100 {
+            let n = chunk * 100 + i;
+            let p = format!("p{n}");
+            o.create(&p, Some(rb), json!({"t:Page": {"n": n}}));
+            o.link("t:Page.scan", p.as_str(), scan);
+            if n % 3 == 0 {
+                o.place(p.as_str(), rc);
+            }
+        }
+        let r = env.admin.order(&o).await.unwrap();
+        pages.extend((0..100).map(|i| r.created[&format!("p{}", chunk * 100 + i)]));
+    }
+    // a member who makes pages in ra only: reads every page, but only the room ra
+    let (member, _) = env.person(&format!("pager{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign_in("t:page-maker", member, ra).await.unwrap();
+    let admin = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let member = env.store.ctx(env.init.tenant, member).await.unwrap();
+    // a batch with an unknown id and a repeated one
+    let mut ids: Vec<Uuid> = pages[..198].to_vec();
+    ids.push(Uuid::new_v4());
+    ids.push(pages[0]);
+    for (who, ctx) in [("admin", &admin), ("member", &member)] {
+        let mut want = vec![];
+        for id in &ids[..198] {
+            want.push(serde_json::to_value(env.store.get_object(ctx, *id, None, "en").await.unwrap()).unwrap());
+        }
+        let (got, trips) = i3cm_store::read::count_trips(env.store.get_objects(ctx, &ids, "en")).await;
+        let (found, missing) = got.unwrap();
+        assert_eq!(missing, vec![ids[198]], "{who}");
+        assert_eq!(found.len(), 198, "{who}");
+        for (f, w) in found.iter().zip(&want) {
+            assert_eq!(&serde_json::to_value(f).unwrap(), w, "{who}: the batch shows the object as a read of it alone");
+        }
+        let rooms_of = |v: &Value| v["rooms"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().parse::<Uuid>().unwrap()).collect::<Vec<_>>();
+        if who == "member" {
+            assert!(want.iter().all(|v| rooms_of(v) == vec![ra]), "{who}: only the room it may read: {}", want[0]);
+        } else {
+            assert!(rooms_of(&want[0]).len() == 3 && rooms_of(&want[1]).len() == 2, "{who}: {} {}", want[0], want[1]);
+        }
+        println!("measure {who} batch trips {trips}");
+        assert!(trips <= 5, "{who}: a batch of 200 asked the database {trips} times");
+        // the end of the scan, a page of a room and a list with `where`: one query for the
+        // placements of the page, the same entries as the objects read alone
+        let name = |id: Uuid| {
+            let v = &want[ids.iter().position(|x| *x == id).unwrap()];
+            let types: Vec<i3cm_store::read::Shown> = serde_json::from_value(v["types"].clone()).unwrap();
+            env.store.main_type(&types).unwrap().display_name.clone()
+        };
+        let (r, trips) = i3cm_store::read::count_trips(env.store.ends_page(ctx, scan, "pages", 150, 0, "en")).await;
+        let (ends, _) = r.unwrap();
+        assert_eq!(ends.len(), 150, "{who}");
+        for s in ends.iter().filter(|s| ids[..198].contains(&s.id)) {
+            assert_eq!(s.display_name, name(s.id), "{who}");
+        }
+        println!("measure {who} ends trips {trips}");
+        assert!(trips <= 8, "{who}: a page of 150 entries of an end asked the database {trips} times");
+        let (r, trips) = i3cm_store::read::count_trips(env.store.room_objects_page(ctx, rc, 100, 0, "en")).await;
+        let (in_rc, _) = r.unwrap();
+        assert_eq!(in_rc.len(), 100, "{who}");
+        println!("measure {who} room_objects trips {trips}");
+        assert!(trips <= 5, "{who}: a page of 100 objects of a room asked the database {trips} times");
+        let q = i3cm_store::read::ListQuery { where_: Some("n >= 0".into()), limit: Some(150), ..Default::default() };
+        let (r, trips) = i3cm_store::read::count_trips(env.store.list(ctx, "t:Page", &q, "en")).await;
+        let listed = r.unwrap();
+        assert_eq!(listed.len(), 150, "{who}");
+        for s in listed.iter().filter(|s| ids[..198].contains(&s.id)) {
+            assert_eq!(s.display_name, name(s.id), "{who}");
+        }
+        println!("measure {who} list_where trips {trips}");
+        assert!(trips <= 8, "{who}: a list page of 150 with `where` asked the database {trips} times");
+    }
+}
+
 /// `GET /v1/rooms/{id}/objects` pages with `I3cm-Next` like the other lists.
 #[tokio::test]
 async fn room_objects_page_with_next() {

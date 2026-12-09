@@ -83,6 +83,21 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Add one row of a placements query (room, one of its ancestors, origins), rows ordered
+    /// by room and then root first.
+    fn add_row(&mut self, room: Option<Uuid>, anc: Option<Uuid>, origins: Option<Vec<String>>) {
+        let (Some(room), Some(anc)) = (room, anc) else { return };
+        if self.rooms.last() != Some(&room) {
+            self.rooms.push(room);
+            self.places.push(vec![]);
+            self.origins.push(origins.unwrap_or_default());
+        }
+        let p = self.places.last_mut().expect("pushed");
+        if !p.contains(&anc) {
+            p.push(anc);
+        }
+    }
+
     /// The places (ancestor lists) of the room object `rooms[i]` itself: the room lies in its
     /// parent, so its ancestors without itself; a root lies nowhere.
     pub fn room_places(&self, i: usize) -> Vec<Vec<Uuid>> {
@@ -104,19 +119,39 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
     let Some(first) = rows.first() else { return Ok(None) };
     let mut st = State { deleted: first.get(0), ..Default::default() };
     for r in &rows {
-        let (Some(room), Some(anc)) = (r.get::<_, Option<Uuid>>(1), r.get::<_, Option<Uuid>>(2)) else { continue };
-        if st.rooms.last() != Some(&room) {
-            st.rooms.push(room);
-            st.places.push(vec![]);
-            st.origins.push(r.get::<_, Option<Vec<String>>>(3).unwrap_or_default());
-        }
-        let p = st.places.last_mut().expect("pushed");
-        if !p.contains(&anc) {
-            p.push(anc);
-        }
+        st.add_row(r.get(1), r.get(2), r.get(3));
     }
     Ok(Some(st))
 }
+
+/// The current states of several objects (a page of a list or a batch) in one query, as
+/// [`state_of`] reads each of them; an object without a state is missing from the map.
+pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<States> {
+    let mut out = States::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    trip();
+    let rows = c
+        .query(
+            "SELECT x.object_id, x.deleted_at, p.room_id, a.anc_id, p.origins FROM object_state x \
+             LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=x.tenant_id AND y.object_id=x.object_id AND y.valid_to IS NULL GROUP BY y.room_id) p ON true \
+             LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=x.tenant_id AND z.room_id=p.room_id) a ON true \
+             WHERE x.tenant_id=$1 AND x.object_id = ANY($2) AND x.valid_to IS NULL \
+             ORDER BY x.object_id, p.room_id, a.depth DESC",
+            &[&tenant, &ids],
+        )
+        .await
+        .map_err(db)?;
+    for r in &rows {
+        let st = out.entry(r.get(0)).or_insert_with(|| State { deleted: r.get(1), ..Default::default() });
+        st.add_row(r.get(2), r.get(3), r.get(4));
+    }
+    Ok(out)
+}
+
+/// Current states of the objects of a page, read at once by [`states_of`].
+pub(crate) type States = std::collections::HashMap<Uuid, State>;
 
 /// The version an object was frozen in (freezing is never undone), if it is frozen.
 pub(crate) async fn frozen_version<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<Option<i64>> {
@@ -389,8 +424,27 @@ impl Store {
     /// before it is not looked up again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn view_known<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, known: Option<i64>, lang: &str, mode: AtMode) -> Result<ObjectView> {
+        self.view_pre(c, ctx, id, at, known, lang, mode, None).await
+    }
+
+    /// The current state of an object: from `pre` when the page read it already, else asked.
+    async fn state_now<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, pre: Option<&States>) -> Result<Option<State>> {
+        match pre {
+            Some(m) => Ok(m.get(&id).cloned()),
+            None => state_of(c, tenant, id, None).await,
+        }
+    }
+
+    /// [`Store::view_known`] with the current states of a whole page read before (`pre`, see
+    /// [`states_of`]): the view of each object then asks no placements of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn view_pre<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, known: Option<i64>, lang: &str, mode: AtMode, pre: Option<&States>) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
-        let st = state_of(c, ctx.tenant, id, at).await?.ok_or_else(nf)?;
+        let st = match at {
+            None => Self::state_now(c, ctx.tenant, id, pre).await?,
+            Some(_) => state_of(c, ctx.tenant, id, at).await?,
+        }
+        .ok_or_else(nf)?;
         if st.deleted.is_some() && at.is_none() {
             return Err(nf());
         }
@@ -400,7 +454,12 @@ impl Store {
         // a caller reading an earlier version needs the rights of now (where the object lies now;
         // where it lay then for an object deleted since)
         let path = match (at, mode) {
-            (Some(_), AtMode::History | AtMode::Via) => Self::live_places(c, ctx.tenant, id).await?.unwrap_or_else(|| st.places.clone()),
+            (Some(_), AtMode::History | AtMode::Via) => match pre {
+                // as `live_places`: where it lies now, unless deleted since
+                Some(m) => m.get(&id).filter(|l| l.deleted.is_none()).map(|l| l.places.clone()),
+                None => Self::live_places(c, ctx.tenant, id).await?,
+            }
+            .unwrap_or_else(|| st.places.clone()),
             _ => st.places.clone(),
         };
         // a hidden object (as it is now, also when read at an earlier version) exists only for a
@@ -543,7 +602,7 @@ impl Store {
         // placements of now: where it lay then is history
         let live;
         let st = match (at, mode) {
-            (Some(_), AtMode::Via) => match state_of(c, ctx.tenant, id, None).await? {
+            (Some(_), AtMode::Via) => match Self::state_now(c, ctx.tenant, id, pre).await? {
                 Some(l) => {
                     live = l;
                     &live
@@ -766,10 +825,12 @@ impl Store {
             .map(|b| format!("(SELECT x.object_id {from} WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{wh} AND {b} ORDER BY x.object_id LIMIT {limit})"))
             .collect();
         let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
-        let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
+        let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        // the placements of the whole page in one query
+        let pre = states_of(c, ctx.tenant, &ids).await?;
         let mut out = vec![];
-        for r in rows {
-            if let Ok(v) = self.view(c, ctx, r.get(0), None, lang).await {
+        for id in ids {
+            if let Ok(v) = self.view_pre(c, ctx, id, None, None, lang, AtMode::Kernel, Some(&pre)).await {
                 out.push(v);
             }
         }
@@ -818,9 +879,11 @@ impl Store {
         let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let next = if ids.len() as i64 == limit { ids.last().copied() } else { None };
+        // the placements of the whole page in one query
+        let pre = states_of(c, ctx.tenant, &ids).await?;
         let mut out = vec![];
         for id in ids {
-            if let Ok(v) = self.view(c, ctx, id, None, lang).await {
+            if let Ok(v) = self.view_pre(c, ctx, id, None, None, lang, AtMode::Kernel, Some(&pre)).await {
                 out.push(v);
             }
         }
@@ -1082,11 +1145,13 @@ impl Store {
         let c = self.client().await?;
         let (mut found, mut missing) = (vec![], vec![]);
         let mut seen = BTreeSet::new();
+        // the placements of the whole batch in one query
+        let pre = states_of(&**c, ctx.tenant, ids).await?;
         for id in ids {
             if !seen.insert(*id) {
                 continue;
             }
-            match self.view(&**c, ctx, *id, None, lang).await {
+            match self.view_pre(&**c, ctx, *id, None, None, lang, AtMode::Kernel, Some(&pre)).await {
                 Ok(v) => found.push(v),
                 Err(e) if e.error_id == "object.not_found" || e.error_id == "rights.denied" => missing.push(*id),
                 Err(e) => return Err(e),
@@ -1098,7 +1163,12 @@ impl Store {
     /// An object as an entry of a list: none when the caller cannot read it, or it is hidden and
     /// the list does not ask for hidden objects (`hidden=true`).
     pub(crate) async fn summary<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str) -> Result<Option<Summary>> {
-        match self.view(c, ctx, id, None, lang).await {
+        self.summary_pre(c, ctx, id, lang, None).await
+    }
+
+    /// [`Store::summary`] with the current states of the page read before (see [`states_of`]).
+    pub(crate) async fn summary_pre<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, lang: &str, pre: Option<&States>) -> Result<Option<Summary>> {
+        match self.view_pre(c, ctx, id, None, None, lang, AtMode::Kernel, pre).await {
             Ok(v) if !v.deleted && (v.hidden.is_none() || self.lists_hidden(ctx, v.types.iter().map(|t| t.type_name.as_str()))) => Ok(Some(Summary {
                 id,
                 display_name: self.main_type(&v.types).map(|t| t.display_name.clone()).unwrap_or_default(),
@@ -1116,11 +1186,11 @@ impl Store {
     /// An object as an entry of an end read at version `v` of the object holding the end: in
     /// its state then (see [`Store::state_by_seq`]), if the caller reads it now.
     #[allow(clippy::too_many_arguments)]
-    async fn summary_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, v: i64, tv: i64, mode: AtMode, lang: &str) -> Result<Option<Summary>> {
+    async fn summary_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, v: i64, tv: i64, mode: AtMode, lang: &str, pre: Option<&States>) -> Result<Option<Summary>> {
         // the read check is the view's (an object the caller cannot read now is left out)
         // AtMode::History for an end read at a version other than the frozen one: a target
         // without `history` is left out
-        match self.view_known(c, ctx, id, Some(tv), Some(tv), lang, mode).await {
+        match self.view_pre(c, ctx, id, Some(tv), Some(tv), lang, mode, pre).await {
             Ok(x) => Ok(Some(Summary {
                 id,
                 display_name: self.main_type(&x.types).map(|t| t.display_name.clone()).unwrap_or_default(),
@@ -1395,10 +1465,13 @@ impl Store {
             }
             None => BTreeMap::new(),
         };
+        // the current placements of the whole page in one query
+        let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
+        let pre = states_of(&**c, ctx.tenant, &ids).await?;
         for (other, link) in rows {
             let s = match at {
-                None => self.summary(&**c, ctx, other, lang).await?,
-                Some(a) => self.summary_at(&**c, ctx, other, a, states.get(&other).copied().unwrap_or(a), mode, lang).await?,
+                None => self.summary_pre(&**c, ctx, other, lang, Some(&pre)).await?,
+                Some(a) => self.summary_at(&**c, ctx, other, a, states.get(&other).copied().unwrap_or(a), mode, lang, Some(&pre)).await?,
             };
             if let Some(mut s) = s {
                 s.link = Some(link);
@@ -1726,9 +1799,12 @@ impl Store {
             .await
             .map_err(db)?;
         let next = if rows.len() as i64 > limit { Some(offset + limit) } else { None };
+        let ids: Vec<Uuid> = rows.iter().take(limit as usize).map(|r| r.get(0)).collect();
+        // the placements of the whole page in one query
+        let pre = states_of(&**c, ctx.tenant, &ids).await?;
         let mut out = vec![];
-        for r in rows.into_iter().take(limit as usize) {
-            if let Some(s) = self.summary(&**c, ctx, r.get(0), lang).await? {
+        for id in ids {
+            if let Some(s) = self.summary_pre(&**c, ctx, id, lang, Some(&pre)).await? {
                 out.push(s);
             }
         }
