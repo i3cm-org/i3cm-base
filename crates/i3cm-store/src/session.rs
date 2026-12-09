@@ -109,6 +109,27 @@ pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: 
     Ok(())
 }
 
+/// The SQL that sets the transaction-local settings naming the token `$1` (a uuid): its id and its
+/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters. The one place that knows where a
+/// token's label is kept.
+fn token_settings_sql() -> String {
+    format!(
+        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(x.\"label\", {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
+        crate::tenant::MAX_LABEL_CHARS
+    )
+}
+
+/// Name `token` (its id and label) in every row of `txn` the open transaction writes from now on
+/// (the column defaults read these transaction-local settings).
+pub(crate) async fn set_token<C: tokio_postgres::GenericClient>(c: &C, token: Option<Uuid>) -> Result<()> {
+    if let Some(t) = token {
+        c.execute(format!("SELECT {}", token_settings_sql()).as_str(), &[&t])
+            .await
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// Seconds an order waits for an object (or the tenant row) another order holds before it gives up
 /// with `order.retry`.
 pub const LOCK_WAIT_SECS: u64 = 5;
@@ -175,7 +196,19 @@ impl Store {
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
         let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false };
         let c = s.client();
-        let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+        // the token of the request: every row of `txn` this transaction writes names it and its
+        // label (the column defaults read these settings; they end with the transaction)
+        let txn: i64 = match ctx.token {
+            Some(t) => c
+                .query_one(
+                    format!("SELECT nextval('txn_seq'), {}", token_settings_sql()).as_str(),
+                    &[&t],
+                )
+                .await
+                .map_err(db)?
+                .get(0),
+            None => c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0),
+        };
         c.execute(
             "INSERT INTO txn (tenant_id, id, account, module, function, tool, on_behalf_of) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool, &ctx.delegated.as_ref().map(|d| d.person)],

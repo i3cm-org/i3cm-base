@@ -342,6 +342,13 @@ async fn installs() {
         let (st, v) = e.install(&plain.token, name, version).await;
         assert_eq!((st, err(&v)), (409, want), "{name}: {v}");
     }
+    // an entry of the source `dev` is unsigned: without both switches it is not offered, and the
+    // refusal names them (the test process sets neither)
+    e.ok("PUT", "/v1/operator/registry/dev", Some(json!({"listVersion": 1, "entries": [pkg("devmod", "0.1.0")]})), &t1).await;
+    e.offer("dev", "devmod", "0.1.0").await;
+    let (st, v) = e.install(&plain.token, "devmod", None).await;
+    assert_eq!((st, err(&v), v["params"]["source"].as_str()), (409, "install.not_offered", Some("dev")), "{v}");
+    assert!(v["hint"].as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{v}");
     let other = e.store.init_tenant("other", "other-admin").await.unwrap();
     let (st, v) = e.install(&other.token, "extra", Some("2.0.0")).await;
     assert_eq!((st, err(&v), v["params"]["present"].as_str()), (409, "install.version_conflict", Some("1.0.0")), "{v}");

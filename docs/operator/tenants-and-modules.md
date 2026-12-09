@@ -6,7 +6,7 @@ Many tenants share one database and one main container; every record carries its
 separation is done by the base alone (modules know nothing of tenants).
 
 ```sh
-i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>]
+i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>] [--label <label>] [--json]
 ```
 
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
@@ -18,7 +18,7 @@ installed modules.
 
 With `--out <file>` the start token goes into a new file with mode 0600 and the output names the
 file (`tokenFile`) instead of the token; an existing file is never overwritten (the command stops
-with a non-zero exit code and creates nothing). The secret is written to a temporary file beside
+with exit code 2, `out.exists`, and creates nothing). The secret is written to a temporary file beside
 it first and put in place only when complete; a command that fails leaves nothing behind (if
 writing fails after the tenant was made, the message says how to issue a new token).
 `create-token --out` writes the token (output: `id`, `expiresAt`, `tokenFile`), `invite --out` the
@@ -26,6 +26,57 @@ whole link (output: `id`, `expiresAt`, `linkFile`).
 
 A tenant whose creation fails half-way is removed again, so the name (and, with `--operator`, the
 one operator tenant) stays free for the next attempt; the purge log records it.
+
+### Commands for scripts and controllers
+
+`init-tenant` and `create-token` take `--label <label>` (at most 200 characters, no control
+characters; default `command line`): the token carries it in the token list (`GET /v1/tokens`) and
+in every transaction written with it. `init-tenant` names the start token's id (`token_id`, in snake
+case like its other fields), `create-token` names it as `id` (camel case like `expiresAt`; without
+`--out` and `--json` on stderr as `id: …`, the token alone on stdout).
+
+`init-tenant`, `create-token`, `invite`, `module install` and `worker install` each write one line
+in the audit trail (`txn_audit`, `function` `cli`, the transaction's tool `cli:<user>` with the
+user running the command as the host's `USER` says, without control characters and cut to 64
+characters, the kernel as identity): in the tenant for the first three (`cli.init_tenant`,
+`cli.create_token`, `cli.invite`, naming the login, the token or invitation id and, for tokens, the
+label), in the operator tenant for the installations (`cli.module_install`, `cli.worker_install`,
+naming package and checksum and `unchanged` for a repeat); without an operator tenant an
+installation is in no audit trail (a note on stderr), and a `worker install` without a configured
+database is in none either (it needs no database for the installation itself; a note on stderr).
+A line holds no secret. The line is written after the command did its work; if it cannot be
+written, also because the database cannot be reached, the command is not undone: a warning goes to
+stderr and the answer carries `auditFailed` with the error id. To write the line an installation
+opens the database like the other commands, which brings its tables up to the version of the
+command, as `module install` does anyway.
+
+`--json` and `--db-file` are global options and may stand anywhere in the call. With `--json` these
+commands answer with one JSON object on stdout: `create-token` gives `id`, `expiresAt`, `label` and
+the token (`token`) unless `--out` takes it (`tokenFile`); `invite` gives `id`, `expiresAt` and the
+link (`link`) unless `--out` takes it (`linkFile`); `upload-key` gives `key`; `health` gives
+`healthy` and `url`. `init-tenant`, `new-claim`, `module install`, `worker install`, `purge-tenant`,
+`purge-object`, `repair`, `reindex-search`, `gc-blobs` and `migrate-blobs` answer JSON with or
+without it. A failure of any command answers `{"error": {"exitCode", "errorId", "description"}}` on
+stdout (the message also goes to stderr), also a call the command line cannot parse (exit code 2,
+`errorId` `usage`; without `--json` only the message on stderr). Not covered: `serve` and `dev`
+(they run until stopped and log on stderr), `offers` (text for people) and `catalog check`, which
+answers its own object (`ok`, and on failure `error_id`, `description`, `params` with exit code 1).
+A crash (code 101) or a signal is outside the table below.
+
+Exit codes are fixed:
+
+| Code | Meaning | Error ids the command line gives itself |
+|---|---|---|
+| 0 | done, including a repeat that changed nothing (`module install` and `worker install` of an installed package say `unchanged`) | |
+| 1 | any other failure, among them a malformed `I3CM_TRUSTED_KEYS_FILE` and an unhealthy server (`health`) | `failed`, `health.failed` |
+| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing` |
+| 3 | what the command would create exists already: `init-tenant` for an existing tenant or a second operator tenant; nothing changed | `tenant.exists`, `operator.exists` |
+| 4 | something named does not exist: tenant, login, or a file the command reads (package, catalog, key file) | `tenant.not_found`, `account.not_found`, `file.not_found` |
+| 5 | the database is not configured, both `I3CM_DATABASE_URL` and `I3CM_DATABASE_URL_FILE` are set, or the database cannot be reached | `database.not_configured`, `database.unreachable` |
+| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed` |
+
+Other errors of the kernel keep their own ids and take the code of their class (not found 4,
+invalid 2, conflict or refusal 6, anything else 1).
 
 ### The operator tenant
 
@@ -145,6 +196,19 @@ run again when the new controller has fetched and acknowledged new tokens with t
 `replace`. Requests of the old controller that are still under way are refused. For a token that
 is only about to expire, the controller's renewal is enough.
 
+**Listening instead of asking.** The controller may wait for a change of its desired state instead
+of reading it on a timer: `GET /v1/operator/hosts/me/events?after=<generation>&wait=60` answers as
+soon as the generation is above the one it knows, or after the wait with `changed: false`. A change
+made in the same container wakes it at once, one made in another container within about a second.
+
+**Reports name changes of trust.** When a host's report names other trusted lists (a list added or
+removed, or another address, registry prefix, root fingerprint or package key of a list) or another
+kind of runtime, mode or development flag than its previous report, the kernel writes a line in the
+audit of the operator tenant (`host.trust_changed`, `host.runtime_changed`; the controller as
+actor, the list names or old and new values as target). A new version of a list is not a change.
+This is the kernel's trace of what was decided on the host (adding a list of your own, for
+example), which the controller cannot alter afterwards.
+
 The routes, the desired state and the errors are in
 [api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens).
 
@@ -217,9 +281,15 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   `I3CM_REGISTRY_TOKEN` for private release assets.
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.
   customisations of your own) with `--trusted`, `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`.
-* A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) also installs packages without a trusted
-  signature, with a warning, so that a module under development need not be signed for every
-  build. Do not set it on instances with business data.
+  Your keys add to the built-in key and never replace it; the built-in key itself changes only with
+  a new kernel release.
+* A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) that also sets
+  `I3CM_ALLOW_UNSIGNED_PACKAGES=true` installs packages without a trusted signature, with a
+  warning, so that a module under development need not be signed for every build. Do not set them
+  on instances with business data. `I3CM_ALLOW_UNSIGNED_PACKAGES` without
+  `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12.4:** `I3CM_ALLOW_DEVELOPMENT` alone
+  now allows development tenants only; an existing development instance refuses unsigned packages
+  after the upgrade until the second switch is set.
 * Installing the same package again (same bytes, same signature, same version name) with all its
   files in place changes nothing: `module install` and `worker install` end with exit code 0, say
   `unchanged` on the error output and answer `"unchanged": true`. A different signature, another
@@ -576,7 +646,7 @@ operator session. The routes for people, marked below, are also open to a person
 | Call | Purpose | People |
 |---|---|---|
 | `GET /v1/operator/registry` | entries of the configured registry | |
-| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry | |
+| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only) | |
 | `GET /v1/operator/packages` | the installed module packages (below) | |
 | `GET /v1/operator/modules/sync` | sync state of the container (above) | |
 | `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) | |

@@ -17,6 +17,9 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile }
     environment:
       I3CM_DATABASE_URL: postgresql://postgres:i3cm@db:5432/i3cm
+      # a development instance that installs unsigned packages needs both switches:
+      # I3CM_ALLOW_DEVELOPMENT: "true"
+      # I3CM_ALLOW_UNSIGNED_PACKAGES: "true"
     # installed modules and the file store (contents, uploads) are state: they survive a new
     # container only on volumes
     volumes: [modules:/var/lib/i3cm/modules, data:/var/lib/i3cm/data]

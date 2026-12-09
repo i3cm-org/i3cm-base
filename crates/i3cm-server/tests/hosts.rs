@@ -591,7 +591,7 @@ async fn packages_with_drone_forms() {
         std::fs::write(&p, b.into_inner().unwrap().finish().unwrap()).unwrap();
         p
     };
-    let trust = i3cm_server::install::Trust { keys: vec![], allow_unsigned: true };
+    let trust = i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() };
     let good = drones_section();
     let mut bad = drones_section();
     bad["drones"]["worker"]["size"] = json!("XL");
@@ -706,4 +706,102 @@ async fn renewal_replacement_in_flight_and_repairs() {
     let v = e.ok("POST", &format!("/v1/operator/hosts/{h1}/account"), None, &e.ops.token).await;
     let t1c = v["token"]["token"].as_str().unwrap().to_string();
     e.ok("PUT", "/v1/operator/hosts/me/lock", Some(json!({"holder": "new"})), &t1c).await;
+}
+
+/// The controller's long poll answers at once for an older generation, wakes at a change while it
+/// waits, and otherwise ends after `wait` with `changed: false`. A report that changes the
+/// trusted lists or the kind of runtime leaves an audit line; a new version of the same list does
+/// not. The transactions of the operator routes, of the controller and of ordinary requests name
+/// the token they came with and its label.
+#[tokio::test]
+async fn long_poll_report_changes_and_tokens_in_transactions() {
+    use std::time::{Duration, Instant};
+    let e = env("hosts_events").await;
+    let (h1, t1, acc1) = e.host("h1").await;
+    let g = e.generation(&t1).await;
+    // nothing changes: the wait ends with `changed: false`
+    let started = Instant::now();
+    let v = e.ok("GET", &format!("/v1/operator/hosts/me/events?after={g}&wait=1"), None, &t1).await;
+    assert_eq!((v["changed"].clone(), v["generation"].as_i64()), (json!(false), Some(g)), "{v}");
+    assert!(started.elapsed() >= Duration::from_millis(900), "{:?}", started.elapsed());
+    // an older generation answers at once
+    let started = Instant::now();
+    let v = e.ok("GET", &format!("/v1/operator/hosts/me/events?after={}&wait=60", g - 1), None, &t1).await;
+    assert_eq!(v["changed"], true, "{v}");
+    assert_eq!(v["host"], json!(h1));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // a change while it waits wakes it long before the end of the wait
+    let (base, tc) = (e.base.clone(), t1.clone());
+    let waiting = tokio::spawn(async move {
+        let started = Instant::now();
+        let v: Value = reqwest::Client::new().get(format!("{base}/v1/operator/hosts/me/events?after={g}&wait=30")).bearer_auth(&tc).send().await.unwrap().json().await.unwrap();
+        (v, started.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    e.ok("PATCH", &format!("/v1/operator/hosts/{h1}"), Some(json!({"restartWindow": "always"})), &e.ops.token).await;
+    let (v, took) = waiting.await.unwrap();
+    assert_eq!(v["changed"], true, "{v}");
+    assert!(v["generation"].as_i64().unwrap() > g, "{v}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // only the controller of a host; a bad query is refused
+    let (st, v) = e.req("GET", "/v1/operator/hosts/me/events?after=0&wait=1", None, &e.ops.token).await;
+    assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
+    let (st, v) = e.req("GET", "/v1/operator/hosts/me/events?after=x", None, &t1).await;
+    assert_eq!((st, err(&v)), (400, "operator.bad_request"), "{v}");
+
+    // reports: the first one and a new version of a list leave nothing; an own list and another
+    // runtime leave one line each, with the controller as actor
+    let report = |lists: Value, kind: &str| json!({"format": 1, "host": {"mode": "backend", "runtime": {"kind": kind, "version": "5.4"}, "lists": lists}, "deployments": []});
+    let org = json!({"name": "org", "url": "https://lists.example/org", "registries": ["ghcr.io/i3cm-org/"], "rootSha256": "aa", "moduleKeys": ["k1"], "version": 1});
+    let changes = || async {
+        e.audit(e.ops.tenant).await.into_iter().filter(|(_, a, _, _)| a == "host.trust_changed" || a == "host.runtime_changed").collect::<Vec<_>>()
+    };
+    e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org.clone()]), "podman")), &t1).await;
+    let mut org2 = org.clone();
+    org2["version"] = json!(2);
+    e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org2.clone()]), "podman")), &t1).await;
+    assert!(changes().await.is_empty(), "{:?}", changes().await);
+    let own = json!({"name": "acme", "url": "https://lists.example/acme", "registries": ["acme-"], "rootSha256": "bb", "moduleKeys": ["k2"]});
+    e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org2, own]), "docker")), &t1).await;
+    let lines = changes().await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let trust = lines.iter().find(|l| l.1 == "host.trust_changed").unwrap();
+    assert_eq!(trust.0, acc1);
+    assert_eq!(trust.2.as_deref(), Some(format!("{h1} added=acme").as_str()));
+    assert_eq!(trust.3.as_deref(), Some("host:h1"));
+    let runtime = lines.iter().find(|l| l.1 == "host.runtime_changed").unwrap();
+    assert_eq!(runtime.2.as_deref(), Some(format!("{h1} runtime=podman->docker").as_str()));
+
+    // the token in the transactions: the controller's (report), the operator's (host changed),
+    // a labelled token of an ordinary request
+    let c = e.store.client().await.unwrap();
+    let token_of = |action: &'static str| {
+        let c = &c;
+        let tenant = e.ops.tenant;
+        async move {
+            let r = c
+                .query_one(
+                    "SELECT t.token_id, t.token_label FROM txn t JOIN txn_audit a ON a.tenant_id=t.tenant_id AND a.txn=t.id WHERE a.tenant_id=$1 AND a.action=$2 ORDER BY t.id DESC LIMIT 1",
+                    &[&tenant, &action],
+                )
+                .await
+                .unwrap();
+            (r.get::<_, Option<Uuid>>(0), r.get::<_, Option<String>>(1))
+        }
+    };
+    let host_token = e.store.authenticate(&t1).await.unwrap().token;
+    assert_eq!(token_of("host.trust_changed").await.0, Some(host_token));
+    let alice_token = e.store.authenticate(&e.ops.token).await.unwrap().token;
+    assert_eq!(token_of("host.changed").await, (Some(alice_token), Some("command line".to_string())));
+    let robot = e.ok("POST", "/v1/tokens", Some(json!({"label": "robot"})), &e.ops.token).await;
+    let robot_id = id_of(&robot["id"]);
+    let client = i3cm_client::Client::new(&e.base, robot["token"].as_str().unwrap());
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Person": {"lastName": "erin"}}));
+    client.order(&o).await.unwrap();
+    let r = c.query_one("SELECT count(*), max(token_label) FROM txn WHERE tenant_id=$1 AND token_id=$2", &[&e.ops.tenant, &robot_id]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, Option<String>>(1)), (1, Some("robot".to_string())));
+    // the kernel's own transactions name none
+    let none: i64 = c.query_one("SELECT count(*) FROM txn WHERE tenant_id=$1 AND token_id IS NULL", &[&e.ops.tenant]).await.unwrap().get(0);
+    assert!(none > 0);
 }

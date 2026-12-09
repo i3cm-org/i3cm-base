@@ -61,6 +61,14 @@ pub const TOKEN_DUE_DAYS: i64 = 14;
 pub const MAX_EGRESS: usize = 30;
 /// The format of the desired state.
 pub const DESIRED_FORMAT: i64 = 1;
+/// Seconds a controller's long poll for a new desired state waits at most (`wait`).
+pub const MAX_EVENTS_WAIT_SECS: u64 = 60;
+/// How often a waiting long poll reads the generation (changes made by other containers of the
+/// instance; this container's own changes wake it at once).
+const EVENTS_POLL_MS: u64 = 1000;
+
+/// Woken after every committed change of the desired state in this container.
+static GENERATION_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// The largest report a host may send, in bytes.
 pub const MAX_REPORT: usize = 256 * 1024;
 /// The reasons for a bridge token.
@@ -164,6 +172,15 @@ impl Actor<'_> {
             Actor::Operator(_) | Actor::Kernel | Actor::Named(_) => Uuid::nil(),
             Actor::Host(h) => h.auth.account,
             Actor::Account(a) => *a,
+        }
+    }
+
+    /// The token the actor called with, if any (named by the transactions it writes).
+    fn token(&self) -> Option<Uuid> {
+        match self {
+            Actor::Operator(OperatorCaller::Person { auth, .. }) => Some(auth.token),
+            Actor::Host(h) => Some(h.auth.token),
+            _ => None,
         }
     }
 
@@ -295,7 +312,8 @@ impl Store {
     /// [`Self::op_end`].
     pub(crate) async fn begin_in(&self, tenant: Uuid, root: Uuid, actor: &Actor<'_>, operator: bool) -> Result<OpWrite> {
         let turn = self.write_turn(tenant).await;
-        let ctx = kernel_ctx(tenant, root, operator);
+        let mut ctx = kernel_ctx(tenant, root, operator);
+        ctx.token = actor.token();
         let sess = self.begin(&ctx, &Audit { module: None, function: Some("operator".into()), tool: Some(actor.tool()) }).await?;
         Ok(OpWrite { sess, ctx, _turn: turn })
     }
@@ -306,6 +324,8 @@ impl Store {
         bump_generation(w.sess.client()).await?;
         w.sess.mark_wrote();
         w.sess.finish(self, &mut w.ctx, true).await?;
+        // controllers waiting in a long poll here learn it at once
+        GENERATION_CHANGED.notify_waiters();
         Ok(())
     }
 
@@ -1079,6 +1099,37 @@ impl Store {
         Ok(json!({"host": h.host, "holder": holder, "until": until}))
     }
 
+    /// The controller's long poll (`GET /v1/operator/hosts/me/events?after=&wait=`): answers as
+    /// soon as the generation of the desired state is above `after` (`changed: true`), or after
+    /// `wait` seconds (at most [`MAX_EVENTS_WAIT_SECS`]) with the current generation
+    /// (`changed: false`). It holds no database connection while it waits. The generation is the
+    /// instance's: a change for another host wakes it too, and the controller reads `desired`.
+    pub async fn host_events(&self, h: &HostCaller, after: i64, wait_secs: u64) -> Result<Value> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs.min(MAX_EVENTS_WAIT_SECS));
+        loop {
+            // registered before the read: a change committed right after it still wakes us
+            let woken = GENERATION_CHANGED.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let generation: i64 = {
+                let c = self.client().await?;
+                c.query_one("SELECT generation FROM host_generation WHERE id=1", &[]).await.map_err(db)?.get(0)
+            };
+            if generation > after {
+                return Ok(json!({"host": h.host, "generation": generation, "changed": true}));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(json!({"host": h.host, "generation": generation, "changed": false}));
+            }
+            let step = (deadline - now).min(std::time::Duration::from_millis(EVENTS_POLL_MS));
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = &mut woken => {}
+            }
+        }
+    }
+
     /// The desired state of the controller's host (format 1): generation, the host, its
     /// deployments with what the bridge knows, the installs in work.
     pub async fn host_desired(&self, h: &HostCaller) -> Result<Value> {
@@ -1144,6 +1195,20 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         lock_host(&*tx, h.host).await?;
         check_controller(self, &*tx, h).await?;
+        // what changed against the previous report of the host: its trusted lists, the kind of
+        // its runtime and its mode, each a line in the audit of the operator tenant
+        let before: Option<Value> = tx.query_opt("SELECT report FROM host_state WHERE host=$1", &[&h.host]).await.map_err(db)?.and_then(|r| r.get(0));
+        if let Some(before) = before.filter(Value::is_object) {
+            let changes = [("host.trust_changed", trust_change(&before, report)), ("host.runtime_changed", runtime_change(&before, report))];
+            if changes.iter().any(|(_, c)| c.is_some()) {
+                crate::session::set_token(&*tx, Some(h.auth.token)).await?;
+            }
+            for (action, change) in changes {
+                if let Some(what) = change {
+                    other_line(&*tx, h.tenant, h.auth.account, &format!("host:{}", h.name), action, &format!("{} {what}", h.host)).await?;
+                }
+            }
+        }
         let at: DateTime<Utc> = tx
             .query_one(
                 "INSERT INTO host_state (host, report, reported_at) VALUES ($1,$2,now()) ON CONFLICT (host) DO UPDATE SET report=EXCLUDED.report, reported_at=EXCLUDED.reported_at RETURNING reported_at",
@@ -1516,6 +1581,70 @@ async fn two_sided<C: GenericClient>(c: &C, op: (Uuid, Uuid, &str, &str), drone:
     other_line(c, op.0, op.1, op.2, action, op.3).await
 }
 
+/// Characters of the description of a change in a report the audit line keeps.
+const MAX_CHANGE_CHARS: usize = 1000;
+
+/// The trusted lists of a report as far as their change is audited: per list name its address,
+/// registry prefixes, root fingerprint and package keys (not its version, expiry or state, which
+/// change with every update of the list).
+fn trust_of(r: &Value) -> std::collections::BTreeMap<String, Value> {
+    let sorted = |v: Option<&Value>| {
+        let mut a: Vec<String> = v.and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
+        a.sort();
+        a
+    };
+    r.pointer("/host/lists")
+        .and_then(Value::as_array)
+        .map(|lists| {
+            lists
+                .iter()
+                .map(|l| {
+                    let name = l.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    (name, json!({"url": l.get("url"), "registries": sorted(l.get("registries")), "rootSha256": l.get("rootSha256"), "moduleKeys": sorted(l.get("moduleKeys"))}))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What changed in the trusted lists between two reports (`added`, `removed`, `changed` with the
+/// list names), or `None`.
+fn trust_change(before: &Value, now: &Value) -> Option<String> {
+    let (a, b) = (trust_of(before), trust_of(now));
+    if a == b {
+        return None;
+    }
+    let names = |it: Vec<&String>| it.into_iter().map(String::as_str).collect::<Vec<_>>().join(",");
+    let added = names(b.keys().filter(|k| !a.contains_key(*k)).collect());
+    let removed = names(a.keys().filter(|k| !b.contains_key(*k)).collect());
+    let changed = names(b.iter().filter(|(k, v)| a.get(*k).is_some_and(|w| w != *v)).map(|(k, _)| k).collect());
+    let mut parts = vec![];
+    for (label, list) in [("added", added), ("removed", removed), ("changed", changed)] {
+        if !list.is_empty() {
+            parts.push(format!("{label}={list}"));
+        }
+    }
+    Some(parts.join(" ").chars().take(MAX_CHANGE_CHARS).collect())
+}
+
+/// What changed in the kind of runtime and the mode of a host between two reports
+/// (`runtime=podman->docker`, `mode=…`, `development=…`), or `None`.
+fn runtime_change(before: &Value, now: &Value) -> Option<String> {
+    let show = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => "-".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(x) => x.to_string(),
+    };
+    let parts: Vec<String> = [("runtime", "/host/runtime/kind"), ("mode", "/host/mode"), ("development", "/host/development")]
+        .iter()
+        .filter_map(|(label, ptr)| {
+            let (a, b) = (before.pointer(ptr), now.pointer(ptr));
+            (a != b).then(|| format!("{label}={}->{}", show(a), show(b)))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" ").chars().take(MAX_CHANGE_CHARS).collect())
+}
+
 /// Whether a report holds a value that looks like a token of this kernel.
 fn looks_secret(v: &Value) -> bool {
     match v {
@@ -1544,6 +1673,26 @@ mod tests {
         assert!(in_window(Some("01:00-02:00"), at(1, 30)));
         assert!(!in_window(None, at(1, 30)));
         assert!(in_window(Some("always"), at(12, 0)));
+    }
+
+    #[test]
+    fn changes_between_reports() {
+        let r = |lists: Value, kind: &str, mode: &str| json!({"host": {"mode": mode, "runtime": {"kind": kind, "version": "5"}, "lists": lists}});
+        let org = json!({"name": "org", "url": "u", "registries": ["b", "a"], "rootSha256": "r1", "moduleKeys": ["k"], "version": 1, "state": "fresh"});
+        let a = r(json!([org.clone()]), "podman", "backend");
+        // a new version of the same list, a new runtime version: nothing to audit
+        let mut same = a.clone();
+        same["host"]["lists"][0]["version"] = json!(2);
+        same["host"]["lists"][0]["registries"] = json!(["a", "b"]);
+        same["host"]["runtime"]["version"] = json!("6");
+        assert_eq!(trust_change(&a, &same), None);
+        assert_eq!(runtime_change(&a, &same), None);
+        let own = json!({"name": "own", "url": "v", "registries": ["acme-"], "rootSha256": "r2", "moduleKeys": []});
+        let mut b = r(json!([org, own]), "docker", "single");
+        b["host"]["lists"][0]["rootSha256"] = json!("r9");
+        assert_eq!(trust_change(&a, &b).as_deref(), Some("added=own changed=org"));
+        assert_eq!(runtime_change(&a, &b).as_deref(), Some("runtime=podman->docker mode=backend->single"));
+        assert_eq!(trust_change(&b, &r(json!([]), "docker", "single")).as_deref(), Some("removed=org,own"));
     }
 
     #[test]

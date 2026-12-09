@@ -21,7 +21,7 @@ jobs:
       public: true
       tag-runner: github
       rust-toolchain: stable
-      rust-targets: wasm32-wasip2           # the module tests build wasm components
+      rust-targets: wasm32-wasip2           # the module tests build wasm components, i3cm-text is one
       # the code base is not rustfmt-formatted yet; switched on with one formatting commit
       fmt: false
       # clippy reports without failing until one cleanup commit; then back to -D warnings
@@ -31,7 +31,8 @@ jobs:
       version-package: i3cm-server
       # module code runs under a 10 s order deadline; unoptimised wasm hosts on the hosted runners miss it
       build-command: cargo build --locked --workspace --release
-      test-command: cargo test --locked --workspace --release
+      # then i3cm-text as a wasm32-wasip2 component, its tests run on the kernel's wasm engine
+      test-command: cargo test --locked --workspace --release && make test-text-wasm
       image-name: ghcr.io/i3cm-org/i3cm-base
       # the image is also built (not published) on main, so that a broken image build shows
       # before a version tag is spent on it

@@ -116,7 +116,7 @@ impl Env {
         let (cat, dir) = setup();
         let data = std::env::temp_dir().join(format!("i3cm-panes-data-{}", Uuid::new_v4()));
         let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { keys: vec![], allow_unsigned: true }).unwrap();
+        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         let init = store.init_tenant(&format!("p-{}", Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let e = Env { base: format!("http://{addr}"), token: init.token, store, tenant: init.tenant, http: reqwest::Client::new() };

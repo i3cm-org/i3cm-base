@@ -166,6 +166,7 @@ impl Env {
             dir,
             &i3cm_server::install::Trust {
                 keys: vec![],
+                bound: vec![],
                 allow_unsigned: true,
             },
         )

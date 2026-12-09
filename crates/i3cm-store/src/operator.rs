@@ -187,6 +187,7 @@ pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
         requested: false,
         delegated: None,
         pane_op: None,
+        token: None,
     }
 }
 
@@ -227,7 +228,8 @@ impl Store {
         if !self.is_operator(auth.tenant, auth.account).await? {
             return Err(denied());
         }
-        let ctx = self.ctx(auth.tenant, auth.account).await?;
+        let mut ctx = self.ctx(auth.tenant, auth.account).await?;
+        ctx.token = Some(auth.token);
         let login = self.login_of(auth.tenant, auth.account).await?;
         Ok(OperatorCaller::Person { ctx: Box::new(ctx), login, auth })
     }
@@ -407,6 +409,32 @@ impl Store {
         Ok(TenantCreated { id: tenant, name, root_room: root, admin_account: account, claim_expires_at: expires, warnings: vec![] })
     }
 
+    /// The audit line of a command of the command line (`init-tenant`, `create-token`, `invite`,
+    /// `module install`, `worker install`): in `tenant`, or without one in the operator tenant
+    /// (an instance-wide command). A transaction of its own with `function` `cli`, the tool
+    /// `cli:<user>` (the user running it, as the host says) and the kernel as identity; `target`
+    /// never holds a secret. `Ok(false)`: no tenant to write in (an instance-wide command on an
+    /// instance without an operator tenant).
+    pub async fn cli_audit(&self, tenant: Option<Uuid>, user: &str, action: &str, target: &str) -> Result<bool> {
+        let tenant = match tenant {
+            Some(t) => t,
+            None => match self.operator_tenant().await? {
+                Some((t, _)) => t,
+                None => return Ok(false),
+            },
+        };
+        let tool = format!("cli:{user}");
+        let _turn = self.write_turn(tenant).await;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let txn: i64 = tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+        tx.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,'cli',$3)", &[&tenant, &txn, &tool]).await.map_err(db)?;
+        crate::session::audit_line(&*tx, tenant, txn, 0, None, Some("cli"), Uuid::nil(), action, Some(target)).await?;
+        crate::session::commit_seq(&*tx, tenant, txn).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     /// The audit of an operator route: a line in the operator tenant (the person as actor; with
     /// the secret the kernel, `operator:secret`) and, when it acts in another tenant `other`
     /// (id, root room), a line there with the actor `operator:<login>`.
@@ -423,6 +451,9 @@ impl Store {
         // the tenant acted in first: when its line fails, the caller can still undo the act
         if let Some((tenant, root)) = other {
             let mut ctx = kernel_ctx(tenant, root, false);
+            if let OperatorCaller::Person { auth, .. } = caller {
+                ctx.token = Some(auth.token);
+            }
             let _turn = self.write_turn(tenant).await;
             let mut sess = self.begin(&ctx, &audit).await?;
             sess.audit(&ctx, 0, None, Some("operator"), action, Some(&actor)).await?;

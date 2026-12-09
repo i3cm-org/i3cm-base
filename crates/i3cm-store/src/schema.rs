@@ -192,6 +192,15 @@ DO $$ BEGIN
     ALTER TABLE txn ADD COLUMN module text, ADD COLUMN function text, ADD COLUMN tool text;
   END IF;
 END $$;
+-- the token the request of a transaction came with, and its label then (NULL: the kernel's own
+-- work, the command line): taken from the transaction-local settings `i3cm.token` and
+-- `i3cm.token_label` an order sets when it begins, so every row of `txn` it writes names them
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'token_id') THEN
+    ALTER TABLE txn ADD COLUMN token_id uuid DEFAULT nullif(current_setting('i3cm.token', true), '')::uuid,
+                    ADD COLUMN token_label text DEFAULT nullif(current_setting('i3cm.token_label', true), '');
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
 -- an order of an agent a person invited is made on the person's behalf (the sponsor): recorded
 -- with the order and with each of its audit lines

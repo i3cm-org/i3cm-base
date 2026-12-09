@@ -193,6 +193,7 @@ impl Store {
                         requested: false,
                         delegated: None,
                         pane_op: None,
+                        token: None,
                     };
                     let room = self.create_outside_room(&mut sess, tenant, "self").await?;
                     sess.client().execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room]).await.map_err(db)?;

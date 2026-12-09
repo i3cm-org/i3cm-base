@@ -6,6 +6,67 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
+  development tenants only. Module packages (command line, operator routes, loading at the start),
+  worker packages and catalog entries of the source `dev` without a trusted signature are accepted
+  only when `I3CM_ALLOW_UNSIGNED_PACKAGES=true` is set as well, with a warning. On an existing
+  development instance, unsigned (or foreign-signed) modules and workers that are already installed
+  stay out from the first start after the upgrade (`module.untrusted` in `GET /v1/modules`,
+  `loadError` in `GET /v1/workers`, their browser files no longer served), and new unsigned
+  packages are refused, until the second switch is set; every refusal names both switches.
+  `I3CM_ALLOW_UNSIGNED_PACKAGES` without `I3CM_ALLOW_DEVELOPMENT` stops the start and every
+  command. See [upgrades](docs/operator/README.md#upgrades) and
+  [0037](docs/decisions/0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md).
+- **Built-in key of i3cm-org:** `deploy/keys/i3cm-org.pub` now holds the public ed25519 key of
+  i3cm-org, `5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0`, trusted on every
+  instance; operator keys add to it.
+- **Precompiled module code:** module code is compiled once and kept in `<modules dir>/.cache`
+  (named after the code's SHA-256, the wasmtime version and the kernel version; signed with the
+  instance's secret like the worker cache, shared by containers of the same user on one volume),
+  so later starts skip the compilation (`module loaded` with `precompiled=true`). A damaged file is
+  compiled again, never a start error. `I3CM_WASM_CACHE=off` turns off the caches of module code
+  and workers (nothing is read, written or cleaned up). `I3CM_WASM_CACHE_MAX_MB` (default 2048)
+  bounds each cache directory in all; above it, the oldest files unused for an hour go at the
+  start, files in use stay even above the bound. The cache files now take a stable name and a key
+  of their own, so every module and worker compiles once more after the upgrade.
+- **Upgrade note, trusted key file:** check `I3CM_TRUSTED_KEYS_FILE` before upgrading. A line that
+  is not a key (a stray word, a key of the wrong length) now stops the server start and the
+  commands, and so does a file whose last line has no newline. A line `<key> <word>` without `#`,
+  which earlier gave an unusable key, is now read as a key bound to the prefix `<word>`: turn such
+  words into comments (`<key> # word`). Replace the file by renaming a complete copy over it.
+- **Command line for scripts and controllers:** `init-tenant`, `create-token`, `invite`, `module
+  install` and `worker install` each write an audit line (`function` `cli`, tool `cli:<user>`, never
+  the secret; installations in the operator tenant). `init-tenant` and `create-token` take
+  `--label`; a label, also one given to `POST /v1/tokens`, has at most 200 characters and no
+  control characters (`token.bad_label`). `init-tenant` names the start token's id (`token_id`).
+  `--json` answers with one JSON object, errors included, also for a call that cannot be parsed
+  (`usage`); `upload-key` and `health` answer JSON with it too. An installation whose audit line
+  cannot be written stays done and says so (`auditFailed`). Exit codes are fixed: 2 wrong call or input, 3 exists already
+  (`init-tenant` of an existing tenant changes nothing), 4 not found, 5 database not configured or
+  not reachable, 6 refused (untrusted package, a package that is both a module and a worker
+  package, development not allowed), 1 anything else. Scripts
+  that treated every non-zero code alike are not affected; `create-token` without `--out` now also
+  prints `id: …` on stderr. Features `cli-audit`, `cli-json`
+  ([0038](docs/decisions/0038-command-line-and-controller-contract.md)).
+- **`I3CM_DATABASE_URL_FILE`** (`--db-file`): the database URL from a file, so the password is not
+  in the container's environment; both set stops the command (exit code 5). Feature `db-url-file`.
+- **Transactions name their token:** every transaction of an order, of the operator routes and of a
+  host's controller records the token's id and label (`txn.token_id`, `txn.token_label`, new
+  columns filled from the next start). Feature `audit-token`.
+- **Long poll for controllers:** `GET /v1/operator/hosts/me/events?after=<generation>&wait=60`
+  answers as soon as the desired state changes, or with `changed: false` after the wait. Feature
+  `events`.
+- **Host reports audited for changes of trust:** a report naming other trusted lists, or another
+  kind of runtime, mode or development flag than the previous one, writes `host.trust_changed` or
+  `host.runtime_changed` in the operator tenant. Feature `host-trust-audit`.
+- **Trusted keys bound to a name prefix:** a line `<key> <prefix>` in `I3CM_TRUSTED_KEYS_FILE`
+  trusts the key only for module and worker packages whose name is the prefix or continues it after
+  a separator (`acme` covers `acme-x`, never `acmeevil`; refused otherwise as `package.untrusted`; an
+  instance that allows unsigned packages accepts it with a warning). A malformed line in the file now stops the
+  command instead of being taken as a key. The file is read at every check, so installations
+  through the operator surface use a changed file without a restart (a file that cannot be read
+  there answers 500 `operator.trust_unreadable`); a removed key stops nothing already loaded until
+  the next start. Features `keys-by-prefix`, `keys-reload`.
 - **Tokens and invitations are objects:** every token (bearer token, device, operator session,
   provisional token of the bridge or of a controller's renewal) is a `base:Token`, every invitation
   (device invitation, agent invitation, claim) a `base:Invitation`, in the park room of `base`.
@@ -22,6 +83,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.3 (2026-12-08)
 
+- **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
+  `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
+  (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
+  and HTML to Markdown are its acceptance set (`crates/i3cm-text/tests/acceptance.rs`).
+- **`pack.foreign_dependency`:** `pack.mjs` warns about every git source of a module's code
+  (the `Cargo.toml` files and cargo configurations under `ops/`, the repo's workspace manifest)
+  that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag (file and line
+  on stderr, `warnings` in the result); it still packs. typecat now depends on `smol-toml`
+  ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as
