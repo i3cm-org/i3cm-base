@@ -6651,7 +6651,7 @@ fn operator_route_and_module_install_follow_both_switches() {
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let store = Store::connect(&db, i3cm_server::load_catalog(&base).unwrap(), 4).await.unwrap();
-        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone() };
+        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone(), reload_trust: false };
         let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let r = reqwest::Client::new().post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
         let code = r.status().as_u16();
