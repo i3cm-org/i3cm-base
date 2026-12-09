@@ -1,6 +1,7 @@
 //! Operator routes a person holding `base:operator` reaches without the operator secret:
 //! `POST` and `DELETE /v1/operator/session`, `GET` and `POST /v1/operator/tenants`,
-//! `POST /v1/operator/tenants/{id}/claim`, `GET /v1/operator/ui/pages`, and hosts and
+//! `POST /v1/operator/tenants/{id}/claim`, `PUT /v1/operator/tenants/{id}/development`,
+//! `GET /v1/operator/ui/pages`, and hosts and
 //! deployments (`/v1/operator/hosts…`, `/v1/operator/deployments…`).
 //!
 //! The routes under `/v1/operator/hosts/me/…` are the controller's of a host (`i3cm-start`): they
@@ -17,6 +18,7 @@ use axum::http::{header, HeaderMap};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use i3cm_core::{BaseError, ErrorKind};
+use i3cm_store::development::SwitchBy;
 use i3cm_store::operator::OperatorCaller;
 use i3cm_store::Store;
 use serde::Deserialize;
@@ -35,6 +37,7 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/session", post(session).delete(end_session))
         .route("/v1/operator/tenants", get(tenants).post(create_tenant))
         .route("/v1/operator/tenants/{id}/claim", post(reissue_claim))
+        .route("/v1/operator/tenants/{id}/development", put(set_development).delete(unset_development))
         .route("/v1/operator/ui/pages", get(ui_pages))
         .route("/v1/operator/hosts", get(hosts).post(create_host))
         .route("/v1/operator/hosts/{id}", get(host).patch(patch_host))
@@ -117,6 +120,37 @@ async fn reissue_claim(State(st): State<St>, h: HeaderMap, Path(id): Path<String
     let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"adminClaim\"}").with("detail", e.body_text())))?;
     let made = st.store.operator_reissue_claim(&c, id, &b.admin_claim).await?;
     Ok(Json(json!(made)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Development {
+    development: bool,
+    confirm: Option<String>,
+}
+
+/// The tenant id of a path, or `tenant.not_found`.
+fn tenant_id(id: &str) -> R<uuid::Uuid> {
+    uuid::Uuid::parse_str(id).map_err(|_| BaseError::not_found("tenant.not_found", "unknown tenant").with("tenant", id).into())
+}
+
+/// `PUT /v1/operator/tenants/{id}/development` (`{"development": true, "confirm": "<name>"}`):
+/// switch the tenant to development mode, for good; only where the instance allows development
+/// tenants. `"development": false` is `tenant.development_one_way`.
+async fn set_development(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Development>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let id = tenant_id(&id)?;
+    let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"development\": true, \"confirm\": \"<tenant name>\"}").with("detail", e.body_text())))?;
+    let made = st.store.switch_to_development(SwitchBy::Operator(&c), id, b.development, b.confirm.as_deref()).await?;
+    Ok(Json(json!(made)))
+}
+
+/// `DELETE /v1/operator/tenants/{id}/development`: always `tenant.development_one_way`.
+async fn unset_development(State(st): State<St>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    // the caller first; then refused for every tenant
+    caller(&st, &h).await?;
+    let id = tenant_id(&id)?;
+    Err(i3cm_store::development::one_way().with("tenant", id.to_string()).into())
 }
 
 #[derive(Deserialize)]

@@ -545,7 +545,7 @@ document); `remove@` and `delete@` hold only for a type of the object itself. `m
 `derive` (write derived texts, also on a frozen object), `hide` (as the operations `hide` and
 `unhide` need it: read on the object and `hide` on one of its types in one of its rooms, or
 through its whole) and `history` (the right to read earlier
-versions; reads of versions do not check it yet). On a hidden object `may` gives `false` for every
+versions: the version list and states at earlier versions need it, also from module code). On a hidden object `may` gives `false` for every
 art to an identity that may not hide it. `derive` and `history` give `false` for an
 object the identity cannot read.
 
@@ -737,6 +737,22 @@ export const filters: Record<string, FilterDef> = {
   what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
+* Frozen objects keep their data, also against lifecycle hooks: in the order of an `activate` or
+  `upgrade` hook (sections included), an operation that would fail with `object.frozen` is left
+  out and answered as if it had succeeded: it is undone together with its `before` hooks (what
+  they wrote, what they noted, their lines in the audit trail), and its after and commit hooks do
+  not run. This holds per operation, not per `order` call: in `[link A, update frozen B]` the link
+  stays and only the update is left out. The sync and the activation report `frozenSkipped`:
+  operations left out per explicit type of the object (the first by name; `*` when the object is
+  unknown), from imprinting the objects left out per imprinted type. An object written twice
+  counts twice. A data migration therefore never stops
+  at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
+  frozen objects without the new type. Every other order still gets the error. A derived text is
+  written as usual (it does not fail at a frozen object with `derive`).
+* A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
+  sync's `partsWidened`, its `@partOf`
+  references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
+  parts take every right on their whole now.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB

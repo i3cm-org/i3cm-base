@@ -381,7 +381,7 @@ export function buildCatalog(typesDir, opts = {}) {
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);

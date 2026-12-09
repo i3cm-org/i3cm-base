@@ -623,6 +623,11 @@ pub struct RefDef {
     /// `partOf` (set when the model is built; `@inheritsRights` is accepted and changes nothing).
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
+    /// A part reference declared without `@inheritsRights`: before kernel 0.12 the part did not
+    /// take the rights on its whole, now it does (the module sync lists it as `partsWidened`
+    /// whenever a new version of the module reaches a tenant).
+    #[serde(rename = "rightsWidened", default, skip_serializing_if = "std::ops::Not::not")]
+    pub rights_widened: bool,
     pub ordered: bool,
     /// Both ends are data of their objects (`@mutual`): linking needs write on both, and both
     /// get a version. Otherwise only the holder's end is a datum; the target's end is a lookup.

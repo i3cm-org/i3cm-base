@@ -154,6 +154,11 @@ pub struct TenantInfo {
     pub name: String,
     pub created_at: DateTime<Utc>,
     pub operator: bool,
+    /// A development tenant (created as one, or switched for good).
+    pub development: bool,
+    /// Since when it is one; absent for an ordinary tenant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub development_since: Option<DateTime<Utc>>,
 }
 
 /// What creating a tenant through the operator routes answers: never a secret.
@@ -301,11 +306,11 @@ impl Store {
     /// The tenants of the instance (operator routes).
     pub async fn operator_tenants(&self) -> Result<Vec<TenantInfo>> {
         let c = self.client().await?;
-        Ok(c.query("SELECT id, name, created_at, operator FROM tenant ORDER BY created_at, name", &[])
+        Ok(c.query("SELECT id, name, created_at, operator, development, CASE WHEN development THEN development_since END FROM tenant ORDER BY created_at, name", &[])
             .await
             .map_err(db)?
             .iter()
-            .map(|r| TenantInfo { id: r.get(0), name: r.get(1), created_at: r.get(2), operator: r.get(3) })
+            .map(|r| TenantInfo { id: r.get(0), name: r.get(1), created_at: r.get(2), operator: r.get(3), development: r.get(4), development_since: r.get(5) })
             .collect())
     }
 

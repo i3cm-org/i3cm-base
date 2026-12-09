@@ -436,7 +436,7 @@ pub(crate) struct Exec<'a> {
 }
 
 /// What an order freezes at its end, and what that checks then.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Freezing {
     /// Objects to freeze with their parts: marked by `freeze`, or created with `@autoFreeze`.
     marked: BTreeSet<Uuid>,

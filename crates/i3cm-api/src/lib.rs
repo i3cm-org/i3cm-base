@@ -116,9 +116,23 @@ struct DryRun {
     dry_run: bool,
 }
 
+/// A read at an earlier version: `at`, and with `via` and `end` through a frozen object.
 #[derive(Deserialize, Default)]
 struct At {
     at: Option<i64>,
+    via: Option<Uuid>,
+    end: Option<String>,
+}
+
+impl At {
+    /// `via` with its end (both or neither).
+    fn via(&self) -> Result<Option<(Uuid, &str)>, BaseError> {
+        match (self.via, self.end.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(f), Some(e)) => Ok(Some((f, e))),
+            _ => Err(BaseError::invalid("via.incomplete", "`via` and `end` come together, with `at`").hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1047,7 +1061,7 @@ async fn create(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, J
 
 async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.get_object(&r.ctx, id, at.at, &r.lang).await?;
+    let v = s.get_object_at(&r.ctx, id, at.at, at.via()?, &r.lang).await?;
     let etag = format!("\"{}\"", v.version);
     Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
 }
@@ -1214,9 +1228,9 @@ async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Qu
     Ok(resp)
 }
 
-async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Response> {
+async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) = s.ends_page(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end): unreadable targets are left out after paging, so a short page is not the end
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -1226,9 +1240,9 @@ async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid,
     Ok(resp)
 }
 
-async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
+async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let info = s.content_info(&r.ctx, id).await?;
+    let info = s.content_info_at(&r.ctx, id, at.at, at.via()?).await?;
     files::stream(&h, info, true).await
 }
 
@@ -1246,9 +1260,9 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
     Ok(resp)
 }
 
-async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Response> {
+async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (content, media) = s.get_text(&r.ctx, id, &tt).await?;
+    let (content, media) = s.get_text_at(&r.ctx, id, &tt, at.at, at.via()?).await?;
     // a name for saving it: `<id>.<text type>.md`
     let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
     let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response();
@@ -1768,7 +1782,8 @@ async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
+        let since = if r.ctx.development { s.development_since(r.ctx.tenant).await? } else { None };
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "developmentSince": since, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
     }
     Ok(Json(v))
 }
