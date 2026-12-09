@@ -141,6 +141,7 @@ module-no_sources = packe das Modul mit seinen Quellen und installiere es neu
 module-not_installed = installiere zuerst das Modulpaket mit i3cm-server module install
 module-read_only = schreibe in einer Operation oder einem after-Hook, nicht in einem before-Hook und nicht in einer Operation, die als Datenquelle gekennzeichnet ist
 module-requires_inactive = aktiviere zuerst die Module, die dieses verlangt
+module-requirement_held = das Modul, das es verlangt (requires), ist in diesem Mandanten zurückgehalten; behebe die Ursache von dessen Fehler, dann wiederholt der Betreiber den Abgleich mit POST /v1/operator/modules/sync, der beide einrichtet
 module-too_many_uploads = teile die Arbeit auf mehrere Aufträge oder lass eine Drohne die Dateien hochladen
 module-trap = der Modulcode ist fehlgeschlagen; melde es den Autoren des Moduls
 module-unknown_carrier = nimm einen Träger, den das Modul erklärt

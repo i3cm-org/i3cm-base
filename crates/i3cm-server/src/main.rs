@@ -798,7 +798,7 @@ async fn run(cli: Cli) -> Result<()> {
             // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
             for gone in ["I3CM_MODULE_SYNC_BUDGET", "I3CM_MODULE_SYNC_PARALLEL"] {
                 if std::env::var_os(gone).is_some() {
-                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_MODULE_SYNC_SLOTS, tenants asked for first");
+                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_SYNC_PARALLEL, tenants asked for first");
                 }
             }
             tokio::spawn(async move {

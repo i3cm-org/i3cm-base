@@ -1190,6 +1190,20 @@ export const module = { name: "studio", requires: ["base"], mandatory: "developm
 as true or false only: they refuse to install such a package with a parse error of `module.json`
 ("expected a boolean") and do not start with its files in the modules directory.
 
+A mandatory module brings the modules it requires: every module in its `requires` chain is active
+wherever it is (from 0.12.4 on), also one that is not mandatory itself; a module only for
+development tenants stays out of other tenants all the same. A module that becomes mandatory with
+a new version, or a mandatory module that starts to require another one, is activated by the
+module sync in every existing tenant at the next start, with its chain: rooms, profiles and
+carriers are created and its `activate` hooks run (in a tenant where they fail, the module is held
+and the other tenants go on). The sync takes modules after the modules they require; when a
+requirement is held in a tenant, the mandatory module is held there too (`module.requirement_held`)
+until a later sync gets the requirement through. Write `activate` hooks of a module that may become
+mandatory so that they also work in a tenant that has data already. Dropping a requirement of a
+mandatory module deactivates the required module in every tenant that had it only through the
+chain (its data is hidden, not removed): say so in the release notes, so tenants can activate it
+explicitly.
+
 `minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
 (`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
 `module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
