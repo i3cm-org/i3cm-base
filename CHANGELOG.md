@@ -13,6 +13,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   existing tenant at the first start of the new image. The image build needs https access to
   github.com to fetch the packages. dms 0.5.1 brings module code (`dms.wasm`), which the former
   copy did not.
+- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
+  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
+  404; it now answers 404 `request.unknown_path` with a hint, as documented.
 
 ## 0.12.4 (2026-12-09)
 
