@@ -289,8 +289,7 @@ pub struct Runtime {
     workers: Arc<worker::Workers>,
 }
 
-/// A kernel error handed to module code, with the status it answers with (so it keeps it when
-/// the module passes it on unchanged).
+/// An account id given to a host function.
 fn account_id(s: &str) -> Option<Uuid> {
     Uuid::parse_str(s.trim()).ok()
 }
@@ -302,38 +301,19 @@ fn bad_account(s: &str) -> BaseError {
 /// The end of a writing function for the agent accounts of a module: an audit line `action`
 /// naming its target (an account, never a secret); a failure aborts the whole order, as a failed
 /// `order` does (what was written stays in the open transaction).
-async fn agent_done<T>(
-    order: &Shared,
-    sess: &mut Session,
-    c: &ConnRep,
-    action: &str,
-    res: IResult<(T, Option<String>)>,
-) -> std::result::Result<T, String> {
-    match res {
-        Ok((out, target)) => match sess
-            .audit(
-                &c.ctx,
-                c.depth as i32,
-                Some(&c.module),
-                Some(&c.op),
-                action,
-                target.as_deref(),
-            )
-            .await
-        {
-            Ok(()) => Ok(out),
-            Err(e) => {
-                order.fail(&e);
-                Err(err(e))
-            }
-        },
-        Err(e) => {
-            order.fail(&e);
-            Err(err(e))
-        }
-    }
+async fn agent_done<T>(order: &Shared, sess: &mut Session, c: &ConnRep, action: &str, res: IResult<(T, Option<String>)>) -> std::result::Result<T, String> {
+    let res = match res {
+        Ok((out, target)) => sess.audit(&c.ctx, c.depth as i32, Some(&c.module), Some(&c.op), action, target.as_deref()).await.map(|()| out),
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| {
+        order.fail(&e);
+        err(e)
+    })
 }
 
+/// A kernel error handed to module code, with the status it answers with (so it keeps it when
+/// the module passes it on unchanged).
 fn err(e: BaseError) -> String {
     let status = match e.kind {
         i3cm_core::ErrorKind::Invalid => 400,
@@ -526,13 +506,9 @@ impl Runtime {
     /// Run an operation inside an already open session (scheduler: the claim is part of it).
     /// The answer is the module's own; what the order wrote stays out of it.
     pub(crate) async fn run_in(&self, session: Session, ctx: &Ctx, module: &str, op: &str, params: &Value) -> IResult<Value> {
-        let v =self.run_in_reporting(session, ctx, module, op, params).await?.0;
+        let v = self.run_in_reporting(session, ctx, module, op, params).await?.0;
         // a schedule or generator keeps no secret: nobody asked for it
-        Ok(if self.secret_result(module, op) {
-            i3cm_store::uploads::secret_result_answer()
-        } else {
-            v
-        })
+        Ok(if self.secret_result(module, op) { i3cm_store::uploads::secret_result_answer() } else { v })
     }
 
     /// Run an operation inside an already open session; also returns what the order wrote.
@@ -587,11 +563,7 @@ impl Runtime {
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it; an answer with a
         // secret only as the marker (a repeat answers `idempotency.secret_result`)
-        if op_def(&self.inner.model, module, op).is_some_and(|d| d.secret_result) {
-            session.set_answer(i3cm_store::uploads::secret_result_answer());
-        } else {
-        session.set_answer(v.clone());
-        }
+        session.set_answer(if self.secret_result(module, op) { i3cm_store::uploads::secret_result_answer() } else { v.clone() });
         let done = session.finish(&self.store, &mut c, true).await?;
         Ok((v, done.written))
     }
@@ -686,18 +658,9 @@ async fn run_open(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &Ctx
     let _ = grant;
     let order = shared_with(inner, store, session);
     // the person who made the request (not an agent a person invited, not the kernel)
-    let requester = (ctx.requested && ctx.delegated.is_none() && !ctx.me().is_nil()).then(|| {
-        i3cm_store::module_agents::Requester {
-            account: ctx.me(),
-            guardian: ctx.subject.guardian,
-        }
-    });
-    let asked = Asked {
-        requester,
-        secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result),
-    };
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(),
-        asked).await;
+    let requester = (ctx.requested && ctx.delegated.is_none() && !ctx.me().is_nil()).then(|| i3cm_store::module_agents::Requester { account: ctx.me(), guardian: ctx.subject.guardian, session: ctx.session });
+    let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), asked).await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
@@ -865,8 +828,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         return Err(e.with("op", name));
     }
     let order = shared_within(inner, store, session, budget, Some(PROVIDER_MEMORY));
-    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(),
-        Asked::default()).await;
+    let res = run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), name.to_string(), 0, false, "data source", params.to_string(), Asked::default()).await;
     if let Some(session) = order.session.lock().await.take() {
         session.discard_staged(store);
         session.abort().await;
@@ -1605,8 +1567,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
-    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(),
-        Asked::default())).await {
+    match Box::pin(run_frame(rt.clone(), shared.clone(), ctx.clone(), module.into(), op.into(), depth + 1, writable, "hook", params.to_string(), Asked::default())).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted").with("hook", format!("{module}:{op}")).with("detail", format!("{trap:#}"))),
@@ -1615,8 +1576,7 @@ async fn hook_frame(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &Ctx, module: &s
 
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
-async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String,
-    asked: Asked) -> wasmtime::Result<std::result::Result<String, String>> {
+async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String, op: String, depth: u32, writable: bool, reason: &'static str, params: String, asked: Asked) -> wasmtime::Result<std::result::Result<String, String>> {
     let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let limits = match order.memory {
         Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
@@ -1645,8 +1605,7 @@ async fn run_frame(rt: Arc<Inner>, order: Arc<Shared>, ctx: Ctx, module: String,
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
     ctx.subject = ctx.subject.for_module(&module);
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only,
-        asked })?;
+    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
     inst.call_run(&mut store, conn, &op, &params).await
 }
 
@@ -1870,15 +1829,10 @@ impl HostState {
         }
         let (ctx, depth, writable, reason) = (c.ctx.clone(), c.depth + 1, c.writable, c.read_only);
         // the request's person reaches only operations of the same module
-        let asked = if module == c.module {
-            c.asked
-        } else {
-            Asked::default()
-        };
+        let asked = if module == c.module { c.asked } else { Asked::default() };
         // a trap in the callee aborts the whole order (no savepoints); an error it returns does
         // too, even if the caller goes on (what the callee wrote stays in the transaction)
-        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params,
-            asked)).await
+        Box::pin(run_frame(self.rt.clone(), self.order.clone(), ctx, module.to_string(), name.to_string(), depth, writable, reason, params, asked)).await
     }
 
     async fn call_data_inner(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -1963,63 +1917,48 @@ impl HostState {
         Ok(v.to_string())
     }
 
-    /// The handle.
+    /// A failure of one of the writing functions for the agent accounts of the module: it aborts
+    /// the whole order, as a failed `order` does, also when module code catches it.
+    fn abort(&self, e: BaseError) -> String {
+        self.order.fail(&e);
+        err(e)
+    }
+
     /// The handle for one of the writing functions for the agent accounts of the module: it may
-    /// write (`module.read_only` otherwise).
-    fn writer(
-        &self,
-        s: &Resource<ConnRep>,
-    ) -> wasmtime::Result<std::result::Result<ConnRep, String>> {
+    /// write (`module.read_only` otherwise, which aborts the order).
+    fn writer(&self, s: &Resource<ConnRep>) -> wasmtime::Result<std::result::Result<ConnRep, String>> {
         let c = self.conn(s)?;
         if !c.writable {
-            return Ok(Err(err(BaseError::invalid(
-                "module.read_only",
-                format!("this handle may only read ({})", c.read_only),
-            )
-            .with("module", c.module.clone())
-            .with("op", c.op.clone())
-            .with("reason", c.read_only))));
+            let e = BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only);
+            return Ok(Err(self.abort(e)));
         }
         Ok(Ok(c))
     }
 
+    /// An account id given to a writing function (`object.bad_id` otherwise, which aborts the
+    /// order).
+    fn account_arg(&self, s: &str) -> std::result::Result<Uuid, String> {
+        account_id(s).ok_or_else(|| self.abort(bad_account(s)))
+    }
+
     /// `deactivate-account` and `activate-account`.
-    async fn set_agent_active(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-        active: bool,
-    ) -> wasmtime::Result<std::result::Result<(), String>> {
+    async fn set_agent_active(&mut self, s: Resource<ConnRep>, account: String, active: bool) -> wasmtime::Result<std::result::Result<(), String>> {
         let c = match self.writer(&s)? {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
         };
         let order = self.order.clone();
         let mut g = order.session.lock().await;
-        let Some(sess) = g.as_mut() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        let res = order
-            .store
-            .module_set_agent_active(sess, &c.ctx, &c.module, account, active)
-            .await
-            .map(|_| ((), Some(account.to_string())));
-        Ok(agent_done(
-            &order,
-            sess,
-            &c,
-            if active {
-                "agent.activate"
-            } else {
-                "agent.deactivate"
-            },
-            res,
-        )
-        .await)
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_set_agent_active(sess, &c.ctx, &c.module, c.asked.requester, account, active).await.map(|_| ((), Some(account.to_string())));
+        Ok(agent_done(&order, sess, &c, if active { "agent.activate" } else { "agent.deactivate" }, res).await)
     }
+
+    /// The handle.
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
         Ok(self.table.get(r)?.clone())
     }
@@ -2221,9 +2160,8 @@ impl HostConnection for HostState {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
-        let ( read_only, asked) = ( c.read_only, c.asked);
-        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only,
-            asked })?))
+        let (read_only, asked) = (c.read_only, c.asked);
+        Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only, asked })?))
     }
 
     async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -2381,35 +2319,19 @@ impl HostConnection for HostState {
         Ok(order.store.settings_for_code(sess.client(), &c.ctx, &c.module).await.map(|v| v.to_string()).map_err(err))
     }
 
-    async fn create_agent_account(
-        &mut self,
-        s: Resource<ConnRep>,
-        name: String,
-        room: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn create_agent_account(&mut self, s: Resource<ConnRep>, name: String, room: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = match self.writer(&s)? {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
         let order = self.order.clone();
         let mut g = order.session.lock().await;
-        let Some(sess) = g.as_mut() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        let res = order
-            .store
-            .module_create_agent_account(sess, &c.ctx, &c.module, c.asked.requester, &name, &room)
-            .await
-            .map(|id| (id.to_string(), Some(id.to_string())));
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_create_agent_account(sess, &c.ctx, &c.module, c.asked.requester, &name, &room).await.map(|id| (id.to_string(), Some(id.to_string())));
         Ok(agent_done(&order, sess, &c, "agent.create", res).await)
     }
 
-    async fn issue_redeem_code(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-        ttl_minutes: u32,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn issue_redeem_code(&mut self, s: Resource<ConnRep>, account: String, ttl_minutes: u32) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = match self.writer(&s)? {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
@@ -2418,149 +2340,73 @@ impl HostConnection for HostState {
             let e = BaseError::invalid("module.secret_result_needed", "a redemption code is issued only in an operation marked secretResult, whose answer the kernel never keeps")
                 .with("op", format!("{}:{}", c.module, c.op))
                 .hint("mark the operation the request starts `secretResult: true`");
-            self.order.fail(&e);
-            return Ok(Err(err(e)));
+            return Ok(Err(self.abort(e)));
         }
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
         };
         let order = self.order.clone();
         let mut g = order.session.lock().await;
-        let Some(sess) = g.as_mut() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
         // the audit line names the account, never the secret
-        let res = order
-            .store
-            .module_issue_redeem_code(
-                sess,
-                &c.ctx,
-                &c.module,
-                c.asked.requester,
-                account,
-                i64::from(ttl_minutes),
-            )
-            .await
-            .map(|v| (v.to_string(), Some(account.to_string())));
+        let res = order.store.module_issue_redeem_code(sess, &c.ctx, &c.module, c.asked.requester, account, i64::from(ttl_minutes)).await.map(|v| (v.to_string(), Some(account.to_string())));
         Ok(agent_done(&order, sess, &c, "agent.code", res).await)
     }
 
-    async fn deactivate_account(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-    ) -> wasmtime::Result<std::result::Result<(), String>> {
+    async fn deactivate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
         self.set_agent_active(s, account, false).await
     }
 
-    async fn activate_account(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-    ) -> wasmtime::Result<std::result::Result<(), String>> {
+    async fn activate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
         self.set_agent_active(s, account, true).await
     }
 
-    async fn revoke_tokens(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-    ) -> wasmtime::Result<std::result::Result<u32, String>> {
+    async fn revoke_tokens(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<u32, String>> {
         let c = match self.writer(&s)? {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
+        let account = match self.account_arg(&account) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
         };
         let order = self.order.clone();
         let mut g = order.session.lock().await;
-        let Some(sess) = g.as_mut() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        let res = order
-            .store
-            .module_revoke_agent_tokens(sess, &c.ctx, &c.module, account)
-            .await
-            .map(|n| {
-                (
-                    u32::try_from(n).unwrap_or(u32::MAX),
-                    Some(account.to_string()),
-                )
-            });
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_revoke_agent_tokens(sess, &c.ctx, &c.module, account).await.map(|n| (u32::try_from(n).unwrap_or(u32::MAX), Some(account.to_string())));
         Ok(agent_done(&order, sess, &c, "agent.revoke_tokens", res).await)
     }
 
-    async fn account_info(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn account_info(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
-        };
+        let Some(account) = account_id(&account) else { return Ok(Err(err(bad_account(&account)))) };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        Ok(self
-            .order
-            .store
-            .module_agent_info(sess.client(), &c.ctx, &c.module, account)
-            .await
-            .map(|v| v.to_string())
-            .map_err(err))
+        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        Ok(self.order.store.module_agent_info(sess.client(), &c.ctx, &c.module, account).await.map(|v| v.to_string()).map_err(err))
     }
 
-    async fn sponsor_of(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-    ) -> wasmtime::Result<std::result::Result<Option<String>, String>> {
+    async fn sponsor_of(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<Option<String>, String>> {
         let c = self.conn(&s)?;
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
-        };
+        let Some(account) = account_id(&account) else { return Ok(Err(err(bad_account(&account)))) };
         let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        Ok(self
-            .order
-            .store
-            .module_sponsor_of(sess.client(), &c.ctx, &c.module, account)
-            .await
-            .map(|o| o.map(|u| u.to_string()))
-            .map_err(err))
+        let Some(sess) = g.as_ref() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        Ok(self.order.store.module_sponsor_of(sess.client(), &c.ctx, &c.module, account).await.map(|o| o.map(|u| u.to_string())).map_err(err))
     }
 
-    async fn set_sponsor(
-        &mut self,
-        s: Resource<ConnRep>,
-        account: String,
-        sponsor: String,
-    ) -> wasmtime::Result<std::result::Result<(), String>> {
+    async fn set_sponsor(&mut self, s: Resource<ConnRep>, account: String, sponsor: String) -> wasmtime::Result<std::result::Result<(), String>> {
         let c = match self.writer(&s)? {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(account) = account_id(&account) else {
-            return Ok(Err(err(bad_account(&account))));
-        };
-        let Some(sponsor) = account_id(&sponsor) else {
-            return Ok(Err(err(bad_account(&sponsor))));
+        let (account, sponsor) = match (self.account_arg(&account), self.account_arg(&sponsor)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         let order = self.order.clone();
         let mut g = order.session.lock().await;
-        let Some(sess) = g.as_mut() else {
-            return Ok(Err(err(BaseError::internal("order lost its session"))));
-        };
-        let res = order
-            .store
-            .module_set_sponsor(sess, &c.ctx, &c.module, c.asked.requester, account, sponsor)
-            .await
-            .map(|_| ((), Some(format!("{account} -> {sponsor}"))));
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let res = order.store.module_set_sponsor(sess, &c.ctx, &c.module, c.asked.requester, account, sponsor).await.map(|_| ((), Some(format!("{account} -> {sponsor}"))));
         Ok(agent_done(&order, sess, &c, "agent.set_sponsor", res).await)
     }
 
@@ -2832,135 +2678,55 @@ impl v10::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await
     }
-    async fn get(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::get(self, s, id).await
     }
-    async fn query(
-        &mut self,
-        s: Resource<ConnRep>,
-        t: String,
-        filter: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::query(self, s, t, filter).await
     }
-    async fn ends(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-        end: String,
-        offset: u32,
-        limit: u32,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn ends(&mut self, s: Resource<ConnRep>, id: String, end: String, offset: u32, limit: u32) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::ends(self, s, id, end, offset, limit).await
     }
-    async fn order(
-        &mut self,
-        s: Resource<ConnRep>,
-        ops: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::order(self, s, ops).await
     }
-    async fn call(
-        &mut self,
-        s: Resource<ConnRep>,
-        op: String,
-        params: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call(self, s, op, params).await
     }
-    async fn impersonate(
-        &mut self,
-        s: Resource<ConnRep>,
-        carrier: String,
-    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+    async fn impersonate(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
         HostConnection::impersonate(self, s, carrier).await
     }
-    async fn rooms(
-        &mut self,
-        s: Resource<ConnRep>,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::rooms(self, s).await
     }
-    async fn content(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::content(self, s, id).await
     }
-    async fn text(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-        text_type: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::text(self, s, id, text_type).await
     }
-    async fn upload(
-        &mut self,
-        s: Resource<ConnRep>,
-        handle: String,
-    ) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
         HostConnection::upload(self, s, handle).await
     }
-    async fn put_upload(
-        &mut self,
-        s: Resource<ConnRep>,
-        data: Vec<u8>,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::put_upload(self, s, data).await
     }
-    async fn content_ticket(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::content_ticket(self, s, id).await
     }
-    async fn generator(
-        &mut self,
-        s: Resource<ConnRep>,
-        request: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::generator(self, s, request).await
     }
-    async fn may(
-        &mut self,
-        s: Resource<ConnRep>,
-        id: String,
-        art: String,
-        fallback: Option<String>,
-    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+    async fn may(&mut self, s: Resource<ConnRep>, id: String, art: String, fallback: Option<String>) -> wasmtime::Result<std::result::Result<bool, String>> {
         HostConnection::may(self, s, id, art, fallback).await
     }
-    async fn room_children(
-        &mut self,
-        s: Resource<ConnRep>,
-        room: String,
-        limit: u32,
-        cursor: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn room_children(&mut self, s: Resource<ConnRep>, room: String, limit: u32, cursor: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::room_children(self, s, room, limit, cursor).await
     }
-    async fn call_data(
-        &mut self,
-        s: Resource<ConnRep>,
-        op: String,
-        params: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn call_data(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::call_data(self, s, op, params).await
     }
-    async fn run_worker(
-        &mut self,
-        s: Resource<ConnRep>,
-        name: String,
-        task: String,
-        inputs: Vec<v10::i3cm::module::host::WorkerInput>,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn run_worker(&mut self, s: Resource<ConnRep>, name: String, task: String, inputs: Vec<v10::i3cm::module::host::WorkerInput>) -> wasmtime::Result<std::result::Result<String, String>> {
         let inputs = inputs
             .into_iter()
             .map(|i| WorkerInput {
@@ -2972,32 +2738,16 @@ impl v10::i3cm::module::host::HostConnection for HostState {
             .collect();
         HostConnection::run_worker(self, s, name, task, inputs).await
     }
-    async fn aspect_data(
-        &mut self,
-        s: Resource<ConnRep>,
-        aspect: String,
-        node: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn aspect_data(&mut self, s: Resource<ConnRep>, aspect: String, node: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::aspect_data(self, s, aspect, node).await
     }
-    async fn search(
-        &mut self,
-        s: Resource<ConnRep>,
-        request: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::search(self, s, request).await
     }
-    async fn qr(
-        &mut self,
-        s: Resource<ConnRep>,
-        request: String,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn qr(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::qr(self, s, request).await
     }
-    async fn person_settings(
-        &mut self,
-        s: Resource<ConnRep>,
-    ) -> wasmtime::Result<std::result::Result<String, String>> {
+    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::person_settings(self, s).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {

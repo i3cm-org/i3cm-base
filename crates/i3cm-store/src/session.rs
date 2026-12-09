@@ -93,6 +93,10 @@ pub struct Session {
     /// The order runs lifecycle hooks (activation, module sync): it may record module versions
     /// itself, so what it sees of them is not yet committed.
     lifecycle: bool,
+    /// Agent accounts of modules the kernel itself deactivated in this order (module code through
+    /// `deactivate-account`, or with their sponsor): any other deactivation of one is recorded as
+    /// made outside the module (see [`crate::module_agents`]).
+    pub(crate) kernel_off: std::collections::BTreeSet<Uuid>,
 }
 
 /// One line of the audit trail of order `txn`, numbered after the lines it has (operations of
@@ -194,7 +198,7 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false, kernel_off: Default::default() };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
         // label (the column defaults read these settings; they end with the transaction)

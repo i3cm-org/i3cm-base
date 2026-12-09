@@ -297,6 +297,10 @@ pub fn check(m: &Model) -> Result<()> {
             check_hook(m, &module.name, h)?;
         }
         // operations for hooks only: run by a hook, never scheduled, no data source (as typecat)
+        // an answer that is never kept answers a request: no data source, no hook-only operation
+        if let Some(o) = module.operations.iter().find(|o| o.secret_result && (o.data_source || o.hook_only)) {
+            return Err(err("operation.secret_result", "an operation marked secretResult is no data source and not for hooks only").with("module", module.name.clone()).with("op", o.name.clone()));
+        }
         for o in module.operations.iter().filter(|o| o.hook_only) {
             if o.data_source || !module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
                 return Err(err("operation.hook_only", "an operation for hooks only needs a hook that runs it, is no data source and no schedule target").with("module", module.name.clone()).with("op", o.name.clone()));
@@ -603,6 +607,7 @@ fn check_pane(m: &Model, module: &crate::catalog::Module, p: &crate::catalog::Pa
         match module.operations.iter().find(|o| &o.name == op) {
             None => return Err(bad("pane.unknown_operation", "show and keys of a pane provider name operations of its module").with("op", op.clone())),
             Some(o) if !o.direct() => return Err(bad("pane.not_direct", "the operations behind a pane are directOnly (or humanOnly)").with("op", op.clone())),
+            Some(o) if o.secret_result => return Err(bad("operation.secret_result", "the operations behind a pane are not marked secretResult").with("op", op.clone())),
             Some(_) => {}
         }
     }

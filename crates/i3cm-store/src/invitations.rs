@@ -374,10 +374,7 @@ impl Store {
         // the person is still its sponsor
         let sponsored = match delegated {
             Some(d) => d.person == sponsor,
-            None => {
-                self.agent_origin(&*tx, tenant, account).await?.is_some()
-                    && self.sponsor_on(&*tx, tenant, account).await? == Some(sponsor)
-            }
+            None => self.agent_origin(&*tx, tenant, account).await?.is_some() && self.sponsor_on(&*tx, tenant, account).await? == Some(sponsor),
         };
         if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || !sponsored {
             return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.inactive", "the person who invited this agent, or the agent account, is deactivated; the invitation does not let it in"));

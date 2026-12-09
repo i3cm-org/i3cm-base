@@ -92,8 +92,7 @@ fn ttl_error(what: &str, value: i64, max: i64) -> BaseError {
 }
 
 /// The secret of an agent invitation (256 bits, base64url, prefixed like every invitation).
-pub(crate)
-fn new_secret() -> Result<String> {
+pub(crate) fn new_secret() -> Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b)
         .map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
@@ -105,8 +104,7 @@ fn new_secret() -> Result<String> {
 }
 
 /// The kernel acting inside an order of `ctx`.
-pub(crate)
-fn kernel_of(ctx: &Ctx) -> Ctx {
+pub(crate) fn kernel_of(ctx: &Ctx) -> Ctx {
     Ctx {
         tenant: ctx.tenant,
         subject: Subject {
@@ -126,6 +124,7 @@ fn kernel_of(ctx: &Ctx) -> Ctx {
         requested: false,
         delegated: None,
         pane_op: None,
+        session: false,
         token: None,
     }
 }
@@ -201,8 +200,7 @@ fn row(r: &tokio_postgres::Row) -> Row {
 
 impl Store {
     /// The profile and every profile it includes, directly or further down.
-    pub(crate)
-    async fn profile_closure<C: GenericClient>(c: &C, tenant: Uuid, profile: &str) -> Result<Vec<String>> {
+    pub(crate) async fn profile_closure<C: GenericClient>(c: &C, tenant: Uuid, profile: &str) -> Result<Vec<String>> {
         let rows = c
             .query(
                 "WITH RECURSIVE p(name) AS (SELECT $2::text UNION SELECT i.includes FROM profile_include i JOIN p ON i.profile=p.name WHERE i.tenant_id=$1) SELECT name FROM p",

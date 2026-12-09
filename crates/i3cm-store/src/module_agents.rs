@@ -12,8 +12,13 @@
 //!   the guardian role is refused for it (`grant.agent_reserved`) and, if it got one otherwise
 //!   (through a group), gives it nothing. Only a carrier of its module and its sponsor make
 //!   assignments and memberships for it; anyone who may end an assignment ends one of them.
-//! - When its sponsor is deactivated or deleted, the kernel deactivates it in the same order; it
-//!   comes back only when the module activates it again, while the sponsor is active.
+//! - When its sponsor is deactivated or deleted, the kernel deactivates it in the same order. The
+//!   kernel records who switched it off (`deactivatedBy`: `module`, `sponsor`, `admin`): module
+//!   code brings back only an account it switched off itself, in a request of the sponsor; any
+//!   other comes back only through an administrator, and never while the sponsor is inactive.
+//! - A person sponsors at most [`MODULE_AGENT_LIMIT`] agent accounts of one module.
+//! - A request that rests on a browser session (the device cookie, or a token made through it)
+//!   never counts as the person asking: page code of a module could send it.
 
 use crate::Store;
 use crate::agents::{SPONSOR, kernel_of, new_secret};
@@ -24,7 +29,7 @@ use crate::schema::{ref_table, type_table};
 use crate::session::Session;
 use crate::tenant::hash_token;
 use chrono::{DateTime, Duration, Utc};
-use i3cm_core::{BaseError, Result};
+use i3cm_core::{BaseError, ErrorKind, Result};
 use serde_json::{Value, json};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -40,6 +45,14 @@ pub const NAME_MAX: usize = 100;
 pub const CODE_MINUTES_MAX: i64 = 60;
 /// Lifetime of the token a redemption code yields, in days.
 pub const CODE_TOKEN_DAYS: i64 = 90;
+/// Most agent accounts of one module a person sponsors (deactivated ones count, deleted ones not).
+pub const MODULE_AGENT_LIMIT: i64 = 20;
+/// `deactivatedBy` of an agent account of a module: switched off by module code
+/// (`deactivate-account`), with its sponsor (deactivated or deleted), or outside the module (an
+/// administrator through the object routes).
+pub const OFF_MODULE: &str = "module";
+pub const OFF_SPONSOR: &str = "sponsor";
+pub const OFF_ADMIN: &str = "admin";
 
 /// The type of agent accounts.
 pub const AGENT_ACCOUNT_TYPE: &str = "base:AgentAccount";
@@ -47,11 +60,13 @@ const AGENT_ACCOUNT: &str = AGENT_ACCOUNT_TYPE;
 
 /// The person who made the request an operation runs in: set only for the operation the
 /// request started (and what it calls of its own module, as itself or as its carriers), never for
-/// hooks, schedules or generators. `guardian`: the person acted with the guardian role.
+/// hooks, schedules or generators. `guardian`: the person acted with the guardian role;
+/// `session`: the request rests on a browser session (it never counts as the person asking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requester {
     pub account: Uuid,
     pub guardian: bool,
+    pub session: bool,
 }
 
 fn not_found(account: Uuid) -> BaseError {
@@ -176,7 +191,8 @@ impl Store {
             .hint("impersonate a carrier of the module in an operation marked for it"))
     }
 
-    /// The person of the request, still an active person.
+    /// The person of the request, still an active person, asking with a token that was not
+    /// made in a browser session (`agent.token_required`, 403, otherwise).
     async fn check_requester<C: GenericClient>(
         &self,
         c: &C,
@@ -184,6 +200,8 @@ impl Store {
         req: Option<Requester>,
     ) -> Result<Requester> {
         match req {
+            Some(r) if r.session => Err(BaseError::new(ErrorKind::Forbidden, "agent.token_required", "making or handing out an agent account takes a token that was not made in a browser session")
+                .hint("ask with a token of your own (POST /v1/tokens from a device that is not a browser session), not with the device cookie")),
             Some(r) if self.is_human(c, tenant, r.account).await? => Ok(r),
             _ => Err(not_requested()),
         }
@@ -279,6 +297,25 @@ impl Store {
         let room = self
             .module_tree_room(sess.client(), h.tenant, module, room)
             .await?;
+        // at most so many per sponsor and module, counted under the person's lock
+        let at = type_table(self.model.require_type(AGENT_ACCOUNT)?);
+        let sr = ref_table(self.model.ref_def(SPONSOR).ok_or_else(|| BaseError::internal("no sponsor reference"))?);
+        let c = sess.client();
+        c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &req.account]).await.map_err(db)?;
+        let n: i64 = c
+            .query_one(
+                &format!("SELECT count(DISTINCT s.a_id) FROM {sr} s JOIN {at} a ON a.tenant_id=s.tenant_id AND a.object_id=s.a_id AND a.valid_to IS NULL AND a.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.b_id=$2 AND s.valid_to IS NULL AND a.\"origin\"=$3"),
+                &[&h.tenant, &req.account, &format!("{ORIGIN_PREFIX}{module}")],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if n >= MODULE_AGENT_LIMIT {
+            return Err(BaseError::conflict("agent.module_limit", "a person sponsors at most 20 agent accounts of one module")
+                .with("max", MODULE_AGENT_LIMIT)
+                .with("module", module)
+                .hint("delete an agent account of this module you no longer use, or pass one to another sponsor"));
+        }
         let login = format!("agent:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let local = format!("moduleAgent{}", Uuid::new_v4().simple());
         let values =
@@ -409,53 +446,62 @@ impl Store {
     }
 
     /// `deactivate-account` and `activate-account`: switch an agent account of `module` off or
-    /// on. Activating needs an active sponsor (`agent.sponsor_inactive`).
+    /// on. Switching off records `deactivatedBy` `module`. Switching on needs a request of the
+    /// sponsor, an active person (`agent.not_sponsor` otherwise), and an account module code
+    /// switched off (`agent.deactivated_outside`, 409, for one an administrator or the sponsor's
+    /// deactivation switched off).
     pub async fn module_set_agent_active(
         &self,
         sess: &mut Session,
         h: &Ctx,
         module: &str,
+        req: Option<Requester>,
         account: Uuid,
         active: bool,
     ) -> Result<()> {
         self.check_carrier(sess.client(), h, module).await?;
-        self.own_agent(sess.client(), h.tenant, module, account)
-            .await?;
+        let req = if active { Some(self.check_requester(sess.client(), h.tenant, req).await?) } else { None };
+        self.own_agent(sess.client(), h.tenant, module, account).await?;
         let c = sess.client();
-        c.execute(
-            "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-            &[&h.tenant, &account],
-        )
-        .await
-        .map_err(db)?;
-        if active {
-            let sponsor = self.sponsor_on(c, h.tenant, account).await?;
-            if !matches!(sponsor, Some(s) if self.is_human(c, h.tenant, s).await?) {
-                return Err(BaseError::conflict(
-                    "agent.sponsor_inactive",
-                    "the sponsor of the agent account is deactivated or deleted",
-                )
-                .with("account", account.to_string())
-                .hint("pass the account to another sponsor first (set-sponsor)"));
-            }
+        if let Some(r) = req {
+            c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &r.account]).await.map_err(db)?;
         }
+        c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &account]).await.map_err(db)?;
         if self.account_active(c, h.tenant, account).await? == active {
             return Ok(());
         }
-        let op = Op::Update {
-            id: account.to_string(),
-            types: [(
-                AGENT_ACCOUNT.to_string(),
-                json!({"deactivated": !active})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            )]
-            .into(),
-        };
+        if let Some(r) = req {
+            let sponsor = self.sponsor_on(c, h.tenant, account).await?;
+            if sponsor != Some(r.account) {
+                return Err(BaseError::not_found("agent.not_sponsor", "only a request of the agent account's sponsor switches it on again").with("account", account.to_string()));
+            }
+            let by = self.deactivated_by(c, h.tenant, account).await?;
+            if by.as_deref() != Some(OFF_MODULE) {
+                return Err(BaseError::conflict("agent.deactivated_outside", "the agent account was not switched off by the module; only an administrator switches it on again")
+                    .with("account", account.to_string())
+                    .with("deactivatedBy", by.unwrap_or_default())
+                    .hint("ask a tenant administrator to activate the account (while its sponsor is active)"));
+            }
+        }
+        let mut values = json!({"deactivated": !active});
+        if !active {
+            values["deactivatedBy"] = json!(OFF_MODULE);
+            sess.kernel_off.insert(account);
+        }
+        let op = Op::Update { id: account.to_string(), types: [(AGENT_ACCOUNT.to_string(), values.as_object().cloned().unwrap_or_default())].into() };
         let mut kctx = kernel_of(h);
         sess.apply(self, &mut kctx, &op).await?;
         Ok(())
+    }
+
+    /// Who switched off agent account `account` (`deactivatedBy`), if recorded.
+    pub(crate) async fn deactivated_by<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Option<String>> {
+        let Some(t) = self.model.type_def(AGENT_ACCOUNT) else { return Ok(None) };
+        if !t.attributes.iter().any(|a| a.name == "deactivatedBy") {
+            return Ok(None);
+        }
+        let t = type_table(t);
+        Ok(c.query_opt(&format!("SELECT \"deactivatedBy\" FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &account]).await.map_err(db)?.and_then(|r| r.get(0)))
     }
 
     /// `revoke-tokens(account)`: every token and every open redemption code of an agent account
@@ -640,17 +686,22 @@ impl Store {
             if !self.account_active(sess.client(), ctx.tenant, a).await? {
                 continue;
             }
-            let op = Op::Update {
-                id: a.to_string(),
-                types: [(
-                    AGENT_ACCOUNT.to_string(),
-                    json!({"deactivated": true})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                )]
-                .into(),
-            };
+            sess.kernel_off.insert(a);
+            let values = json!({"deactivated": true, "deactivatedBy": OFF_SPONSOR});
+            let op = Op::Update { id: a.to_string(), types: [(AGENT_ACCOUNT.to_string(), values.as_object().cloned().unwrap_or_default())].into() };
+            sess.apply(self, &mut kctx, &op).await?;
+        }
+        // module agents this order switched off itself, outside the module: recorded so module
+        // code does not switch them on again
+        let mut outside = vec![];
+        for a in freed {
+            if sess.kernel_off.contains(a) || self.agent_origin(sess.client(), ctx.tenant, *a).await?.is_none() || self.account_active(sess.client(), ctx.tenant, *a).await? {
+                continue;
+            }
+            outside.push(*a);
+        }
+        for a in outside {
+            let op = Op::Update { id: a.to_string(), types: [(AGENT_ACCOUNT.to_string(), json!({"deactivatedBy": OFF_ADMIN}).as_object().cloned().unwrap_or_default())].into() };
             sess.apply(self, &mut kctx, &op).await?;
         }
         Ok(())

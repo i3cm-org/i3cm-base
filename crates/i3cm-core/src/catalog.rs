@@ -209,11 +209,7 @@ pub struct OperationDef {
     /// The answer carries a secret (a redemption code from `issue-redeem-code`): it is not kept
     /// for a repeat with the same `Idempotency-Key` (a repeat answers
     /// `idempotency.secret_result`), nor as the result of a generator run.
-    #[serde(
-        rename = "secretResult",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    #[serde(rename = "secretResult", default, skip_serializing_if = "std::ops::Not::not")]
     pub secret_result: bool,
 }
 

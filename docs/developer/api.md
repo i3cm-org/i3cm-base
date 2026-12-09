@@ -1527,15 +1527,22 @@ account carries `origin` `module:<module>`, is no delegated account and has no
 `base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are
 `base:Invitation` objects (kind `agent`, mode `module`) and are redeemed like an agent invitation at
 `POST /v1/invitations/redeem` (a bearer token of 90 days), but do not show in or count for
-`/v1/agent-invitations`. Deactivating the sponsor deactivates the sponsor's module agents; only the
-module brings one back, while the sponsor is active. Such an account never grants, has no guardian
-role, and assignments of a profile that administers, grants, places, removes or blocks give it
-nothing. Its assignments and memberships are made only by the module's carrier and its sponsor:
+`/v1/agent-invitations`. Answers that carry a code go out with `Cache-Control: no-store`.
+Deactivating or deleting the sponsor deactivates the sponsor's module agents. The kernel records
+who switched such an account off (`deactivatedBy`: `module`, `sponsor` or `admin`; only the kernel
+writes it): the module switches on only what it switched off, in a request of the sponsor; an
+administrator switches on the rest with an ordinary update (`"deactivated": false`), but never while
+the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
+administers, grants, places, removes or blocks gives it nothing, also through a group. A person
+sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
+module's carrier and its sponsor:
 
 | Error | Status | When |
 |---|---|---|
 | `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
-| `base.managed` | 409 | writing `origin` of an agent account (only the kernel sets it) |
+| `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
+| `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
+| `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
 ## Online office (WOPI)

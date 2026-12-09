@@ -46,6 +46,11 @@ export class AgentAccount extends Account {
    * (`create-agent-account`): the module manages it, its sponsor hands it out, it never grants.
    * Set by the kernel and never changed (`base.managed`); accounts made otherwise have none. */
   origin?: string;
+  /** For an agent account a module made: who switched it off last, `module`
+   * (`deactivate-account`), `sponsor` (with its sponsor, deactivated or deleted) or `admin`
+   * (outside the module). Module code switches on again only what it switched off itself. Set by
+   * the kernel only (`base.managed`). */
+  deactivatedBy?: string;
 }
 
 /** The record of an agent invited by a person: who invited whom, and in which mode (`own`: a copy

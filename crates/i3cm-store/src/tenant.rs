@@ -166,6 +166,7 @@ impl Store {
                 requested: false,
                 delegated: None,
                 pane_op: None,
+                session: false,
                 token: None,
             };
             let mut ops = vec![];
@@ -1184,6 +1185,7 @@ impl Store {
             requested: false,
             delegated: None,
             pane_op: None,
+            session: false,
             token: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;

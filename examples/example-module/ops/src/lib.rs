@@ -159,6 +159,9 @@ impl Guest for Example {
             // on the caller's own handle)
             #[cfg(feature = "v11")]
             "agent" | "agentCode" | "agentData" => agent(conn, &args),
+            // 0.11: a hook or a schedule asks for an agent account (no person asked: refused)
+            #[cfg(feature = "v11")]
+            "agentHook" | "agentTick" => Ok(json!({ "account": conn.impersonate("system")?.create_agent_account("unasked", "crew/agents")? }).to_string()),
             // 0.10: a QR code as SVG (the request passed on as it came)
             #[cfg(feature = "v10")]
             "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),

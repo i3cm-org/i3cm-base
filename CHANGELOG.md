@@ -14,13 +14,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   sponsor in a request of the guardian role (`set-sponsor`). Such an account never grants, has no
   guardian role, and gets nothing from profiles that administer, grant, place, remove or block;
   only the module's carrier and its sponsor make its assignments and memberships
-  (`grant.agent_reserved`). Deactivating the sponsor deactivates it. Only the kernel sets `origin`.
-  Components built against 0.10.0 keep running (`wit/compat/module-0.10.0.wit`). `GET /v1/version`
-  lists `module-agents`. See
+  (`grant.agent_reserved`), also through a group. Only a person's own request with a token (not
+  the browser session: `agent.token_required`) makes one; a person sponsors at most 20 per module
+  (`agent.module_limit`). Deactivating or deleting the sponsor deactivates it; the kernel records
+  who switched it off (`deactivatedBy`), the module switches on only what it switched off, and an
+  administrator switches on the rest, never while the sponsor is inactive
+  (`agent.sponsor_inactive`). Only the kernel sets `origin` and `deactivatedBy`. A failing writing
+  function aborts the order. Components built against 0.10.0 keep running
+  (`wit/compat/module-0.10.0.wit`); a component built against 0.11.0 needs this kernel.
+  `GET /v1/version` lists `module-agents`. See
   [0040](docs/decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md).
 - **`secretResult` on module operations:** the answer of an operation marked so is never kept; a
   repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`, and a generator or
-  schedule run keeps only a marker.
+  schedule run keeps only a marker. The answer goes out with `Cache-Control: no-store`, also through
+  a pane. typecat and the server refuse `secretResult` on a data source, an operation for hooks only
+  and an operation behind a pane (`typecat.secret_result`).
 - **Tests for filters over a list end and placement rules on foreign types:** a filter such as
   `children.empty()` works in queries, named filters and locks by filter (no events: it is a path),
   and a placement rule may file objects of a module it requires into a room of its own; both were

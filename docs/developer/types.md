@@ -345,8 +345,10 @@ too.
 
 `base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
-sets it, and it never changes (`409 base.managed`); see
-[agent accounts of a module](modules.md#agent-accounts-of-a-module).
+sets it, and it never changes (`409 base.managed`). Such an account also carries
+`deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
+deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
+(`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 ## Aspects (views)
 

@@ -103,6 +103,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
     // the account asks itself (not module code in its name)
     ctx.requested = true;
+    ctx.session = auth.taints();
     // what the order writes names the token (id and label)
     ctx.token = Some(auth.token);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));

@@ -459,13 +459,13 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
-| `create-agent-account(name, room)` | an agent account for the person who made the request (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path) or a room below one (its id). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
+| `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
 | `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
-| `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on needs an active sponsor |
+| `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
 | `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
-| `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise) |
+| `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
-| `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code |
+| `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -487,16 +487,18 @@ carrier writes with the locks and expected versions of the order that called it.
 The WIT package is `i3cm:module@0.11.0` (kernel 0.12.4): it adds the functions for the agent
 accounts of a module (`create-agent-account`, `issue-redeem-code`, `deactivate-account`,
 `activate-account`, `revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`); components built
-against 0.10.0 keep running unchanged (`wit/compat/module-0.10.0.wit`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
+against 0.10.0 keep running unchanged (`wit/compat/module-0.10.0.wit`). 0.11.0 changes no
+existing function; a component built against it needs kernel 0.12.4 or later (`GET /v1/version`
+lists the feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
 parameter, the fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room
 id or the path of a room of the module; an unknown path is `room.unknown`; other arts ignore it);
 `create@ns:Type` on an object that is not a room has a **changed meaning** (below). 0.9.0 (kernel
 0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
 new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.9.0`,
 `0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
-the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.9.0.wit`,
-`wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit`
-beside 0.11.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.10.0.wit`,
+`wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
+`wit/compat/module-0.6.6.wit` beside 0.11.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
 or the fallback room of `may`, to 0.11.0 when it makes agent accounts.
@@ -644,16 +646,21 @@ export const filters: Record<string, FilterDef> = {
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
   an agent a person invited could start it. Operations that create assignments, memberships, tokens
   or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
-  bundled modules have no such operation today). The kernel refuses such an operation to create
+  bundled modules have no such operation today); this includes the operations that make agent
+  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
   assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
   [agents a person invites](api.md#agents-a-person-invites).
 * An operation marked `secretResult: true` answers a secret (a redemption code from
   `issue-redeem-code`): the kernel never keeps its answer. A repeat with the same
   `Idempotency-Key` answers `idempotency.secret_result` (409) instead of the stored answer, and a
-  generator or schedule run keeps `{"secretResult": true}` as its result. `create-agent-account`
-  and `issue-redeem-code` need a person's own request anyway (`agent.not_requested`), so an agent
-  never reaches them, also without `humanOnly`.
+  generator or schedule run keeps `{"secretResult": true}` as its result; the answer goes out with
+  `Cache-Control: no-store`. typecat and the server refuse `secretResult` on a data source, an
+  operation for hooks only and an operation behind a pane (`typecat.secret_result`,
+  `operation.secret_result`): such an answer is shown or kept, not handed over once. An operation
+  whose real answer is exactly `{"secretResult": true}` replays as `idempotency.secret_result`
+  too. The kernel guards only its own stores: module code that copies the secret into an object
+  or into another operation's answer keeps it there.
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -771,39 +778,74 @@ A module that connects agents (a messaging bridge, an assistant) makes an agent 
 person who asks, with the functions of 0.11.0 above
 ([0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)):
 
-* **Who asks:** the account that started the request, when it is an active person (not an agent,
-  a drone or a delegated account). Only the operation the request started and calls into the same
-  module (also through `impersonate`) know it; hooks, schedules, view providers and calls from
-  other modules do not, and there `create-agent-account` and `issue-redeem-code` answer
-  `agent.not_requested` (409).
+* **Who asks:** the account that started the request, when it is an active person (not an agent
+  or a drone) and asks with a token that was not made in a browser session: the device cookie, or
+  a token made through it, answers `agent.token_required` (403), since page code of a module could
+  send it. Only the operation the request started and calls into the same module (also through
+  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
+  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
+  `activate-account` answer `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
-  whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other).
+  whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
+  another module).
 * **Failures abort the order:** a writing function that fails aborts the whole order, also when the
-  code catches the error. Each success writes an audit line (`agent.create`, `agent.code`,
-  `agent.deactivate`, `agent.activate`, `agent.revoke_tokens`, `agent.set_sponsor`) naming the
-  account, never a code.
+  code catches the error and also for a bad argument or a read-only handle; the request answers
+  that function's error, as for a failed `order`. The reading functions (`account-info`,
+  `sponsor-of`) never abort, so a module checks with them first. Each success writes an audit line
+  (`agent.create`, `agent.code`, `agent.deactivate`, `agent.activate`, `agent.revoke_tokens`,
+  `agent.set_sponsor`) naming the account, never a code.
 * **Codes:** `issue-redeem-code` runs only in an operation the request started that is marked
   `secretResult: true` (`module.secret_result_needed` otherwise): its answer is never kept, a
   repeat with the same `Idempotency-Key` answers `idempotency.secret_result` (409). Only the
   sponsor gets a code (`agent.not_sponsor`, 404), only for an active account (`agent.inactive`);
-  `ttl-minutes` outside 1 to 60 is `invitation.ttl`. These codes do not show in
-  `GET /v1/agent-invitations`.
-* **Limits:** such an account never grants and has no guardian role. Assignments of a profile that
-  administers, grants, places, removes or blocks (also through what it includes) give it nothing,
-  and only the module's carrier and its sponsor make its assignments and memberships, never of such
-  a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`, `reserved` or
-  `notSponsor`). Only the kernel sets `origin` (`base.managed`).
-* **Lifecycle:** when the sponsor is deactivated, so are the sponsor's module agents;
-  `activate-account` brings one back only while its sponsor is active
-  (`agent.sponsor_inactive`, 409). `set-sponsor` needs a request of the guardian role
-  (`rights.denied`) and an active person as the new sponsor (`agent.bad_sponsor`).
+  `ttl-minutes` outside 1 to 60 is `invitation.ttl`. A code yields a token of 90 days; the account
+  renews only with a new code from its sponsor (`POST /v1/tokens` for itself never outlives its
+  current token). These codes do not show in `GET /v1/agent-invitations`.
+* **Limits:** such an account never grants and has no guardian role. A profile that administers,
+  grants, places, removes or blocks (itself or through what it includes) gives it nothing, also
+  through a group; only the module's carrier and its sponsor make its assignments and memberships,
+  never of such a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`,
+  `reserved` or `notSponsor`). Anyone with the right ends them. A person sponsors at most 20
+  accounts of one module (`agent.module_limit`, 409). Only the kernel sets `origin` and
+  `deactivatedBy` (`base.managed`).
+* **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
+  The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
+  `admin`). `activate-account` switches on only an account the module switched off, in a request
+  of its sponsor (`agent.not_sponsor`; `agent.deactivated_outside`, 409, otherwise). An account
+  switched off by an administrator or with its sponsor comes back only through an administrator,
+  and never while the sponsor is inactive (`agent.sponsor_inactive`, 409). `set-sponsor` needs a
+  request of the guardian role (`rights.denied`) and an active person as the new sponsor
+  (`agent.bad_sponsor`); it ends the open code, but the tokens issued so far and the assignments
+  stay (end them with `revoke-tokens` and `order`).
+
+| Error | Status | When |
+|---|---|---|
+| `agent.token_required` | 403 | the person asks through a browser session |
+| `agent.not_requested` | 409 | no person asked: a hook, schedule, generator, view provider, another module, an agent |
+| `module.not_carrier` | 400 | a writing function on a handle that is no carrier of the module |
+| `module.read_only` | 400 | a writing function on a read-only handle (a data source, a before hook) |
+| `object.bad_id` | 400 | an account that is not a UUID |
+| `agent.not_found` | 404 | not an agent account of this module, or not visible to the caller |
+| `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
+| `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
+| `agent.module_limit` | 409 | a 21st account of one module for the same sponsor |
+| `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
+| `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
+| `agent.inactive` | 409 | a code for a deactivated account |
+| `invitation.ttl` | 400 | `ttl-minutes` outside 1 to 60 |
+| `agent.deactivated_outside` | 409 | switching on an account an administrator or the sponsor's deactivation switched off |
+| `agent.sponsor_inactive` | 409 | an administrator switches one on while its sponsor is inactive |
+| `agent.bad_sponsor` | 400 | `set-sponsor` to an account that is no active person |
+| `rights.denied` | 404 | `set-sponsor` outside a request of the guardian role (`reason` `guardian`) |
 
 ```ts
 export const carriers = [ { name: "system", profiles: [] } ];
 export const operations = [
-  { name: "connect", impersonates: ["system"] },                      // create-agent-account
-  { name: "pairingCode", impersonates: ["system"], secretResult: true } // issue-redeem-code
+  // create-agent-account (and the account's assignments, through the carrier)
+  { name: "connect", impersonates: ["system"], humanOnly: true },
+  // issue-redeem-code
+  { name: "pairingCode", impersonates: ["system"], humanOnly: true, secretResult: true },
 ];
 ```
 
