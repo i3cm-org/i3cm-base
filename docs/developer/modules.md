@@ -1275,8 +1275,8 @@ Installed modules are in force after the next start of the main container. The i
 modules from two places ([deploy/modules/README.md](../../deploy/modules/README.md)):
 
 * Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
-  `{ "name": "dms", "version": "0.5.0", "sha256": "<SHA-256 of the package>", "url":
-  "https://…/dms-0.5.0.tar.gz" }` (today `dms` 0.5.0 and `mail` 0.13.0, each from its signed
+  `{ "name": "dms", "version": "0.5.1", "sha256": "<SHA-256 of the package>", "url":
+  "https://…/dms-0.5.1.tar.gz" }` (today `dms` 0.5.1 and `mail` 0.13.0, each from its signed
   release package). The image build (`tools/typecat/bundle.mjs`) fetches each
   package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
   module of the entry and names that version in `module.json` (`pack` writes the package's
