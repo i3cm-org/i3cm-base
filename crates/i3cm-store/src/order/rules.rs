@@ -58,29 +58,26 @@ pub(crate) enum Mode {
 }
 
 fn upgrade_pending(module: &str) -> BaseError {
-    BaseError::conflict("module.upgrade_pending", "the module's placement rules changed and are being applied in this tenant, or one of its assurances failed")
-        .with("module", module.to_string())
-        .hint("retry later; the operator sees the state of the rules run in the module sync")
+    BaseError::conflict(
+        "module.upgrade_pending",
+        "the module's placement rules changed and are being applied in this tenant, or one of its assurances failed",
+    )
+    .with("module", module.to_string())
+    .hint("retry later; the operator sees the state of the rules run in the module sync")
 }
 
 fn placement_denied(rule: &Rule, art: Art, room: Uuid) -> BaseError {
-    BaseError::conflict(
-        "placement.denied",
-        "the module's carrier lacks a right a placement rule needs",
-    )
-    .with("rule", rule.qualified())
-    .with("art", art.as_str())
-    .with("room", room.to_string())
-    .hint("the module's carrier profiles need this right; tell the module's maintainer")
+    BaseError::conflict("placement.denied", "the module's carrier lacks a right a placement rule needs")
+        .with("rule", rule.qualified())
+        .with("art", art.as_str())
+        .with("room", room.to_string())
+        .hint("the module's carrier profiles need this right; tell the module's maintainer")
 }
 
 fn no_target(rule: &Rule, id: Uuid) -> BaseError {
-    BaseError::conflict(
-        "placement.no_target",
-        "a placement rule holds, but its target names no room",
-    )
-    .with("rule", rule.qualified())
-    .with("id", id.to_string())
+    BaseError::conflict("placement.no_target", "a placement rule holds, but its target names no room")
+        .with("rule", rule.qualified())
+        .with("id", id.to_string())
 }
 
 /// The modules of rules and assurances that take part in orders of the tenant, and those whose
@@ -108,24 +105,13 @@ impl Exec<'_> {
     /// Which modules' rules take part (active in the tenant, rules applied) and which wait.
     pub(crate) async fn rule_state(&self) -> Result<RuleState> {
         let ix = self.m.rules();
-        let mut out = RuleState {
-            ready: BTreeSet::new(),
-            pending: BTreeSet::new(),
-        };
-        let names: Vec<String> = ix
-            .modules()
-            .into_iter()
-            .filter(|m| !self.ctx.inactive.contains(*m))
-            .map(str::to_string)
-            .collect();
+        let mut out = RuleState { ready: BTreeSet::new(), pending: BTreeSet::new() };
+        let names: Vec<String> = ix.modules().into_iter().filter(|m| !self.ctx.inactive.contains(*m)).map(str::to_string).collect();
         if names.is_empty() {
             return Ok(out);
         }
         let recorded: HashMap<String, Option<String>> =
-            crate::rules_run::recorded_hashes(self.tx, self.m, self.tenant(), Some(&names))
-                .await?
-                .into_iter()
-                .collect();
+            crate::rules_run::recorded_hashes(self.tx, self.m, self.tenant(), Some(&names)).await?.into_iter().collect();
         for n in names {
             let Some(m) = self.m.catalog.modules.iter().find(|m| m.name == n) else {
                 continue;
@@ -150,7 +136,15 @@ impl Exec<'_> {
         if ids.is_empty() {
             return Ok(out);
         }
-        for r in self.tx.query("SELECT object_id, type_name FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL", &[&self.tenant(), &ids]).await.map_err(db)? {
+        for r in self
+            .tx
+            .query(
+                "SELECT object_id, type_name FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL",
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?
+        {
             out.entry(r.get(0)).or_default().insert(r.get(1));
         }
         Ok(out)
@@ -158,67 +152,41 @@ impl Exec<'_> {
 
     /// The live objects at end `e` of object `id`.
     pub(crate) async fn at_end(&self, e: &EndRef, id: Uuid) -> Result<Vec<Uuid>> {
-        let def = self
-            .m
-            .ref_def(&e.reference)
-            .ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
+        let def = self.m.ref_def(&e.reference).ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
         let (this, other) = e.columns();
         let sql = format!(
             "SELECT x.{other} FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.{this}=$2 AND x.valid_to IS NULL ORDER BY x.{other}",
             ref_table(def)
         );
-        let mut out: Vec<Uuid> = self
-            .tx
-            .query(&sql, &[&self.tenant(), &id])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        let mut out: Vec<Uuid> = self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         out.dedup();
         Ok(out)
     }
 
     /// The objects holding end `e` that link (or linked until this order) to `id` at its other side.
     async fn holders_towards(&self, e: &EndRef, id: Uuid) -> Result<Vec<Uuid>> {
-        let def = self
-            .m
-            .ref_def(&e.reference)
-            .ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
+        let def = self.m.ref_def(&e.reference).ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
         let (this, other) = e.columns();
         let sql = format!(
             "SELECT DISTINCT {this} FROM {} WHERE tenant_id=$1 AND {other}=$2 AND (valid_to IS NULL OR valid_to=$3)",
             ref_table(def)
         );
-        Ok(self
-            .tx
-            .query(&sql, &[&self.tenant(), &id, &self.txn])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        Ok(self.tx.query(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 
     /// The room of module `module` declared with `path`.
     async fn module_room(&self, module: &str, path: &str) -> Result<Uuid> {
         let key = crate::tenant::room_key(module, path);
         self.tx
-            .query_opt(
-                "SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2",
-                &[&self.tenant(), &key],
-            )
+            .query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&self.tenant(), &key])
             .await
             .map_err(db)?
             .map(|r| r.get(0))
             .ok_or_else(|| {
-                BaseError::not_found(
-                    "room.unknown",
-                    "a room the module declares does not exist in this tenant",
-                )
-                .with("module", module.to_string())
-                .with("room", path.to_string())
+                BaseError::not_found("room.unknown", "a room the module declares does not exist in this tenant")
+                    .with("module", module.to_string())
+                    .with("room", path.to_string())
             })
     }
 
@@ -258,57 +226,33 @@ impl Exec<'_> {
                     col(attr),
                     type_table(def)
                 );
-                let v: Option<Value> = self
-                    .tx
-                    .query_opt(&sql, &[&self.tenant(), &id])
-                    .await
-                    .map_err(db)?
-                    .and_then(|r| r.get(0));
+                let v: Option<Value> = self.tx.query_opt(&sql, &[&self.tenant(), &id]).await.map_err(db)?.and_then(|r| r.get(0));
                 let Some(v) = v.filter(|v| !v.is_null()) else {
                     return Ok(false);
                 };
                 if rule.def.is.is_empty() {
                     return Ok(true);
                 }
-                Ok(rule.def.is.iter().any(|w| {
-                    w == &v
-                        || (w.as_f64().is_some() && w.as_f64() == v.as_f64())
-                        || (w.is_string() && w.as_str() == v.as_str())
-                }))
+                Ok(rule
+                    .def
+                    .is
+                    .iter()
+                    .any(|w| w == &v || (w.as_f64().is_some() && w.as_f64() == v.as_f64()) || (w.is_string() && w.as_str() == v.as_str())))
             }
         }
     }
 
     /// The placements of `id` with origin `origin`.
     async fn placed_by(&self, id: Uuid, origin: &str) -> Result<BTreeSet<Uuid>> {
-        Ok(self
-            .placements(id)
-            .await?
-            .into_iter()
-            .filter(|(_, o)| o == origin)
-            .map(|(r, _)| r)
-            .collect())
+        Ok(self.placements(id).await?.into_iter().filter(|(_, o)| o == origin).map(|(r, _)| r).collect())
     }
 
     /// The carrier of a rule's module (its first) may put object `id` with types `types` into
     /// `room`: the room exists, lies on the object's side of the park boundary, and the carrier
     /// has `place` there for each explicit type, without a block.
-    async fn rule_may_place(
-        &self,
-        rule: &Rule,
-        id: Uuid,
-        room: Uuid,
-        carrier: &Ctx,
-        types: &BTreeMap<String, bool>,
-    ) -> Result<()> {
+    async fn rule_may_place(&self, rule: &Rule, id: Uuid, room: Uuid, carrier: &Ctx, types: &BTreeMap<String, bool>) -> Result<()> {
         let tenant = self.tenant();
-        self.tx
-            .execute(
-                "SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE",
-                &[&tenant, &room],
-            )
-            .await
-            .map_err(db)?;
+        self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
         let alive = self
             .tx
             .query_opt(
@@ -322,45 +266,29 @@ impl Exec<'_> {
         if !alive {
             return Err(no_target(rule, id).with("room", room.to_string()));
         }
-        let (from, to) = (
-            self.parks_of_objects(&[id]).await?,
-            self.parks_of_rooms(&[room]).await?,
-        );
+        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[room]).await?);
         if from != to {
-            return Err(BaseError::conflict(
-                "room.park_boundary",
-                "an object does not cross between the tree and a park room",
-            )
-            .with("id", id.to_string())
-            .with("rule", rule.qualified()));
+            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
+                .with("id", id.to_string())
+                .with("rule", rule.qualified()));
         }
         for module in &to {
             if let Some(t) = types.keys().find(|t| !self.m.allowed_in_park(module, t)) {
-                return Err(BaseError::conflict(
-                    "park.type_not_allowed",
-                    "the module does not keep this type in its park room",
-                )
-                .with("module", module.clone())
-                .with("type", t.clone()));
+                return Err(BaseError::conflict("park.type_not_allowed", "the module does not keep this type in its park room")
+                    .with("module", module.clone())
+                    .with("type", t.clone()));
             }
         }
         let path = anc_path(self.tx, tenant, room).await?;
         let places = one(&path);
         for t in types.keys() {
             for a in self.m.ancestors(t) {
-                if matches!(
-                    carrier.subject.decide(Art::Place, &a.name, &places),
-                    Decision::Blocked { .. }
-                ) {
+                if matches!(carrier.subject.decide(Art::Place, &a.name, &places), Decision::Blocked { .. }) {
                     return Err(placement_denied(rule, Art::Place, room));
                 }
             }
         }
-        let mut explicit: Vec<&str> = types
-            .iter()
-            .filter(|(_, implied)| !**implied)
-            .map(|(t, _)| t.as_str())
-            .collect();
+        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
         if explicit.is_empty() {
             explicit.push(i3cm_core::catalog::ANY);
         }
@@ -373,13 +301,7 @@ impl Exec<'_> {
     }
 
     /// Bring the placements of rule `rule` for object `id` to what it asks for now.
-    pub(crate) async fn apply_rule(
-        &mut self,
-        rule: &Rule,
-        id: Uuid,
-        carrier: &Ctx,
-        mode: Mode,
-    ) -> Result<()> {
+    pub(crate) async fn apply_rule(&mut self, rule: &Rule, id: Uuid, carrier: &Ctx, mode: Mode) -> Result<()> {
         match state_of(self.tx, self.tenant(), id, None).await? {
             Some(st) if st.deleted.is_none() => {}
             _ => return Ok(()),
@@ -406,26 +328,12 @@ impl Exec<'_> {
         let have = self.placed_by(id, &rule.origin).await?;
         let leave: BTreeSet<Uuid> = match (&rule.leave, holds, mode) {
             (Some(l), true, Mode::Full) => {
-                let mine: BTreeSet<Uuid> = self
-                    .placements(id)
-                    .await?
-                    .into_iter()
-                    .filter(|(_, o)| o.is_empty())
-                    .map(|(r, _)| r)
-                    .collect();
-                self.rooms_of(rule, l, id)
-                    .await?
-                    .into_iter()
-                    .filter(|r| mine.contains(r) && !want.contains(r))
-                    .collect()
+                let mine: BTreeSet<Uuid> = self.placements(id).await?.into_iter().filter(|(_, o)| o.is_empty()).map(|(r, _)| r).collect();
+                self.rooms_of(rule, l, id).await?.into_iter().filter(|r| mine.contains(r) && !want.contains(r)).collect()
             }
             _ => BTreeSet::new(),
         };
-        let add: Vec<Uuid> = if mode == Mode::Full {
-            want.difference(&have).copied().collect()
-        } else {
-            vec![]
-        };
+        let add: Vec<Uuid> = if mode == Mode::Full { want.difference(&have).copied().collect() } else { vec![] };
         let drop: Vec<Uuid> = have.difference(&want).copied().collect();
         if add.is_empty() && drop.is_empty() && leave.is_empty() {
             return Ok(());
@@ -436,26 +344,23 @@ impl Exec<'_> {
         }
         let mut moved = 0u64;
         for room in &add {
-            self.rule_may_place(rule, id, *room, carrier, &types)
-                .await?;
+            self.rule_may_place(rule, id, *room, carrier, &types).await?;
             self.add_placement(id, *room, &rule.origin).await?;
         }
         for room in &drop {
-            let rest = self
-                .placements(id)
-                .await?
-                .into_iter()
-                .filter(|(r, o)| !(*r == *room && *o == rule.origin))
-                .count();
+            let rest = self.placements(id).await?.into_iter().filter(|(r, o)| !(*r == *room && *o == rule.origin)).count();
             if rest == 0 {
                 if mode == Mode::Withdraw {
                     // the object would lie nowhere: the full pass decides (fallback)
                     continue;
                 }
                 let Some(fb) = &rule.fallback else {
-                    return Err(BaseError::conflict("placement.last_room", "the rule's placement would be the object's last one, and the rule names no fallback room")
-                        .with("rule", rule.qualified())
-                        .with("id", id.to_string()));
+                    return Err(BaseError::conflict(
+                        "placement.last_room",
+                        "the rule's placement would be the object's last one, and the rule names no fallback room",
+                    )
+                    .with("rule", rule.qualified())
+                    .with("id", id.to_string()));
                 };
                 let fb = self.module_room(&rule.module, fb).await?;
                 self.rule_may_place(rule, id, fb, carrier, &types).await?;
@@ -468,11 +373,7 @@ impl Exec<'_> {
         for room in &leave {
             let path = anc_path(self.tx, self.tenant(), *room).await?;
             let places = one(&path);
-            for t in types
-                .iter()
-                .filter(|(_, implied)| !**implied)
-                .map(|(t, _)| t)
-            {
+            for t in types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t) {
                 if !carrier.subject.may(Art::Remove, t, &places) {
                     return Err(placement_denied(rule, Art::Remove, *room));
                 }
@@ -499,13 +400,7 @@ impl Exec<'_> {
 
     /// A rule `reparent` for object `id`: while it holds, the room at the end `room` hangs under
     /// the target; once it no longer holds, a room still hanging there goes to the fallback.
-    async fn apply_reparent(
-        &mut self,
-        rule: &Rule,
-        id: Uuid,
-        holds: bool,
-        carrier: &Ctx,
-    ) -> Result<()> {
+    async fn apply_reparent(&mut self, rule: &Rule, id: Uuid, holds: bool, carrier: &Ctx) -> Result<()> {
         let Some(end) = &rule.room else { return Ok(()) };
         let Some(room) = self.at_end(end, id).await?.into_iter().next() else {
             return Ok(());
@@ -555,32 +450,25 @@ impl Exec<'_> {
         let tenant = self.tenant();
         let alive = self
             .tx
-            .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &to])
+            .query_opt(
+                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                &[&tenant, &to],
+            )
             .await
             .map_err(db)?
             .is_some();
         if !alive {
             return Err(no_target(rule, id).with("room", to.to_string()));
         }
-        let (from, into) = (
-            self.parks_of_rooms(&[room]).await?,
-            self.parks_of_rooms(&[to]).await?,
-        );
+        let (from, into) = (self.parks_of_rooms(&[room]).await?, self.parks_of_rooms(&[to]).await?);
         if from != into {
-            return Err(BaseError::conflict(
-                "room.park_boundary",
-                "a room does not cross between the tree and a park room",
-            )
-            .with("id", room.to_string())
-            .with("rule", rule.qualified()));
+            return Err(BaseError::conflict("room.park_boundary", "a room does not cross between the tree and a park room")
+                .with("id", room.to_string())
+                .with("rule", rule.qualified()));
         }
         let (_, places) = self.live(room).await?;
         if !carrier.subject.may(Art::Remove, ROOM, &places) {
-            return Err(placement_denied(
-                rule,
-                Art::Remove,
-                parent.unwrap_or_default(),
-            ));
+            return Err(placement_denied(rule, Art::Remove, parent.unwrap_or_default()));
         }
         let path = anc_path(self.tx, tenant, to).await?;
         if !carrier.subject.may(Art::Place, ROOM, &one(&path)) {
@@ -598,23 +486,12 @@ impl Exec<'_> {
 
     /// The parent of a room (its ordinary placement).
     async fn parent_of_room(&self, room: Uuid) -> Result<Option<Uuid>> {
-        Ok(self
-            .placements(room)
-            .await?
-            .into_iter()
-            .find(|(_, o)| o.is_empty())
-            .map(|(r, _)| r))
+        Ok(self.placements(room).await?.into_iter().find(|(_, o)| o.is_empty()).map(|(r, _)| r))
     }
 
     /// The context of the first carrier of `module` (rules act as it).
     pub(crate) async fn carrier_ctx(&self, module: &str) -> Result<Ctx> {
-        let m = self
-            .m
-            .catalog
-            .modules
-            .iter()
-            .find(|m| m.name == module)
-            .ok_or_else(|| BaseError::internal("unknown module of a rule"))?;
+        let m = self.m.catalog.modules.iter().find(|m| m.name == module).ok_or_else(|| BaseError::internal("unknown module of a rule"))?;
         let Some(c) = m.carriers.first() else {
             return Err(BaseError::invalid(
                 "module.no_carrier",
@@ -622,10 +499,7 @@ impl Exec<'_> {
             )
             .with("module", module.to_string()));
         };
-        let account = self
-            .store
-            .module_carrier_on(self.tx, self.tenant(), module, &c.name)
-            .await?;
+        let account = self.store.module_carrier_on(self.tx, self.tenant(), module, &c.name).await?;
         let mut ctx = self.store.ctx_on(self.tx, self.tenant(), account).await?;
         ctx.order = self.ctx.order.clone();
         ctx.order.holder = Some(self.ctx.order.holder.unwrap_or(self.ctx.me()));
@@ -650,16 +524,10 @@ impl Exec<'_> {
             return e;
         }
         for key in ["room", "id", "via"] {
-            let Some(id) = e
-                .params
-                .get(key)
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-            else {
+            let Some(id) = e.params.get(key).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) else {
                 continue;
             };
-            let shown = self.new_objects.contains(&id)
-                || matches!(self.store.readable_on(self.tx, &*self.ctx, id).await, Ok(true));
+            let shown = self.new_objects.contains(&id) || matches!(self.store.readable_on(self.tx, &*self.ctx, id).await, Ok(true));
             if !shown {
                 e.params.remove(key);
             }
@@ -670,29 +538,18 @@ impl Exec<'_> {
     /// The objects the rules and assurances look at: those the order wrote or created, and those
     /// at a lookup end of a link it made or ended.
     fn rule_candidates(&self) -> Vec<Uuid> {
-        self.touched
-            .iter()
-            .chain(self.new_objects.iter())
-            .chain(self.ends.iter())
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        self.touched.iter().chain(self.new_objects.iter()).chain(self.ends.iter()).copied().collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     /// Whether a rule or an assurance looks at an object with types `ts`.
     fn rules_look_at(&self, ts: &BTreeSet<String>) -> bool {
         let ix = self.m.rules();
-        ix.rules.iter().any(|r| {
-            self.m.set_is_a(ts, &r.def.type_name)
-                || r.remote_steps()
-                    .iter()
-                    .any(|(_, via, _)| self.m.set_is_a(ts, via))
-        }) || (!ix.assurances.is_empty()
-            && (ix.assurances.iter().any(|a| self.m.set_is_a(ts, &a.def.per))
-                || [ROOM, ASSIGNMENT, GROUP_MEMBERSHIP, super::grants::GROUP]
-                    .iter()
-                    .any(|t| ts.contains(*t))))
+        ix.rules
+            .iter()
+            .any(|r| self.m.set_is_a(ts, &r.def.type_name) || r.remote_steps().iter().any(|(_, via, _)| self.m.set_is_a(ts, via)))
+            || (!ix.assurances.is_empty()
+                && (ix.assurances.iter().any(|a| self.m.set_is_a(ts, &a.def.per))
+                    || [ROOM, ASSIGNMENT, GROUP_MEMBERSHIP, super::grants::GROUP].iter().any(|t| ts.contains(*t))))
     }
 
     async fn settle_rules_inner(&mut self, lifecycle: bool) -> Result<()> {
@@ -719,28 +576,18 @@ impl Exec<'_> {
         // back over what it already passed
         if !lifecycle && !self.ctx.subject.kernel() && !state.pending.is_empty() {
             for ts in types.values() {
-                if let Some(t) = ts
-                    .iter()
-                    .find(|t| state.pending.contains(Model::module_of(t)))
-                {
+                if let Some(t) = ts.iter().find(|t| state.pending.contains(Model::module_of(t))) {
                     return Err(upgrade_pending(Model::module_of(t)));
                 }
                 if let Some(r) = ix.rules.iter().find(|r| {
                     state.pending.contains(&r.module)
-                        && (m.set_is_a(ts, &r.def.type_name)
-                            || r.remote_steps()
-                                .iter()
-                                .any(|(_, via, _)| m.set_is_a(ts, via)))
+                        && (m.set_is_a(ts, &r.def.type_name) || r.remote_steps().iter().any(|(_, via, _)| m.set_is_a(ts, via)))
                 }) {
                     return Err(upgrade_pending(&r.module));
                 }
             }
         }
-        let rules: Vec<&Rule> = ix
-            .rules
-            .iter()
-            .filter(|r| state.ready.contains(&r.module))
-            .collect();
+        let rules: Vec<&Rule> = ix.rules.iter().filter(|r| state.ready.contains(&r.module)).collect();
         let mut work: BTreeSet<(usize, Uuid)> = BTreeSet::new();
         if !rules.is_empty() {
             // objects holding placements of a rule (they may have lost the rule's type)
@@ -761,11 +608,7 @@ impl Exec<'_> {
                 // a far object of a step whose second end the order linked or unlinked (or that
                 // it deleted): the objects reaching it
                 for (a, via, b) in r.remote_steps() {
-                    let far: Vec<Uuid> = types
-                        .iter()
-                        .filter(|(_, ts)| m.set_is_a(*ts, via))
-                        .map(|(id, _)| *id)
-                        .collect();
+                    let far: Vec<Uuid> = types.iter().filter(|(_, ts)| m.set_is_a(*ts, via)).map(|(id, _)| *id).collect();
                     for x in self.end_changed(b, &far).await? {
                         for o in self.holders_towards(a, x).await? {
                             work.insert((i, o));
@@ -791,11 +634,7 @@ impl Exec<'_> {
         }
         // the assurances see the state after the rules: a room a rule hung elsewhere counts
         let after = self.rule_candidates();
-        let types = if after.len() == cand.len() {
-            types
-        } else {
-            self.types_of_many(&after).await?
-        };
+        let types = if after.len() == cand.len() { types } else { self.types_of_many(&after).await? };
         self.check_assurances(&state, &types).await
     }
 
@@ -804,45 +643,40 @@ impl Exec<'_> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let def = self
-            .m
-            .ref_def(&e.reference)
-            .ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
+        let def = self.m.ref_def(&e.reference).ok_or_else(|| BaseError::internal("unknown reference of a rule"))?;
         let (this, _) = e.columns();
         let sql = format!(
             "SELECT {this} FROM {} WHERE tenant_id=$1 AND {this} = ANY($2) AND (valid_from=$3 OR valid_to=$3) \
              UNION SELECT object_id FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_from=$3 AND deleted_at IS NOT NULL",
             ref_table(def)
         );
-        Ok(self
-            .tx
-            .query(&sql, &[&self.tenant(), &ids, &self.txn])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        Ok(self.tx.query(&sql, &[&self.tenant(), &ids, &self.txn]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 
     /// The rooms whose subtree or ancestors an order's change of rights or rooms reaches: rooms
     /// it hung elsewhere (or into the tree), the rooms of assignments it wrote, and the rooms of
     /// the assignments of a group whose members it changed (and of the groups above it). A room
     /// whose attributes alone changed reaches nothing.
-    async fn changed_rooms(
-        &self,
-        types: &HashMap<Uuid, BTreeSet<String>>,
-    ) -> Result<BTreeSet<Uuid>> {
+    async fn changed_rooms(&self, types: &HashMap<Uuid, BTreeSet<String>>) -> Result<BTreeSet<Uuid>> {
         let tenant = self.tenant();
         let mut rooms = BTreeSet::new();
         let mut groups: Vec<Uuid> = vec![];
-        let written: Vec<Uuid> = types
-            .iter()
-            .filter(|(id, ts)| ts.contains(ROOM) && !self.new_objects.contains(*id))
-            .map(|(id, _)| *id)
-            .collect();
+        let written: Vec<Uuid> =
+            types.iter().filter(|(id, ts)| ts.contains(ROOM) && !self.new_objects.contains(*id)).map(|(id, _)| *id).collect();
         if !written.is_empty() {
             if let Some(def) = self.m.ref_def(super::ROOM_PARENT) {
-                for r in self.tx.query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND (valid_from=$3 OR valid_to=$3)", ref_table(def)), &[&tenant, &written, &self.txn]).await.map_err(db)? {
+                for r in self
+                    .tx
+                    .query(
+                        &format!(
+                            "SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND (valid_from=$3 OR valid_to=$3)",
+                            ref_table(def)
+                        ),
+                        &[&tenant, &written, &self.txn],
+                    )
+                    .await
+                    .map_err(db)?
+                {
                     rooms.insert(r.get(0));
                 }
             }
@@ -854,11 +688,19 @@ impl Exec<'_> {
                 }
             }
             if ts.contains(GROUP_MEMBERSHIP) {
-                let def = self
-                    .m
-                    .ref_def(MEMBERSHIP_GROUP)
-                    .ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?;
-                for r in self.tx.query(&format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND (valid_to IS NULL OR valid_to=$3)", ref_table(def)), &[&tenant, id, &self.txn]).await.map_err(db)? {
+                let def = self.m.ref_def(MEMBERSHIP_GROUP).ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?;
+                for r in self
+                    .tx
+                    .query(
+                        &format!(
+                            "SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND (valid_to IS NULL OR valid_to=$3)",
+                            ref_table(def)
+                        ),
+                        &[&tenant, id, &self.txn],
+                    )
+                    .await
+                    .map_err(db)?
+                {
                     groups.push(r.get(0));
                 }
             }
@@ -870,10 +712,7 @@ impl Exec<'_> {
             let up = self.groups_up(&groups).await?;
             for r in self
                 .tx
-                .query(
-                    "SELECT room_id FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)",
-                    &[&tenant, &up],
-                )
+                .query("SELECT room_id FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&tenant, &up])
                 .await
                 .map_err(db)?
             {
@@ -885,30 +724,16 @@ impl Exec<'_> {
 
     /// The groups and the groups they are members of, transitively.
     async fn groups_up(&self, start: &[Uuid]) -> Result<Vec<Uuid>> {
-        let member = ref_table(
-            self.m
-                .ref_def(MEMBERSHIP_MEMBER)
-                .ok_or_else(|| BaseError::internal("catalog lacks the membership's member"))?,
-        );
-        let group = ref_table(
-            self.m
-                .ref_def(MEMBERSHIP_GROUP)
-                .ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?,
-        );
+        let member =
+            ref_table(self.m.ref_def(MEMBERSHIP_MEMBER).ok_or_else(|| BaseError::internal("catalog lacks the membership's member"))?);
+        let group = ref_table(self.m.ref_def(MEMBERSHIP_GROUP).ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?);
         let sql = format!(
             "WITH RECURSIVE c(id) AS (SELECT unnest($2::uuid[]) UNION \
              SELECT g.b_id FROM c JOIN {member} mm ON mm.tenant_id=$1 AND mm.b_id=c.id AND mm.valid_to IS NULL \
              JOIN {group} g ON g.tenant_id=$1 AND g.a_id=mm.a_id AND g.valid_to IS NULL \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=mm.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL) SELECT id FROM c"
         );
-        Ok(self
-            .tx
-            .query(&sql, &[&self.tenant(), &start])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        Ok(self.tx.query(&sql, &[&self.tenant(), &start]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 
     /// The holders and everyone in them: members of groups, transitively.
@@ -916,30 +741,16 @@ impl Exec<'_> {
         if start.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let member = ref_table(
-            self.m
-                .ref_def(MEMBERSHIP_MEMBER)
-                .ok_or_else(|| BaseError::internal("catalog lacks the membership's member"))?,
-        );
-        let group = ref_table(
-            self.m
-                .ref_def(MEMBERSHIP_GROUP)
-                .ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?,
-        );
+        let member =
+            ref_table(self.m.ref_def(MEMBERSHIP_MEMBER).ok_or_else(|| BaseError::internal("catalog lacks the membership's member"))?);
+        let group = ref_table(self.m.ref_def(MEMBERSHIP_GROUP).ok_or_else(|| BaseError::internal("catalog lacks the membership's group"))?);
         let sql = format!(
             "WITH RECURSIVE c(id) AS (SELECT unnest($2::uuid[]) UNION \
              SELECT mm.b_id FROM c JOIN {group} g ON g.tenant_id=$1 AND g.b_id=c.id AND g.valid_to IS NULL \
              JOIN {member} mm ON mm.tenant_id=$1 AND mm.a_id=g.a_id AND mm.valid_to IS NULL \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=g.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL) SELECT id FROM c"
         );
-        Ok(self
-            .tx
-            .query(&sql, &[&self.tenant(), &start])
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+        Ok(self.tx.query(&sql, &[&self.tenant(), &start]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
     }
 
     /// Check the assurances for the objects of their types the order created or whose ends of
@@ -947,39 +758,24 @@ impl Exec<'_> {
     /// rights reach. Assurances of a module whose rules run is still to come or going on count
     /// too (so that the run does not miss what orders change meanwhile), unless the module is
     /// held for a broken assurance (then the next run checks the whole stock again).
-    async fn check_assurances(
-        &mut self,
-        state: &RuleState,
-        types: &HashMap<Uuid, BTreeSet<String>>,
-    ) -> Result<()> {
+    async fn check_assurances(&mut self, state: &RuleState, types: &HashMap<Uuid, BTreeSet<String>>) -> Result<()> {
         let m: &Model = self.m;
-        let list: Vec<&Assurance> = m
-            .rules()
-            .assurances
-            .iter()
-            .filter(|a| state.ready.contains(&a.module) || state.pending.contains(&a.module))
-            .collect();
+        let list: Vec<&Assurance> =
+            m.rules().assurances.iter().filter(|a| state.ready.contains(&a.module) || state.pending.contains(&a.module)).collect();
         if list.is_empty() {
             return Ok(());
         }
         let changed = self.changed_rooms(types).await?;
         let mut todo: BTreeSet<(usize, Uuid)> = BTreeSet::new();
         for (i, a) in list.iter().enumerate() {
-            let ids: Vec<Uuid> = types
-                .iter()
-                .filter(|(_, ts)| m.set_is_a(*ts, &a.def.per))
-                .map(|(id, _)| *id)
-                .collect();
+            let ids: Vec<Uuid> = types.iter().filter(|(_, ts)| m.set_is_a(*ts, &a.def.per)).map(|(id, _)| *id).collect();
             if ids.is_empty() {
                 continue;
             }
             for id in ids.iter().filter(|id| self.new_objects.contains(*id)) {
                 todo.insert((i, *id));
             }
-            for e in [Some(&a.room), a.requires.as_ref(), a.excludes.as_ref()]
-                .into_iter()
-                .flatten()
-            {
+            for e in [Some(&a.room), a.requires.as_ref(), a.excludes.as_ref()].into_iter().flatten() {
                 for id in self.end_changed(e, &ids).await? {
                     todo.insert((i, id));
                 }
@@ -1020,22 +816,14 @@ impl Exec<'_> {
                 if held.contains(&a.module) {
                     continue;
                 }
-                let def = self
-                    .m
-                    .ref_def(&a.room.reference)
-                    .ok_or_else(|| BaseError::internal("unknown reference of an assurance"))?;
+                let def = self.m.ref_def(&a.room.reference).ok_or_else(|| BaseError::internal("unknown reference of an assurance"))?;
                 let (this, other) = a.room.columns();
                 let sql = format!(
                     "SELECT l.{this} FROM {t} l JOIN room_anc x ON x.tenant_id=l.tenant_id AND x.room_id=l.{other} AND x.anc_id = ANY($2) WHERE l.tenant_id=$1 AND l.valid_to IS NULL \
                      UNION SELECT l.{this} FROM {t} l JOIN room_anc x ON x.tenant_id=l.tenant_id AND x.anc_id=l.{other} AND x.room_id = ANY($2) WHERE l.tenant_id=$1 AND l.valid_to IS NULL",
                     t = ref_table(def)
                 );
-                for r in self
-                    .tx
-                    .query(&sql, &[&self.tenant(), &rooms])
-                    .await
-                    .map_err(db)?
-                {
+                for r in self.tx.query(&sql, &[&self.tenant(), &rooms]).await.map_err(db)? {
                     todo.insert((i, r.get(0)));
                 }
             }
@@ -1079,20 +867,11 @@ impl Exec<'_> {
             return Ok(Scope::default());
         }
         let tenant = self.tenant();
-        let paths: Vec<String> = self
-            .m
-            .catalog
-            .modules
-            .iter()
-            .find(|m| m.name == a.module)
-            .map(|m| m.tree_rooms().cloned().collect())
-            .unwrap_or_default();
+        let paths: Vec<String> =
+            self.m.catalog.modules.iter().find(|m| m.name == a.module).map(|m| m.tree_rooms().cloned().collect()).unwrap_or_default();
         let module_rooms: BTreeSet<Uuid> = self
             .tx
-            .query(
-                "SELECT room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)",
-                &[&tenant, &paths],
-            )
+            .query("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &paths])
             .await
             .map_err(db)?
             .iter()
@@ -1125,22 +904,13 @@ impl Exec<'_> {
                 }
             }
         }
-        Ok(Scope {
-            module_rooms,
-            fixed,
-        })
+        Ok(Scope { module_rooms, fixed })
     }
 
     /// The holders of a profile of the module (`profile`: that one, else any of `prefix`) whose
     /// assignment lies in `rooms`, or that holds it with `profileRooms` and a right of it acts at
     /// one of `rooms`.
-    async fn assigned_in(
-        &self,
-        scope: &Scope,
-        profile: Option<&str>,
-        prefix: &str,
-        rooms: &[Uuid],
-    ) -> Result<Vec<Uuid>> {
+    async fn assigned_in(&self, scope: &Scope, profile: Option<&str>, prefix: &str, rooms: &[Uuid]) -> Result<Vec<Uuid>> {
         let tenant = self.tenant();
         let mut out: Vec<Uuid> = self
             .tx
@@ -1157,9 +927,7 @@ impl Exec<'_> {
         let fixed: Vec<String> = scope
             .fixed
             .iter()
-            .filter(|(p, at)| {
-                profile.is_none_or(|q| q == p.as_str()) && at.iter().any(|r| rooms.contains(r))
-            })
+            .filter(|(p, at)| profile.is_none_or(|q| q == p.as_str()) && at.iter().any(|r| rooms.contains(r)))
             .map(|(p, _)| p.clone())
             .collect();
         if !fixed.is_empty() {
@@ -1189,23 +957,17 @@ impl Exec<'_> {
             return Ok(());
         };
         let violated = |why: &str| {
-            BaseError::conflict(
-                "assurance.violated",
-                "the order breaks an assurance of a module",
-            )
-            .with("assurance", a.qualified())
-            .with("room", room.to_string())
-            .with("id", v.to_string())
-            .with("reason", why.to_string())
+            BaseError::conflict("assurance.violated", "the order breaks an assurance of a module")
+                .with("assurance", a.qualified())
+                .with("room", room.to_string())
+                .with("id", v.to_string())
+                .with("reason", why.to_string())
         };
         if let Some(req) = &a.requires {
             for q in self.at_end(req, v).await? {
                 let below = self
                     .tx
-                    .query_opt(
-                        "SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3",
-                        &[&tenant, &q, &room],
-                    )
+                    .query_opt("SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&tenant, &q, &room])
                     .await
                     .map_err(db)?
                     .is_some();
@@ -1219,18 +981,13 @@ impl Exec<'_> {
             // holding: an assignment of the profile at the object's room or below it
             let subtree: Vec<Uuid> = self
                 .tx
-                .query(
-                    "SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2",
-                    &[&tenant, &room],
-                )
+                .query("SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2", &[&tenant, &room])
                 .await
                 .map_err(db)?
                 .iter()
                 .map(|r| r.get(0))
                 .collect();
-            let holders = self
-                .assigned_in(scope, Some(profile), &prefix, &subtree)
-                .await?;
+            let holders = self.assigned_in(scope, Some(profile), &prefix, &subtree).await?;
             if holders.is_empty() {
                 return Ok(());
             }
@@ -1240,16 +997,17 @@ impl Exec<'_> {
                 // ancestors up to the topmost room the module declares on the way (the root never)
                 let mut circle: Vec<Uuid> = self
                     .tx
-                    .query(
-                        "SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2",
-                        &[&tenant, &e],
-                    )
+                    .query("SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2", &[&tenant, &e])
                     .await
                     .map_err(db)?
                     .iter()
                     .map(|r| r.get(0))
                     .collect();
-                let ups: Vec<Uuid> = self.tx.query("SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND depth > 0 ORDER BY depth", &[&tenant, &e]).await.map_err(db)?
+                let ups: Vec<Uuid> = self
+                    .tx
+                    .query("SELECT anc_id FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND depth > 0 ORDER BY depth", &[&tenant, &e])
+                    .await
+                    .map_err(db)?
                     .iter()
                     .map(|r| r.get::<_, Uuid>(0))
                     .take_while(|r| *r != self.ctx.root)
@@ -1261,10 +1019,7 @@ impl Exec<'_> {
                 let reach = self.assigned_in(scope, None, &prefix, &circle).await?;
                 let reaching = self.members_down(&reach).await?;
                 for x in holding.intersection(&reaching) {
-                    if !types_of(self.tx, tenant, *x, None)
-                        .await?
-                        .contains_key(super::grants::GROUP)
-                    {
+                    if !types_of(self.tx, tenant, *x, None).await?.contains_key(super::grants::GROUP) {
                         return Err(violated("excludes"));
                     }
                 }
@@ -1305,19 +1060,9 @@ impl Exec<'_> {
                 continue;
             }
             if !self.acts_for(&r.module).await? {
-                let mut e = BaseError::conflict(
-                    "placement.end_reserved",
-                    "only the module's carrier sets this room end",
-                )
-                .with(
-                    if r.kind == "rule" {
-                        "rule"
-                    } else {
-                        "assurance"
-                    },
-                    r.name.clone(),
-                )
-                .with("end", r.end.clone());
+                let mut e = BaseError::conflict("placement.end_reserved", "only the module's carrier sets this room end")
+                    .with(if r.kind == "rule" { "rule" } else { "assurance" }, r.name.clone())
+                    .with("end", r.end.clone());
                 e = e.hint("use the module's operation for this");
                 return Err(e);
             }
@@ -1333,14 +1078,13 @@ impl Exec<'_> {
                 continue;
             };
             // the room is at the side of the reference that points at rooms
-            let col_room = if def.target.type_name == ROOM {
-                "b_id"
-            } else {
-                "a_id"
-            };
+            let col_room = if def.target.type_name == ROOM { "b_id" } else { "a_id" };
             let linked = self
                 .tx
-                .query_opt(&format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {col_room}=$2 AND valid_to IS NULL LIMIT 1", ref_table(def)), &[&self.tenant(), &room])
+                .query_opt(
+                    &format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {col_room}=$2 AND valid_to IS NULL LIMIT 1", ref_table(def)),
+                    &[&self.tenant(), &room],
+                )
                 .await
                 .map_err(db)?
                 .is_some();
@@ -1353,14 +1097,7 @@ impl Exec<'_> {
                         "placement.end_reserved",
                         "the room is the target of a room end only the module's carrier sets",
                     )
-                    .with(
-                        if r.kind == "rule" {
-                            "rule"
-                        } else {
-                            "assurance"
-                        },
-                        r.name.clone(),
-                    )
+                    .with(if r.kind == "rule" { "rule" } else { "assurance" }, r.name.clone())
                     .with("end", r.end.clone())
                     .with("room", room.to_string()));
                 }
@@ -1371,40 +1108,19 @@ impl Exec<'_> {
 
     /// A rules run over objects `ids` for the rules of `module` (see [`crate::rules_run`]). The
     /// context is the module's carrier.
-    pub(crate) async fn rules_batch(
-        &mut self,
-        module: &str,
-        ids: &[Uuid],
-        mode: Mode,
-    ) -> Result<()> {
+    pub(crate) async fn rules_batch(&mut self, module: &str, ids: &[Uuid], mode: Mode) -> Result<()> {
         let carrier = self.ctx.clone();
-        let rules: Vec<Rule> = self
-            .m
-            .rules()
-            .rules
-            .iter()
-            .filter(|r| r.module == module)
-            .cloned()
-            .collect();
+        let rules: Vec<Rule> = self.m.rules().rules.iter().filter(|r| r.module == module).cloned().collect();
         let known: BTreeSet<String> = rules.iter().map(|r| r.origin.clone()).collect();
         let prefix = format!("rule:{module}:");
         for id in ids {
             // placements of rules the module no longer has: they end; the last one of an object
             // stays as an ordinary placement
             if mode == Mode::Withdraw {
-                let gone: Vec<(Uuid, String)> = self
-                    .placements(*id)
-                    .await?
-                    .into_iter()
-                    .filter(|(_, o)| o.starts_with(&prefix) && !known.contains(o))
-                    .collect();
+                let gone: Vec<(Uuid, String)> =
+                    self.placements(*id).await?.into_iter().filter(|(_, o)| o.starts_with(&prefix) && !known.contains(o)).collect();
                 for (room, origin) in gone {
-                    let rest = self
-                        .placements(*id)
-                        .await?
-                        .into_iter()
-                        .filter(|(r, o)| !(*r == room && *o == origin))
-                        .count();
+                    let rest = self.placements(*id).await?.into_iter().filter(|(r, o)| !(*r == room && *o == origin)).count();
                     self.lock_placing(&[*id]).await?;
                     if rest == 0 {
                         self.add_placement(*id, room, "").await?;

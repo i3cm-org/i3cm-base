@@ -3,8 +3,8 @@
 //! `cargo test -p i3cm-cli --test fuse -- --ignored --test-threads 1`).
 
 mod common;
-use i3cm_tools::{project, Named, Slot};
 use common::*;
+use i3cm_tools::{Named, Slot, project};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -21,7 +21,11 @@ fn mount(env: &Env, name: &str, ttl: &str) -> (PathBuf, Child) {
         .unwrap();
     let key = format!(" {} ", mp.display());
     for _ in 0..100 {
-        if std::fs::read_to_string("/proc/self/mountinfo").unwrap().lines().any(|l| l.contains(&key) && (l.contains(" - fuse.i3cm ") || l.contains(" - fuse i3cm "))) {
+        if std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(&key) && (l.contains(" - fuse.i3cm ") || l.contains(" - fuse i3cm ")))
+        {
             return (mp, child);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -77,7 +81,8 @@ fn requests_grow_with_directories_not_files() {
 /// Compare the mounted tree below `fs` with the API, `depth` levels deep.
 fn compare(env: &Env, aspect: &str, node: &str, fs: &Path, depth: u32, seen: &mut u64) {
     let children = rt().block_on(env.admin.aspect_children(aspect, node)).unwrap();
-    let named: Vec<Named> = children.iter().map(|c| Named { name: &c.name, file: c.file, fallback: c.fallback_name.as_deref(), key: &c.node }).collect();
+    let named: Vec<Named> =
+        children.iter().map(|c| Named { name: &c.name, file: c.file, fallback: c.fallback_name.as_deref(), key: &c.node }).collect();
     let expected = project(&named);
     let mut want: Vec<&str> = expected.iter().map(|e| e.0.as_str()).collect();
     let mut got: Vec<String> = std::fs::read_dir(fs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -98,7 +103,9 @@ fn compare(env: &Env, aspect: &str, node: &str, fs: &Path, depth: u32, seen: &mu
             Slot::Index(i) | Slot::File(i) => {
                 let c = &children[i];
                 let api = match slot {
-                    Slot::Index(i) => rt().block_on(env.admin.aspect_index(aspect, &c.node, i3cm_tools::dir_name(&expected, *i))).unwrap().into_bytes(),
+                    Slot::Index(i) => {
+                        rt().block_on(env.admin.aspect_index(aspect, &c.node, i3cm_tools::dir_name(&expected, *i))).unwrap().into_bytes()
+                    }
                     _ => rt().block_on(env.admin.aspect_file(aspect, &c.node, &c.display_name)).unwrap(),
                 };
                 let bytes = std::fs::read(&p).unwrap();
@@ -106,7 +113,9 @@ fn compare(env: &Env, aspect: &str, node: &str, fs: &Path, depth: u32, seen: &mu
                 assert_eq!(meta.len(), bytes.len() as u64, "size of {}", p.display());
                 // an index under another name than the listing assumed (collision) has its own inode
                 let want = match slot {
-                    Slot::Index(i) if i3cm_tools::dir_name(&expected, *i) != Some(c.name.as_str()) => Some(i3cm_tools::ino(&["i", aspect, &c.node, i3cm_tools::dir_name(&expected, *i).unwrap()])),
+                    Slot::Index(i) if i3cm_tools::dir_name(&expected, *i) != Some(c.name.as_str()) => {
+                        Some(i3cm_tools::ino(&["i", aspect, &c.node, i3cm_tools::dir_name(&expected, *i).unwrap()]))
+                    }
                     _ => c.ino,
                 };
                 assert_eq!(Some(meta.ino()), want, "inode of {}", p.display());
@@ -125,7 +134,8 @@ fn the_driver_reproduces_the_api() {
     env.init();
     let (mp, child) = mount(&env, "mnt2", "600");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut root: Vec<String> = std::fs::read_dir(&mp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut root: Vec<String> =
+            std::fs::read_dir(&mp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         root.sort();
         for a in ["_id", "_type", "sample:mailbox", "sample:recipients"] {
             assert!(root.contains(&a.to_string()) && root.contains(&format!("{a}.md")), "{root:?}");
@@ -140,13 +150,26 @@ fn the_driver_reproduces_the_api() {
         let day = mp.join("sample:mailbox/2026-11-20");
         let mail = std::fs::read_dir(&day).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
         let name = mail.file_name().unwrap().to_string_lossy().into_owned();
-        let other = std::fs::read_dir(mp.join("sample:recipients")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).map(|g| g.join(&name)).find(|p| p.exists()).unwrap();
+        let other = std::fs::read_dir(mp.join("sample:recipients"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .map(|g| g.join(&name))
+            .find(|p| p.exists())
+            .unwrap();
         assert_eq!(std::fs::metadata(mail.join("mail.md")).unwrap().ino(), std::fs::metadata(other.join("mail.md")).unwrap().ino());
         let found = sh(&format!("find '{}' -samefile '{}'", mp.join("sample:recipients").display(), mail.join("mail.md").display()));
         assert_eq!(found.lines().count(), 1, "{found}");
 
         // an object by its id
-        let id = rt().block_on(env.admin.aspect_children("sample:mailbox", &rt().block_on(env.admin.aspect_children("sample:mailbox", "")).unwrap()[0].node)).unwrap()[0].id.unwrap();
+        let id = rt()
+            .block_on(
+                env.admin
+                    .aspect_children("sample:mailbox", &rt().block_on(env.admin.aspect_children("sample:mailbox", "")).unwrap()[0].node),
+            )
+            .unwrap()[0]
+            .id
+            .unwrap();
         assert!(std::fs::read_to_string(mp.join(format!("_id/{id}/mail.md"))).unwrap().starts_with("# Hallo"));
         assert!(std::fs::read_to_string(mp.join(format!("_id/{id}.md"))).unwrap().contains(&format!("_id: \"{id}\"")));
 
@@ -173,7 +196,6 @@ fn the_driver_reproduces_the_api() {
     }
 }
 
-
 /// Writing: texts, the front matter of an index, new files in a folder with
 /// `dropType`, `sed -i` on the server; a rejected write leaves a message in `/.i3cm-errors`.
 #[test]
@@ -189,7 +211,12 @@ fn writing_through_the_mount() {
         mails.sort();
         let mail = mails[0].clone();
         let name = mail.file_name().unwrap().to_string_lossy().into_owned();
-        let node = rt().block_on(env.admin.aspect_children("sample:mailbox", &rt().block_on(env.admin.aspect_children("sample:mailbox", "")).unwrap()[0].node)).unwrap();
+        let node = rt()
+            .block_on(
+                env.admin
+                    .aspect_children("sample:mailbox", &rt().block_on(env.admin.aspect_children("sample:mailbox", "")).unwrap()[0].node),
+            )
+            .unwrap();
         let id = node.iter().find(|n| n.name == name).unwrap().id.unwrap();
         // a text
         std::fs::write(mail.join("mail.md"), b"# Neu\n").unwrap();
@@ -203,7 +230,11 @@ fn writing_through_the_mount() {
         let obj = rt().block_on(env.admin.get_object(id, None)).unwrap();
         assert_eq!(obj.parts.iter().find(|p| p.type_name == "sample:Mail").unwrap().attributes["subject"], serde_json::json!("Geaendert"));
         // a rejected write: I/O error, message in /.i3cm-errors, nothing stored
-        let idx2 = std::fs::read_dir(&day).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().map(|e| e == "md").unwrap_or(false) && p.to_string_lossy().contains("Geaendert")).unwrap();
+        let idx2 = std::fs::read_dir(&day)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().map(|e| e == "md").unwrap_or(false) && p.to_string_lossy().contains("Geaendert"))
+            .unwrap();
         let s2 = std::fs::read_to_string(&idx2).unwrap();
         let bad = s2.replacen("_id: ", "_id: \"x\"\n_old: ", 1);
         // the error comes with fsync or close (std::fs::write ignores errors on close)
@@ -217,7 +248,11 @@ fn writing_through_the_mount() {
         let errors = std::fs::read_to_string(mp.join(".i3cm-errors")).unwrap();
         assert!(errors.contains("reserved"), "{errors}");
         // a new file in the attachments folder becomes an attachment
-        let mail = std::fs::read_dir(&day).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir() && p.to_string_lossy().contains("Geaendert")).unwrap();
+        let mail = std::fs::read_dir(&day)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir() && p.to_string_lossy().contains("Geaendert"))
+            .unwrap();
         let folder = std::fs::read_dir(&mail).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
         std::fs::write(folder.join("neu.pdf"), b"%PDF neu").unwrap();
         let ends = rt().block_on(env.admin.ends(id, "attachments", 100, 0)).unwrap();

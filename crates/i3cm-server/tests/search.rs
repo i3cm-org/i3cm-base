@@ -2,11 +2,11 @@
 //! caller may read, the index is rebuilt in batches, and `grep -w` narrows its files with it.
 
 use i3cm_client::{Client, Order, SearchQuery};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -66,13 +66,23 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": texts}))
         .unwrap()
     };
-    c.types.push(ty("s:Page", json!([at("title", None), at("status", Some("B")), at("code", None)]), &[], &["s:body", "s:render", "s:secret"]));
+    c.types.push(ty(
+        "s:Page",
+        json!([at("title", None), at("status", Some("B")), at("code", None)]),
+        &[],
+        &["s:body", "s:render", "s:secret"],
+    ));
     let mut sub: i3cm_core::catalog::TypeDef = ty("s:SubPage", json!([at("sub", Some("B"))]), &[], &[]);
     sub.extends = Some("s:Page".into());
     c.types.push(sub);
     c.types.push(ty("s:Note", json!([at("title", Some("A"))]), &[], &[]));
     c.types.push(ty("s:Memo", json!([at("memo", Some("B"))]), &["s:Page"], &["s:memotext"]));
-    for (name, owner, derived, search) in [("s:body", "s:Page", false, true), ("s:render", "s:Page", true, true), ("s:secret", "s:Page", false, false), ("s:memotext", "s:Memo", false, true)] {
+    for (name, owner, derived, search) in [
+        ("s:body", "s:Page", false, true),
+        ("s:render", "s:Page", true, true),
+        ("s:secret", "s:Page", false, false),
+        ("s:memotext", "s:Memo", false, true),
+    ] {
         let mut t = json!({"name": name, "mediaType": "text/markdown", "owner": owner, "grep": true, "derived": derived});
         if !search {
             t["search"] = json!(false);
@@ -113,7 +123,11 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-search-{}", Uuid::new_v4()))).unwrap();
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-search-{}", Uuid::new_v4())))
+        .unwrap();
     let name = format!("t-{}", Uuid::new_v4());
     let init = store.init_tenant(&name, "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -136,7 +150,10 @@ async fn rebuilt(e: &Env) {
     for _ in 0..200 {
         e.store.reindex_all().await.unwrap();
         let open: bool = c
-            .query_one("SELECT EXISTS (SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope <> 'poisoned' AND finished_at IS NULL)", &[&e.tenant])
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope <> 'poisoned' AND finished_at IS NULL)",
+                &[&e.tenant],
+            )
             .await
             .unwrap()
             .get(0);
@@ -162,7 +179,11 @@ async fn ids(c: &Client, query: SearchQuery) -> Vec<Uuid> {
 impl Env {
     async fn user(&self, profile: &str, room: Option<Uuid>) -> Client {
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         match room {
             Some(r) => self.admin.assign_in(profile, id, r).await.unwrap(),
@@ -243,12 +264,14 @@ async fn hits_and_counts_follow_the_rights() {
     assert_eq!(ids(&full, q("osprey")).await, vec![in_a]);
     // the placement in room sa goes: no hit, the index untouched
     let c = sql().await;
-    let before: i64 = c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &in_a]).await.unwrap().get(0);
+    let before: i64 =
+        c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &in_a]).await.unwrap().get(0);
     let mut o = Order::new();
     o.move_to(in_a, sb);
     e.admin.order(&o).await.unwrap();
     assert_eq!(ids(&sa_reader, q("marmot")).await, Vec::<Uuid>::new());
-    let after: i64 = c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &in_a]).await.unwrap().get(0);
+    let after: i64 =
+        c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &in_a]).await.unwrap().get(0);
     assert_eq!(before, after);
 }
 
@@ -283,7 +306,12 @@ async fn deleted_detached_attached_and_purged() {
     let rows = |t: &'static str| {
         let c = &c;
         let (tenant, p) = (e.tenant, p);
-        async move { c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2 AND type=$3", &[&tenant, &p, &t]).await.unwrap().get::<_, i64>(0) }
+        async move {
+            c.query_one("SELECT count(*) FROM search_doc WHERE tenant_id=$1 AND object_id=$2 AND type=$3", &[&tenant, &p, &t])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
     };
     let mut o = Order::new();
     o.attach(p, "s:Memo", json!({"memo": "ferret"}));
@@ -301,7 +329,9 @@ async fn deleted_detached_attached_and_purged() {
     e.admin.order(&o).await.unwrap();
     assert_eq!(ids(&e.admin, q("badger")).await, Vec::<Uuid>::new());
     assert!(rows("s:Page").await > 0);
-    c.execute("UPDATE object_state SET deleted_at=NULL WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &p]).await.unwrap();
+    c.execute("UPDATE object_state SET deleted_at=NULL WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &p])
+        .await
+        .unwrap();
     assert_eq!(ids(&e.admin, q("badger")).await, vec![p]);
     // purged: no rows
     e.store.purge_object(&e.name, p, Some(&e.name), "test").await.unwrap();
@@ -403,7 +433,12 @@ async fn a_rebuild_resumes_and_keeps_concurrent_writes() {
     let tx = c.transaction().await.unwrap();
     tx.execute("SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope='' FOR UPDATE", &[&e.tenant]).await.unwrap();
     tx.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
-    tx.execute("UPDATE search_state SET cursor=$2, done=1, total=4, finished_at=NULL WHERE tenant_id=$1 AND scope=''", &[&e.tenant, &pages[0]]).await.unwrap();
+    tx.execute(
+        "UPDATE search_state SET cursor=$2, done=1, total=4, finished_at=NULL WHERE tenant_id=$1 AND scope=''",
+        &[&e.tenant, &pages[0]],
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     // written while the rebuild is open
     let mut o = Order::new();
@@ -441,8 +476,15 @@ async fn pages_follow_the_marker() {
     let err = e.admin.search(&SearchQuery { after: first.next.clone(), ..q("beaver") }).await.unwrap_err();
     assert_eq!(err.error_id(), Some("search.bad_cursor"));
     assert_eq!(e.admin.search(&q("  ")).await.unwrap_err().error_id(), Some("search.missing_query"));
-    assert_eq!(e.admin.search(&SearchQuery { where_: Some("status = 'x'".into()), ..q("otter") }).await.unwrap_err().error_id(), Some("search.where_needs_type"));
-    let w = e.admin.search(&SearchQuery { types: Some("s:Page".into()), where_: Some("title = 'otter 3'".into()), ..q("otter") }).await.unwrap();
+    assert_eq!(
+        e.admin.search(&SearchQuery { where_: Some("status = 'x'".into()), ..q("otter") }).await.unwrap_err().error_id(),
+        Some("search.where_needs_type")
+    );
+    let w = e
+        .admin
+        .search(&SearchQuery { types: Some("s:Page".into()), where_: Some("title = 'otter 3'".into()), ..q("otter") })
+        .await
+        .unwrap();
     assert_eq!(w.body["total"], 1, "{}", w.body);
 }
 
@@ -454,7 +496,8 @@ async fn compound_words_or_a_visible_fallback() {
     let p = e.page(None, json!({"title": "Eingangsrechnung März"}), Some("Die Eingangsrechnung liegt vor.")).await;
     let page = e.admin.search(&q("Rechnung")).await.unwrap();
     let fallback = page.body["warnings"].as_array().map(|w| w.iter().any(|x| x["id"] == "config.fallback")).unwrap_or(false);
-    let has_dict: bool = sql().await.query_one("SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname='german_compound')", &[]).await.unwrap().get(0);
+    let has_dict: bool =
+        sql().await.query_one("SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname='german_compound')", &[]).await.unwrap().get(0);
     if has_dict {
         assert!(!fallback, "{}", page.body);
         assert_eq!(ids(&e.admin, q("Rechnung")).await, vec![p]);
@@ -580,7 +623,11 @@ async fn an_open_rebuild_of_some_types_is_visible() {
     c.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
     e.store.queue_reindex(e.tenant, Some(vec!["s:Page".into()]), false, true).await.unwrap();
     let page = e.admin.search(&q("anything")).await.unwrap();
-    let still_open: bool = c.query_one("SELECT finished_at IS NULL FROM search_state WHERE tenant_id=$1 AND scope='s:Page'", &[&e.tenant]).await.unwrap().get(0);
+    let still_open: bool = c
+        .query_one("SELECT finished_at IS NULL FROM search_state WHERE tenant_id=$1 AND scope='s:Page'", &[&e.tenant])
+        .await
+        .unwrap()
+        .get(0);
     if still_open {
         assert_eq!(page.body["rebuilding"], true, "{}", page.body);
     }

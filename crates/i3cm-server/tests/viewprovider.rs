@@ -3,9 +3,9 @@
 //! on the tenant's state; the declared default view is the fallback. The example module's
 //! `example:Note` names `describeNote` as its provider.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -102,7 +102,8 @@ impl Env {
         let (cat, dir) = example();
         let data = std::env::temp_dir().join(format!("i3cm-vp-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
+        let rt =
+            i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         let init = store.init_tenant(&format!("vp-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let e = Env { base: format!("http://{addr}"), token: init.token, http: reqwest::Client::new() };
@@ -181,7 +182,12 @@ fn note_entry(v: &Value, id: &str) -> Value {
 }
 
 fn fields(e: &Value) -> Vec<(String, String, String)> {
-    e["fields"].as_array().unwrap().iter().map(|f| (f["key"].as_str().unwrap().into(), f["label"].as_str().unwrap().into(), f["value"].as_str().unwrap().into())).collect()
+    e["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["key"].as_str().unwrap().into(), f["label"].as_str().unwrap().into(), f["value"].as_str().unwrap().into()))
+        .collect()
 }
 
 fn rt() -> &'static tokio::runtime::Runtime {
@@ -208,7 +214,10 @@ fn providers_assemble_names_descriptions_and_fields_from_linked_objects() {
         assert_eq!(ce["displayName"], "Milk");
         assert_eq!(ce["description"], "Below **Groceries**", "{ce}");
         assert_eq!(ce["icon"], "/v1/ui/modules/example/icons/note.svg");
-        assert_eq!(fields(&ce), vec![("parent".into(), "Below".into(), "Groceries".into()), ("children".into(), "Notes below".into(), "0".into())]);
+        assert_eq!(
+            fields(&ce),
+            vec![("parent".into(), "Below".into(), "Groceries".into()), ("children".into(), "Notes below".into(), "0".into())]
+        );
         assert_eq!(ce["provider"], json!({"op": "example:describeNote", "state": "ok", "cached": false}), "{ce}");
         let pe = note_entry(&v, p);
         assert_eq!(pe["description"], "A note", "{pe}");
@@ -329,7 +338,8 @@ fn hidden_objects_stay_hidden_from_providers() {
         // hidden objects in only when the request asked with ?hidden=true, as everywhere
         let he = note_entry(&e.views(&hider, &[&child]).await, &child);
         assert_eq!(he["description"], "A note", "{he}");
-        let (code, v) = e.call(&hider, reqwest::Method::POST, "/v1/objects/default-views?hidden=true", Some(json!({ "ids": [child] }))).await;
+        let (code, v) =
+            e.call(&hider, reqwest::Method::POST, "/v1/objects/default-views?hidden=true", Some(json!({ "ids": [child] }))).await;
         assert_eq!(code, 200, "{v}");
         let he = note_entry(&v, &child);
         assert_eq!(he["provider"]["cached"], false, "not the answer without hidden=true: {he}");
@@ -385,7 +395,11 @@ fn failing_writing_leaking_and_slow_providers_fall_back_to_the_declared_view() {
         // a failure is kept for a while: the provider is not asked again, the same outcome
         let x = note_entry(&e.views(&e.token, &[&id("r")]).await, &id("r"));
         assert_eq!(x["provider"]["cached"], true, "{x}");
-        assert_eq!((&x["provider"]["state"], &x["provider"]["error"], &x["provider"]["moduleError"]), (&json!("failed"), &json!("defaultView.provider_failed"), &json!("example.provider_refused")), "{x}");
+        assert_eq!(
+            (&x["provider"]["state"], &x["provider"]["error"], &x["provider"]["moduleError"]),
+            (&json!("failed"), &json!("defaultView.provider_failed"), &json!("example.provider_refused")),
+            "{x}"
+        );
         // a provider that does not end: the request answers within the budget, declared view;
         // the bound is wide on purpose (a busy test host), the budget itself is 2 s
         let t = Instant::now();
@@ -410,12 +424,15 @@ fn failing_writing_leaking_and_slow_providers_fall_back_to_the_declared_view() {
         let x = note_entry(&e.views(&e.token, &[&id("p")]).await, &id("p"));
         assert_eq!(x["provider"]["state"], "ok", "{x}");
         // views=declared: no provider runs, the declared view, `skipped`
-        let (code, v) = e.call(&e.token, reqwest::Method::POST, "/v1/objects/default-views", Some(json!({"ids": [id("s")], "views": "declared"}))).await;
+        let (code, v) = e
+            .call(&e.token, reqwest::Method::POST, "/v1/objects/default-views", Some(json!({"ids": [id("s")], "views": "declared"})))
+            .await;
         assert_eq!(code, 200, "{v}");
         let x = note_entry(&v, &id("s"));
         assert_eq!(x["provider"], json!({"op": "example:describeNote", "state": "skipped", "cached": false}), "{x}");
         assert_eq!(x["fields"], json!([]));
-        let (code, v) = e.call(&e.token, reqwest::Method::GET, &format!("/v1/objects/{}/default-views?views=declared", id("p")), None).await;
+        let (code, v) =
+            e.call(&e.token, reqwest::Method::GET, &format!("/v1/objects/{}/default-views?views=declared", id("p")), None).await;
         assert_eq!(code, 200, "{v}");
         assert!(v["entries"].as_array().unwrap().iter().any(|x| x["provider"]["state"] == "skipped"), "{v}");
         let (code, v) = e.call(&e.token, reqwest::Method::GET, "/v1/search?q=provider&views=declared", None).await;

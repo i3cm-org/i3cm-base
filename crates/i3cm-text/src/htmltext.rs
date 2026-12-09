@@ -45,7 +45,8 @@ const WIDTH: usize = 1 << 16;
 const PIECE: usize = 512;
 
 /// Elements whose content is not text a reader sees, or is active.
-const SKIP: [&str; 13] = ["script", "style", "head", "noscript", "template", "iframe", "object", "embed", "svg", "math", "form", "img", "picture"];
+const SKIP: [&str; 13] =
+    ["script", "style", "head", "noscript", "template", "iframe", "object", "embed", "svg", "math", "form", "img", "picture"];
 
 /// Why HTML was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +77,18 @@ pub(crate) fn parse(html: &str) -> Result<(RcDom, usize), Refused> {
     let deepest = Rc::new(Cell::new(0usize));
     let steps = Rc::new(Cell::new(0usize));
     let elements = Rc::new(Cell::new(0usize));
-    let guard = DepthGuard { dom: RcDom::default(), deepest: deepest.clone(), steps: steps.clone(), elements: elements.clone(), templates: RefCell::new(HashMap::new()) };
+    let guard = DepthGuard {
+        dom: RcDom::default(),
+        deepest: deepest.clone(),
+        steps: steps.clone(),
+        elements: elements.clone(),
+        templates: RefCell::new(HashMap::new()),
+    };
     // As html2text parses: scripting off.
-    let opts = html5ever::ParseOpts { tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() }, ..Default::default() };
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+        ..Default::default()
+    };
     let mut parser = html5ever::parse_document(guard, opts);
     let mut rest = html;
     while !rest.is_empty() {
@@ -303,7 +313,13 @@ mod tests {
     #[test]
     fn real_depth_counts_not_the_tags() {
         // Stray end tags and `/>` on ordinary elements do not close anything.
-        for h in ["<div></x>".repeat(3_000), "<div/>".repeat(3_000), (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect(), "<template>".repeat(3_000), (0..3_000).map(|i| format!("<b id={i}><p>")).collect::<String>() + "x"] {
+        for h in [
+            "<div></x>".repeat(3_000),
+            "<div/>".repeat(3_000),
+            (0..3_000).map(|i| format!("<div><object id={i}></div>")).collect(),
+            "<template>".repeat(3_000),
+            (0..3_000).map(|i| format!("<b id={i}><p>")).collect::<String>() + "x",
+        ] {
             assert!(matches!(parse(&h), Err(Refused::TooDeep | Refused::TooMuchWork | Refused::TooManyElements)), "{}", &h[..30]);
         }
         assert_eq!(parse(&"<p>x".repeat(MAX_TAGS + 1)).err(), Some(Refused::TooManyTags));

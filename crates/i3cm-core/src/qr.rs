@@ -78,7 +78,9 @@ pub struct Qr {
 /// Parse a request from JSON (the body of `POST /v1/qr`, the argument of the module function).
 pub fn parse_request(json: &str) -> Result<QrRequest> {
     if json.len() > MAX_QR_REQUEST_BYTES {
-        return Err(BaseError::invalid("qr.too_large", "the request is too large").with("maxBytes", MAX_QR_REQUEST_BYTES).with("bytes", json.len()));
+        return Err(BaseError::invalid("qr.too_large", "the request is too large")
+            .with("maxBytes", MAX_QR_REQUEST_BYTES)
+            .with("bytes", json.len()));
     }
     serde_json::from_str(json).map_err(|e| BaseError::invalid("qr.bad_request", format!("not a QR request: {e}")))
 }
@@ -99,13 +101,16 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
                 return Err(BaseError::invalid("qr.bad_request", "text is empty"));
             }
             if t.len() > MAX_QR_TEXT_BYTES {
-                return Err(BaseError::invalid("qr.too_large", "the text is too long for a QR code").with("maxBytes", MAX_QR_TEXT_BYTES).with("bytes", t.len()));
+                return Err(BaseError::invalid("qr.too_large", "the text is too long for a QR code")
+                    .with("maxBytes", MAX_QR_TEXT_BYTES)
+                    .with("bytes", t.len()));
             }
             t.clone()
         }
         (None, Some(g)) => {
             if ec != EcLevel::M {
-                return Err(BaseError::invalid("qr.bad_ec_level", "a transfer (girocode) is encoded at level M").with("ecLevel", req.ec_level.clone().unwrap_or_default()));
+                return Err(BaseError::invalid("qr.bad_ec_level", "a transfer (girocode) is encoded at level M")
+                    .with("ecLevel", req.ec_level.clone().unwrap_or_default()));
             }
             epc_payload(g)?
         }
@@ -113,10 +118,13 @@ pub fn render(req: &QrRequest) -> Result<Qr> {
     };
     let code = QrCode::with_error_correction_level(payload.as_bytes(), ec).map_err(|_| {
         let (level, max) = level_capacity(ec);
-        BaseError::invalid("qr.too_large", format!("the text does not fit into a QR code at level {level}: at most {max} bytes of arbitrary text"))
-            .with("ecLevel", level)
-            .with("maxBytes", max.min(MAX_QR_TEXT_BYTES))
-            .with("bytes", payload.len())
+        BaseError::invalid(
+            "qr.too_large",
+            format!("the text does not fit into a QR code at level {level}: at most {max} bytes of arbitrary text"),
+        )
+        .with("ecLevel", level)
+        .with("maxBytes", max.min(MAX_QR_TEXT_BYTES))
+        .with("bytes", payload.len())
     })?;
     let svg = code.render::<svg::Color>().min_dimensions(200, 200).quiet_zone(true).build();
     Ok(Qr { payload, svg, modules: code.width() })
@@ -154,7 +162,9 @@ pub fn epc_payload(g: &Girocode) -> Result<String> {
         None => String::new(),
         Some(p) => {
             if p.len() != 4 || !p.bytes().all(|c| c.is_ascii_uppercase()) {
-                return Err(BaseError::invalid("qr.bad_purpose", "the purpose code is four upper case letters (ISO 20022)").with("purpose", p));
+                return Err(
+                    BaseError::invalid("qr.bad_purpose", "the purpose code is four upper case letters (ISO 20022)").with("purpose", p)
+                );
             }
             p.to_string()
         }
@@ -168,13 +178,16 @@ pub fn epc_payload(g: &Girocode) -> Result<String> {
         return Err(BaseError::invalid("qr.bad_remittance", "give either a structured reference or an unstructured remittance, not both"));
     }
     let info = text_field(g.info.as_deref().unwrap_or(""), "info", 70, "qr.bad_info")?;
-    let mut lines = vec!["BCD".to_string(), "002".into(), "1".into(), "SCT".into(), bic, name, iban, amount, purpose, reference, remittance, info];
+    let mut lines =
+        vec!["BCD".to_string(), "002".into(), "1".into(), "SCT".into(), bic, name, iban, amount, purpose, reference, remittance, info];
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     let payload = lines.join("\n");
     if payload.len() > MAX_EPC_PAYLOAD_BYTES {
-        return Err(BaseError::invalid("qr.too_large", "the transfer is longer than an EPC payload may be").with("maxBytes", MAX_EPC_PAYLOAD_BYTES).with("bytes", payload.len()));
+        return Err(BaseError::invalid("qr.too_large", "the transfer is longer than an EPC payload may be")
+            .with("maxBytes", MAX_EPC_PAYLOAD_BYTES)
+            .with("bytes", payload.len()));
     }
     Ok(payload)
 }
@@ -189,11 +202,18 @@ fn opt(s: &Option<String>) -> Option<&str> {
 fn text_field(s: &str, field: &str, max: usize, id: &str) -> Result<String> {
     let s = s.trim();
     if s.chars().any(|c| c.is_control() || crate::is_format(c)) {
-        return Err(BaseError::invalid(id, format!("{field} holds a line break, another control character or an invisible format character")).with("field", field));
+        return Err(BaseError::invalid(
+            id,
+            format!("{field} holds a line break, another control character or an invisible format character"),
+        )
+        .with("field", field));
     }
     let n = s.chars().count();
     if n > max {
-        return Err(BaseError::invalid(id, format!("{field} is longer than {max} characters")).with("field", field).with("max", max).with("length", n));
+        return Err(BaseError::invalid(id, format!("{field} is longer than {max} characters"))
+            .with("field", field)
+            .with("max", max)
+            .with("length", n));
     }
     Ok(s.to_string())
 }
@@ -225,7 +245,8 @@ pub fn iban(input: &str) -> Result<String> {
         && s[2..4].bytes().all(|c| c.is_ascii_digit())
         && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
     if !shape {
-        return Err(BaseError::invalid("qr.bad_iban", "not an IBAN: two letters, two check digits and up to 30 letters or digits").with("iban", input));
+        return Err(BaseError::invalid("qr.bad_iban", "not an IBAN: two letters, two check digits and up to 30 letters or digits")
+            .with("iban", input));
     }
     if !check_97(&s) {
         return Err(BaseError::invalid("qr.bad_iban", "the check digits of the IBAN do not match").with("iban", input));
@@ -249,12 +270,22 @@ pub fn bic(input: &str) -> Result<String> {
 /// check digits valid.
 pub fn rf_reference(input: &str) -> Result<String> {
     let s: String = input.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
-    let shape = (5..=25).contains(&s.len()) && s.is_ascii() && s.starts_with("RF") && s[2..4].bytes().all(|c| c.is_ascii_digit()) && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
+    let shape = (5..=25).contains(&s.len())
+        && s.is_ascii()
+        && s.starts_with("RF")
+        && s[2..4].bytes().all(|c| c.is_ascii_digit())
+        && s[4..].bytes().all(|c| c.is_ascii_alphanumeric());
     if !shape {
-        return Err(BaseError::invalid("qr.bad_reference", "not an RF creditor reference: RF, two check digits and up to 21 letters or digits").with("reference", input));
+        return Err(BaseError::invalid(
+            "qr.bad_reference",
+            "not an RF creditor reference: RF, two check digits and up to 21 letters or digits",
+        )
+        .with("reference", input));
     }
     if !check_97(&s) {
-        return Err(BaseError::invalid("qr.bad_reference", "the check digits of the RF creditor reference do not match").with("reference", input));
+        return Err(
+            BaseError::invalid("qr.bad_reference", "the check digits of the RF creditor reference do not match").with("reference", input)
+        );
     }
     Ok(s)
 }
@@ -298,8 +329,10 @@ mod tests {
     /// version 002.
     #[test]
     fn the_example_of_the_guidelines() {
-        let p = giro(json!({"bic": "BPOTBEB1", "name": "Red Cross of Belgium", "iban": "BE72000000001616", "amount": "1.00", "purpose": "CHAR",
-            "remittance": "Urgency fund", "info": "Sample EPC QR code"}))
+        let p = giro(
+            json!({"bic": "BPOTBEB1", "name": "Red Cross of Belgium", "iban": "BE72000000001616", "amount": "1.00", "purpose": "CHAR",
+            "remittance": "Urgency fund", "info": "Sample EPC QR code"}),
+        )
         .unwrap();
         assert_eq!(p, "BCD\n002\n1\nSCT\nBPOTBEB1\nRed Cross of Belgium\nBE72000000001616\nEUR1\nCHAR\n\nUrgency fund\nSample EPC QR code");
     }
@@ -319,13 +352,21 @@ mod tests {
     fn bic_and_amount_are_optional() {
         let p = giro(json!({"name": "Muster GmbH", "iban": "de89370400440532013000"})).unwrap();
         assert_eq!(p, "BCD\n002\n1\nSCT\n\nMuster GmbH\nDE89370400440532013000");
-        let p = giro(json!({"name": "Muster GmbH", "iban": "DE89370400440532013000", "bic": "", "amount": null, "remittance": "Invoice 4711"})).unwrap();
+        let p =
+            giro(json!({"name": "Muster GmbH", "iban": "DE89370400440532013000", "bic": "", "amount": null, "remittance": "Invoice 4711"}))
+                .unwrap();
         assert_eq!(p, "BCD\n002\n1\nSCT\n\nMuster GmbH\nDE89370400440532013000\n\n\n\nInvoice 4711");
     }
 
     #[test]
     fn iban_checksum() {
-        for ok in ["DE89370400440532013000", "AT611904300234573201", "NL91ABNA0417164300", "FR1420041010050500013M02606", "GB82 WEST 1234 5698 7654 32"] {
+        for ok in [
+            "DE89370400440532013000",
+            "AT611904300234573201",
+            "NL91ABNA0417164300",
+            "FR1420041010050500013M02606",
+            "GB82 WEST 1234 5698 7654 32",
+        ] {
             assert!(iban(ok).is_ok(), "{ok}");
         }
         // one digit changed, two digits swapped, wrong check digits
@@ -335,7 +376,14 @@ mod tests {
             assert!(e.description.contains("do not match"), "{bad}: {}", e.description);
         }
         // shape: too short, too long, no country, letters as check digits, other characters
-        for bad in ["DE8937040044", "DE893704004405320130000000000000000", "1289370400440532013000", "DEAB370400440532013000", "DE89-3704-0044-0532-0130-00", "DE89370400440532013ä00"] {
+        for bad in [
+            "DE8937040044",
+            "DE893704004405320130000000000000000",
+            "1289370400440532013000",
+            "DEAB370400440532013000",
+            "DE89-3704-0044-0532-0130-00",
+            "DE89370400440532013ä00",
+        ] {
             let e = iban(bad).unwrap_err();
             assert_eq!(e.error_id, "qr.bad_iban", "{bad}");
             assert!(!e.description.contains("do not match"), "{bad}: {}", e.description);
@@ -380,7 +428,22 @@ mod tests {
         assert_eq!(ok(json!(100)), "100");
         assert_eq!(ok(json!(12.5)), "12.5");
         assert_eq!(ok(json!("12.500")), "12.5");
-        for bad in [json!("0"), json!("0.00"), json!("0.001"), json!("12.345"), json!("1000000000"), json!("1e3"), json!("-5"), json!("1,50"), json!("EUR12"), json!(".5"), json!("5."), json!(true), json!(-1), json!(0.005)] {
+        for bad in [
+            json!("0"),
+            json!("0.00"),
+            json!("0.001"),
+            json!("12.345"),
+            json!("1000000000"),
+            json!("1e3"),
+            json!("-5"),
+            json!("1,50"),
+            json!("EUR12"),
+            json!(".5"),
+            json!("5."),
+            json!(true),
+            json!(-1),
+            json!(0.005),
+        ] {
             assert_eq!(amount(&bad).unwrap_err().error_id, "qr.bad_amount", "{bad}");
         }
     }
@@ -459,15 +522,26 @@ mod tests {
         assert!(render(&parse_request(r#"{"girocode": {"name": "X", "iban": "BE72000000001616"}, "ecLevel": "M"}"#).unwrap()).is_ok());
         let long = json!({"text": "x".repeat(MAX_QR_TEXT_BYTES + 1)}).to_string();
         assert_eq!(err(&long), "qr.too_large");
-        assert!(render(&parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES)}).to_string()).unwrap()).is_ok(), "the longest text fits at level M");
+        assert!(
+            render(&parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES)}).to_string()).unwrap()).is_ok(),
+            "the longest text fits at level M"
+        );
         // at level H the longest text does not fit: the encoder's limit answers
-        let e = parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string()).and_then(|r| render(&r)).unwrap_err();
+        let e = parse_request(&json!({"text": "x".repeat(MAX_QR_TEXT_BYTES), "ecLevel": "H"}).to_string())
+            .and_then(|r| render(&r))
+            .unwrap_err();
         assert_eq!(e.error_id, "qr.too_large");
         assert_eq!((e.params["ecLevel"].as_str(), e.params["maxBytes"].as_u64()), (Some("H"), Some(1273)), "{e:?}");
-        assert!(render(&parse_request(&json!({"text": "x".repeat(1663), "ecLevel": "Q"}).to_string()).unwrap()).is_ok(), "1663 bytes fit at Q");
+        assert!(
+            render(&parse_request(&json!({"text": "x".repeat(1663), "ecLevel": "Q"}).to_string()).unwrap()).is_ok(),
+            "1663 bytes fit at Q"
+        );
         let e = parse_request(&json!({"text": "x".repeat(1664), "ecLevel": "Q"}).to_string()).and_then(|r| render(&r)).unwrap_err();
         assert_eq!(e.params["maxBytes"], 1663);
-        assert!(render(&parse_request(&json!({"text": "x".repeat(1273), "ecLevel": "H"}).to_string()).unwrap()).is_ok(), "1273 bytes fit at H");
+        assert!(
+            render(&parse_request(&json!({"text": "x".repeat(1273), "ecLevel": "H"}).to_string()).unwrap()).is_ok(),
+            "1273 bytes fit at H"
+        );
         let huge = format!(r#"{{"text": "{}"}}"#, "x".repeat(MAX_QR_REQUEST_BYTES));
         assert_eq!(parse_request(&huge).unwrap_err().error_id, "qr.too_large");
     }

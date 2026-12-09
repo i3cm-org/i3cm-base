@@ -21,7 +21,9 @@ pub fn load_catalog(path: &Path) -> Result<Model> {
 
 /// Default location of catalog.json (repository root), overridable by I3CM_CATALOG.
 pub fn default_catalog() -> PathBuf {
-    std::env::var("I3CM_CATALOG").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")))
+    std::env::var("I3CM_CATALOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")))
 }
 
 /// Catalog for the kernel's own tests: the kernel types plus the test module
@@ -120,12 +122,20 @@ pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>,
 /// Connect for serving: the module parts are checked one by one (guardian profiles only from
 /// `base`, packages signed by a key trusted now or files of the image's bundle, see
 /// [`install::trust_check`]); parts that may not load stay out instead of stopping the start.
-pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust, pool: usize) -> Result<Store> {
+pub async fn connect_serving(
+    url: &str,
+    catalog: &Path,
+    modules_dir: &Path,
+    bundled: Option<&Path>,
+    trust: &install::Trust,
+    pool: usize,
+) -> Result<Store> {
     let installed = install::installed_packages(url).await?;
     let check = install::trust_check(modules_dir, bundled, trust, &installed);
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
-    model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
+    model.bundled =
+        model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
     Store::connect(url, model, pool).await.map_err(|e| {
         let detail = format!("{:?}", e.params);
         anyhow::Error::new(e).context(detail)
@@ -145,7 +155,8 @@ pub fn runtime(store: &Store, dir: &Path) -> Result<i3cm_wasm::Runtime> {
 
 /// Like `runtime`, with this trust for the workers' signatures.
 pub fn runtime_with(store: &Store, dir: &Path, trust: &install::Trust) -> Result<i3cm_wasm::Runtime> {
-    i3cm_wasm::Runtime::new(store.clone(), dir, &trust.for_workers()).map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    i3cm_wasm::Runtime::new(store.clone(), dir, &trust.for_workers())
+        .map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
 }
 
 /// Run the scheduler every `every` (exactly once per due run across containers).
@@ -161,7 +172,11 @@ pub fn spawn_scheduler(rt: i3cm_wasm::Runtime, worker: String, every: std::time:
 }
 
 /// Serve the API with optional module code.
-pub async fn serve_with(store: Store, rt: Option<i3cm_wasm::Runtime>, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+pub async fn serve_with(
+    store: Store,
+    rt: Option<i3cm_wasm::Runtime>,
+    addr: SocketAddr,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let app = i3cm_api::router_with(store, rt);
@@ -199,11 +214,11 @@ impl Operator {
 /// `GET /v1/operator/registry`, `POST /v1/operator/modules/install` (`{"name", "version"?}` from
 /// the registry); in force after the next start of the main container.
 pub fn operator_router(op: Operator) -> axum::Router {
+    use axum::Json;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
-    use axum::Json;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     fn ok(op: &Operator, h: &HeaderMap) -> bool {
         h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
             // constant-time comparison of the root secret
@@ -220,7 +235,9 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 if !ok(&op, &h) {
                     return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
                 }
-                let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
+                let Some(src) = &op.registry else {
+                    return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
+                };
                 match install::registry(src).await {
                     Ok(list) => (StatusCode::OK, Json(json!(list))),
                     Err(e) => fail(StatusCode::BAD_GATEWAY, "operator.registry", format!("{e:#}")),
@@ -233,28 +250,51 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 if !ok(&op, &h) {
                     return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
                 }
-                let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
-                let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
+                let Some(src) = &op.registry else {
+                    return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
+                };
+                let Some(name) = b["name"].as_str() else {
+                    return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into());
+                };
                 // the key file as it is now (changed keys hold without a restart)
                 let trust = match op.trust_now() {
                     Ok(t) => t,
                     Err(e) => {
                         // the details (path, line) go to the log, not to the caller
                         tracing::error!("trusted keys unreadable: {e:#}");
-                        return fail(StatusCode::INTERNAL_SERVER_ERROR, "operator.trust_unreadable", "the trusted keys of this instance cannot be read; see the server log".into());
+                        return fail(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "operator.trust_unreadable",
+                            "the trusted keys of this instance cannot be read; see the server log".into(),
+                        );
                     }
                 };
-                match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &trust).await {
+                match install::install_from_registry_with(
+                    &op.db_url,
+                    &op.catalog,
+                    &op.modules_dir,
+                    src,
+                    name,
+                    b["version"].as_str(),
+                    &trust,
+                )
+                .await
+                {
                     Ok(r) => {
                         // the note in the caller's language (Accept-Language), English otherwise
-                        let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
-                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default()).unwrap_or_else(|| "the installation is in force after the next start of the server".into());
+                        let lang =
+                            i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default())
+                            .unwrap_or_else(|| "the installation is in force after the next start of the server".into());
                         (StatusCode::OK, Json(json!({"installed": r, "note": note})))
                     }
                     Err(e) => {
                         // refusals with their own error id (`<id>: <text>`) keep it
                         let msg = format!("{e:#}");
-                        let id = ["attribute.type_changed", "profile.guardian_not_allowed"].into_iter().find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:"))).unwrap_or("operator.install_failed");
+                        let id = ["attribute.type_changed", "profile.guardian_not_allowed"]
+                            .into_iter()
+                            .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
+                            .unwrap_or("operator.install_failed");
                         fail(StatusCode::BAD_REQUEST, id, msg)
                     }
                 }
@@ -272,11 +312,11 @@ pub fn operator_router(op: Operator) -> axum::Router {
 /// (`/v1/operator/session`, `/v1/operator/tenants`, `/v1/operator/ui/pages`) are part of the API
 /// ([`i3cm_api::router_full`]).
 pub fn purge_router(token: String, store: Store) -> axum::Router {
+    use axum::Json;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
-    use axum::Json;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     #[derive(Clone)]
     struct St {
         token: String,
@@ -287,9 +327,11 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
     /// Jobs kept for their status; the oldest finished ones go first.
     const JOBS_KEPT: usize = 100;
     fn ok(st: &St, h: &HeaderMap) -> bool {
-        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
-            t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
-        })
+        h.get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .is_some_and(|t| t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0)
     }
     fn fail(mut e: i3cm_core::BaseError) -> (StatusCode, Json<Value>) {
         if e.hint.is_none() {
@@ -390,7 +432,9 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 }
                 match st.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(&job) {
                     Some(v) => (StatusCode::OK, Json(v.clone())),
-                    None => fail(i3cm_core::BaseError::not_found("operator.unknown_job", "no such sync job in this server process").with("job", job)),
+                    None => fail(
+                        i3cm_core::BaseError::not_found("operator.unknown_job", "no such sync job in this server process").with("job", job),
+                    ),
                 }
             }),
         )
@@ -410,7 +454,12 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
 }
 
 /// Serve the API with optional module code and optional operator surface.
-pub async fn serve_full(store: Store, rt: Option<i3cm_wasm::Runtime>, op: Option<Operator>, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+pub async fn serve_full(
+    store: Store,
+    rt: Option<i3cm_wasm::Runtime>,
+    op: Option<Operator>,
+    addr: SocketAddr,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));

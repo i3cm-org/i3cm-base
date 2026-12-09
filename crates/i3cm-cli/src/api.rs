@@ -3,7 +3,7 @@
 use crate::config::Config;
 use base64::Engine;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub struct Api {
     http: reqwest::blocking::Client,
@@ -41,7 +41,10 @@ impl Api {
     }
 
     fn req(&self, m: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
-        self.http.request(m, format!("{}/v1{path}", self.base)).bearer_auth(&self.token).header(reqwest::header::ACCEPT_LANGUAGE, &self.lang)
+        self.http
+            .request(m, format!("{}/v1{path}", self.base))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT_LANGUAGE, &self.lang)
     }
 
     fn send(rb: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, String> {
@@ -54,7 +57,9 @@ impl Api {
             let again = rb.try_clone();
             let r = rb.send().map_err(|e| format!("server not reachable: {e}"))?;
             let wait = (r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
-                .then(|| r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()))
+                .then(|| {
+                    r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
+                })
                 .flatten()
                 .map(|s| std::time::Duration::from_secs(s.clamp(1, 30)));
             match (wait, again) {
@@ -72,7 +77,11 @@ impl Api {
         let v: Value = r.json().unwrap_or(Value::Null);
         let mut msg = format!("{} ({status} {})", v["description"].as_str().unwrap_or("error"), v["error_id"].as_str().unwrap_or(""));
         if let Some(s) = v["params"]["supported"].as_array() {
-            msg = format!("{} (supported: {})", v["description"].as_str().unwrap_or(""), s.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "));
+            msg = format!(
+                "{} (supported: {})",
+                v["description"].as_str().unwrap_or(""),
+                s.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")
+            );
         }
         Err(msg)
     }
@@ -119,7 +128,8 @@ impl Api {
     }
 
     pub fn entry(&self, aspect: &str, node: &str, name: &str) -> Result<Child, String> {
-        serde_json::from_value(self.get_json(&format!("/aspects/{aspect}/entry"), &[("node", node), ("name", name)])?).map_err(|e| e.to_string())
+        serde_json::from_value(self.get_json(&format!("/aspects/{aspect}/entry"), &[("node", node), ("name", name)])?)
+            .map_err(|e| e.to_string())
     }
 
     pub fn file(&self, aspect: &str, node: &str, name: &str) -> Result<Vec<u8>, String> {
@@ -136,7 +146,13 @@ impl Api {
 
     /// Replace the content of an object (`PUT /v1/objects/{id}/content`).
     pub fn put_content(&self, id: &str, data: Vec<u8>, media_type: &str, file_name: &str) -> Result<(), String> {
-        Self::send(self.req(reqwest::Method::PUT, &format!("/objects/{id}/content")).header(reqwest::header::CONTENT_TYPE, media_type).header("X-Filename", file_name).body(data)).map(|_| ())
+        Self::send(
+            self.req(reqwest::Method::PUT, &format!("/objects/{id}/content"))
+                .header(reqwest::header::CONTENT_TYPE, media_type)
+                .header("X-Filename", file_name)
+                .body(data),
+        )
+        .map(|_| ())
     }
 
     /// Write a file of a view node (one order on the server).

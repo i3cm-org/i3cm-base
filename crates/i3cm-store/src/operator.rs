@@ -16,10 +16,10 @@
 //!   actor) and one in each other tenant it acts in (`operator:<login>`). Listing the modules'
 //!   operator pages reads only the catalog and is not audited.
 
-use crate::context::{db, Ctx};
+use crate::context::{Ctx, db};
 use crate::credentials::{self as cr, CredWrite, INVITATIONS, TOKENS};
 use crate::schema::type_table;
-use crate::tenant::{hash_token, Issued, TenantInit};
+use crate::tenant::{Issued, TenantInit, hash_token};
 use crate::{Auth, Store};
 use chrono::{DateTime, Duration, Utc};
 use i3cm_core::catalog::Model;
@@ -78,7 +78,10 @@ pub fn reserved_error(profile: &str, room: Uuid) -> BaseError {
 }
 
 pub fn claim_redeemed() -> BaseError {
-    BaseError::conflict("claim.redeemed", "the tenant was claimed already, or was not created with a claim; its administrators invite people")
+    BaseError::conflict(
+        "claim.redeemed",
+        "the tenant was claimed already, or was not created with a claim; its administrators invite people",
+    )
 }
 
 fn bad_hash(d: &str) -> BaseError {
@@ -178,7 +181,17 @@ pub struct TenantCreated {
 pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
     Ctx {
         tenant,
-        subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
+        subject: Subject {
+            account: Uuid::nil(),
+            carriers: vec![],
+            rights: HashMap::new(),
+            assigned_rooms: vec![],
+            profiles: Default::default(),
+            guardian: true,
+            drone: false,
+            root: Uuid::nil(),
+            personal: Uuid::nil(),
+        },
         root,
         inactive: Default::default(),
         development: false,
@@ -207,7 +220,8 @@ impl Store {
     /// Whether `account` holds `base:operator` in the operator tenant `tenant`.
     pub async fn is_operator(&self, tenant: Uuid, account: Uuid) -> Result<bool> {
         let c = self.client().await?;
-        let op: bool = c.query_opt("SELECT operator FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let op: bool =
+            c.query_opt("SELECT operator FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
         Ok(op && holds_operator(&**c, &self.model, tenant, account).await?)
     }
 
@@ -215,11 +229,14 @@ impl Store {
     async fn login_of(&self, tenant: Uuid, account: Uuid) -> Result<String> {
         let c = self.client().await?;
         let t = type_table(self.model.require_type("base:Account")?);
-        Ok(c.query_opt(&format!("SELECT \"login\" FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &account])
-            .await
-            .map_err(db)?
-            .and_then(|r| r.get::<_, Option<String>>(0))
-            .unwrap_or_default())
+        Ok(c.query_opt(
+            &format!("SELECT \"login\" FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+            &[&tenant, &account],
+        )
+        .await
+        .map_err(db)?
+        .and_then(|r| r.get::<_, Option<String>>(0))
+        .unwrap_or_default())
     }
 
     /// The caller of an operator route with a bearer credential that is not the operator secret:
@@ -252,11 +269,15 @@ impl Store {
         }
         let token = crate::tenant::new_token();
         // never longer than the token it is opened with; it ends with that token, too
-        let expires = auth.expires_at.map_or(Utc::now() + Duration::minutes(SESSION_MINUTES), |e| e.min(Utc::now() + Duration::minutes(SESSION_MINUTES)));
+        let expires = auth
+            .expires_at
+            .map_or(Utc::now() + Duration::minutes(SESSION_MINUTES), |e| e.min(Utc::now() + Duration::minutes(SESSION_MINUTES)));
         let id: Uuid = {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
-            tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-operator-sessions:' || ($1::uuid)::text, 0))", &[&ctx.me()]).await.map_err(db)?;
+            tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-operator-sessions:' || ($1::uuid)::text, 0))", &[&ctx.me()])
+                .await
+                .map_err(db)?;
             // at most MAX_SESSIONS open: the oldest end first
             let older: Vec<Uuid> = tx
                 .query(
@@ -317,7 +338,14 @@ impl Store {
     /// Create a tenant through the operator routes: with the hash of a secret only the future
     /// administrator knows (`admin_claim`, SHA-256 in hex). The administrator redeems the secret
     /// like an invitation within 7 days; the answer and the audit name no secret.
-    pub async fn operator_create_tenant(&self, caller: &OperatorCaller, name: &str, admin_login: &str, admin_claim: &str, time_zone: Option<&str>) -> Result<TenantCreated> {
+    pub async fn operator_create_tenant(
+        &self,
+        caller: &OperatorCaller,
+        name: &str,
+        admin_login: &str,
+        admin_claim: &str,
+        time_zone: Option<&str>,
+    ) -> Result<TenantCreated> {
         let name = name.trim();
         let admin_login = admin_login.trim();
         if name.is_empty() || admin_login.is_empty() {
@@ -334,7 +362,14 @@ impl Store {
         }
         .await;
         match res {
-            Ok(expires) => Ok(TenantCreated { id: made.tenant, name: name.to_string(), root_room: made.root_room, admin_account: made.admin_account, claim_expires_at: expires, warnings: made.warnings }),
+            Ok(expires) => Ok(TenantCreated {
+                id: made.tenant,
+                name: name.to_string(),
+                root_room: made.root_room,
+                admin_account: made.admin_account,
+                claim_expires_at: expires,
+                warnings: made.warnings,
+            }),
             Err(e) => {
                 self.undo_tenant(name).await;
                 Err(e)
@@ -365,12 +400,19 @@ impl Store {
         };
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let vals = cr::values([("account", cr::id(account)), ("createdBy", cr::id(by)), ("expiresAt", cr::ts(expires)), ("claim", json!(true))]);
+        let vals =
+            cr::values([("account", cr::id(account)), ("createdBy", cr::id(by)), ("expiresAt", cr::ts(expires)), ("claim", json!(true))]);
         // a hash given before (also by a concurrent call) meets the unique hash of the invitations
         // or the key of `token_hash`
         match CredWrite::new(tenant, by).create(&*tx, &self.model, cr::INVITATION, claim, vals).await {
             Ok(_) => {}
-            Err(e) if e.error_id == "value.not_unique" && matches!(e.params.get("constraint").and_then(|v| v.as_str()), Some("token_hash_pkey" | "t_base_invitation_hash_u")) => {
+            Err(e)
+                if e.error_id == "value.not_unique"
+                    && matches!(
+                        e.params.get("constraint").and_then(|v| v.as_str()),
+                        Some("token_hash_pkey" | "t_base_invitation_hash_u")
+                    ) =>
+            {
                 return Err(bad_hash("this hash was given before; the administrator creates a new secret"));
             }
             Err(e) => return Err(e),
@@ -434,7 +476,12 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let txn: i64 = tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-        tx.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,'cli',$3)", &[&tenant, &txn, &tool]).await.map_err(db)?;
+        tx.execute(
+            "INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,'cli',$3)",
+            &[&tenant, &txn, &tool],
+        )
+        .await
+        .map_err(db)?;
         crate::session::audit_line(&*tx, tenant, txn, 0, None, Some("cli"), Uuid::nil(), action, Some(target)).await?;
         crate::session::commit_seq(&*tx, tenant, txn).await?;
         tx.commit().await.map_err(db)?;
@@ -451,7 +498,10 @@ impl Store {
             OperatorCaller::Person { ctx, .. } => Some((**ctx).clone()),
             OperatorCaller::Secret | OperatorCaller::Host => {
                 let c = self.client().await?;
-                c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| kernel_ctx(r.get(0), r.get(1), true))
+                c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[])
+                    .await
+                    .map_err(db)?
+                    .map(|r| kernel_ctx(r.get(0), r.get(1), true))
             }
         };
         // the tenant acted in first: when its line fails, the caller can still undo the act

@@ -2,11 +2,11 @@
 //! `derive`, parts that take every right of their whole, delete locks, and `place` needing read.
 
 use i3cm_client::{Client, ClientError, ListQuery, Order};
-use i3cm_core::catalog::{Art, Catalog};
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::{Art, Catalog};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -130,7 +130,11 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-protect-{}", Uuid::new_v4()))).unwrap();
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-protect-{}", Uuid::new_v4())))
+        .unwrap();
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
@@ -141,7 +145,11 @@ impl Env {
     /// A person with a login and one profile (in `room`, else at the root): its id and client.
     async fn user_in(&self, profiles: &[(&str, Option<Uuid>)]) -> (Uuid, Client) {
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         for (profile, room) in profiles {
             match room {
@@ -239,13 +247,25 @@ async fn derived_texts_on_a_frozen_mail() {
     assert!(vs.iter().any(|v| v.version == fv && v.kinds.contains(&"frozen".to_string())), "freezing is a version: {vs:?}");
 
     let (did, d) = env.user("p:deriver").await;
-    d.order(&one(|o| { o.text(m, "p:md", "# one"); })).await.unwrap();
-    d.order(&one(|o| { o.text(m, "p:md", "# two"); })).await.unwrap();
+    d.order(&one(|o| {
+        o.text(m, "p:md", "# one");
+    }))
+    .await
+    .unwrap();
+    d.order(&one(|o| {
+        o.text(m, "p:md", "# two");
+    }))
+    .await
+    .unwrap();
     assert_eq!(d.get_text(m, "p:md").await.unwrap(), "# two");
     let vs = env.admin.versions(m).await.unwrap();
     let last = vs.iter().max_by_key(|v| v.version).unwrap();
     assert_eq!((last.kinds.clone(), last.account), (vec!["text".to_string()], Some(did)), "a version with its account: {vs:?}");
-    d.order(&one(|o| { o.end_text(m, "p:md"); })).await.unwrap();
+    d.order(&one(|o| {
+        o.end_text(m, "p:md");
+    }))
+    .await
+    .unwrap();
     let v1 = env.admin.get_object(m, None).await.unwrap();
     assert!(!v1.texts.contains(&"p:md".to_string()), "ended");
     assert!(v1.frozen && v1.frozen_version == Some(fv), "frozen and frozenVersion stay");
@@ -255,8 +275,16 @@ async fn derived_texts_on_a_frozen_mail() {
     assert_eq!(env.admin.get_text(m, "p:txt").await.unwrap(), "plain");
 
     // read at the frozen version: derived texts as they are now, also at the part
-    d.order(&one(|o| { o.text(m, "p:md", "# three"); })).await.unwrap();
-    d.order(&one(|o| { o.text(a, "p:ocr", "ocr"); })).await.unwrap();
+    d.order(&one(|o| {
+        o.text(m, "p:md", "# three");
+    }))
+    .await
+    .unwrap();
+    d.order(&one(|o| {
+        o.text(a, "p:ocr", "ocr");
+    }))
+    .await
+    .unwrap();
     let at = env.admin.get_object(m, Some(fv)).await.unwrap();
     assert!(at.texts.contains(&"p:md".to_string()) && at.texts.contains(&"p:txt".to_string()), "{:?}", at.texts);
     assert_eq!(at.attr("title"), Some(&json!("m")));
@@ -276,34 +304,134 @@ async fn limits_of_derive() {
     env.freeze(&env.admin, m).await.unwrap();
 
     let (_, w) = env.user("p:writer").await;
-    let e = w.order(&one(|o| { o.text(m, "p:txt", "x"); })).await.unwrap_err();
-    assert_eq!((e.status(), params(&e)["textType"].clone(), params(&e)["id"].clone()), (Some(409), json!("p:txt"), json!(m.to_string())), "{e}");
+    let e = w
+        .order(&one(|o| {
+            o.text(m, "p:txt", "x");
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.status(), params(&e)["textType"].clone(), params(&e)["id"].clone()),
+        (Some(409), json!("p:txt"), json!(m.to_string())),
+        "{e}"
+    );
     assert_eq!(err_id(e), "object.frozen");
-    assert_eq!(fails(&w, &one(|o| { o.text(m, "p:md", "x"); })).await, "rights.denied", "write does not write derived texts at a frozen object");
-    assert_eq!(fails(&w, &one(|o| { o.update(m, json!({"p:Mail": {"title": "x"}})); })).await, "object.frozen");
+    assert_eq!(
+        fails(
+            &w,
+            &one(|o| {
+                o.text(m, "p:md", "x");
+            })
+        )
+        .await,
+        "rights.denied",
+        "write does not write derived texts at a frozen object"
+    );
+    assert_eq!(
+        fails(
+            &w,
+            &one(|o| {
+                o.update(m, json!({"p:Mail": {"title": "x"}}));
+            })
+        )
+        .await,
+        "object.frozen"
+    );
     // at an object not frozen, write still writes them
-    w.order(&one(|o| { o.text(open, "p:md", "w"); })).await.unwrap();
+    w.order(&one(|o| {
+        o.text(open, "p:md", "w");
+    }))
+    .await
+    .unwrap();
 
     let (_, d) = env.user("p:deriver").await;
     for x in [m, open] {
-        assert_eq!(fails(&d, &one(|o| { o.update(x, json!({"p:Mail": {"title": "x"}})); })).await, "rights.denied", "no attribute");
-        assert_eq!(fails(&d, &one(|o| { o.content(x, b"x", "text/plain", None); })).await, "rights.denied", "no content");
-        assert_eq!(fails(&d, &one(|o| { o.link("p:Mail.concerns", x, topic); })).await, "rights.denied", "no link");
-        assert_eq!(fails(&d, &one(|o| { o.delete(x); })).await, "rights.denied", "no delete");
-        assert_eq!(fails(&d, &one(|o| { o.text(x, "p:txt", "x"); })).await, "rights.denied", "no content text");
+        assert_eq!(
+            fails(
+                &d,
+                &one(|o| {
+                    o.update(x, json!({"p:Mail": {"title": "x"}}));
+                })
+            )
+            .await,
+            "rights.denied",
+            "no attribute"
+        );
+        assert_eq!(
+            fails(
+                &d,
+                &one(|o| {
+                    o.content(x, b"x", "text/plain", None);
+                })
+            )
+            .await,
+            "rights.denied",
+            "no content"
+        );
+        assert_eq!(
+            fails(
+                &d,
+                &one(|o| {
+                    o.link("p:Mail.concerns", x, topic);
+                })
+            )
+            .await,
+            "rights.denied",
+            "no link"
+        );
+        assert_eq!(
+            fails(
+                &d,
+                &one(|o| {
+                    o.delete(x);
+                })
+            )
+            .await,
+            "rights.denied",
+            "no delete"
+        );
+        assert_eq!(
+            fails(
+                &d,
+                &one(|o| {
+                    o.text(x, "p:txt", "x");
+                })
+            )
+            .await,
+            "rights.denied",
+            "no content text"
+        );
     }
-    d.order(&one(|o| { o.text(open, "p:md", "d"); })).await.unwrap();
+    d.order(&one(|o| {
+        o.text(open, "p:md", "d");
+    }))
+    .await
+    .unwrap();
 
     // without read: as for an unknown id, never `object.frozen`
     let (bid, b) = env.user("p:blind").await;
     for o in [
-        one(|o| { o.update(m, json!({"p:Mail": {"title": "x"}})); }),
-        one(|o| { o.content(m, b"x", "text/plain", None); }),
-        one(|o| { o.link("p:Mail.concerns", m, topic); }),
-        one(|o| { o.delete(m); }),
-        one(|o| { o.text(m, "p:txt", "x"); }),
-        one(|o| { o.text(m, "p:md", "x"); }),
-        one(|o| { o.freeze(m); }),
+        one(|o| {
+            o.update(m, json!({"p:Mail": {"title": "x"}}));
+        }),
+        one(|o| {
+            o.content(m, b"x", "text/plain", None);
+        }),
+        one(|o| {
+            o.link("p:Mail.concerns", m, topic);
+        }),
+        one(|o| {
+            o.delete(m);
+        }),
+        one(|o| {
+            o.text(m, "p:txt", "x");
+        }),
+        one(|o| {
+            o.text(m, "p:md", "x");
+        }),
+        one(|o| {
+            o.freeze(m);
+        }),
     ] {
         assert_eq!(fails(&b, &o).await, "object.not_found", "{:?}", o);
     }
@@ -316,14 +444,50 @@ async fn limits_of_derive() {
     }
     // read without write: refused for want of the right
     let (_, r) = env.user("p:reader").await;
-    assert_eq!(fails(&r, &one(|o| { o.update(m, json!({"p:Mail": {"title": "x"}})); })).await, "rights.denied");
-    assert_eq!(fails(&r, &one(|o| { o.text(m, "p:txt", "x"); })).await, "rights.denied");
+    assert_eq!(
+        fails(
+            &r,
+            &one(|o| {
+                o.update(m, json!({"p:Mail": {"title": "x"}}));
+            })
+        )
+        .await,
+        "rights.denied"
+    );
+    assert_eq!(
+        fails(
+            &r,
+            &one(|o| {
+                o.text(m, "p:txt", "x");
+            })
+        )
+        .await,
+        "rights.denied"
+    );
 
     // `*` as the art, and the administrator
     let (_, s) = env.user("p:star").await;
-    s.order(&one(|o| { o.text(m, "p:md", "star"); })).await.unwrap();
-    env.admin.order(&one(|o| { o.text(m, "p:md", "admin"); })).await.unwrap();
-    assert_eq!(fails(&env.admin, &one(|o| { o.delete(m); })).await, "object.frozen");
+    s.order(&one(|o| {
+        o.text(m, "p:md", "star");
+    }))
+    .await
+    .unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.text(m, "p:md", "admin");
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        fails(
+            &env.admin,
+            &one(|o| {
+                o.delete(m);
+            })
+        )
+        .await,
+        "object.frozen"
+    );
 }
 
 /// Every text type names `derived`, `false` without a declaration.
@@ -352,12 +516,51 @@ async fn direction_of_links_at_a_frozen_mail() {
     let task = env.make("p:Task", None, "task").await;
 
     let (_, w) = env.user("p:writer").await;
-    let r = w.order(&one(|o| { o.link("p:Task.mail", task, m); })).await.unwrap();
-    w.order(&one(|o| { o.unlink("p:Task.mail", r.links[0]); })).await.unwrap();
+    let r = w
+        .order(&one(|o| {
+            o.link("p:Task.mail", task, m);
+        }))
+        .await
+        .unwrap();
+    w.order(&one(|o| {
+        o.unlink("p:Task.mail", r.links[0]);
+    }))
+    .await
+    .unwrap();
     assert_eq!(env.admin.get_object(m, None).await.unwrap().version, before, "the mail got no version");
-    assert_eq!(fails(&w, &one(|o| { o.link("p:Mail.concerns", m, topic); })).await, "object.frozen", "the mail holds the link");
-    assert_eq!(fails(&w, &one(|o| { o.link("p:Task.peer", task, m); })).await, "object.frozen", "both ends of @mutual are data");
-    assert_eq!(fails(&env.admin, &one(|o| { o.delete(pointed); })).await, "object.frozen", "the target of a datum end of the mail stays");
+    assert_eq!(
+        fails(
+            &w,
+            &one(|o| {
+                o.link("p:Mail.concerns", m, topic);
+            })
+        )
+        .await,
+        "object.frozen",
+        "the mail holds the link"
+    );
+    assert_eq!(
+        fails(
+            &w,
+            &one(|o| {
+                o.link("p:Task.peer", task, m);
+            })
+        )
+        .await,
+        "object.frozen",
+        "both ends of @mutual are data"
+    );
+    assert_eq!(
+        fails(
+            &env.admin,
+            &one(|o| {
+                o.delete(pointed);
+            })
+        )
+        .await,
+        "object.frozen",
+        "the target of a datum end of the mail stays"
+    );
     // a delete lock elsewhere does not hide this: the topic itself is not frozen
     assert!(!env.admin.get_object(pointed, None).await.unwrap().frozen);
 }
@@ -372,24 +575,87 @@ async fn parts_take_every_right_of_their_whole() {
     let m = env.mail(None, "m").await;
     let a = env.att(m, "a").await;
     assert_eq!(u.get_object(a, None).await.unwrap().attr("title"), Some(&json!("a")), "read");
-    u.order(&one(|o| { o.update(a, json!({"p:Att": {"title": "b"}})); })).await.unwrap();
-    u.order(&one(|o| { o.text(a, "p:ocr", "ocr"); })).await.unwrap();
+    u.order(&one(|o| {
+        o.update(a, json!({"p:Att": {"title": "b"}}));
+    }))
+    .await
+    .unwrap();
+    u.order(&one(|o| {
+        o.text(a, "p:ocr", "ocr");
+    }))
+    .await
+    .unwrap();
     let gone = env.att(m, "gone").await;
-    u.order(&one(|o| { o.delete(gone); })).await.unwrap();
+    u.order(&one(|o| {
+        o.delete(gone);
+    }))
+    .await
+    .unwrap();
     env.freeze(&u, m).await.unwrap();
     assert!(u.get_object(a, None).await.unwrap().frozen, "the part froze with freeze only on the whole's type");
     // derive at the whole writes the part's derived text, also when frozen
-    u.order(&one(|o| { o.text(a, "p:ocr", "ocr 2"); })).await.unwrap();
+    u.order(&one(|o| {
+        o.text(a, "p:ocr", "ocr 2");
+    }))
+    .await
+    .unwrap();
 
     let (_, bl) = env.user("p:whole-blocked").await;
     let m2 = env.mail(None, "m2").await;
     let a2 = env.att(m2, "a2").await;
     assert_eq!(err_id(bl.get_object(a2, None).await.unwrap_err()), "object.not_found", "read blocked");
-    assert_eq!(fails(&bl, &one(|o| { o.update(a2, json!({"p:Att": {"title": "x"}})); })).await, "object.not_found");
-    assert_eq!(fails(&bl, &one(|o| { o.text(a2, "p:ocr", "x"); })).await, "object.not_found");
-    assert_eq!(fails(&bl, &one(|o| { o.delete(a2); })).await, "object.not_found");
-    assert_eq!(fails(&bl, &one(|o| { o.freeze(m2); })).await, "rights.denied", "a block on a part stops freezing the whole");
-    assert_eq!(fails(&bl, &one(|o| { o.delete(m2); })).await, "rights.denied", "and deleting it");
+    assert_eq!(
+        fails(
+            &bl,
+            &one(|o| {
+                o.update(a2, json!({"p:Att": {"title": "x"}}));
+            })
+        )
+        .await,
+        "object.not_found"
+    );
+    assert_eq!(
+        fails(
+            &bl,
+            &one(|o| {
+                o.text(a2, "p:ocr", "x");
+            })
+        )
+        .await,
+        "object.not_found"
+    );
+    assert_eq!(
+        fails(
+            &bl,
+            &one(|o| {
+                o.delete(a2);
+            })
+        )
+        .await,
+        "object.not_found"
+    );
+    assert_eq!(
+        fails(
+            &bl,
+            &one(|o| {
+                o.freeze(m2);
+            })
+        )
+        .await,
+        "rights.denied",
+        "a block on a part stops freezing the whole"
+    );
+    assert_eq!(
+        fails(
+            &bl,
+            &one(|o| {
+                o.delete(m2);
+            })
+        )
+        .await,
+        "rights.denied",
+        "and deleting it"
+    );
 
     // the module interface answers alike
     let c = env.store.client().await.unwrap();
@@ -413,7 +679,12 @@ async fn parts_in_lists_and_their_limits() {
     let mb = env.mail(Some(rb), "B").await;
     let aa = env.att(ma, "aA").await;
     let ab = env.att(mb, "aB").await;
-    env.admin.order(&one(|o| { o.place(ab, rd); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.place(ab, rd);
+        }))
+        .await
+        .unwrap();
 
     let (_, u) = env.user_in(&[("p:mail-reader", Some(ra))]).await;
     let listed = |v: Vec<i3cm_client::Summary>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
@@ -460,14 +731,39 @@ async fn parts_in_lists_and_their_limits() {
     o.link("p:Att.mail", "a", ma);
     assert_eq!(fails(&w, &o).await, "rights.denied", "no create on the part's type");
     let x = env.make("p:Att", Some(rd), "x").await;
-    let e = w.order(&one(|o| { o.link("p:Att.mail", x, ma); })).await.unwrap_err();
-    assert_eq!((err_id(e), ), ("rights.denied".to_string(), ), "no place in the rooms of the whole");
+    let e = w
+        .order(&one(|o| {
+            o.link("p:Att.mail", x, ma);
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!((err_id(e),), ("rights.denied".to_string(),), "no place in the rooms of the whole");
     // parts of a frozen whole neither come nor go
     let link = env.link("p:Att.mail", x, mb).await;
     env.freeze(&env.admin, mb).await.unwrap();
     let y = env.make("p:Att", Some(rb), "y").await;
-    assert_eq!(fails(&env.admin, &one(|o| { o.link("p:Att.mail", y, mb); })).await, "object.frozen", "no new part");
-    assert_eq!(fails(&env.admin, &one(|o| { o.unlink("p:Att.mail", link); })).await, "object.frozen", "no part taken away");
+    assert_eq!(
+        fails(
+            &env.admin,
+            &one(|o| {
+                o.link("p:Att.mail", y, mb);
+            })
+        )
+        .await,
+        "object.frozen",
+        "no new part"
+    );
+    assert_eq!(
+        fails(
+            &env.admin,
+            &one(|o| {
+                o.unlink("p:Att.mail", link);
+            })
+        )
+        .await,
+        "object.frozen",
+        "no part taken away"
+    );
 }
 
 /// An archive copy pointing to a frozen mail is an object of its own: created, placed and
@@ -530,15 +826,26 @@ async fn delete_locks() {
     let wl = w.post_value("/locks", &json!({"objects": [z], "ttl": 60})).await.expect("a write lock beside a delete lock");
     let body = json!({"ops": [{"op": "update", "id": z, "types": {"p:Mail": {"title": "still writable"}}}], "locks": [wl["lock"]]});
     w.post_value("/orders", &body).await.expect("a delete lock does not stop writing");
-    let e = env.admin.order(&one(|o| { o.delete(x); })).await.unwrap_err();
+    let e = env
+        .admin
+        .order(&one(|o| {
+            o.delete(x);
+        }))
+        .await
+        .unwrap_err();
     assert_eq!(params(&e)["holders"], json!([rid.to_string()]), "{e}");
     assert_eq!(err_id(e), "lock.held", "a delete lock on a part stops deleting the whole");
 
     let (_, u) = env.user("p:whole").await;
     let y = env.mail(None, "y").await;
     u.post_value("/locks", &json!({"objects": [y], "mode": "delete", "ttl": 60})).await.unwrap();
-    u.order(&one(|o| { o.delete(y); })).await.expect("the holder's own delete lock does not stop it");
-    let left: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM lease WHERE object_id=$1", &[&y]).await.unwrap().get(0);
+    u.order(&one(|o| {
+        o.delete(y);
+    }))
+    .await
+    .expect("the holder's own delete lock does not stop it");
+    let left: i64 =
+        env.store.client().await.unwrap().query_one("SELECT count(*) FROM lease WHERE object_id=$1", &[&y]).await.unwrap().get(0);
     assert_eq!(left, 0, "released with the delete");
 }
 
@@ -554,7 +861,12 @@ async fn freezing_rights_and_free_placements() {
     assert_eq!((e.status(), err_id(e)), (Some(409), "object.no_freeze".to_string()), "an account cannot be frozen");
     env.freeze(&env.admin, m).await.unwrap();
     let rb = env.room("Rb").await;
-    env.admin.order(&one(|o| { o.place(m, rb); })).await.expect("place stays free");
+    env.admin
+        .order(&one(|o| {
+            o.place(m, rb);
+        }))
+        .await
+        .expect("place stays free");
     env.freeze(&env.admin, m).await.expect("freezing again changes nothing");
     let f = env.admin.get_q_value("/types/p:Mail/objects", &[("where", "_frozen = true")]).await.unwrap();
     let n = f.as_array().map(|a| a.len()).unwrap_or_else(|| f["objects"].as_array().map(|a| a.len()).unwrap_or(0));
@@ -572,8 +884,14 @@ async fn freezing_checks_the_end_state() {
     o.create("p", None, json!({"base:Person": {"lastName": "f"}}));
     let person = env.admin.order(&o).await.unwrap().created["p"];
     for o in [
-        one(|o| { o.freeze(person); o.attach(person, "base:PersonAccount", json!({"login": format!("f-{}", Uuid::new_v4().simple())})); }),
-        one(|o| { o.attach(person, "base:PersonAccount", json!({"login": format!("g-{}", Uuid::new_v4().simple())})); o.freeze(person); }),
+        one(|o| {
+            o.freeze(person);
+            o.attach(person, "base:PersonAccount", json!({"login": format!("f-{}", Uuid::new_v4().simple())}));
+        }),
+        one(|o| {
+            o.attach(person, "base:PersonAccount", json!({"login": format!("g-{}", Uuid::new_v4().simple())}));
+            o.freeze(person);
+        }),
     ] {
         assert_eq!(fails(&env.admin, &o).await, "object.no_freeze", "{:?}", o);
     }
@@ -606,13 +924,23 @@ async fn legacy_whole_placements_are_converted_at_start() {
     let env = env().await;
     let m = env.mail(None, "m").await;
     let a = env.make("p:Att", None, "a").await;
-    env.admin.order(&one(|o| { o.link("p:Att.mail", a, m); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.link("p:Att.mail", a, m);
+        }))
+        .await
+        .unwrap();
     let c = env.store.client().await.unwrap();
     let origins = |rows: Vec<tokio_postgres::Row>| rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
     let q = "SELECT origin FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND origin <> '' ORDER BY origin";
     assert_eq!(origins(c.query(q, &[&env.tenant, &a]).await.unwrap()), vec!["whole:p:Att.mail:1".to_string()]);
     for _ in 0..2 {
-        c.execute("UPDATE object_room SET origin='whole' WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND origin <> ''", &[&env.tenant, &a]).await.unwrap();
+        c.execute(
+            "UPDATE object_room SET origin='whole' WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND origin <> ''",
+            &[&env.tenant, &a],
+        )
+        .await
+        .unwrap();
         let _again = Store::connect(&db_url(), model(), 2).await.unwrap();
         assert_eq!(origins(c.query(q, &[&env.tenant, &a]).await.unwrap()), vec!["whole:p:Att.mail:1".to_string()]);
     }
@@ -627,10 +955,50 @@ async fn place_needs_read() {
     let mail = env.mail(Some(ra), "m").await;
     let x = env.make("p:Att", Some(rd), "x").await;
     let (_, p) = env.user("p:placer").await;
-    assert_eq!(fails(&p, &one(|o| { o.place(x, ra); })).await, "object.not_found", "place");
-    assert_eq!(fails(&p, &one(|o| { o.move_to(x, ra); })).await, "object.not_found", "move");
-    assert_eq!(fails(&p, &one(|o| { o.link("p:Att.mail", x, mail); })).await, "object.not_found", "attach as a part");
-    assert_eq!(fails(&p, &one(|o| { o.place(Uuid::new_v4(), ra); })).await, "object.not_found", "as an unknown id");
+    assert_eq!(
+        fails(
+            &p,
+            &one(|o| {
+                o.place(x, ra);
+            })
+        )
+        .await,
+        "object.not_found",
+        "place"
+    );
+    assert_eq!(
+        fails(
+            &p,
+            &one(|o| {
+                o.move_to(x, ra);
+            })
+        )
+        .await,
+        "object.not_found",
+        "move"
+    );
+    assert_eq!(
+        fails(
+            &p,
+            &one(|o| {
+                o.link("p:Att.mail", x, mail);
+            })
+        )
+        .await,
+        "object.not_found",
+        "attach as a part"
+    );
+    assert_eq!(
+        fails(
+            &p,
+            &one(|o| {
+                o.place(Uuid::new_v4(), ra);
+            })
+        )
+        .await,
+        "object.not_found",
+        "as an unknown id"
+    );
 }
 
 /// Earlier versions need the right `history` on the part read, besides reading it now: the list
@@ -641,7 +1009,14 @@ async fn history_is_needed_for_earlier_versions() {
     let env = env().await;
     let m = env.mail(None, "first").await;
     let v1 = env.admin.get_object(m, None).await.unwrap().version;
-    env.admin.order(&one(|o| { o.update(m, json!({"p:Mail": {"title": "second"}})); o.content(m, b"other", "text/plain", Some("m.txt")); o.text(m, "p:txt", "changed"); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.update(m, json!({"p:Mail": {"title": "second"}}));
+            o.content(m, b"other", "text/plain", Some("m.txt"));
+            o.text(m, "p:txt", "changed");
+        }))
+        .await
+        .unwrap();
     let (_, r) = env.user("p:reader").await;
     assert_eq!(r.get_object(m, None).await.unwrap().attr("title"), Some(&json!("second")), "the current state stays readable");
     for e in [
@@ -738,13 +1113,20 @@ async fn traversal_through_a_frozen_object() {
     };
     let pinned = kids(format!("f:{m}:concerns")).await;
     assert_eq!(pinned.len(), 1, "{pinned:?}");
-    assert_eq!((pinned[0]["node"].as_str(), pinned[0]["pinned"].as_bool(), pinned[0]["at"].as_i64()), (Some(format!("p:{m}:{t}").as_str()), Some(true), Some(fv)), "{pinned:?}");
+    assert_eq!(
+        (pinned[0]["node"].as_str(), pinned[0]["pinned"].as_bool(), pinned[0]["at"].as_i64()),
+        (Some(format!("p:{m}:{t}").as_str()), Some(true), Some(fv)),
+        "{pinned:?}"
+    );
     assert!(kids(format!("p:{m}:{t}")).await.is_empty(), "a pinned node has no children");
     let node = r.get_q_value("/aspects/_id/node", &[("node", &format!("p:{m}:{t}"))]).await.unwrap();
     let title = node["attributes"].as_array().unwrap().iter().find(|a| a["key"] == "title").map(|a| a["values"].clone());
     assert_eq!(title, Some(json!(["before"])), "{node}");
     let free = kids(format!("f:{m}:tasks")).await;
-    assert!(free.len() == 1 && free[0]["pinned"].is_null() && free[0]["node"] == json!(format!("o:{task}")), "a lookup end shows as it is now: {free:?}");
+    assert!(
+        free.len() == 1 && free[0]["pinned"].is_null() && free[0]["node"] == json!(format!("o:{task}")),
+        "a lookup end shows as it is now: {free:?}"
+    );
 }
 
 /// `purge-object` refuses a frozen object, and a frozen part.
@@ -776,7 +1158,12 @@ async fn history_on_some_parts_only() {
     o.create("x", None, json!({"p:Mail": {"title": "m1"}, "p:Task": {"title": "t1"}}));
     let x = env.admin.order(&o).await.unwrap().created["x"];
     let v1 = env.admin.get_object(x, None).await.unwrap().version;
-    env.admin.order(&one(|o| { o.update(x, json!({"p:Task": {"title": "t2"}})); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.update(x, json!({"p:Task": {"title": "t2"}}));
+        }))
+        .await
+        .unwrap();
     let task_only = env.admin.get_object(x, None).await.unwrap().version;
     let topic = env.make("p:Topic", None, "topic").await;
     env.link("p:Mail.concerns", x, topic).await;
@@ -811,7 +1198,13 @@ async fn pinned_states_show_the_placements_of_now() {
     env.freeze(&env.admin, m).await.unwrap();
     let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
     // both move on after the freeze (placements stay free on a frozen object)
-    env.admin.order(&one(|o| { o.move_to(m, r2); o.move_to(t, r2); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.move_to(m, r2);
+            o.move_to(t, r2);
+        }))
+        .await
+        .unwrap();
     // (the administrator, who sees the rooms; the pinned reads are the same for everyone)
     let r = &env.admin;
     let via = r.get_object_via(t, fv, m, "concerns").await.unwrap();
@@ -830,10 +1223,20 @@ async fn reading_a_frozen_mail_with_its_attachment() {
     let env = env().await;
     let m = env.mail(None, "m").await;
     let a = env.att(m, "a").await;
-    env.admin.order(&one(|o| { o.text(m, "p:md", "md before"); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.text(m, "p:md", "md before");
+        }))
+        .await
+        .unwrap();
     env.freeze(&env.admin, m).await.unwrap();
     let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
-    env.admin.order(&one(|o| { o.text(m, "p:md", "md after"); })).await.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.text(m, "p:md", "md after");
+        }))
+        .await
+        .unwrap();
     let (_, r) = env.user("p:mail-reader").await;
     let e = r.ends(m, "atts", 10, 0).await.unwrap();
     assert_eq!((e.len(), e[0].id, e[0].at), (1, a, Some(fv)), "{e:?}");

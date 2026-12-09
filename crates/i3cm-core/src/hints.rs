@@ -6,7 +6,26 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists"];
+pub const OPERATOR: &[&str] = &[
+    "catalog.duplicate_reference",
+    "catalog.duplicate_type",
+    "catalog.format",
+    "catalog.parse",
+    "config.bad_value",
+    "i18n.duplicate",
+    "i18n.lang",
+    "i18n.parse",
+    "purge.not_confirmed",
+    "purge.room_in_use",
+    "purge.carrier_in_use",
+    "module.not_installed",
+    "module.no_sources",
+    "module.development_only",
+    "repair.not_a_room_end",
+    "repair.reason_required",
+    "repair.bad_room",
+    "operator.exists",
+];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -16,20 +35,44 @@ pub const HINTS: &[(&str, &str)] = &[
     ("agent.bad_mode", "invite the agent with mode \"own\" or \"read\""),
     ("agent.inactive", "reactivate the agent (POST /v1/agent-invitations/{id}/reactivate) or invite a new one"),
     ("agent.read_only", "this agent was invited read only: assign with \"mask\": \"read\", or invite another agent with mode \"own\""),
-    ("agent.sponsor_inactive", "the person who invited the agent is deactivated or deleted; a tenant administrator reactivates the person first"),
-    ("agent.limit", "a person has at most 20 agents that are not revoked; revoke one you no longer use (DELETE /v1/agent-invitations/{id})"),
+    (
+        "agent.sponsor_inactive",
+        "the person who invited the agent is deactivated or deleted; a tenant administrator reactivates the person first",
+    ),
+    (
+        "agent.limit",
+        "a person has at most 20 agents that are not revoked; revoke one you no longer use (DELETE /v1/agent-invitations/{id})",
+    ),
     ("agent.token_expired", "the agent's token expired; invite the agent again (POST /v1/agent-invitations)"),
     ("agent.bad_name", "give the agent account a name of 1 to 100 characters"),
-    ("agent.bad_room", "make the agent account in a room of the module's own tree: a declared room that is not a park room, or a room below one"),
+    (
+        "agent.bad_room",
+        "make the agent account in a room of the module's own tree: a declared room that is not a park room, or a room below one",
+    ),
     ("agent.bad_sponsor", "name an active person as the new sponsor"),
     ("agent.not_found", "name an agent account this module made, as its carrier, the guardian role or its sponsor"),
-    ("agent.not_requested", "let the person start the module's operation with a request of their own; hooks, schedules and agents cannot ask for an agent account"),
-    ("agent.not_sponsor", "only the agent account's sponsor gets a code or switches it on again; ask that person, or pass the account to another sponsor first"),
+    (
+        "agent.not_requested",
+        "let the person start the module's operation with a request of their own; hooks, schedules and agents cannot ask for an agent account",
+    ),
+    (
+        "agent.not_sponsor",
+        "only the agent account's sponsor gets a code or switches it on again; ask that person, or pass the account to another sponsor first",
+    ),
     ("agent.token_required", "ask with a token that was not made in a browser session, not with the device cookie"),
     ("agent.module_limit", "a person sponsors at most 20 agent accounts of one module; delete one you no longer use"),
-    ("agent.deactivated_outside", "the account was switched off outside the module; a tenant administrator switches it on again while its sponsor is active"),
-    ("operation.secret_result", "mark secretResult only on an operation a request starts: not on a data source, a hook-only operation or a pane operation"),
-    ("grant.agent_reserved", "only the module's carrier or the account's sponsor assign it, and never a profile that administers, grants, places, removes or blocks"),
+    (
+        "agent.deactivated_outside",
+        "the account was switched off outside the module; a tenant administrator switches it on again while its sponsor is active",
+    ),
+    (
+        "operation.secret_result",
+        "mark secretResult only on an operation a request starts: not on a data source, a hook-only operation or a pane operation",
+    ),
+    (
+        "grant.agent_reserved",
+        "only the module's carrier or the account's sponsor assign it, and never a profile that administers, grants, places, removes or blocks",
+    ),
     ("module.not_carrier", "call this on a handle of a carrier of the module (impersonate)"),
     ("module.secret_result_needed", "mark the operation the request starts with secretResult: true"),
     ("aspect.bad_group", "group by one of the aspect's declared groupings"),
@@ -56,7 +99,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("auth.expired_token", "sign in again or ask for a new token"),
     ("auth.invalid_token", "send a valid token as Authorization: Bearer <token>"),
     ("auth.missing_token", "send a token as Authorization: Bearer <token>"),
-    ("auth.operator_session", "use the operator session only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages; for anything else send your own token or sign in"),
+    (
+        "auth.operator_session",
+        "use the operator session only at /v1/operator/session, /v1/operator/tenants and /v1/operator/ui/pages; for anything else send your own token or sign in",
+    ),
     ("auth.request_header_missing", "send X-I3cm-Request: 1 with requests that change something when signed in by the device cookie"),
     ("auth.revoked_token", "this token was revoked; ask for a new one"),
     ("auth.unused_token", "use the token once before it expires, or ask for a new one"),
@@ -80,10 +126,16 @@ pub const HINTS: &[(&str, &str)] = &[
     ("create.no_rooms", "give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}"),
     ("create.one_room", "create a room or an assignment with room, in one room"),
     ("create.room_and_same_rooms", "give either room or sameRoomsAs"),
-    ("defaultView.bad_definition", "write @defaultView({ icon: \"file.svg\", iconRule: { attr, map }, views: [\"ns:aspect\"], provider: \"op\" }) with iconRule, views and provider optional"),
+    (
+        "defaultView.bad_definition",
+        "write @defaultView({ icon: \"file.svg\", iconRule: { attr, map }, views: [\"ns:aspect\"], provider: \"op\" }) with iconRule, views and provider optional",
+    ),
     ("defaultView.icon_rule", "name an enumeration of the type or a supertype in iconRule.attr, and only its values as keys of map"),
     ("defaultView.icon_weight", "give @iconWeight a whole number from 0 to 1000"),
-    ("defaultView.provider_bad_answer", "answer {\"objects\": {\"<id>\": {\"values\": {...}, \"fields\": [{\"key\", \"value\"}]}}} with text, numbers or booleans only, within the limits of the view provider"),
+    (
+        "defaultView.provider_bad_answer",
+        "answer {\"objects\": {\"<id>\": {\"values\": {...}, \"fields\": [{\"key\", \"value\"}]}}} with text, numbers or booleans only, within the limits of the view provider",
+    ),
     ("defaultView.provider_not_data_source", "mark the operation named in provider with dataSource: true in module.ts"),
     ("defaultView.provider_unknown", "name an operation of the module that declares the type, as provider: \"op\" or \"ns:op\""),
     ("defaultView.text_missing", "add the message <ns>-<Type>--view-description to the module's .ftl file of that language"),
@@ -97,7 +149,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("drone.not_a_drone", "call GET /v1/drones/me with the token of a drone account; administrators read drones with GET /v1/drones/{id}"),
     ("droneconfig.bad_settings", "write the settings as a JSON object, for example {\"batch\": 10}"),
     ("droneconfig.secret", "keep credentials in the environment of the drone, not in its configuration"),
-    ("events.gone", "read the head (GET without after), then the current state again (type listing with where=), and subscribe from the head"),
+    (
+        "events.gone",
+        "read the head (GET without after), then the current state again (type listing with where=), and subscribe from the head",
+    ),
     ("events.too_many", "close streams you no longer need before opening another"),
     ("events.wait_too_long", "wait at most the documented time per request and ask again"),
     ("filter.not_bindable", "bind only filters the module declares as bindable"),
@@ -147,12 +202,18 @@ pub const HINTS: &[(&str, &str)] = &[
     ("integrity.violated", "keep the references the type requires"),
     ("invitation.bad_ttl", "give the lifetime in hours, 1 to 720 (default 72)"),
     ("invitation.expired", "ask for a new invitation"),
-    ("invitation.inactive", "activate the account first (attribute `deactivated` false), then invite it; an agent's invitation also needs its person active"),
+    (
+        "invitation.inactive",
+        "activate the account first (attribute `deactivated` false), then invite it; an agent's invitation also needs its person active",
+    ),
     ("invitation.not_found", "list the invitations with GET /v1/invitations"),
     ("invitation.not_human", "invite a person account; agents and drones get tokens (POST /v1/tokens, POST /v1/drones)"),
     ("invitation.rate_limited", "wait a minute, then try the link again"),
     ("invitation.revoked", "ask for a new invitation"),
-    ("invitation.session_active", "confirm that this browser switches to the invited account (repeat with \"replace\": true), or sign out first"),
+    (
+        "invitation.session_active",
+        "confirm that this browser switches to the invited account (repeat with \"replace\": true), or sign out first",
+    ),
     ("invitation.ttl", "give ttlMinutes 1 to 60 and tokenDays 1 to 365"),
     ("invitation.unknown", "check that the whole link was copied, or ask for a new invitation"),
     ("invitation.used", "an invitation is redeemed once; ask for a new one for this device"),
@@ -171,16 +232,40 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
-    ("module.upgrade_pending", "the module's last sync failed in this tenant, or its lifecycle hooks did not run for its installed version there; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone"),
-    ("operation.direct_only", "start the operation with a request of your own (POST /v1/modules/<module>/ops/<op>); module code, hooks, schedules and generators cannot run it"),
-    ("operation.pane_only", "look at or type into the agent's pane with GET /v1/agents/<agent>/pane or POST /v1/agents/<agent>/pane/keys; the operations behind a pane run only there"),
-    ("operation.human_only", "a person runs this operation with their own sign-in or token; agent accounts, drones and module carriers cannot"),
-    ("operator.unknown_job", "sync jobs live in the server process that started them (the last 100); ask that container, or start the sync again"),
+    (
+        "module.upgrade_pending",
+        "the module's last sync failed in this tenant, or its lifecycle hooks did not run for its installed version there; the operator repeats them with POST /v1/operator/modules/sync once the cause is gone",
+    ),
+    (
+        "operation.direct_only",
+        "start the operation with a request of your own (POST /v1/modules/<module>/ops/<op>); module code, hooks, schedules and generators cannot run it",
+    ),
+    (
+        "operation.pane_only",
+        "look at or type into the agent's pane with GET /v1/agents/<agent>/pane or POST /v1/agents/<agent>/pane/keys; the operations behind a pane run only there",
+    ),
+    (
+        "operation.human_only",
+        "a person runs this operation with their own sign-in or token; agent accounts, drones and module carriers cannot",
+    ),
+    (
+        "operator.unknown_job",
+        "sync jobs live in the server process that started them (the last 100); ask that container, or start the sync again",
+    ),
     ("tenant.syncing", "repeat after Retry-After seconds; the tenant is being brought to the installed module versions"),
-    ("module_sync.lock_timeout", "another container's sync of the tenant held its lock too long (a hanging module hook?); see that container's log, or raise I3CM_MODULE_SYNC_LOCK_TIMEOUT; the sync is tried again"),
-    ("module.untrusted", "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)"),
+    (
+        "module_sync.lock_timeout",
+        "another container's sync of the tenant held its lock too long (a hanging module hook?); see that container's log, or raise I3CM_MODULE_SYNC_LOCK_TIMEOUT; the sync is tried again",
+    ),
+    (
+        "module.untrusted",
+        "install the module's package again, signed by a key the server trusts (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)",
+    ),
     ("module.active", "deactivate the module in every tenant first"),
-    ("module.bad_art", "ask with read, write, remove, delete, freeze, derive, history, hide or create@ns:Type (write@ns:Type asks for one type)"),
+    (
+        "module.bad_art",
+        "ask with read, write, remove, delete, freeze, derive, history, hide or create@ns:Type (write@ns:Type asks for one type)",
+    ),
     ("module.bad_op", "call an operation the module declares"),
     ("module.catch_up_value", "give the new required attribute a value for existing objects"),
     ("module.content_too_large", "send large originals as uploads in parts"),
@@ -197,14 +282,20 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.stale", "nothing to do while the rollout runs; once the containers run the same module state the tenant is synced to it"),
     ("tools.too_large", "narrow the call: -maxdepth N, a deeper working directory or path, or a more specific aspect"),
     ("module.not_data_source", "mark the operation `dataSource: true` in its module, or call it with call()"),
-    ("aspect.unknown_function", "the node declares no function of that name that the kernel runs; see the node's functions (those with an op)"),
+    (
+        "aspect.unknown_function",
+        "the node declares no function of that name that the kernel runs; see the node's functions (those with an op)",
+    ),
     ("aspect.bad_params", "send the parameters of a function as a JSON object"),
     ("aspect.too_many_ids", "locate at most 100 objects per request"),
     ("module.hook_only", "the operation runs only as a hook of its module; call the operation the module offers for this instead"),
     ("instance.no_generation", "start the instance again; if it keeps failing, check the server_generation sequence of the database"),
     ("worker.out_of_memory", "give the worker smaller inputs; work that needs more memory belongs in a drone"),
     ("module.requires_inactive", "activate the modules this one requires first"),
-    ("module.requirement_held", "the module it requires (requires) is held in this tenant; fix the cause of that module's failure, then the operator repeats the sync with POST /v1/operator/modules/sync, which sets up both"),
+    (
+        "module.requirement_held",
+        "the module it requires (requires) is held in this tenant; fix the cause of that module's failure, then the operator repeats the sync with POST /v1/operator/modules/sync, which sets up both",
+    ),
     ("module.too_many_uploads", "split the work into several orders or let a drone upload the files"),
     ("module.trap", "the module code failed; report it to the module's authors"),
     ("module.unknown_carrier", "use a carrier the module declares"),
@@ -214,10 +305,16 @@ pub const HINTS: &[(&str, &str)] = &[
     ("object.not_found", "check the id; you may lack read access to the object"),
     ("objects.too_many", "ask for fewer objects in one request"),
     ("operator.bad_request", "send the fields the operator request expects"),
-    ("operator.exists", "the instance has its operator tenant already; give more people base:operator there instead of creating a second one"),
+    (
+        "operator.exists",
+        "the instance has its operator tenant already; give more people base:operator there instead of creating a second one",
+    ),
     ("operator.last", "give another active person base:operator in the operator tenant first, then repeat the request"),
     ("operator.no_tenant", "the operator creates the operator tenant of the instance first; until then this part is not available"),
-    ("operator.session_required", "open an operator session with POST /v1/operator/session and your own token, then send it as Authorization: Bearer <session>"),
+    (
+        "operator.session_required",
+        "open an operator session with POST /v1/operator/session and your own token, then send it as Authorization: Bearer <session>",
+    ),
     ("host.exists", "a host of this name exists already; choose another name or change the existing host"),
     ("host.bad_name", "name the host with 1 to 64 letters, digits, underscores and hyphens"),
     ("host.bad_value", "send the budgets and confirmGeneration as whole numbers of at least 0"),
@@ -226,8 +323,14 @@ pub const HINTS: &[(&str, &str)] = &[
     ("host.changed", "a deployment was moved to the host while it was being replaced; repeat the request"),
     ("host.active", "replace the host's controller account through POST /v1/operator/hosts/{id}/account instead of deleting it"),
     ("host.renew_limit", "the controller renewed its token today already; use the new token, or wait 24 hours"),
-    ("registry.bad_request", "send {\"listVersion\", \"entries\"} with a source of letters, digits, '.', '-', '_' or '+' that starts with a letter or digit"),
-    ("registry.bad_entry", "give each entry kind, name and version; a package sha256 and length, an image digest; a changed artefact needs a new version"),
+    (
+        "registry.bad_request",
+        "send {\"listVersion\", \"entries\"} with a source of letters, digits, '.', '-', '_' or '+' that starts with a letter or digit",
+    ),
+    (
+        "registry.bad_entry",
+        "give each entry kind, name and version; a package sha256 and length, an image digest; a changed artefact needs a new version",
+    ),
     ("registry.stale_list", "write the list with a higher listVersion than the one stored; the same version must carry the same entries"),
     ("registry.not_found", "name an entry of the catalog by its source, name and version"),
     ("install.not_offered", "ask the operator of the instance to offer the module (GET /v1/registry lists what is offered)"),
@@ -238,13 +341,22 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.requires", "install or activate the modules the package requires first"),
     ("install.active", "an active module cannot be taken back yet"),
     ("install.mandatory", "a mandatory module stays in every tenant"),
-    ("install.rate", "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance"),
+    (
+        "install.rate",
+        "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",
+    ),
     ("install.window_closed", "wait for the host's restart window, or ask the operator to confirm the install (confirmRestart)"),
     ("install.other_host", "another host's controller serves this install; the host that fetched the package carries it out"),
     ("install.not_found", "name an install of your tenant (GET /v1/installs)"),
     ("install.bad_request", "send the fields the install request expects"),
-    ("install.bad_state", "move an install requested, fetching, waiting_restart, syncing in that order, or to failed; active is the kernel's"),
-    ("host.locked", "another controller holds the host's lock; wait until it expires (5 minutes after its last renewal) or stop the other controller"),
+    (
+        "install.bad_state",
+        "move an install requested, fetching, waiting_restart, syncing in that order, or to failed; active is the kernel's",
+    ),
+    (
+        "host.locked",
+        "another controller holds the host's lock; wait until it expires (5 minutes after its last renewal) or stop the other controller",
+    ),
     ("report.bad_request", "send the report as a JSON object"),
     ("report.too_large", "keep the report under 256 KiB: leave out logs and long lists"),
     ("report.secret", "remove tokens and other secrets from the report; it is kept and read by the operator"),
@@ -253,21 +365,51 @@ pub const HINTS: &[(&str, &str)] = &[
     ("deployment.bad_drone", "name an active drone account of the tenant that runs in no other deployment"),
     ("deployment.bad_egress", "give outbound targets as host:port with port 443, 465 or 993, at most 30"),
     ("deployment.exists", "the drone account runs in a deployment already; change that one instead"),
-    ("deployment.bad_state", "approve a requested or stopped deployment and stop an approved or running one; running follows the first acknowledged token"),
+    (
+        "deployment.bad_state",
+        "approve a requested or stopped deployment and stop an approved or running one; running follows the first acknowledged token",
+    ),
     ("deployment.no_host", "give the deployment a host (\"host\") in the same request or before approving it"),
     ("deployment.no_drone", "the deployment has no drone account; create one in the tenant and a new deployment for it"),
-    ("deployment.egress_not_requested", "approve only outbound targets the module's drone form asks for, or names within its frame for dynamic targets"),
+    (
+        "deployment.egress_not_requested",
+        "approve only outbound targets the module's drone form asks for, or names within its frame for dynamic targets",
+    ),
     ("deployment.not_approved", "the operator approves the deployment first; a stopped deployment gets no token"),
-    ("deployment.active", "the operator stops the deployment of this drone account or tenant first (PATCH /v1/operator/deployments/{id} with state stopped)"),
+    (
+        "deployment.active",
+        "the operator stops the deployment of this drone account or tenant first (PATCH /v1/operator/deployments/{id} with state stopped)",
+    ),
     ("bridge.bad_reason", "give the reason start, due, replace or recover"),
     ("bridge.bad_note", "keep the note to at most 200 characters, without control characters or secrets"),
-    ("bridge.reason_mismatch", "ask with the reason the desired state implies: start before the first token, due when tokenDue is set, replace after a host change, recover only after the operator allowed it"),
-    ("bridge.retry_limit", "the provisional token was replaced 5 times; let it lapse (10 minutes) and ask again, or find out why the answers are lost"),
-    ("bridge.cap", "the deployment received its tokens for the last 24 hours; wait, or ask the operator to look at why the drone needs so many"),
-    ("bridge.not_provisional", "acknowledge the provisional token the bridge issued last for this deployment; an acknowledged or replaced one needs nothing more"),
-    ("module.drones_invalid", "fix the drone forms of the module (i3cm/drones.json, the drone manifest schema format 2) as the error's path and reason say, and pack the module again"),
-    ("claim.bad_hash", "give the SHA-256 the future administrator's claim command printed: 64 hexadecimal digits, a new one for every tenant"),
-    ("claim.invalid", "make a new secret with the claim command and ask the operator for a new claim of the tenant with its hash (POST /v1/operator/tenants/{id}/claim); a claim is redeemed once within 7 days"),
+    (
+        "bridge.reason_mismatch",
+        "ask with the reason the desired state implies: start before the first token, due when tokenDue is set, replace after a host change, recover only after the operator allowed it",
+    ),
+    (
+        "bridge.retry_limit",
+        "the provisional token was replaced 5 times; let it lapse (10 minutes) and ask again, or find out why the answers are lost",
+    ),
+    (
+        "bridge.cap",
+        "the deployment received its tokens for the last 24 hours; wait, or ask the operator to look at why the drone needs so many",
+    ),
+    (
+        "bridge.not_provisional",
+        "acknowledge the provisional token the bridge issued last for this deployment; an acknowledged or replaced one needs nothing more",
+    ),
+    (
+        "module.drones_invalid",
+        "fix the drone forms of the module (i3cm/drones.json, the drone manifest schema format 2) as the error's path and reason say, and pack the module again",
+    ),
+    (
+        "claim.bad_hash",
+        "give the SHA-256 the future administrator's claim command printed: 64 hexadecimal digits, a new one for every tenant",
+    ),
+    (
+        "claim.invalid",
+        "make a new secret with the claim command and ask the operator for a new claim of the tenant with its hash (POST /v1/operator/tenants/{id}/claim); a claim is redeemed once within 7 days",
+    ),
     ("claim.redeemed", "a claim of this tenant was redeemed already, or it was created without one: its administrators invite people"),
     ("signin.not_local", "open the installation on this machine (http://localhost); people sign in over plain HTTP only from here"),
     ("operator.install_note", "the installation is in force after the next start of the server"),
@@ -281,22 +423,37 @@ pub const HINTS: &[(&str, &str)] = &[
     ("order.too_many_events", "split the order into smaller ones"),
     ("order.unknown_ref", "refer only to refs created earlier in the same order"),
     ("order.unlink_form", "unlink one link by `reference` and its `id`, or all links at an end by `id` and `end`"),
-    ("pane.agent_ref", "give the pane type exactly one reference to base:AgentAccount (or a subtype): it says which agent an object stands for"),
+    (
+        "pane.agent_ref",
+        "give the pane type exactly one reference to base:AgentAccount (or a subtype): it says which agent an object stands for",
+    ),
     ("pane.ambiguous", "keep one pane object per agent: delete or end the others, or ask the module that offers the panes"),
     ("pane.bad_type", "name a type of the module itself in pane.type"),
     ("pane.keys_too_long", "send the input in parts of at most 1,024 characters"),
-    ("pane.no_provider", "check the agent account id; the agent registers its pane itself, and you need read on that object (ask whoever started the agent)"),
+    (
+        "pane.no_provider",
+        "check the agent account id; the agent registers its pane itself, and you need read on that object (ask whoever started the agent)",
+    ),
     ("pane.token_required", "type into a pane with your own token (i3cm sendkeys), not with the browser sign-in or a token made in it"),
     ("pane.not_direct", "mark the operations behind pane.show and pane.keys directOnly: true (or humanOnly: true)"),
     ("pane.unknown_operation", "name operations the module declares in pane.show and pane.keys"),
     ("page.bad_art", "name a single art in the page's requires.may (read, write, create, ...), not *"),
     ("page.foreign_room", "name root or a room the module declares in the page's requires.may"),
-    ("page.name", "give each page of a module its own name of lowercase letters, digits and dashes, not one the frame keeps for its own pages"),
+    (
+        "page.name",
+        "give each page of a module its own name of lowercase letters, digits and dashes, not one the frame keeps for its own pages",
+    ),
     ("page.no_main", "declare a work page named main: the module's link opens it"),
     ("page.no_template", "add <template data-page=\"<module>\" data-name=\"<page>\"> for the page to the module's template file"),
-    ("page.not_required", "add the module of the profile or type to the module's requires, or name a profile or type of this module or of base"),
+    (
+        "page.not_required",
+        "add the module of the profile or type to the module's requires, or name a profile or type of this module or of base",
+    ),
     ("page.operator_requires", "drop requires from the operator page: only the operator sees it"),
-    ("page.requires_empty", "name at least one profile, a right (may) or tenantAdmin in the page's requires, or drop requires so everyone who sees the module sees the page"),
+    (
+        "page.requires_empty",
+        "name at least one profile, a right (may) or tenantAdmin in the page's requires, or drop requires so everyone who sees the module sees the page",
+    ),
     ("page.requires_unknown", "name profiles and types the catalog defines in the page's requires"),
     ("page.title_missing", "give the page a title"),
     ("page.undeclared_template", "declare the page in the module's pages or remove its template"),
@@ -317,7 +474,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("path.unknown_step", "use a reference end or attribute of the type at this step"),
     ("path.unknown_text", "use a text type the catalog defines"),
     ("precondition.bad_if_match", "send If-Match with the ETag of the object read earlier"),
-    ("settings.not_requested", "module code reads a person's settings in an operation or hook of the person's own request, not in schedules or generators"),
+    (
+        "settings.not_requested",
+        "module code reads a person's settings in an operation or hook of the person's own request, not in schedules or generators",
+    ),
     ("profile.reserved", "base:self is assigned by the kernel at a person's own room only; give the profile the rights it needs instead"),
     ("profile.guardian_not_allowed", "only the module base brings guardian profiles; give the profile the rights it needs instead"),
     ("profile.foreign_room", "name only rooms of modules the module requires"),
@@ -328,13 +488,22 @@ pub const HINTS: &[(&str, &str)] = &[
     ("grant.reserved", "this assignment is reserved for a tenant administrator, the module's carrier or the module sync"),
     ("rooms.bad_path", "declare the parent room of a path too (`park` exists without being declared)"),
     ("park.bad_type", "name types of the module itself or of a module in `requires`"),
-    ("assurance.bad_reference", "name a data end of the assurance's type that points at base:Room, and either requires or profile with excludes"),
-    ("assurance.violated", "undo the assignment, membership or room change that breaks the assurance named in params, or ask the module's maintainer"),
+    (
+        "assurance.bad_reference",
+        "name a data end of the assurance's type that points at base:Room, and either requires or profile with excludes",
+    ),
+    (
+        "assurance.violated",
+        "undo the assignment, membership or room change that breaks the assurance named in params, or ask the module's maintainer",
+    ),
     ("module.assurance_failed", "fix the data that breaks the module's assurance in this tenant, then let the module sync run again"),
     ("module.not_found", "use the name of a module installed on this server"),
     ("module.too_many_sections", "let the lifecycle hook do more per section, or fix a hook that never stops answering more"),
     ("placement.bad_name", "give every placement rule a name of its own in its module, without ':'"),
-    ("placement.bad_target", "name a declared room (@path), a data end on base:Room, or one step end.end2 on the same side of the park boundary"),
+    (
+        "placement.bad_target",
+        "name a declared room (@path), a data end on base:Room, or one step end.end2 on the same side of the park boundary",
+    ),
     ("placement.denied", "the module's carrier profiles need this right; tell the module's maintainer"),
     ("placement.end_reserved", "set this end through the module's own operation; only the module sets the rooms its rules read"),
     ("placement.last_room", "give the object another room first, or let the rule keep holding"),
@@ -352,7 +521,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("park.rate", "wait a minute before looking again"),
     ("type.brings_managed", "require the base type with @requires instead of bringing it"),
     ("carrier.name_taken", "rename the carrier or the room: a carrier and a declared room path share the module's names"),
-    ("base.managed", "modules, profiles and registered rooms and carriers come from the module packages: activate the module or install a new version instead"),
+    (
+        "base.managed",
+        "modules, profiles and registered rooms and carriers come from the module packages: activate the module or install a new version instead",
+    ),
     ("module.unknown", "name an active module of the tenant (GET /v1/modules lists them)"),
     ("room.park_boundary", "create a new object from it in the other room"),
     ("settings.no_type", "name an active module that declares a subtype of base:PersonSettings (GET /v1/settings lists them)"),
@@ -376,7 +548,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("qr.bad_info", "give at most 70 characters on one line for info"),
     ("qr.bad_name", "give the beneficiary's name with 1 to 70 characters on one line, without invisible characters"),
     ("qr.bad_purpose", "give a purpose code of four upper case letters, such as GDDS, or leave it out"),
-    ("qr.bad_reference", "check the RF creditor reference (RF, two check digits, up to 21 letters or digits), or give the text as remittance"),
+    (
+        "qr.bad_reference",
+        "check the RF creditor reference (RF, two check digits, up to 21 letters or digits), or give the text as remittance",
+    ),
     ("qr.bad_remittance", "give either reference or remittance, the remittance with at most 140 characters on one line"),
     ("qr.bad_request", "send JSON with exactly one of text and girocode, and optionally ecLevel"),
     ("qr.too_large", "shorten the text or the fields of the transfer; a text fits more at a lower ecLevel (maxBytes names the limit)"),
@@ -400,18 +575,30 @@ pub const HINTS: &[(&str, &str)] = &[
     ("request.unsupported_media_type", "send the body as JSON with Content-Type: application/json"),
     ("rights.denied", "ask a tenant administrator for the right, or work in a room where you have it"),
     ("room.cycle", "move a room only below a room that is not inside it"),
-    ("module.kernel_too_old", "upgrade the kernel to the version the module needs, or install a version of the module made for this kernel"),
-    ("module.conditions_unsupported", "drop `when`, `_room` and minus rights from the profile; place the objects in rooms and assign the profile at the room"),
+    (
+        "module.kernel_too_old",
+        "upgrade the kernel to the version the module needs, or install a version of the module made for this kernel",
+    ),
+    (
+        "module.conditions_unsupported",
+        "drop `when`, `_room` and minus rights from the profile; place the objects in rooms and assign the profile at the room",
+    ),
     ("move.from_required", "name the room the object leaves with `from`"),
     ("object.fixed_room", "move a room with `move`; groups and memberships stay in the room they were created in"),
     ("object.last_room", "place the object in another room first, or use `move`"),
     ("object.not_in_room", "read the object's `rooms` and name one of them"),
-    ("object.frozen", "a frozen object keeps its data: write a new object that refers to it; derived texts are written with the right `derive`"),
+    (
+        "object.frozen",
+        "a frozen object keeps its data: write a new object that refers to it; derived texts are written with the right `derive`",
+    ),
     ("ends.at_unsupported", "only datum ends keep their state per version; read a lookup end without `at`"),
     ("via.incomplete", "give `at`, `via` and `end` together, as the entry of the frozen object's end names them"),
     ("version.unknown", "take a version from the object's version list or the `at` of an entry of its end"),
     ("object.no_freeze", "objects of this type cannot be frozen; freeze the objects that hold its data instead"),
-    ("placement.owned", "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule"),
+    (
+        "placement.owned",
+        "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule",
+    ),
     ("room.not_empty", "move or delete the room's objects first"),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),
@@ -432,9 +619,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("template.no_clone", "set the generator's target to {\"clone\": true, \"room\": \"<room id>\"}"),
     ("template.not_found", "list the generator's templates with GET /v1/generators/{id}"),
     ("tenant.busy", "repeat the request in a moment"),
-    ("tenant.development_not_allowed", "the operator allows development tenants on the instance with I3CM_ALLOW_DEVELOPMENT=true and a restart"),
+    (
+        "tenant.development_not_allowed",
+        "the operator allows development tenants on the instance with I3CM_ALLOW_DEVELOPMENT=true and a restart",
+    ),
     ("tenant.development_not_confirmed", "repeat with the tenant's name as confirmation: the switch to development mode cannot be undone"),
-    ("tenant.development_one_way", "development mode is one way; for an ordinary tenant create a new one and move the data you trust into it"),
+    (
+        "tenant.development_one_way",
+        "development mode is one way; for an ordinary tenant create a new one and move the data you trust into it",
+    ),
     ("tenant.development_operator", "the operator tenant stays an ordinary tenant; switch another tenant, or create a development tenant"),
     ("tenant.exists", "choose another tenant name"),
     ("tenant.last_admin", "make another account an administrator first"),
@@ -453,7 +646,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("type.already_attached", "update the attached type instead"),
     ("type.implied", "detach the type that implies this one"),
     ("type.last", "delete the object instead of detaching its last type"),
-    ("type.no_such_part", "the object has no type with this part: content needs a type with content (for example dms:Document), a text a type that declares it; attach such a type first or write to another object"),
+    (
+        "type.no_such_part",
+        "the object has no type with this part: content needs a type with content (for example dms:Document), a text a type that declares it; attach such a type first or write to another object",
+    ),
     ("type.not_attached", "attach the type first"),
     ("type.structural_subtype", "attach an own type with @requires to the base type instead of deriving from it"),
     ("type.unknown", "use a type of an active module; GET /v1/types lists them"),
@@ -461,7 +657,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("upload.bad_filename", "use a file name without path separators"),
     ("upload.bad_media_type", "send a media type like type/subtype"),
     ("upload.bad_part", "send parts numbered from 1 within the upload's size"),
-    ("upload.bad_request", "send the file with ?single=1, or open a session and send a small JSON object, optionally with sha256, parts and mediaType, to complete it"),
+    (
+        "upload.bad_request",
+        "send the file with ?single=1, or open a session and send a small JSON object, optionally with sha256, parts and mediaType, to complete it",
+    ),
     ("upload.bad_token", "ask for a new upload token with POST /v1/upload-tokens and send it as Authorization: Upload <token>"),
     ("upload.checksum_conflict", "complete with the sha256 named when opening, or open a new upload"),
     ("upload.checksum_mismatch", "upload the file again; its bytes differ from the named sha256"),
@@ -490,10 +689,16 @@ pub const HINTS: &[(&str, &str)] = &[
     ("wopi.bad_lock", "send a WOPI lock id of 1 to 1024 visible ASCII characters"),
     ("wopi.buffer_gone", "nothing to do: a save or a newer autosave came first; read the buffer again (GET /v1/objects/{id}/wopi-buffer)"),
     ("wopi.bad_mode", "open the session with mode `view` or `edit`"),
-    ("wopi.bad_override", "on /wopi/files/{id} send X-WOPI-Override LOCK, UNLOCK, REFRESH_LOCK or GET_LOCK; PutFile on /contents takes PUT"),
+    (
+        "wopi.bad_override",
+        "on /wopi/files/{id} send X-WOPI-Override LOCK, UNLOCK, REFRESH_LOCK or GET_LOCK; PutFile on /contents takes PUT",
+    ),
     ("worker.bad_component", "build the worker for wasm32-wasip2 against wit/worker/worker.wit of this kernel"),
     ("worker.bad_input", "give each input as {\"name\", \"object\": <object id>} or {\"name\", \"ticket\": <ticket>}"),
-    ("worker.bad_manifest", "give worker.json name, version and world, optionally description, tools and inputs (`content` or a text name), nothing else, see docs/developer/workers.md"),
+    (
+        "worker.bad_manifest",
+        "give worker.json name, version and world, optionally description, tools and inputs (`content` or a text name), nothing else, see docs/developer/workers.md",
+    ),
     ("worker.bad_world", "build the worker against wit/worker/worker.wit of this kernel and name that world in worker.json"),
     ("worker.busy", "all worker slots of the server are taken: try again in a few seconds"),
     ("worker.changed", "the installed package changed since the start: restart the server so that it loads the new one"),
@@ -503,7 +708,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("worker.too_large", "preview fewer or smaller inputs; the limits are named in the error"),
     ("worker.trap", "read the worker's log; it may have run out of memory (256 MiB) or panicked"),
     ("worker.unknown", "list the installed workers with GET /v1/workers; the operator installs workers"),
-    ("wopi.writer_gone", "the buffer stays: an account with the right to write takes it (POST /v1/objects/{id}/wopi-buffer/adopt) or discards it"),
+    (
+        "wopi.writer_gone",
+        "the buffer stays: an account with the right to write takes it (POST /v1/objects/{id}/wopi-buffer/adopt) or discards it",
+    ),
     ("wopi.busy", "too many saves run at the same time: the office tries again; the operator checks the load"),
     ("wopi.bad_proof", "the office's proof keys do not match: the operator checks I3CM_PUBLIC_URL and I3CM_WOPI_DISCOVERY"),
     ("wopi.bad_token", "open the document again; a session belongs to one file"),
@@ -707,7 +915,10 @@ mod tests {
         assert_eq!(hint_in("value.required", "de", &none).as_deref(), Some("fülle das Pflichtattribut"));
         assert_eq!(hint_in("value.required", "en", &none).as_deref(), Some("fill the required attribute"));
         assert_eq!(hint_in("template.no_clone", "en", &none).as_deref(), hint_for("template.no_clone"), "literal braces stay");
-        assert_eq!(hint_in("template.no_clone", "de", &none).as_deref(), Some("setze das Ziel des Generators auf {\"clone\": true, \"room\": \"<room id>\"}"));
+        assert_eq!(
+            hint_in("template.no_clone", "de", &none).as_deref(),
+            Some("setze das Ziel des Generators auf {\"clone\": true, \"room\": \"<room id>\"}")
+        );
         assert_eq!(description_in("rights.denied", "de").as_deref(), Some("dafür fehlt dir das Recht"));
         assert_eq!(description_in("rights.denied", "en"), None, "English descriptions stay as written");
         assert_eq!(pick_language(Some("de-DE,de;q=0.9,en;q=0.8")), "de");
@@ -733,14 +944,17 @@ mod tests {
                 }
                 continue;
             }
-            let Some((id, en)) = HINTS.iter().find(|(id, _)| message_id(id) == k) else { return Err(format!("{lang}: {k} is no error id of the table")) };
+            let Some((id, en)) = HINTS.iter().find(|(id, _)| message_id(id) == k) else {
+                return Err(format!("{lang}: {k} is no error id of the table"));
+            };
             if !seen.insert(k.clone()) {
                 return Err(format!("{lang}: {k} twice"));
             }
             if placeholders(&v) != placeholders(en) {
                 return Err(format!("{lang}: {id}: placeholders {:?} differ from the English {:?}", placeholders(&v), placeholders(en)));
             }
-            fluent_bundle::FluentResource::try_new(format!("{k} = {}\n", fluent_pattern(&v))).map_err(|e| format!("{lang}: {id}: {:?}", e.1))?;
+            fluent_bundle::FluentResource::try_new(format!("{k} = {}\n", fluent_pattern(&v)))
+                .map_err(|e| format!("{lang}: {id}: {:?}", e.1))?;
         }
         Ok(())
     }
@@ -775,7 +989,10 @@ mod tests {
             assert!(seen.insert(*id), "{id} twice in the table");
             assert!(!h.trim().is_empty(), "{id}: empty hint");
             if OPERATOR.contains(id) {
-                assert!(!h.contains("/v1/") && !h.contains("GET ") && !h.contains("POST ") && !h.contains("HTTP"), "{id}: command line hint names an HTTP request: {h}");
+                assert!(
+                    !h.contains("/v1/") && !h.contains("GET ") && !h.contains("POST ") && !h.contains("HTTP"),
+                    "{id}: command line hint names an HTTP request: {h}"
+                );
             } else {
                 let flag = regex::Regex::new(r"(^|\s)--[a-z]").unwrap();
                 // purge is answered on the command line and the operator surface alike

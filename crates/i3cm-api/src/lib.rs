@@ -7,29 +7,29 @@ pub const REVISION: &str = env!("I3CM_REV");
 mod agents;
 pub mod describe;
 pub mod dev;
-mod icons;
 mod files;
+mod icons;
 pub mod operator;
-mod pane;
 pub mod pages;
+mod pane;
 pub mod session;
 pub mod wopi;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use base64::Engine;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use axum::{Json, Router};
+use base64::Engine;
 use i3cm_core::{BaseError, ErrorKind};
-use i3cm_store::read::ListQuery;
 use i3cm_store::fs::FsTree;
+use i3cm_store::read::ListQuery;
 use i3cm_store::{Auth, Ctx, Op, Order, Store};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 pub struct ApiError(BaseError);
@@ -61,7 +61,8 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        let retry = (status == StatusCode::SERVICE_UNAVAILABLE).then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let retry = (status == StatusCode::SERVICE_UNAVAILABLE)
+            .then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
         let mut r = (status, Json(e)).into_response();
         if let Some(secs) = retry {
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
@@ -92,12 +93,18 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     // a bearer token (machines, agents) or the device cookie (people)
     let token = match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
         Some(t) => t.trim().to_string(),
-        None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
+        None => session::cookie_token(h)
+            .ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
     };
     let auth = s.authenticate(&token).await?;
     // an operator session counts only at the operator routes
     if auth.kind == i3cm_store::operator::SESSION_KIND {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at the operator routes (/v1/operator/…)").into());
+        return Err(BaseError::new(
+            ErrorKind::Unauthenticated,
+            "auth.operator_session",
+            "an operator session is valid only at the operator routes (/v1/operator/…)",
+        )
+        .into());
     }
     let mut ctx = s.ctx(auth.tenant, auth.account).await?;
     ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
@@ -130,7 +137,8 @@ impl At {
         match (self.via, self.end.as_deref()) {
             (None, None) => Ok(None),
             (Some(f), Some(e)) => Ok(Some((f, e))),
-            _ => Err(BaseError::invalid("via.incomplete", "`via` and `end` come together, with `at`").hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
+            _ => Err(BaseError::invalid("via.incomplete", "`via` and `end` come together, with `at`")
+                .hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
         }
     }
 }
@@ -215,7 +223,11 @@ pub struct Metrics {
     requests: AtomicU64,
 }
 
-async fn count(axum::extract::State(m): axum::extract::State<Arc<Metrics>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn count(
+    axum::extract::State(m): axum::extract::State<Arc<Metrics>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     if req.uri().path() != "/v1/metrics" {
         m.requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -439,7 +451,10 @@ fn base_router(store: Store) -> Router {
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
         .route("/v1/ui/modules/{*path}", get(module_ui_file))
         .route("/v1/ui/pages", get(ui_pages))
-        .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV"), "features": FEATURES})) }))
+        .route(
+            "/v1/version",
+            get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV"), "features": FEATURES})) }),
+        )
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
         .route("/v1/objects/batch", post(objects_batch))
@@ -524,10 +539,15 @@ fn base_router(store: Store) -> Router {
         .route("/v1/devices", get(session::devices))
         .route("/v1/devices/{id}", delete(session::revoke_device))
         .route("/v1/session/signout", post(session::signout))
-        .route("/v1/metrics", get(move |State(s): State<Store>, h: HeaderMap| async move {
-            auth(&s, &h).await?;
-            Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed), "placementMovements": i3cm_store::order::movements_total()})))
-        }))
+        .route(
+            "/v1/metrics",
+            get(move |State(s): State<Store>, h: HeaderMap| async move {
+                auth(&s, &h).await?;
+                Ok::<_, ApiError>(Json(
+                    json!({"requests": m.requests.load(Ordering::Relaxed), "placementMovements": i3cm_store::order::movements_total()}),
+                ))
+            }),
+        )
         .route("/v1/aspects/{a}/entry", get(aspect_entry))
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
         .route("/v1/aspects/{a}/drop", post(aspect_drop))
@@ -555,7 +575,9 @@ fn base_router(store: Store) -> Router {
 /// a token (`import()` sends no Authorization header).
 async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h: HeaderMap) -> Response {
     let ok = !path.is_empty()
-        && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
         Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
         Some("html") => "text/html; charset=utf-8",
@@ -564,14 +586,24 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h:
         Some("svg") => "image/svg+xml",
         _ => "",
     };
-    let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error_id": "ui.not_found", "description": "no such file in the modules' UI", "hint": "module code is served as modules/<ns>/<file>.js, templates as modules/<ns>.html", "params": {"path": path}}))).into_response();
+    let not_found = || {
+        (StatusCode::NOT_FOUND, Json(json!({"error_id": "ui.not_found", "description": "no such file in the modules' UI", "hint": "module code is served as modules/<ns>/<file>.js, templates as modules/<ns>.html", "params": {"path": path}}))).into_response()
+    };
     if !ok || ctype.is_empty() {
         return not_found();
     }
     // icons (`<ns>/icons/<file>.svg`) only from the catalog of the loaded modules (the base's
     // too), checked once more here; never from the disk. A strong ETag over the content.
     if let [module, "icons", file] = path.split('/').collect::<Vec<_>>()[..] {
-        let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)).filter(|svg| icons::icon_is_safe(svg)) else {
+        let Some(svg) = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|m| m.name == module)
+            .and_then(|m| m.icons.get(file))
+            .filter(|svg| icons::icon_is_safe(svg))
+        else {
             return not_found();
         };
         let etag = {
@@ -579,11 +611,19 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h:
             let d = sha2::Sha256::digest(svg.as_bytes());
             format!("\"{}\"", d.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>())
         };
-        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|x| x.trim() == etag || x.trim() == "*")) {
+        if h.get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|x| x.trim() == etag || x.trim() == "*"))
+        {
             return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
         }
         let mut resp = (
-            [(header::CONTENT_TYPE, "image/svg+xml".to_string()), (header::CACHE_CONTROL, "no-cache".to_string()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()), (header::ETAG, etag)],
+            [
+                (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::ETAG, etag),
+            ],
             svg.clone(),
         )
             .into_response();
@@ -592,13 +632,17 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h:
     }
     // the resolved file must stay inside the UI directory (no link pointing out of it)
     let base = dev::modules_dir().join("ui");
-    let (Ok(root), Ok(file)) = (tokio::fs::canonicalize(&base).await, tokio::fs::canonicalize(base.join(&path)).await) else { return not_found() };
+    let (Ok(root), Ok(file)) = (tokio::fs::canonicalize(&base).await, tokio::fs::canonicalize(base.join(&path)).await) else {
+        return not_found();
+    };
     if !file.starts_with(&root) {
         return not_found();
     }
     match tokio::fs::read(&file).await {
         Ok(data) if ui_file_allowed(&store.model, &path, &data) => {
-            let mut resp = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response();
+            let mut resp =
+                ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data)
+                    .into_response();
             // an SVG never runs anything, also when opened on its own
             if ctype == "image/svg+xml" {
                 svg_policy(&mut resp);
@@ -660,7 +704,9 @@ fn legacy_pages(model: &Arc<i3cm_core::Model>) -> Arc<BTreeMap<String, pages::Le
     for m in model.catalog.modules.iter().filter(|m| m.pages.is_empty()) {
         let file = format!("{}.html", m.name);
         // like the file route: the resolved file stays inside the UI directory
-        let Some(path) = root.as_ref().and_then(|r| std::fs::canonicalize(base.join(&file)).ok().filter(|f| f.starts_with(r))) else { continue };
+        let Some(path) = root.as_ref().and_then(|r| std::fs::canonicalize(base.join(&file)).ok().filter(|f| f.starts_with(r))) else {
+            continue;
+        };
         let Ok(data) = std::fs::read(&path) else { continue };
         if !ui_file_allowed(model, &file, &data) {
             continue;
@@ -714,7 +760,11 @@ mod image_label_tests {
     #[test]
     fn the_image_label_names_the_features_of_this_kernel() {
         let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/Dockerfile")).unwrap();
-        let label = file.split("org.i3cm.kernel.features=\"").nth(1).and_then(|r| r.split('"').next()).expect("label org.i3cm.kernel.features in deploy/Dockerfile");
+        let label = file
+            .split("org.i3cm.kernel.features=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("label org.i3cm.kernel.features in deploy/Dockerfile");
         assert_eq!(label, super::FEATURES.join(","), "deploy/Dockerfile: org.i3cm.kernel.features");
         // the image declares no volume (operators mount them; no anonymous volumes)
         assert!(!file.lines().any(|l| l.trim_start().starts_with("VOLUME")), "deploy/Dockerfile declares a VOLUME");
@@ -728,9 +778,13 @@ mod ui_file_tests {
 
     #[test]
     fn only_files_of_loaded_modules_and_only_checked_ones_are_served() {
-        let base: Catalog = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")).unwrap()).unwrap();
+        let base: Catalog =
+            serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog.json")).unwrap()).unwrap();
         let mut cat = base.clone();
-        cat.modules.push(serde_json::from_value(serde_json::json!({"name": "crm", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}})).unwrap());
+        cat.modules.push(
+            serde_json::from_value(serde_json::json!({"name": "crm", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}}))
+                .unwrap(),
+        );
         let mut m = i3cm_core::Model::new(cat).unwrap();
         // unchecked (development, or no check): served while the module is loaded
         assert!(ui_file_allowed(&m, "crm/a.js", b"x"));
@@ -762,7 +816,9 @@ async fn catalog(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
 /// Anything else (several tags, not a version) is refused instead of being ignored.
 fn if_match(h: &HeaderMap) -> Result<Option<i64>, BaseError> {
     let Some(v) = h.get(header::IF_MATCH) else { return Ok(None) };
-    let bad = || BaseError::invalid("precondition.bad_if_match", "If-Match names one version as given in ETag").hint("send If-Match: \"<_version>\"");
+    let bad = || {
+        BaseError::invalid("precondition.bad_if_match", "If-Match names one version as given in ETag").hint("send If-Match: \"<_version>\"")
+    };
     let v = v.to_str().map_err(|_| bad())?.trim();
     if v == "*" {
         return Ok(None);
@@ -785,7 +841,8 @@ fn presented_locks(h: &HeaderMap, ctx: &mut Ctx) {
     if let Some(v) = h.get("i3cm-lock").and_then(|v| v.to_str().ok()) {
         ctx.order.locks = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
     }
-    ctx.order.release = h.get("i3cm-lock-release").and_then(|v| v.to_str().ok()).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
+    ctx.order.release =
+        h.get("i3cm-lock-release").and_then(|v| v.to_str().ok()).map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false);
 }
 
 /// Run a direct write, repeating it once after `order.retry` (nothing was written); errors of a
@@ -807,7 +864,12 @@ where
 
 /// Repeat an order once when another order changed the same objects first (`order.retry`):
 /// nothing was written, the repeat sees the newer state.
-async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order: &Order) -> Result<i3cm_store::order::OrderResult, BaseError> {
+async fn exec_retry(
+    s: &Store,
+    rt: Option<&i3cm_wasm::Runtime>,
+    ctx: &Ctx,
+    order: &Order,
+) -> Result<i3cm_store::order::OrderResult, BaseError> {
     let mut tries = 0;
     loop {
         let mut c = ctx.clone();
@@ -815,7 +877,8 @@ async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order
         c.order.release = order.release;
         c.order.expect.clear();
         for (k, v) in &order.expect {
-            let id = Uuid::parse_str(k).map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
+            let id = Uuid::parse_str(k)
+                .map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
             c.order.expect.insert(id, *v);
         }
         let res = match rt {
@@ -832,10 +895,15 @@ async fn exec_retry(s: &Store, rt: Option<&i3cm_wasm::Runtime>, ctx: &Ctx, order
 async fn run(s: &Store, h: &HeaderMap, mut order: Order) -> R<Json<Value>> {
     let r = auth(s, h).await?;
     // a single-object shortcut: `If-Match` names the version the client read
-    if let (Some(v), Some(id)) = (if_match(h)?, order.ops.first().and_then(|op| match op {
-        Op::Update { id, .. } | Op::Delete { id } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Move { id, .. } => Some(id.clone()),
-        _ => None,
-    })) {
+    if let (Some(v), Some(id)) = (
+        if_match(h)?,
+        order.ops.first().and_then(|op| match op {
+            Op::Update { id, .. } | Op::Delete { id } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Move { id, .. } => {
+                Some(id.clone())
+            }
+            _ => None,
+        }),
+    ) {
         order.expect.insert(id, v);
     }
     if order.locks.is_empty() {
@@ -878,10 +946,7 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
     // the hint tells about keys and packages: for tenant administrators only
     let admin = r.ctx.subject.guardian;
     // modules whose code changed after the start check: types loaded, code refused
-    let changed: Vec<String> =
-        m.rt.as_ref()
-            .map(|rt| rt.code_changed())
-            .unwrap_or_default();
+    let changed: Vec<String> = m.rt.as_ref().map(|rt| rt.code_changed()).unwrap_or_default();
     // version and checksum of the installed package (installer), or of the image's bundle
     let installed = m.store.installed_packages().await?;
     // the versions of every package installed (history): the one this container loaded may be an
@@ -1024,7 +1089,8 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
     // any signed-in account of a development tenant may check sources: the check writes nothing;
     // only a few run at the same time (each runs a node process)
     let _slot = dev::CHECKS.enter(r.ctx.tenant)?;
-    let installed: Vec<(String, Vec<String>)> = m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
+    let installed: Vec<(String, Vec<String>)> =
+        m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
     Ok(Json(dev::check(b, &installed).await?))
 }
 
@@ -1056,7 +1122,12 @@ async fn schedule_run(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Pat
     Ok(Json(rt.run_schedule_now(&r.ctx, &name, &op).await?))
 }
 
-async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(String, String)>, body: Option<Json<Value>>) -> R<Response> {
+async fn module_op(
+    State(m): State<Mods>,
+    h: HeaderMap,
+    Path((name, op)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> R<Response> {
     let r = auth(&m.store, &h).await?;
     let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("module.no_runtime", "this server runs without module code"))?;
     if r.ctx.inactive.contains(&name) {
@@ -1067,7 +1138,8 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     if let Value::Object(o) = &mut params {
         o.remove("_context");
     }
-    let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
+    let idem =
+        files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
     // the answer is recorded in the operation's own transaction
@@ -1087,7 +1159,22 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
 }
 
 async fn create(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<CreateBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types, same_rooms_as: b.same_rooms_as, same_whole_as: b.same_whole_as }], ..Default::default() }).await
+    run(
+        &s,
+        &h,
+        Order {
+            dry_run: d.dry_run,
+            ops: vec![Op::Create {
+                local: Some("new".into()),
+                room: b.room,
+                types: b.types,
+                same_rooms_as: b.same_rooms_as,
+                same_whole_as: b.same_whole_as,
+            }],
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
@@ -1205,7 +1292,13 @@ async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json
     Ok(resp)
 }
 
-async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
+async fn update(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<UpdateBody>,
+) -> R<Json<Value>> {
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }], ..Default::default() }).await
 }
 
@@ -1213,17 +1306,31 @@ async fn remove(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await
 }
 
-async fn attach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>, Query(d): Query<DryRun>, body: Option<Json<Map<String, Value>>>) -> R<Json<Value>> {
+async fn attach(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, t)): Path<(Uuid, String)>,
+    Query(d): Query<DryRun>,
+    body: Option<Json<Map<String, Value>>>,
+) -> R<Json<Value>> {
     let values = body.map(|b| b.0).unwrap_or_default();
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Attach { id: id.to_string(), type_name: t, values }], ..Default::default() }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Attach { id: id.to_string(), type_name: t, values }], ..Default::default() })
+        .await
 }
 
 async fn detach(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>, Query(d): Query<DryRun>) -> R<Json<Value>> {
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Detach { id: id.to_string(), type_name: t }], ..Default::default() }).await
 }
 
-async fn move_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<MoveBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room, from: b.from }], ..Default::default() }).await
+async fn move_object(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<MoveBody>,
+) -> R<Json<Value>> {
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Move { id: id.to_string(), room: b.room, from: b.from }], ..Default::default() })
+        .await
 }
 
 async fn freeze_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
@@ -1231,11 +1338,34 @@ async fn freeze_object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
 }
 
 async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<LinkBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }], ..Default::default() }).await
+    run(
+        &s,
+        &h,
+        Order {
+            dry_run: d.dry_run,
+            ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }],
+            ..Default::default()
+        },
+    )
+    .await
 }
 
-async fn unlink(State(s): State<Store>, h: HeaderMap, Path((reference, id)): Path<(String, Uuid)>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Unlink { reference: Some(reference), id: id.to_string(), end: None, target: None }], ..Default::default() }).await
+async fn unlink(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((reference, id)): Path<(String, Uuid)>,
+    Query(d): Query<DryRun>,
+) -> R<Json<Value>> {
+    run(
+        &s,
+        &h,
+        Order {
+            dry_run: d.dry_run,
+            ops: vec![Op::Unlink { reference: Some(reference), id: id.to_string(), end: None, target: None }],
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1259,9 +1389,16 @@ async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Qu
     Ok(resp)
 }
 
-async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>, Query(at): Query<At>) -> R<Response> {
+async fn ends(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, end)): Path<(Uuid, String)>,
+    Query(p): Query<Page>,
+    Query(at): Query<At>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) = s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) =
+        s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end): unreadable targets are left out after paging, so a short page is not the end
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -1296,7 +1433,15 @@ async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uu
     let (content, media) = s.get_text_at(&r.ctx, id, &tt, at.at, at.via()?).await?;
     // a name for saving it: `<id>.<text type>.md`
     let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
-    let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response();
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, format!("{media}; charset=utf-8")),
+            (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name)),
+        ],
+        content,
+    )
+        .into_response();
     files::untrusted(resp.headers_mut());
     Ok(resp)
 }
@@ -1376,7 +1521,8 @@ async fn drone_activate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uui
     let r = auth(&s, &h).await?;
     s.set_drone_active(&r.ctx, id, true).await?;
     // switched on, but active only once it is in contact again
-    let state = s.drone(&r.ctx, id, lang_of(&h)).await.ok().and_then(|d| d["state"].as_str().map(str::to_string)).unwrap_or_else(|| "idle".into());
+    let state =
+        s.drone(&r.ctx, id, lang_of(&h)).await.ok().and_then(|d| d["state"].as_str().map(str::to_string)).unwrap_or_else(|| "idle".into());
     Ok(Json(json!({"id": id, "deactivated": false, "state": state})))
 }
 
@@ -1409,12 +1555,13 @@ struct PreviewBody {
 /// stored. Inputs are object ids (content read with the caller's rights) or tickets of the
 /// tenant (not taken), never checksums.
 async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<PreviewBody>) -> R<Response> {
-    use i3cm_wasm::worker::{Input, MAX_INPUTS, MAX_INPUT_BYTES};
+    use i3cm_wasm::worker::{Input, MAX_INPUT_BYTES, MAX_INPUTS};
     let r = auth(&m.store, &h).await?;
     if !Store::may_preview_workers(&r.ctx) {
         return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant").into());
     }
-    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
+    let rt =
+        m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
     // before any input is read: the worker exists and needs no tools
     let roles = rt.workers().check_previewable(&name)?;
     if b.inputs.len() > MAX_INPUTS {
@@ -1423,8 +1570,14 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     // the worker runs in one of the process's slots (`I3CM_WORKER_SLOTS`), on a thread of its own;
     // a preview over the slots waits up to 30 s, then `503 worker.busy`
     let bad = |d: &str| BaseError::invalid("worker.bad_input", d.to_string());
-    let too_large = || BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES);
-    let read = |path: std::path::PathBuf| async move { tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}"))) };
+    let too_large = || {
+        BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview")
+            .with("what", "inputs")
+            .with("maxBytes", MAX_INPUT_BYTES)
+    };
+    let read = |path: std::path::PathBuf| async move {
+        tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))
+    };
     let mut inputs = vec![];
     let mut total: u64 = 0;
     for v in &b.inputs {
@@ -1433,7 +1586,10 @@ async fn worker_preview(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
         }
         let i: PreviewInput = serde_json::from_value(v.clone()).map_err(|e| bad(&format!("not an input: {e}")))?;
         if !roles.is_empty() && !roles.contains(&i.name) {
-            return Err(bad("the worker does not read an input of that name").with("input", i.name.clone()).with("inputs", roles.clone()).into());
+            return Err(bad("the worker does not read an input of that name")
+                .with("input", i.name.clone())
+                .with("inputs", roles.clone())
+                .into());
         }
         // by role: `content` is the object's content, any other declared name one of its texts
         let text_role = i.object.is_some() && !roles.is_empty() && i.name != "content";
@@ -1489,7 +1645,8 @@ async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
     if !Store::may_fetch_workers(&r.ctx) {
         return Err(BaseError::not_found("rights.denied", "not allowed or not found").into());
     }
-    let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
+    let rt =
+        m.rt.as_ref().ok_or_else(|| BaseError::not_found("worker.unknown", "no such worker installed").with("worker", name.clone()))?;
     let (pkg, sig, trusted, version) = rt.workers().package(&name)?;
     let mut hm = HeaderMap::new();
     hm.insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
@@ -1584,7 +1741,12 @@ async fn generator_preview(State(s): State<Store>, h: HeaderMap, Path(id): Path<
     Ok(Json(s.generator_preview(&r.ctx, id, q.count.unwrap_or(5)).await?))
 }
 
-async fn update_generator(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<i3cm_store::generators::GeneratorPatch>) -> R<Json<Value>> {
+async fn update_generator(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<i3cm_store::generators::GeneratorPatch>,
+) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.update_generator(&r.ctx, id, &b).await?))
 }
@@ -1699,7 +1861,18 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
         done: bool,
         _slot: i3cm_store::drones::StreamSlot,
     }
-    let st = St { s, h, ctx, filter, cursor: first.next, more: first.more, queue: first.events.into(), checked: std::time::Instant::now(), done: false, _slot: slot };
+    let st = St {
+        s,
+        h,
+        ctx,
+        filter,
+        cursor: first.next,
+        more: first.more,
+        queue: first.events.into(),
+        checked: std::time::Instant::now(),
+        done: false,
+        _slot: slot,
+    };
     let stream = futures_util::stream::unfold(st, |mut st| async move {
         if st.done {
             // the slot is released with the state
@@ -1731,7 +1904,8 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
                 }
             }
             if let Some(e) = st.queue.pop_front() {
-                let ev = Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
+                let ev =
+                    Event::default().id(e.seq.to_string()).event(e.kind.clone()).data(json!({"id": e.id, "filter": e.filter}).to_string());
                 return Some((Ok::<_, std::convert::Infallible>(ev), st));
             }
             if !st.more {
@@ -1826,7 +2000,11 @@ async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Va
     let zone = match body.get("timeZone") {
         Some(Value::String(z)) => Some(z.clone()),
         Some(Value::Null) | None => None,
-        Some(_) => return Err(BaseError::invalid("tenant.bad_time_zone", "timeZone is a time zone name or null").hint("send {\"timeZone\": \"Europe/Berlin\"}").into()),
+        Some(_) => {
+            return Err(BaseError::invalid("tenant.bad_time_zone", "timeZone is a time zone name or null")
+                .hint("send {\"timeZone\": \"Europe/Berlin\"}")
+                .into());
+        }
     };
     let set = s.set_time_zone(&r.ctx, zone.as_deref()).await?;
     Ok(Json(json!({ "timeZone": set })))
@@ -1838,9 +2016,18 @@ async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Va
 async fn set_search_configs(State(s): State<Store>, h: HeaderMap, Json(body): Json<Value>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let list = match body.get("configs") {
-        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_str().map(String::from).ok_or(())).collect::<std::result::Result<Vec<_>, ()>>().map_err(|_| BaseError::invalid("search.bad_configs", "configs is a list of names"))?),
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| v.as_str().map(String::from).ok_or(()))
+                .collect::<std::result::Result<Vec<_>, ()>>()
+                .map_err(|_| BaseError::invalid("search.bad_configs", "configs is a list of names"))?,
+        ),
         Some(Value::Null) | None => None,
-        Some(_) => return Err(BaseError::invalid("search.bad_configs", "configs is a list of names or null").hint("send {\"configs\": [\"simple\", \"german_compound\"]}").into()),
+        Some(_) => {
+            return Err(BaseError::invalid("search.bad_configs", "configs is a list of names or null")
+                .hint("send {\"configs\": [\"simple\", \"german_compound\"]}")
+                .into());
+        }
     };
     let set = s.set_search_configs(&r.ctx, list).await?;
     let (used, warnings) = s.effective_configs(&set);
@@ -1871,11 +2058,17 @@ async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchPara
     let r = auth(&s, &h).await?;
     let room = match p.room.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
         None => None,
-        Some(x) => Some(Uuid::parse_str(x).map_err(|_| BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.to_string()))?),
+        Some(x) => {
+            Some(Uuid::parse_str(x).map_err(|_| BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.to_string()))?)
+        }
     };
     let q = i3cm_store::search::SearchQuery {
         q: p.q.unwrap_or_default(),
-        types: p.types.as_deref().map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
+        types: p
+            .types
+            .as_deref()
+            .map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default(),
         room,
         where_: p.where_,
         cfg: p.cfg,
@@ -1995,7 +2188,10 @@ async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) 
     let r = auth_describe(&s, &h).await?;
     let cat = &s.model.catalog;
     let Some(def) = cat.types.iter().find(|d| d.name == t && !r.ctx.inactive.contains(&d.ns)) else {
-        return Err(BaseError::not_found("type.unknown", "no such type in an active module").with("type", t).hint("GET /v1/types lists the types of the active modules").into());
+        return Err(BaseError::not_found("type.unknown", "no such type in an active module")
+            .with("type", t)
+            .hint("GET /v1/types lists the types of the active modules")
+            .into());
     };
     // only references of active modules whose other end is a type of an active module
     let active = |name: &str| !r.ctx.inactive.contains(name.split(':').next().unwrap_or(name));
@@ -2086,7 +2282,19 @@ async fn aspects(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
 
 async fn aspect_children(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(serde_json::to_value(s.aspect_children_paged(&r.ctx, &a, &q.node, &r.lang, i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() }).await?).unwrap_or_default()))
+    Ok(Json(
+        serde_json::to_value(
+            s.aspect_children_paged(
+                &r.ctx,
+                &a,
+                &q.node,
+                &r.lang,
+                i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
+            )
+            .await?,
+        )
+        .unwrap_or_default(),
+    ))
 }
 
 async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
@@ -2145,14 +2353,26 @@ struct FunctionQ {
 /// parameters and `_context` (`aspect`, `node`, `object`, `type`) set by the kernel. The node is
 /// resolved with the caller's rights first; a function the node does not declare is
 /// `aspect.unknown_function`. The answer is the operation's, with `_written`.
-async fn aspect_function(State(m): State<Mods>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<FunctionQ>, body: Option<Json<Value>>) -> R<Response> {
+async fn aspect_function(
+    State(m): State<Mods>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<FunctionQ>,
+    body: Option<Json<Value>>,
+) -> R<Response> {
     let r = auth(&m.store, &h).await?;
     let rt = m.rt.as_ref().ok_or_else(|| BaseError::not_found("module.no_runtime", "this server runs without module code"))?;
     let detail = m.store.aspect_node(&r.ctx, &a, &q.node, &r.lang).await?;
-    let unknown = || BaseError::not_found("aspect.unknown_function", "the node has no such function").with("aspect", a.clone()).with("function", q.name.clone());
+    let unknown = || {
+        BaseError::not_found("aspect.unknown_function", "the node has no such function")
+            .with("aspect", a.clone())
+            .with("function", q.name.clone())
+    };
     let f = detail.functions.iter().find(|f| f["name"] == q.name.as_str()).ok_or_else(unknown)?;
     // a function with a url is a page of the module, not run by the kernel
-    let op = f["op"].as_str().ok_or_else(|| unknown().hint("this function opens a page of the module (its url); the kernel runs only functions with an op"))?;
+    let op = f["op"]
+        .as_str()
+        .ok_or_else(|| unknown().hint("this function opens a page of the module (its url); the kernel runs only functions with an op"))?;
     let (module, name) = op.split_once(':').ok_or_else(unknown)?;
     let mut params = match body.map(|Json(v)| v) {
         None | Some(Value::Null) => serde_json::Map::new(),
@@ -2160,10 +2380,13 @@ async fn aspect_function(State(m): State<Mods>, h: HeaderMap, Path(a): Path<Stri
         Some(_) => return Err(BaseError::invalid("aspect.bad_params", "the parameters of a function are an object").into()),
     };
     // the kernel's: a caller's own `_context` is replaced
-    params.insert("_context".into(), json!({"aspect": a, "node": detail.node.node, "object": detail.node.id, "type": detail.node.type_name}));
+    params
+        .insert("_context".into(), json!({"aspect": a, "node": detail.node.node, "object": detail.node.id, "type": detail.node.type_name}));
     let params = Value::Object(params);
     // a repeat with the same Idempotency-Key answers the first run, as for operations
-    let idem = files::idem_start(&m.store, &r.ctx, &h, &format!("fn:{a}/{}/{}", q.node, q.name), &serde_json::to_vec(&params).unwrap_or_default()).await?;
+    let idem =
+        files::idem_start(&m.store, &r.ctx, &h, &format!("fn:{a}/{}/{}", q.node, q.name), &serde_json::to_vec(&params).unwrap_or_default())
+            .await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
     if let files::Idem::Key(k) = &idem {
@@ -2219,7 +2442,13 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
     let rows: Vec<Vec<String>> = t
         .rows
         .iter()
-        .map(|row| if t.columns.is_empty() { vec![row.display_name.clone()] } else { row.cells.iter().map(i3cm_store::aspect::cell_text).collect() })
+        .map(|row| {
+            if t.columns.is_empty() {
+                vec![row.display_name.clone()]
+            } else {
+                row.cells.iter().map(i3cm_store::aspect::cell_text).collect()
+            }
+        })
         .collect();
     let file: String = t.label.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let (body, media) = if format == "csv" {
@@ -2231,11 +2460,17 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
         }
         (out.into_bytes(), "text/csv; charset=utf-8")
     } else {
-        (xlsx(&t.label, &head, &rows).map_err(|e| BaseError::internal(format!("export failed: {e}")))?, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        (
+            xlsx(&t.label, &head, &rows).map_err(|e| BaseError::internal(format!("export failed: {e}")))?,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     };
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, media.to_string()), (header::CONTENT_DISPOSITION, files::content_disposition("attachment", &format!("{file}.{format}")))],
+        [
+            (header::CONTENT_TYPE, media.to_string()),
+            (header::CONTENT_DISPOSITION, files::content_disposition("attachment", &format!("{file}.{format}"))),
+        ],
         body,
     )
         .into_response())
@@ -2307,18 +2542,36 @@ async fn write_one(s: &Store, h: &HeaderMap, item: i3cm_store::write::WriteItem)
 }
 
 /// Write a file of a view node (content or text of the object behind it).
-async fn put_aspect_file(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+async fn put_aspect_file(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<NodeQ>,
+    body: axum::body::Bytes,
+) -> R<Json<Value>> {
     let name = q.name.clone().ok_or_else(|| BaseError::invalid("aspect.no_file", "parameter name missing"))?;
     write_one(&s, &h, i3cm_store::write::WriteItem { aspect: a, node: q.node, name: Some(name), data: body.to_vec(), drop: false }).await
 }
 
 /// Write the index of an object node: changed attributes in the front matter.
-async fn put_aspect_index(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+async fn put_aspect_index(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<NodeQ>,
+    body: axum::body::Bytes,
+) -> R<Json<Value>> {
     write_one(&s, &h, i3cm_store::write::WriteItem { aspect: a, node: q.node, name: None, data: body.to_vec(), drop: false }).await
 }
 
 /// A new file in a folder with `dropType`: creates an object.
-async fn aspect_drop(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+async fn aspect_drop(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<NodeQ>,
+    body: axum::body::Bytes,
+) -> R<Json<Value>> {
     let name = q.name.clone().ok_or_else(|| BaseError::invalid("aspect.no_file", "parameter name missing"))?;
     write_one(&s, &h, i3cm_store::write::WriteItem { aspect: a, node: q.node, name: Some(name), data: body.to_vec(), drop: true }).await
 }
@@ -2375,11 +2628,9 @@ fn tool_error(e: i3cm_tools::ToolError) -> ApiError {
 /// Typed tool call: `{"cwd": "/", "paths": [...], "options": {...}}`.
 async fn tool_call(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>, Json(req): Json<i3cm_tools::Request>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let tool = i3cm_tools::TOOLS
-        .contains(&t.as_str())
-        .then(|| i3cm_tools::Tool::from_name(&t))
-        .flatten()
-        .ok_or_else(|| BaseError::not_found("tool.unknown", "unknown tool").with("tool", t.clone()).with("supported", i3cm_tools::TOOLS.to_vec()))?;
+    let tool = i3cm_tools::TOOLS.contains(&t.as_str()).then(|| i3cm_tools::Tool::from_name(&t)).flatten().ok_or_else(|| {
+        BaseError::not_found("tool.unknown", "unknown tool").with("tool", t.clone()).with("supported", i3cm_tools::TOOLS.to_vec())
+    })?;
     let mut call = i3cm_tools::Call { tool, req };
     if call.req.cwd.is_empty() {
         call.req.cwd = "/".into();

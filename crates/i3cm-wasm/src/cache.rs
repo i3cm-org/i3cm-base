@@ -21,13 +21,8 @@ use wasmtime::component::Component;
 /// Whether the cache is switched off: `I3CM_WASM_CACHE=off` for module code and workers,
 /// `I3CM_WORKER_CACHE=off` for workers only (any case).
 pub fn off(worker: bool) -> bool {
-    let is_off =
-        |name: &str| std::env::var(name).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
-    switched_off(
-        is_off("I3CM_WASM_CACHE"),
-        is_off("I3CM_WORKER_CACHE"),
-        worker,
-    )
+    let is_off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    switched_off(is_off("I3CM_WASM_CACHE"), is_off("I3CM_WORKER_CACHE"), worker)
 }
 
 /// [`off`] from the two settings.
@@ -111,15 +106,8 @@ fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     k[..32].copy_from_slice(key);
     let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
     let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let inner = sha2::Sha256::new()
-        .chain_update(&ipad)
-        .chain_update(data)
-        .finalize();
-    sha2::Sha256::new()
-        .chain_update(&opad)
-        .chain_update(inner)
-        .finalize()
-        .into()
+    let inner = sha2::Sha256::new().chain_update(&ipad).chain_update(data).finalize();
+    sha2::Sha256::new().chain_update(&opad).chain_update(inner).finalize().into()
 }
 
 /// Equal without an early exit.
@@ -138,13 +126,7 @@ struct Entry {
 impl Cache {
     /// The cache in `dir` (the `.cache` directory itself). `salt` is mixed into the engine hash
     /// (the kernel version for module code; empty for workers).
-    pub(crate) fn new(
-        dir: PathBuf,
-        engine: &Engine,
-        key: Option<[u8; 32]>,
-        salt: &str,
-        what: &'static str,
-    ) -> Cache {
+    pub(crate) fn new(dir: PathBuf, engine: &Engine, key: Option<[u8; 32]>, salt: &str, what: &'static str) -> Cache {
         use std::hash::{Hash, Hasher};
         let mut h = StableHasher(<sha2::Sha256 as sha2::Digest>::new());
         engine.precompile_compatibility_hash().hash(&mut h);
@@ -213,10 +195,7 @@ impl Cache {
             return DirState::Bad;
         };
         let uid = unsafe { libc::geteuid() };
-        if FileType::from_raw_mode(st.st_mode) == FileType::Directory
-            && st.st_uid == uid
-            && st.st_mode & 0o022 == 0
-        {
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid && st.st_mode & 0o022 == 0 {
             DirState::Ok(fd)
         } else {
             DirState::Bad
@@ -234,12 +213,7 @@ impl Cache {
     }
 
     #[cfg(unix)]
-    fn component_cached(
-        &self,
-        key: &[u8; 32],
-        sha: &str,
-        wasm: &[u8],
-    ) -> wasmtime::Result<(Component, bool)> {
+    fn component_cached(&self, key: &[u8; 32], sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
         let what = self.what;
         let name = self.file_name(sha);
         let dir = match self.open_dir(false) {
@@ -285,9 +259,7 @@ impl Cache {
             Some(fd) => Self::store_at(&fd, &name, &file),
             None => match self.open_dir(true) {
                 DirState::Ok(fd) => Self::store_at(&fd, &name, &file),
-                _ => Err(std::io::Error::other(
-                    "the cache directory is not the server's own",
-                )),
+                _ => Err(std::io::Error::other("the cache directory is not the server's own")),
             },
         };
         if let Err(e) = stored {
@@ -306,12 +278,7 @@ impl Cache {
         use std::os::unix::fs::MetadataExt;
         let what = self.what;
         let uid = unsafe { libc::geteuid() };
-        let fd = match openat(
-            dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let fd = match openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => return None,
             Err(e) => {
@@ -369,25 +336,16 @@ impl Cache {
                 return None;
             }
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let mut out = vec![];
         for e in rustix::fs::Dir::read_from(&fd).ok()?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if name == "." || name == ".." {
                 continue;
             }
-            let (age, size) =
-                rustix::fs::statat(&fd, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                    .map(|st| {
-                        (
-                            Duration::from_secs((now - st.st_mtime as i64).max(0) as u64),
-                            st.st_size.max(0) as u64,
-                        )
-                    })
-                    .unwrap_or_default();
+            let (age, size) = rustix::fs::statat(&fd, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| (Duration::from_secs((now - st.st_mtime as i64).max(0) as u64), st.st_size.max(0) as u64))
+                .unwrap_or_default();
             out.push(Entry { name, age, size });
         }
         Some((fd, out))
@@ -407,13 +365,9 @@ impl Cache {
             };
             let prefix = format!("{sha}-");
             for e in entries {
-                if e.name.starts_with(&prefix)
-                    && e.name.ends_with(".cwasm")
-                    && !keep.contains(&e.name)
-                {
+                if e.name.starts_with(&prefix) && e.name.ends_with(".cwasm") && !keep.contains(&e.name) {
                     tracing::info!(file = %e.name, "precompiled {} of a package no longer trusted removed", self.what);
-                    let _ =
-                        rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty());
+                    let _ = rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty());
                 }
             }
         }
@@ -451,8 +405,7 @@ impl Cache {
                     false
                 };
                 if remove {
-                    let _ =
-                        rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty());
+                    let _ = rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty());
                 } else if e.name.ends_with(".cwasm") {
                     left.push(e);
                 }
@@ -468,8 +421,7 @@ impl Cache {
                 if total <= self.max_bytes {
                     break;
                 }
-                if rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty()).is_ok()
-                {
+                if rustix::fs::unlinkat(&fd, e.name.as_str(), rustix::fs::AtFlags::empty()).is_ok() {
                     tracing::info!(file = %e.name, bytes = e.size, "precompiled {} removed: the cache is over its size bound (I3CM_WASM_CACHE_MAX_MB)", self.what);
                     total = total.saturating_sub(e.size);
                 }
@@ -499,10 +451,7 @@ mod tests {
     fn hmac_sha256_known_answer() {
         let mut key = [0u8; 32];
         key[..20].fill(0x0b);
-        assert_eq!(
-            hex::encode(hmac_sha256(&key, b"Hi There")),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
+        assert_eq!(hex::encode(hmac_sha256(&key, b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
     }
 
     fn engine() -> Engine {
@@ -521,22 +470,14 @@ mod tests {
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "i3cm-cache-{tag}-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let d = std::env::temp_dir().join(format!("i3cm-cache-{tag}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&d).unwrap();
         d.join(".cache")
     }
 
     fn cwasm(dir: &std::path::Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir)
-            .map(|r| {
-                r.flatten()
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|n| n.ends_with(".cwasm"))
-                    .collect()
-            })
+            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect())
             .unwrap_or_default();
         v.sort();
         v
@@ -544,30 +485,16 @@ mod tests {
 
     fn age(path: &std::path::Path, secs: u64) {
         let t = std::time::SystemTime::now() - Duration::from_secs(secs);
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
     }
 
     #[test]
     fn switches() {
         assert!(!switched_off(false, false, false));
         assert!(!switched_off(false, false, true));
-        assert!(
-            switched_off(true, false, false),
-            "I3CM_WASM_CACHE=off: module code"
-        );
-        assert!(
-            switched_off(true, false, true),
-            "I3CM_WASM_CACHE=off: workers as well"
-        );
-        assert!(
-            !switched_off(false, true, false),
-            "I3CM_WORKER_CACHE=off leaves module code alone"
-        );
+        assert!(switched_off(true, false, false), "I3CM_WASM_CACHE=off: module code");
+        assert!(switched_off(true, false, true), "I3CM_WASM_CACHE=off: workers as well");
+        assert!(!switched_off(false, true, false), "I3CM_WORKER_CACHE=off leaves module code alone");
         assert!(switched_off(false, true, true));
     }
 
@@ -605,15 +532,8 @@ mod tests {
         let v1 = Cache::new(dir.clone(), &e, Some([1; 32]), "0.12.2", "module");
         assert!(v1.component(&sha(A), A.as_bytes()).unwrap().1);
         let v2 = Cache::new(dir.clone(), &e, Some([1; 32]), "0.12.3", "module");
-        assert_ne!(
-            v1.file_name(&sha(A)),
-            v2.file_name(&sha(A)),
-            "the kernel version is part of the name"
-        );
-        assert!(
-            v2.component(&sha(A), A.as_bytes()).unwrap().1,
-            "another kernel version compiles again"
-        );
+        assert_ne!(v1.file_name(&sha(A)), v2.file_name(&sha(A)), "the kernel version is part of the name");
+        assert!(v2.component(&sha(A), A.as_bytes()).unwrap().1, "another kernel version compiles again");
         assert!(!v2.component(&sha(A), A.as_bytes()).unwrap().1);
         // the old kernel's file stays (rolling deploy) until it is 30 days old
         assert_eq!(cwasm(&dir).len(), 2);
@@ -623,15 +543,8 @@ mod tests {
         v2.prune(&BTreeSet::from([v2.file_name(&sha(A))]));
         assert_eq!(cwasm(&dir), vec![v2.file_name(&sha(A))]);
         // a valid file of A under B's name: refused, B compiled and the file replaced
-        std::fs::copy(
-            dir.join(v2.file_name(&sha(A))),
-            dir.join(v2.file_name(&sha(B))),
-        )
-        .unwrap();
-        assert!(
-            v2.component(&sha(B), B.as_bytes()).unwrap().1,
-            "A's code under B's digest is not loaded"
-        );
+        std::fs::copy(dir.join(v2.file_name(&sha(A))), dir.join(v2.file_name(&sha(B)))).unwrap();
+        assert!(v2.component(&sha(B), B.as_bytes()).unwrap().1, "A's code under B's digest is not loaded");
         assert!(!v2.component(&sha(B), B.as_bytes()).unwrap().1);
         // another instance's key: compiled again and rewritten
         let foreign = Cache::new(dir.clone(), &e, Some([2; 32]), "0.12.3", "module");
@@ -657,44 +570,24 @@ mod tests {
         let n = b.len();
         b[n - 1] ^= 0xff;
         std::fs::write(&f, &b).unwrap();
-        assert!(
-            c.component(&sha(A), A.as_bytes()).unwrap().1,
-            "a changed file is compiled again"
-        );
-        assert!(
-            !c.component(&sha(A), A.as_bytes()).unwrap().1,
-            "and replaced by a good one"
-        );
+        assert!(c.component(&sha(A), A.as_bytes()).unwrap().1, "a changed file is compiled again");
+        assert!(!c.component(&sha(A), A.as_bytes()).unwrap().1, "and replaced by a good one");
         // shorter than the tag
         std::fs::write(&f, b"short").unwrap();
         assert!(c.component(&sha(A), A.as_bytes()).unwrap().1);
-        assert!(
-            std::fs::metadata(&f).unwrap().len() > 32,
-            "replaced by a full file"
-        );
+        assert!(std::fs::metadata(&f).unwrap().len() > 32, "replaced by a full file");
         // garbage with a valid tag can only come from the key's holder; an empty file is short
         std::fs::write(&f, b"").unwrap();
         assert!(c.component(&sha(A), A.as_bytes()).unwrap().1);
         // writable by others
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(
-            c.component(&sha(A), A.as_bytes()).unwrap().1,
-            "a file others may write is not used"
-        );
+        assert!(c.component(&sha(A), A.as_bytes()).unwrap().1, "a file others may write is not used");
         // a link in place of the file
         let real = dir.parent().unwrap().join("elsewhere.cwasm");
         std::fs::rename(&f, &real).unwrap();
         std::os::unix::fs::symlink(&real, &f).unwrap();
-        assert!(
-            c.component(&sha(A), A.as_bytes()).unwrap().1,
-            "a link is not followed"
-        );
-        assert!(
-            !std::fs::symlink_metadata(&f)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(c.component(&sha(A), A.as_bytes()).unwrap().1, "a link is not followed");
+        assert!(!std::fs::symlink_metadata(&f).unwrap().file_type().is_symlink());
         // the directory writable by others: compiled without the cache, nothing touched there
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let before = std::fs::read(&f).unwrap();
@@ -721,18 +614,11 @@ mod tests {
                 });
             }
         });
-        let names: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(names.iter().all(|n| !n.starts_with(".tmp-")), "{names:?}");
         let c = Cache::new(dir.clone(), &e, Some([1; 32]), "0.12.2", "module");
         assert_eq!(cwasm(&dir), vec![c.file_name(&sha(A))]);
-        assert!(
-            !c.component(&sha(A), A.as_bytes()).unwrap().1,
-            "the file left is valid"
-        );
+        assert!(!c.component(&sha(A), A.as_bytes()).unwrap().1, "the file left is valid");
     }
 
     /// Over the size bound the oldest files go, never one in use.

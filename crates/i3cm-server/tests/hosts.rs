@@ -5,9 +5,9 @@
 //! of its own: an instance has one operator tenant at most.
 
 use i3cm_client::Order;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -136,15 +136,33 @@ impl Env {
     }
 
     async fn approve(&self, dep: &Value) -> Value {
-        self.ok("PATCH", &format!("/v1/operator/deployments/{}", dep["id"].as_str().unwrap()), Some(json!({"state": "approved"})), &self.ops.token).await
+        self.ok(
+            "PATCH",
+            &format!("/v1/operator/deployments/{}", dep["id"].as_str().unwrap()),
+            Some(json!({"state": "approved"})),
+            &self.ops.token,
+        )
+        .await
     }
 
     async fn bridge(&self, host_token: &str, dep: &Value, reason: &str) -> (u16, Value) {
-        self.req("POST", &format!("/v1/operator/hosts/me/deployments/{}/token", dep["id"].as_str().unwrap()), Some(json!({"reason": reason})), host_token).await
+        self.req(
+            "POST",
+            &format!("/v1/operator/hosts/me/deployments/{}/token", dep["id"].as_str().unwrap()),
+            Some(json!({"reason": reason})),
+            host_token,
+        )
+        .await
     }
 
     async fn ack(&self, host_token: &str, dep: &Value, token_id: &Value) -> Value {
-        self.ok("POST", &format!("/v1/operator/hosts/me/deployments/{}/token/ack", dep["id"].as_str().unwrap()), Some(json!({"tokenId": token_id})), host_token).await
+        self.ok(
+            "POST",
+            &format!("/v1/operator/hosts/me/deployments/{}/token/ack", dep["id"].as_str().unwrap()),
+            Some(json!({"tokenId": token_id})),
+            host_token,
+        )
+        .await
     }
 
     async fn generation(&self, host_token: &str) -> i64 {
@@ -240,7 +258,14 @@ async fn hosts_and_deployments() {
     // more egress than the form asks for is refused; less is fine; dynamic names within the frame
     let (st, v) = e.req("PATCH", &path, Some(json!({"egress": ["other.example.org:443"]})), &e.ops.token).await;
     assert_eq!((st, err(&v)), (409, "deployment.egress_not_requested"), "{v}");
-    let (st, v) = e.req("PATCH", &path, Some(json!({"egress": ["imap.one.example:993", "imap.two.example:993", "imap.three.example:993"]})), &e.ops.token).await;
+    let (st, v) = e
+        .req(
+            "PATCH",
+            &path,
+            Some(json!({"egress": ["imap.one.example:993", "imap.two.example:993", "imap.three.example:993"]})),
+            &e.ops.token,
+        )
+        .await;
     assert_eq!((st, err(&v)), (409, "deployment.egress_not_requested"), "{v}");
     let v = e.ok("PATCH", &path, Some(json!({"egress": ["api.example.org:443", "imap.one.example:993"]})), &e.ops.token).await;
     assert_eq!(v["egress"], json!(["api.example.org:443", "imap.one.example:993"]));
@@ -250,7 +275,9 @@ async fn hosts_and_deployments() {
     assert!(g2 > g1, "{g1} {g2}");
     // the approval stands in the audit of both tenants
     assert!(e.audit(e.ops.tenant).await.iter().any(|(who, a, _, _)| a == "deployment.approved" && *who == e.ops.admin_account));
-    assert!(e.audit(plain.tenant).await.iter().any(|(_, a, _, tool)| a == "deployment.approved" && tool.as_deref() == Some("operator:alice")));
+    assert!(
+        e.audit(plain.tenant).await.iter().any(|(_, a, _, tool)| a == "deployment.approved" && tool.as_deref() == Some("operator:alice"))
+    );
     // a host change books hostChange and raises the generation; the generation never falls
     let mut seen = g2;
     for body in [json!({"restartWindow": "22:00-04:00"}), json!({"restartWindow": "always"}), json!({"confirmGeneration": 7})] {
@@ -372,18 +399,37 @@ async fn bridge_start_acknowledged_by_sign_in() {
 
     // audit on both sides, with the reason; the token in neither, nor in the idempotency store
     let ops_lines = e.audit(e.ops.tenant).await;
-    assert!(ops_lines.iter().any(|(who, a, t, _)| a == "bridge.issued" && *who == acc1 && t.as_deref().is_some_and(|t| t.contains("start") && t.contains(dep["id"].as_str().unwrap()))), "{ops_lines:?}");
+    assert!(
+        ops_lines.iter().any(|(who, a, t, _)| a == "bridge.issued"
+            && *who == acc1
+            && t.as_deref().is_some_and(|t| t.contains("start") && t.contains(dep["id"].as_str().unwrap()))),
+        "{ops_lines:?}"
+    );
     assert!(ops_lines.iter().any(|(_, a, _, _)| a == "bridge.acknowledged"), "{ops_lines:?}");
     let plain_lines = e.audit(plain.tenant).await;
     assert!(
-        plain_lines.iter().any(|(_, a, t, tool)| a == "bridge.issued" && tool.as_deref() == Some("bridge:h1") && t.as_deref().is_some_and(|t| t.contains("start") && t.contains(token_id.as_str().unwrap()))),
+        plain_lines.iter().any(|(_, a, t, tool)| a == "bridge.issued"
+            && tool.as_deref() == Some("bridge:h1")
+            && t.as_deref().is_some_and(|t| t.contains("start") && t.contains(token_id.as_str().unwrap()))),
         "{plain_lines:?}"
     );
-    assert!(plain_lines.iter().any(|(_, a, _, tool)| a == "bridge.acknowledged" && tool.as_deref() == Some("bridge:h1")), "{plain_lines:?}");
+    assert!(
+        plain_lines.iter().any(|(_, a, _, tool)| a == "bridge.acknowledged" && tool.as_deref() == Some("bridge:h1")),
+        "{plain_lines:?}"
+    );
     let c = e.store.client().await.unwrap();
-    let in_audit: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE coalesce(target,'') LIKE '%' || $1 || '%' OR action LIKE '%' || $1 || '%'", &[&token]).await.unwrap().get(0);
-    let in_txn: i64 = c.query_one("SELECT count(*) FROM txn WHERE coalesce(tool,'') LIKE '%' || $1 || '%'", &[&token]).await.unwrap().get(0);
-    let in_idem: i64 = c.query_one("SELECT count(*) FROM idempotency WHERE response::text LIKE '%' || $1 || '%'", &[&token]).await.unwrap().get(0);
+    let in_audit: i64 = c
+        .query_one(
+            "SELECT count(*) FROM txn_audit WHERE coalesce(target,'') LIKE '%' || $1 || '%' OR action LIKE '%' || $1 || '%'",
+            &[&token],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let in_txn: i64 =
+        c.query_one("SELECT count(*) FROM txn WHERE coalesce(tool,'') LIKE '%' || $1 || '%'", &[&token]).await.unwrap().get(0);
+    let in_idem: i64 =
+        c.query_one("SELECT count(*) FROM idempotency WHERE response::text LIKE '%' || $1 || '%'", &[&token]).await.unwrap().get(0);
     assert_eq!((in_audit, in_txn, in_idem), (0, 0, 0));
     // an Idempotency-Key does not make the kernel answer from a store: a repeat is judged anew
     let r = reqwest::Client::new()
@@ -462,7 +508,12 @@ async fn bridge_reasons_repeats_and_cap() {
     let c = e.store.client().await.unwrap();
     let acked = |dep: Uuid| {
         let c = &c;
-        async move { c.query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1 AND acked_at IS NOT NULL", &[&dep]).await.unwrap().get::<_, i64>(0) }
+        async move {
+            c.query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1 AND acked_at IS NOT NULL", &[&dep])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
     };
     let dep_id = id_of(&dep["id"]);
     assert_eq!(acked(dep_id).await, 0);
@@ -511,7 +562,12 @@ async fn bridge_reasons_repeats_and_cap() {
     e.ok("PATCH", &path, Some(json!({"recoverAllowed": true})), &e.ops.token).await;
     let (st, lapsing) = e.bridge(&t2, &dep, "recover").await;
     assert_eq!(st, 200, "{lapsing}");
-    c.execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&id_of(&lapsing["tokenId"])]).await.unwrap();
+    c.execute(
+        "UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL",
+        &[&id_of(&lapsing["tokenId"])],
+    )
+    .await
+    .unwrap();
     let (st, v) = e.me(lapsing["token"].as_str().unwrap()).await;
     assert_eq!((st, err(&v)), (401, "auth.expired_token"), "{v}");
     let (st, v) = e.bridge(&t2, &dep, "recover").await;
@@ -614,7 +670,11 @@ async fn packages_with_drone_forms() {
     // a module part whose drones section does not fit is left out at load, not the start
     std::fs::write(dir.join("dloaded.json"), serde_json::to_vec(&json!({"format": 1, "modules": [{"name": "dloaded", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "drones": bad}], "types": [], "references": [], "textTypes": []})).unwrap()).unwrap();
     let merged = i3cm_server::install::merged_catalog_checked(&cat, Some(&dir), &|_, _, _| i3cm_server::install::Verdict::Load).unwrap();
-    assert!(merged.not_loaded.iter().any(|n| n.name == "dloaded" && n.error_id == "module.drones_invalid"), "{:?}", merged.not_loaded.iter().map(|n| (&n.name, &n.error_id)).collect::<Vec<_>>());
+    assert!(
+        merged.not_loaded.iter().any(|n| n.name == "dloaded" && n.error_id == "module.drones_invalid"),
+        "{:?}",
+        merged.not_loaded.iter().map(|n| (&n.name, &n.error_id)).collect::<Vec<_>>()
+    );
     assert!(merged.catalog.modules.iter().any(|m| m.name == "dgood" && m.drones.is_some()));
 }
 
@@ -679,7 +739,13 @@ async fn renewal_replacement_in_flight_and_repairs() {
     let tok = t1b.clone();
     let dep_id = dep["id"].as_str().unwrap().to_string();
     let waiting = tokio::spawn(async move {
-        let r = reqwest::Client::new().post(format!("{base}/v1/operator/hosts/me/deployments/{dep_id}/token")).bearer_auth(&tok).json(&json!({"reason": "start"})).send().await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("{base}/v1/operator/hosts/me/deployments/{dep_id}/token"))
+            .bearer_auth(&tok)
+            .json(&json!({"reason": "start"}))
+            .send()
+            .await
+            .unwrap();
         let st = r.status().as_u16();
         (st, r.json::<Value>().await.unwrap_or(Value::Null))
     });
@@ -687,7 +753,13 @@ async fn renewal_replacement_in_flight_and_repairs() {
         let base = e.base.clone();
         let tok = t1b.clone();
         tokio::spawn(async move {
-            let r = reqwest::Client::new().put(format!("{base}/v1/operator/hosts/me/lock")).bearer_auth(&tok).json(&json!({"holder": "late"})).send().await.unwrap();
+            let r = reqwest::Client::new()
+                .put(format!("{base}/v1/operator/hosts/me/lock"))
+                .bearer_auth(&tok)
+                .json(&json!({"holder": "late"}))
+                .send()
+                .await
+                .unwrap();
             let st = r.status().as_u16();
             (st, r.json::<Value>().await.unwrap_or(Value::Null))
         })
@@ -734,7 +806,15 @@ async fn long_poll_report_changes_and_tokens_in_transactions() {
     let (base, tc) = (e.base.clone(), t1.clone());
     let waiting = tokio::spawn(async move {
         let started = Instant::now();
-        let v: Value = reqwest::Client::new().get(format!("{base}/v1/operator/hosts/me/events?after={g}&wait=30")).bearer_auth(&tc).send().await.unwrap().json().await.unwrap();
+        let v: Value = reqwest::Client::new()
+            .get(format!("{base}/v1/operator/hosts/me/events?after={g}&wait=30"))
+            .bearer_auth(&tc)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         (v, started.elapsed())
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -754,14 +834,19 @@ async fn long_poll_report_changes_and_tokens_in_transactions() {
     let report = |lists: Value, kind: &str| json!({"format": 1, "host": {"mode": "backend", "runtime": {"kind": kind, "version": "5.4"}, "lists": lists}, "deployments": []});
     let org = json!({"name": "org", "url": "https://lists.example/org", "registries": ["ghcr.io/i3cm-org/"], "rootSha256": "aa", "moduleKeys": ["k1"], "version": 1});
     let changes = || async {
-        e.audit(e.ops.tenant).await.into_iter().filter(|(_, a, _, _)| a == "host.trust_changed" || a == "host.runtime_changed").collect::<Vec<_>>()
+        e.audit(e.ops.tenant)
+            .await
+            .into_iter()
+            .filter(|(_, a, _, _)| a == "host.trust_changed" || a == "host.runtime_changed")
+            .collect::<Vec<_>>()
     };
     e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org.clone()]), "podman")), &t1).await;
     let mut org2 = org.clone();
     org2["version"] = json!(2);
     e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org2.clone()]), "podman")), &t1).await;
     assert!(changes().await.is_empty(), "{:?}", changes().await);
-    let own = json!({"name": "acme", "url": "https://lists.example/acme", "registries": ["acme-"], "rootSha256": "bb", "moduleKeys": ["k2"]});
+    let own =
+        json!({"name": "acme", "url": "https://lists.example/acme", "registries": ["acme-"], "rootSha256": "bb", "moduleKeys": ["k2"]});
     e.ok("POST", "/v1/operator/hosts/me/report", Some(report(json!([org2, own]), "docker")), &t1).await;
     let lines = changes().await;
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -799,7 +884,10 @@ async fn long_poll_report_changes_and_tokens_in_transactions() {
     let mut o = Order::new();
     o.create("p", None, json!({"base:Person": {"lastName": "erin"}}));
     client.order(&o).await.unwrap();
-    let r = c.query_one("SELECT count(*), max(token_label) FROM txn WHERE tenant_id=$1 AND token_id=$2", &[&e.ops.tenant, &robot_id]).await.unwrap();
+    let r = c
+        .query_one("SELECT count(*), max(token_label) FROM txn WHERE tenant_id=$1 AND token_id=$2", &[&e.ops.tenant, &robot_id])
+        .await
+        .unwrap();
     assert_eq!((r.get::<_, i64>(0), r.get::<_, Option<String>>(1)), (1, Some("robot".to_string())));
     // the kernel's own transactions name none
     let none: i64 = c.query_one("SELECT count(*) FROM txn WHERE tenant_id=$1 AND token_id IS NULL", &[&e.ops.tenant]).await.unwrap().get(0);

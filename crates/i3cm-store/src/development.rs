@@ -85,36 +85,29 @@ pub fn not_allowed() -> BaseError {
 
 /// Whether a yes/no setting is on (`true`, `1`, `yes`); the server refuses other values at start.
 pub(crate) fn env_on(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-        .unwrap_or(false)
+    std::env::var(name).map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")).unwrap_or(false)
 }
 
 impl Store {
     /// Whether the instance allows development tenants (`I3CM_ALLOW_DEVELOPMENT`, read when
     /// connecting).
     pub fn development_allowed(&self) -> bool {
-        self.allow_development
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.allow_development.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set whether the instance allows development tenants (the server sets the checked value of
     /// `I3CM_ALLOW_DEVELOPMENT`; tests set it directly).
     pub fn set_development_allowed(&self, on: bool) {
-        self.allow_development
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+        self.allow_development.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// When the tenant became a development tenant; `None` for an ordinary tenant.
     pub async fn development_since(&self, tenant: Uuid) -> Result<Option<DateTime<Utc>>> {
         let c = self.client().await?;
-        Ok(c.query_opt(
-            "SELECT development_since FROM tenant WHERE id=$1 AND development",
-            &[&tenant],
-        )
-        .await
-        .map_err(db)?
-        .and_then(|r| r.get(0)))
+        Ok(c.query_opt("SELECT development_since FROM tenant WHERE id=$1 AND development", &[&tenant])
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get(0)))
     }
 
     /// Switch `tenant` to development mode (`on`; `false` is always `tenant.development_one_way`).
@@ -143,17 +136,18 @@ impl Store {
             return Err(not_allowed().with("name", name.as_str()));
         }
         if operator {
-            return Err(BaseError::conflict(
-                "tenant.development_operator",
-                "the operator tenant is never a development tenant",
-            )
-            .with("name", name.as_str()));
+            return Err(BaseError::conflict("tenant.development_operator", "the operator tenant is never a development tenant")
+                .with("name", name.as_str()));
         }
         let target = format!("{tenant} {name}");
         // a development tenant already: no confirmation; the line says `unchanged`, and the sync
         // runs again, so that repeating a switch cut short before its sync completes it
         if !development && confirm.map(str::trim) != Some(name.as_str()) {
-            return Err(BaseError::invalid("tenant.development_not_confirmed", "switching a tenant to development mode cannot be undone: confirm it with the tenant's name").with("name", name.as_str()));
+            return Err(BaseError::invalid(
+                "tenant.development_not_confirmed",
+                "switching a tenant to development mode cannot be undone: confirm it with the tenant's name",
+            )
+            .with("name", name.as_str()));
         }
         // the switch and its line in the tenant: one transaction
         let (since, unchanged): (Option<DateTime<Utc>>, bool) = {
@@ -161,44 +155,21 @@ impl Store {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
             // a concurrent switch of the same tenant waits here and then finds it switched
-            let now_dev: bool = tx
-                .query_one(
-                    "SELECT development FROM tenant WHERE id=$1 FOR UPDATE",
-                    &[&tenant],
-                )
-                .await
-                .map_err(db)?
-                .get(0);
+            let now_dev: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?.get(0);
             let since: Option<DateTime<Utc>> = tx
                 .query_one("UPDATE tenant SET development=true, development_since=coalesce(development_since, now()) WHERE id=$1 RETURNING development_since", &[&tenant])
                 .await
                 .map_err(db)?
                 .get(0);
-            let line = if now_dev {
-                format!("{target} unchanged")
-            } else {
-                target.clone()
-            };
-            let txn: i64 = tx
-                .query_one("SELECT nextval('txn_seq')", &[])
-                .await
-                .map_err(db)?
-                .get(0);
-            tx.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,$3,$4)", &[&tenant, &txn, &by.function(), &by.tool()])
-                .await
-                .map_err(db)?;
-            crate::session::audit_line(
-                &*tx,
-                tenant,
-                txn,
-                0,
-                None,
-                Some(by.function()),
-                Uuid::nil(),
-                ACTION,
-                Some(&line),
+            let line = if now_dev { format!("{target} unchanged") } else { target.clone() };
+            let txn: i64 = tx.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            tx.execute(
+                "INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,$3,$4)",
+                &[&tenant, &txn, &by.function(), &by.tool()],
             )
-            .await?;
+            .await
+            .map_err(db)?;
+            crate::session::audit_line(&*tx, tenant, txn, 0, None, Some(by.function()), Uuid::nil(), ACTION, Some(&line)).await?;
             crate::session::commit_seq(&*tx, tenant, txn).await?;
             tx.commit().await.map_err(db)?;
             (since, now_dev)
@@ -210,14 +181,7 @@ impl Store {
         }
         // the modules mandatory in development tenants, at once
         let warnings = self.sync_after_switch(tenant).await;
-        Ok(DevelopmentSwitch {
-            id: tenant,
-            name,
-            development: true,
-            development_since: since,
-            unchanged,
-            warnings,
-        })
+        Ok(DevelopmentSwitch { id: tenant, name, development: true, development_since: since, unchanged, warnings })
     }
 
     /// The module sync after a switch (the modules mandatory in development tenants) and the
@@ -228,11 +192,7 @@ impl Store {
             Ok(s) => {
                 warnings.extend(s.warnings);
                 warnings.extend(s.failed.iter().map(|e| {
-                    format!(
-                        "module sync failed, repeated at the next server start: {} {}",
-                        e.error_id,
-                        Value::Object(e.params.clone())
-                    )
+                    format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))
                 }));
             }
             Err(e) => warnings.push(format!(
@@ -243,7 +203,10 @@ impl Store {
         }
         match self.ensure_deployments(tenant).await {
             Ok(w) => warnings.extend(w),
-            Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the modules mandatory in development tenants: {}", e.error_id, e.description)),
+            Err(e) => warnings.push(format!(
+                "{}: no deployment was requested for the drone forms of the modules mandatory in development tenants: {}",
+                e.error_id, e.description
+            )),
         }
         warnings
     }

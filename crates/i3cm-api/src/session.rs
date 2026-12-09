@@ -6,15 +6,15 @@
 //! `X-I3cm-Request: 1`; requests with a bearer token and reading requests need no such header.
 //! The kernel sets no CORS headers.
 
-use super::{auth, ApiError, R};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use super::{ApiError, R, auth};
 use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use i3cm_core::{BaseError, ErrorKind};
 use i3cm_store::Store;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
@@ -47,7 +47,10 @@ fn has_request_header(h: &HeaderMap) -> bool {
 }
 
 fn header_missing() -> BaseError {
-    BaseError::invalid("auth.request_header_missing", "a request signed in by the device cookie that changes something must carry X-I3cm-Request: 1")
+    BaseError::invalid(
+        "auth.request_header_missing",
+        "a request signed in by the device cookie that changes something must carry X-I3cm-Request: 1",
+    )
 }
 
 /// Refuse cookie requests that change something without `X-I3cm-Request: 1` (cross-site forms
@@ -93,7 +96,8 @@ pub fn is_solo_url(url: &str) -> bool {
     ["http://localhost", "http://127.0.0.1"].iter().any(|p| {
         u.strip_prefix(p).is_some_and(|rest| {
             let authority_rest = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let port_ok = authority_rest.is_empty() || authority_rest.strip_prefix(':').is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+            let port_ok =
+                authority_rest.is_empty() || authority_rest.strip_prefix(':').is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
             port_ok && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
         })
     })
@@ -153,7 +157,11 @@ fn local_host(h: &HeaderMap) -> bool {
 }
 
 fn not_local() -> BaseError {
-    BaseError::new(ErrorKind::Forbidden, "signin.not_local", "on this installation people sign in only from this machine (http://localhost)")
+    BaseError::new(
+        ErrorKind::Forbidden,
+        "signin.not_local",
+        "on this installation people sign in only from this machine (http://localhost)",
+    )
 }
 
 /// On a single-user installation over local HTTP, a sign-in by the device cookie (and redeeming
@@ -353,14 +361,23 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
             return Err(header_missing().into());
         }
         if !allow_redeem(source(&ext, &h)) {
-            return Err(BaseError::new(ErrorKind::Invalid, "invitation.rate_limited", "too many attempts to redeem an invitation; wait a minute").into());
+            return Err(BaseError::new(
+                ErrorKind::Invalid,
+                "invitation.rate_limited",
+                "too many attempts to redeem an invitation; wait a minute",
+            )
+            .into());
         }
         // a browser that is signed in is not switched to another account without being asked
         if !b.replace
             && let Some(t) = cookie_token(&h)
             && s.authenticate(&t).await.is_ok()
         {
-            return Err(BaseError::conflict("invitation.session_active", "this browser is signed in already; confirm to replace the session").into());
+            return Err(BaseError::conflict(
+                "invitation.session_active",
+                "this browser is signed in already; confirm to replace the session",
+            )
+            .into());
         }
         let d = s.redeem_invitation(&b.secret, b.device_name.as_deref()).await?;
         // an agent: its token in the body, never a cookie
@@ -370,7 +387,9 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
             return Ok(resp);
         }
         let secure = secure_cookie(d.development);
-        let max_age = (d.expires_at.timestamp() - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)).max(0);
+        let max_age = (d.expires_at.timestamp()
+            - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+        .max(0);
         let mut resp = Json(json!({"account": d.account, "device": d.device, "expiresAt": d.expires_at})).into_response();
         resp.headers_mut().insert(header::SET_COOKIE, cookie(&d.token, max_age, secure));
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

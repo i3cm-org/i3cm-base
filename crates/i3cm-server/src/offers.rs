@@ -2,7 +2,7 @@
 //! The kernel manages no containers: the command writes the overlay and the instance settings,
 //! the operator starts Compose.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// An offer: name, what it is, its files (published path below `offers/`, content).
@@ -125,7 +125,10 @@ fn env_file(public_url: &str, office_url: &str) -> Result<String> {
     // exactly one object id and at most the WOPI suffix `/contents`; the proxy anchors both ends,
     // so `../` (also encoded) and anything after the id are refused
     let wopi = format!("{}/wopi/files/", public_url.trim().trim_end_matches('/'));
-    let enc: String = wopi.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let enc: String = wopi
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
     let rx = |s: &str| s.chars().map(|c| if ".+*?()[]{}|^$\\".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>();
     let id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     // the same file as it stands decoded in a Collabora document path (/cool/<document URL>/…):
@@ -324,7 +327,9 @@ fn previous_offer(dir: &Path, old: &[(String, String)], name: &str) -> Option<St
 
 /// The Compose line of an office offer with a command.
 fn compose_line(name: &str, cmd: &str) -> String {
-    format!("docker compose -f compose.ui.yaml -f offers/office/{name}.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env {cmd}")
+    format!(
+        "docker compose -f compose.ui.yaml -f offers/office/{name}.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env {cmd}"
+    )
 }
 
 /// After switching from one office offer to another: the old office's container still runs
@@ -335,7 +340,10 @@ fn switch_note(dir: &Path, prev: Option<&str>, name: &str) {
         && p != name
         && OFFERS.iter().any(|o| o.name == p)
     {
-        println!("another office offer was enabled before ({p}): remove its container with\n  {}\nbefore you start the new one", compose_line(p, "rm -s -v office"));
+        println!(
+            "another office offer was enabled before ({p}): remove its container with\n  {}\nbefore you start the new one",
+            compose_line(p, "rm -s -v office")
+        );
     }
     // the operator's image and switches are for one office; they stay when the offer changes
     if prev.is_some_and(|p| p != name) {
@@ -393,7 +401,10 @@ pub fn enable(dir: &Path, name: &str, public_url: &str, office_url: &str, key_ui
     // ONLYOFFICE is ready only after its start script (see the health check in its overlay)
     let up = if name == "onlyoffice" { "up -d --wait" } else { "up -d" };
     println!("start: {}", compose_line(name, up));
-    println!("check: i3cm-server offers check {name}, and after the start {}", compose_line(name, "exec -T server i3cm-server offers check --live"));
+    println!(
+        "check: i3cm-server offers check {name}, and after the start {}",
+        compose_line(name, "exec -T server i3cm-server offers check --live")
+    );
     println!("{RESTART_NOTE}");
     Ok(())
 }
@@ -475,7 +486,9 @@ fn proof_key(dir: &Path, uid: u32) -> Result<()> {
     if key.is_file() {
         println!("kept {}", key.display());
         if uid != COLLABORA_UID {
-            println!("--key-uid changes nothing for an existing key: `i3cm-server offers rotate-key collabora --key-uid {uid}` writes a new one for that owner");
+            println!(
+                "--key-uid changes nothing for an existing key: `i3cm-server offers rotate-key collabora --key-uid {uid}` writes a new one for that owner"
+            );
         }
         return Ok(());
     }
@@ -514,7 +527,9 @@ pub fn rotate_key(dir: &Path, name: &str, key_uid: Option<u32>) -> Result<()> {
     let key = keys.join("proof_key");
     match std::fs::metadata(&key) {
         Ok(m) if m.is_file() => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => bail!("cannot read {}: it belongs to another user; run the command with sudo", key.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("cannot read {}: it belongs to another user; run the command with sudo", key.display())
+        }
         _ => bail!("no proof key {}: `i3cm-server offers enable collabora` writes the first one", key.display()),
     }
     let next = keys.join("proof_key.new");
@@ -548,7 +563,9 @@ pub fn rotate_key(dir: &Path, name: &str, key_uid: Option<u32>) -> Result<()> {
     println!("wrote {} (new proof key of the office)", key.display());
     println!("next: {}", compose_line("collabora", "restart office"));
     println!("then: {}", compose_line("collabora", "exec -T server i3cm-server offers check --live"));
-    println!("the server reads the office's new key at the first call it refuses for its proof (once a minute at most; otherwise within 5 minutes); no copy of the old key was kept");
+    println!(
+        "the server reads the office's new key at the first call it refuses for its proof (once a minute at most; otherwise within 5 minutes); no copy of the old key was kept"
+    );
     Ok(())
 }
 
@@ -566,7 +583,10 @@ pub fn external(dir: &Path, office_url: &str, public_url: &str) -> Result<()> {
     write_private(dir, "office.env", &env)?;
     local_files(dir)?;
     println!("start: {}", compose_line("external", "up -d"));
-    println!("check: i3cm-server offers check external, and after the start {}", compose_line("external", "exec -T server i3cm-server offers check --live"));
+    println!(
+        "check: i3cm-server offers check external, and after the start {}",
+        compose_line("external", "exec -T server i3cm-server offers check --live")
+    );
     println!("{RESTART_NOTE}");
     Ok(())
 }
@@ -645,7 +665,10 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
     let env = env_vars(&env_text);
     let written_for = env_get(&env, "I3CM_OFFICE_OFFER").filter(|o| !o.is_empty());
     let Some(name) = name.map(str::to_string).or(written_for.clone()) else {
-        out.push(found(Fail, "offers/office.env names no offer (written by an earlier version): name the offer, or run `offers enable` again"));
+        out.push(found(
+            Fail,
+            "offers/office.env names no offer (written by an earlier version): name the offer, or run `offers enable` again",
+        ));
         return out;
     };
     let files: Vec<(&str, &str)> = if name == "external" {
@@ -656,7 +679,11 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
         out.push(found(Fail, format!("no office offer {name}: collabora, onlyoffice or external")));
         return out;
     };
-    let again = if name == "external" { "run `i3cm-server offers external <office-url>` again".to_string() } else { format!("run `i3cm-server offers enable {name}` again") };
+    let again = if name == "external" {
+        "run `i3cm-server offers external <office-url>` again".to_string()
+    } else {
+        format!("run `i3cm-server offers enable {name}` again")
+    };
     match written_for.as_deref() {
         Some(w) if w != name => out.push(found(Fail, format!("offers/office.env was written for {w}, not {name}: {again}, or check {w}"))),
         Some(_) => out.push(found(Ok, format!("offers/office.env written for {name}"))),
@@ -667,17 +694,22 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
         let p = dir.join("offers").join(rel);
         match std::fs::read_to_string(&p) {
             Result::Ok(t) if t == *content => out.push(found(Ok, format!("offers/{rel} as this version writes it"))),
-            Result::Ok(_) => out.push(found(Fail, format!("offers/{rel} differs from what this version writes: {again} (your changes belong in offers/office.local.yaml)"))),
+            Result::Ok(_) => out.push(found(
+                Fail,
+                format!("offers/{rel} differs from what this version writes: {again} (your changes belong in offers/office.local.yaml)"),
+            )),
             Err(_) => out.push(found(Fail, format!("offers/{rel} is missing: {again}"))),
         }
     }
     // the settings: 0600 (they hold the office's secret) and every variable enable writes
     match meta(&env_path) {
         Some((_, mode)) if mode & 0o077 == 0 => out.push(found(Ok, "offers/office.env is for its owner only")),
-        Some((_, mode)) => out.push(found(Fail, format!("offers/office.env has mode {mode:04o}: it holds the office's secret; chmod 600 offers/office.env"))),
+        Some((_, mode)) => out
+            .push(found(Fail, format!("offers/office.env has mode {mode:04o}: it holds the office's secret; chmod 600 offers/office.env"))),
         None => out.push(found(Fail, "offers/office.env: owner and mode unreadable")),
     }
-    let mut want: Vec<String> = env_vars(&env_file("https://a.example", "https://b.example").unwrap_or_default()).into_iter().map(|(k, _)| k).collect();
+    let mut want: Vec<String> =
+        env_vars(&env_file("https://a.example", "https://b.example").unwrap_or_default()).into_iter().map(|(k, _)| k).collect();
     want.push("I3CM_OFFICE_OFFER".into());
     if name != "external" {
         want.push("I3CM_OFFICE_TAG".into());
@@ -689,7 +721,10 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
     if missing.is_empty() {
         out.push(found(Ok, "offers/office.env has every setting"));
     } else {
-        out.push(found(Fail, format!("offers/office.env lacks {}: {again}", missing.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "))));
+        out.push(found(
+            Fail,
+            format!("offers/office.env lacks {}: {again}", missing.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")),
+        ));
     }
     // what counts: offers/office.local.env wins over offers/office.env
     let local_text = std::fs::read_to_string(dir.join("offers/office.local.env")).unwrap_or_default();
@@ -740,7 +775,10 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
             None => out.push(found(Fail, format!("offers/office/keys is missing: {again}"))),
         }
         match meta(&key) {
-            None => out.push(found(Fail, format!("no proof key offers/office/keys/proof_key, or not readable for this user: {again}, or run the check with sudo"))),
+            None => out.push(found(
+                Fail,
+                format!("no proof key offers/office/keys/proof_key, or not readable for this user: {again}, or run the check with sudo"),
+            )),
             Some((uid, m)) => {
                 let m = m & 0o777;
                 let private = m & 0o077 == 0 && m & 0o400 != 0;
@@ -752,8 +790,13 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
                     out.push(found(Fail, format!("proof key has mode {m:04o}: 0600 for the office's user (as root: chown {COLLABORA_UID}:{COLLABORA_UID}) or 0644 in the 0700 directory")));
                 }
                 match std::fs::read_to_string(&key) {
-                    Result::Ok(t) if t.starts_with("-----BEGIN RSA PRIVATE KEY-----") => out.push(found(Ok, "proof key is an RSA key (PEM)")),
-                    Result::Ok(_) => out.push(found(Fail, "proof key is no RSA key in PEM form: `i3cm-server offers rotate-key collabora` writes a new one")),
+                    Result::Ok(t) if t.starts_with("-----BEGIN RSA PRIVATE KEY-----") => {
+                        out.push(found(Ok, "proof key is an RSA key (PEM)"))
+                    }
+                    Result::Ok(_) => out.push(found(
+                        Fail,
+                        "proof key is no RSA key in PEM form: `i3cm-server offers rotate-key collabora` writes a new one",
+                    )),
                     Err(_) => out.push(found(Warn, "proof key not readable for this user: run the check as root to check its form")),
                 }
             }
@@ -773,7 +816,14 @@ pub fn check_files(dir: &Path, name: Option<&str>, meta: Meta) -> Vec<Finding> {
     // the overlay of the other office offer: its container may still run
     for o in OFFERS.iter().filter(|o| o.name != name) {
         if dir.join(format!("offers/office/{}.yaml", o.name)).is_file() {
-            out.push(found(Warn, format!("offers/office/{}.yaml lies there too: is its office removed ({})? Then delete its files in offers/office", o.name, compose_line(o.name, "rm -s -v office"))));
+            out.push(found(
+                Warn,
+                format!(
+                    "offers/office/{}.yaml lies there too: is its office removed ({})? Then delete its files in offers/office",
+                    o.name,
+                    compose_line(o.name, "rm -s -v office")
+                ),
+            ));
         }
     }
     out
@@ -791,7 +841,12 @@ pub struct LiveSettings {
 impl LiveSettings {
     pub fn from_env() -> Self {
         let v = |k: &str| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        LiveSettings { discovery: v("I3CM_WOPI_DISCOVERY"), office_origin: v("I3CM_OFFICE_ORIGIN"), public_url: v("I3CM_PUBLIC_URL"), proof: v("I3CM_WOPI_PROOF") }
+        LiveSettings {
+            discovery: v("I3CM_WOPI_DISCOVERY"),
+            office_origin: v("I3CM_OFFICE_ORIGIN"),
+            public_url: v("I3CM_PUBLIC_URL"),
+            proof: v("I3CM_WOPI_PROOF"),
+        }
     }
 }
 
@@ -802,7 +857,9 @@ pub async fn check_live(s: &LiveSettings) -> Vec<Finding> {
     use Level::*;
     let mut out = vec![];
     match s.proof.as_deref() {
-        None | Some("enforce") => out.push(found(Ok, format!("I3CM_WOPI_PROOF {} (enforce)", if s.proof.is_none() { "unset" } else { "enforce" }))),
+        None | Some("enforce") => {
+            out.push(found(Ok, format!("I3CM_WOPI_PROOF {} (enforce)", if s.proof.is_none() { "unset" } else { "enforce" })))
+        }
         Some("log") => out.push(found(Warn, "I3CM_WOPI_PROOF=log: proofs are only logged; for development tenants only")),
         Some(p) => out.push(found(Fail, format!("I3CM_WOPI_PROOF={p}: use enforce (or leave it unset)"))),
     }
@@ -870,7 +927,12 @@ mod tests {
     fn settings_from_urls() {
         let e = env_file("https://erp.example.com/", "https://office.example.com").unwrap();
         // TLS ends in front: the plain office port only on the loopback address, never on 443
-        assert!(e.contains("I3CM_OFFICE_HOST=office.example.com\n") && e.contains("I3CM_OFFICE_BIND=127.0.0.1:9980\n") && e.contains("I3CM_OFFICE_TLS=true\n"), "{e}");
+        assert!(
+            e.contains("I3CM_OFFICE_HOST=office.example.com\n")
+                && e.contains("I3CM_OFFICE_BIND=127.0.0.1:9980\n")
+                && e.contains("I3CM_OFFICE_TLS=true\n"),
+            "{e}"
+        );
         assert!(!e.contains("443"), "{e}");
         assert!(e.contains("I3CM_WOPI_SRC_RX=https://erp\\.example\\.com/wopi/files/[0-9a-f]{8}-"), "{e}");
         assert!(e.contains("I3CM_WOPI_SRC_RX_ENC=https%3A%2F%2Ferp\\.example\\.com%2Fwopi%2Ffiles%2F[0-9a-f]{8}-"), "{e}");
@@ -905,7 +967,11 @@ mod tests {
             assert!(yaml.contains("./offers/tools/bin/i3cm-runner:/i3cm/i3cm-runner:ro"), "{}: the runner is mounted read-only", o.name);
             assert!(yaml.contains(&format!("networks: [tool-{}]", o.name)), "{}: only its own network", o.name);
             assert!(yaml.contains(&format!("name: i3cm-tool-{}\n    internal: true", o.name)), "{}: the network is internal", o.name);
-            assert!(!yaml.contains("\n  server:") && !yaml.contains("\n  web:") && !yaml.contains("\n  office:"), "{}: nothing shared with the server or the office", o.name);
+            assert!(
+                !yaml.contains("\n  server:") && !yaml.contains("\n  web:") && !yaml.contains("\n  office:"),
+                "{}: nothing shared with the server or the office",
+                o.name
+            );
             assert!(!yaml.contains(":-latest}"), "{}: no moving default tag", o.name);
         }
     }
@@ -981,7 +1047,10 @@ mod tests {
         enable(&dir, "onlyoffice", "https://erp.example.com", "https://office.example.com", None).unwrap();
         let env2 = std::fs::read_to_string(dir.join("offers/office.env")).unwrap();
         assert_eq!(jwt(&env1), jwt(&env2), "the secret stays");
-        assert_eq!(std::fs::read_to_string(dir.join("offers/office.local.env")).unwrap(), "I3CM_OFFICE_TAG=9.3.0.1\nI3CM_OFFICE_MEMORY=6g\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("offers/office.local.env")).unwrap(),
+            "I3CM_OFFICE_TAG=9.3.0.1\nI3CM_OFFICE_MEMORY=6g\n"
+        );
         assert!(std::fs::read_to_string(dir.join("offers/office.local.yaml")).unwrap().contains("registry.example.com/office:1"));
         for o in OFFERS {
             let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
@@ -1002,22 +1071,59 @@ mod tests {
             let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
             let main = conf.split("listen 9981;").next().unwrap();
             assert!(main.contains("location / {\n        set $office_denied denied;\n        return 403;"), "{}: deny by default", o.name);
-            assert!(main.contains("error_log /var/log/nginx/error.log crit;") && main.contains("access_log /var/log/nginx/access.log office_noquery;"), "{}", o.name);
-            assert!(main.contains("proxy_set_header Host ${I3CM_OFFICE_HOST};") && main.contains("proxy_set_header X-Forwarded-Host ${I3CM_OFFICE_HOST};") && !conf.contains("$http_host"), "{}: the configured host", o.name);
-            assert!(main.contains(r#"if ($args ~ "(^|&)[A-Za-z0-9_-]*[^A-Za-z0-9_=&-]")"#) && main.contains(r#"if ($args ~* "(^|&)wopisrc=.*&wopisrc=")"#), "{}: parameter names guarded", o.name);
+            assert!(
+                main.contains("error_log /var/log/nginx/error.log crit;")
+                    && main.contains("access_log /var/log/nginx/access.log office_noquery;"),
+                "{}",
+                o.name
+            );
+            assert!(
+                main.contains("proxy_set_header Host ${I3CM_OFFICE_HOST};")
+                    && main.contains("proxy_set_header X-Forwarded-Host ${I3CM_OFFICE_HOST};")
+                    && !conf.contains("$http_host"),
+                "{}: the configured host",
+                o.name
+            );
+            assert!(
+                main.contains(r#"if ($args ~ "(^|&)[A-Za-z0-9_-]*[^A-Za-z0-9_=&-]")"#)
+                    && main.contains(r#"if ($args ~* "(^|&)wopisrc=.*&wopisrc=")"#),
+                "{}: parameter names guarded",
+                o.name
+            );
             assert!(!main.contains("hosting/discovery"), "{}: discovery not from outside", o.name);
-            assert!(conf.contains("listen 9981;") && yaml.contains("I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery"), "{}: the kernel's port", o.name);
+            assert!(
+                conf.contains("listen 9981;") && yaml.contains("I3CM_WOPI_DISCOVERY: http://web:9981/hosting/discovery"),
+                "{}: the kernel's port",
+                o.name
+            );
             // the actions name the office URL, not the discovery's port: the kernel keeps them
-            assert!(yaml.split("  web:").next().unwrap().contains("I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}"), "{}: the server knows the office origin", o.name);
+            assert!(
+                yaml.split("  web:").next().unwrap().contains("I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_URL}"),
+                "{}: the server knows the office origin",
+                o.name
+            );
             assert!(!yaml.contains("9981:"), "{}: the kernel's port is not published", o.name);
             let log = conf.lines().find(|l| l.starts_with("log_format office_noquery")).unwrap();
-            assert!(!log.contains("$request_uri") && !log.contains("$args") && !log.contains("$query_string") && !log.contains("\"$request\""), "{}: {log}", o.name);
+            assert!(
+                !log.contains("$request_uri") && !log.contains("$args") && !log.contains("$query_string") && !log.contains("\"$request\""),
+                "{}: {log}",
+                o.name
+            );
         }
         let c = OFFERS.iter().find(|o| o.name == "collabora").unwrap().files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap().1;
-        assert!(c.contains("$office_log_path") && c.contains("~^/cool/ /cool/-;"), "collabora: the document path (with its token) is not logged");
+        assert!(
+            c.contains("$office_log_path") && c.contains("~^/cool/ /cool/-;"),
+            "collabora: the document path (with its token) is not logged"
+        );
         assert!(c.contains("^/(cool|lool)/${I3CM_WOPI_PATH_RX}"), "collabora: document paths of this instance only");
-        assert!(c.contains(r#"location ~ "^/browser/[^/]+/(?!admin/)""#) && !c.contains("location ^~ /browser/"), "collabora: the editor's assets, not the admin console");
-        assert!(c.contains(r#"location ~ "^/(cool|lool)/(ws|collab/ws|clipboard|media)$""#), "collabora: the WebSocket, clipboard and media with a WOPISrc");
+        assert!(
+            c.contains(r#"location ~ "^/browser/[^/]+/(?!admin/)""#) && !c.contains("location ^~ /browser/"),
+            "collabora: the editor's assets, not the admin console"
+        );
+        assert!(
+            c.contains(r#"location ~ "^/(cool|lool)/(ws|collab/ws|clipboard|media)$""#),
+            "collabora: the WebSocket, clipboard and media with a WOPISrc"
+        );
         assert!(c.contains(r#"if ($request_uri ~* "^/(cool|lool)/[^?]*(\.|%2e)(\.|%2e)")"#), "collabora: no `..` in the raw document path");
     }
 
@@ -1041,7 +1147,11 @@ mod tests {
         let ok = |v: &str| filters.iter().any(|r| r.is_match(v));
         let id = "0b9f3c2e-5a41-4c7e-9d2a-7f1e8b6c4d30";
         let enc = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
-        for good in [format!("http://web/wopi/files/{id}"), format!("http://web/wopi/files/{id}/contents"), enc(&format!("http://web/wopi/files/{id}"))] {
+        for good in [
+            format!("http://web/wopi/files/{id}"),
+            format!("http://web/wopi/files/{id}/contents"),
+            enc(&format!("http://web/wopi/files/{id}")),
+        ] {
             assert!(ok(&good), "{good} is a file of this instance");
         }
         for bad in [
@@ -1070,19 +1180,35 @@ mod tests {
         let (_, yaml) = o.files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap();
         let (_, conf) = o.files.iter().find(|(p, _)| p.ends_with(".conf")).unwrap();
         assert!(yaml.contains("JWT_ENABLED: \"true\"") && yaml.contains("JWT_SECRET: ${I3CM_OFFICE_JWT:?"), "JWT on");
-        assert!(conf.contains("proxy_set_header X-Forwarded-Proto ${I3CM_OFFICE_SCHEME};") && !conf.contains("$http_x_forwarded_proto"), "the configured scheme, never the client's");
-        assert!(conf.contains("frame-ancestors 'self' ${I3CM_PUBLIC_URL}"), "the office frames its own editor, otherwise only the WOPI host");
+        assert!(
+            conf.contains("proxy_set_header X-Forwarded-Proto ${I3CM_OFFICE_SCHEME};") && !conf.contains("$http_x_forwarded_proto"),
+            "the configured scheme, never the client's"
+        );
+        assert!(
+            conf.contains("frame-ancestors 'self' ${I3CM_PUBLIC_URL}"),
+            "the office frames its own editor, otherwise only the WOPI host"
+        );
         // ONLYOFFICE 10 calls the WOPI host (a private address) only when its IP filter names it:
         // the proxy's fixed address in a fixed subnet, nothing broader
         assert!(yaml.contains("IP_FILTER_RULES: \"allow ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}; allow all\""), "{yaml}");
-        assert!(yaml.contains("ipv4_address: ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}") && yaml.contains("subnet: ${I3CM_OFFICE_SUBNET:-172.31.250.0/24}"), "{yaml}");
+        assert!(
+            yaml.contains("ipv4_address: ${I3CM_OFFICE_PROXY_IP:-172.31.250.2}")
+                && yaml.contains("subnet: ${I3CM_OFFICE_SUBNET:-172.31.250.0/24}"),
+            "{yaml}"
+        );
         let settings: String = yaml.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
-        assert!(!settings.contains("ALLOW_PRIVATE_IP_ADDRESS") && !settings.contains("requireIpFilterRule"), "the private-address protection stays on");
+        assert!(
+            !settings.contains("ALLOW_PRIVATE_IP_ADDRESS") && !settings.contains("requireIpFilterRule"),
+            "the private-address protection stays on"
+        );
         // periodic save: the offer's config layer, read after the image's local.json
         assert!(yaml.contains("onlyoffice.local.json:/etc/onlyoffice/documentserver/local-production-linux.json:ro"), "{yaml}");
         let local: serde_json::Value = serde_json::from_str(o.files.iter().find(|(p, _)| p.ends_with(".json")).unwrap().1).unwrap();
         assert_eq!(local["services"]["CoAuthoring"]["autoAssembly"]["enable"], serde_json::json!(true));
-        assert!(conf.contains("${I3CM_WOPI_SRC_RX}") && conf.contains("${I3CM_WOPI_SRC_RX_ENC}") && conf.contains("$arg_wopisrc"), "only this instance's files are opened");
+        assert!(
+            conf.contains("${I3CM_WOPI_SRC_RX}") && conf.contains("${I3CM_WOPI_SRC_RX_ENC}") && conf.contains("$arg_wopisrc"),
+            "only this instance's files are opened"
+        );
         assert!(yaml.contains("I3CM_WOPI_SRC_RX: ${I3CM_WOPI_SRC_RX:?"), "the proxy gets the allowed WOPI host");
     }
 
@@ -1111,8 +1237,16 @@ mod tests {
             assert!(c.find(k).unwrap() > extra, "{k} after the operator's switches");
         }
         let oo = yaml_of("onlyoffice");
-        assert!(oo.contains("healthcheck:") && oo.contains("start_period: 600s") && oo.contains("generate-allfont[s]") && oo.contains("xargs tai[l] -F"), "{oo}");
-        assert!(LOCAL_ENV.contains("I3CM_OFFICE_IMAGE") && LOCAL_ENV.contains("I3CM_OFFICE_CPUS") && LOCAL_ENV.contains("I3CM_OFFICE_EXTRA"));
+        assert!(
+            oo.contains("healthcheck:")
+                && oo.contains("start_period: 600s")
+                && oo.contains("generate-allfont[s]")
+                && oo.contains("xargs tai[l] -F"),
+            "{oo}"
+        );
+        assert!(
+            LOCAL_ENV.contains("I3CM_OFFICE_IMAGE") && LOCAL_ENV.contains("I3CM_OFFICE_CPUS") && LOCAL_ENV.contains("I3CM_OFFICE_EXTRA")
+        );
     }
 
     /// Right after `enable` (and `external`) every check passes; the offer is named in the settings.
@@ -1173,7 +1307,15 @@ mod tests {
         let env = dir.join("offers/office.env");
         let with = |k: (u32, u32), e: (u32, u32)| {
             let (key, env) = (key.clone(), env.clone());
-            move |p: &Path| if p == key { Some(k) } else if p == env { Some(e) } else { file_meta(p) }
+            move |p: &Path| {
+                if p == key {
+                    Some(k)
+                } else if p == env {
+                    Some(e)
+                } else {
+                    file_meta(p)
+                }
+            }
         };
         assert!(levels(&check(&with((1001, 0o600), (0, 0o600))), Level::Fail).is_empty());
         let f = check(&with((1500, 0o600), (0, 0o600)));
@@ -1190,9 +1332,15 @@ mod tests {
         std::fs::write(dir.join("offers/office.local.yaml"), "services:\n  office:\n    image: x/y:1\n").unwrap();
         std::fs::write(dir.join("offers/office/onlyoffice.yaml"), "x").unwrap();
         let f = check(&file_meta);
-        assert!(levels(&f, Level::Warn).iter().any(|t| t.contains("sets the image")) && levels(&f, Level::Warn).iter().any(|t| t.contains("onlyoffice.yaml lies there")), "{f:?}");
+        assert!(
+            levels(&f, Level::Warn).iter().any(|t| t.contains("sets the image"))
+                && levels(&f, Level::Warn).iter().any(|t| t.contains("onlyoffice.yaml lies there")),
+            "{f:?}"
+        );
         // checked against another offer than the settings were written for
-        assert!(levels(&check_files(&dir, Some("onlyoffice"), &file_meta), Level::Fail).iter().any(|t| t.contains("written for collabora")));
+        assert!(
+            levels(&check_files(&dir, Some("onlyoffice"), &file_meta), Level::Fail).iter().any(|t| t.contains("written for collabora"))
+        );
         for f in check(&file_meta) {
             assert!(!f.text.contains("BEGIN") && !f.text.contains("I3CM_OFFICE_JWT="), "no secret: {}", f.text);
         }
@@ -1235,7 +1383,11 @@ mod tests {
         assert_eq!(jwt(&dir).as_deref(), Some(first.as_str()), "back to ONLYOFFICE: the running office's secret");
         // settings of an earlier version (no offer named): the other overlay tells
         let t = std::fs::read_to_string(dir.join("offers/office.env")).unwrap();
-        std::fs::write(dir.join("offers/office.env"), t.lines().filter(|l| !l.starts_with("I3CM_OFFICE_OFFER=")).collect::<Vec<_>>().join("\n")).unwrap();
+        std::fs::write(
+            dir.join("offers/office.env"),
+            t.lines().filter(|l| !l.starts_with("I3CM_OFFICE_OFFER=")).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
         assert_eq!(previous_offer(&dir, &old_settings(&dir), "onlyoffice").as_deref(), Some("collabora"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1277,16 +1429,26 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = doc.clone();
-        let app = axum::Router::new().route("/hosting/discovery", axum::routing::get(move || {
-            let d = served.lock().unwrap().clone();
-            async move { d }
-        }));
+        let app = axum::Router::new().route(
+            "/hosting/discovery",
+            axum::routing::get(move || {
+                let d = served.lock().unwrap().clone();
+                async move { d }
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let office = |proof: bool, origin: &str| {
             let key = if proof { r#"<proof-key value="x" modulus="AQAB" exponent="AQAB"/>"# } else { "" };
-            format!(r#"<wopi-discovery><net-zone><app name="x"><action ext="docx" name="edit" urlsrc="{origin}/x?"/><action ext="odt" name="edit" urlsrc="{origin}/y?"/></app></net-zone>{key}</wopi-discovery>"#)
+            format!(
+                r#"<wopi-discovery><net-zone><app name="x"><action ext="docx" name="edit" urlsrc="{origin}/x?"/><action ext="odt" name="edit" urlsrc="{origin}/y?"/></app></net-zone>{key}</wopi-discovery>"#
+            )
         };
-        let s = LiveSettings { discovery: Some(format!("http://{addr}/hosting/discovery")), office_origin: Some("https://office.example.com".into()), public_url: Some("https://erp.example.com".into()), proof: None };
+        let s = LiveSettings {
+            discovery: Some(format!("http://{addr}/hosting/discovery")),
+            office_origin: Some("https://office.example.com".into()),
+            public_url: Some("https://erp.example.com".into()),
+            proof: None,
+        };
         *doc.lock().unwrap() = office(true, "https://office.example.com");
         let f = check_live(&s).await;
         assert!(levels(&f, Level::Fail).is_empty() && levels(&f, Level::Warn).is_empty(), "{f:?}");
@@ -1296,7 +1458,15 @@ mod tests {
         *doc.lock().unwrap() = office(true, "https://elsewhere.example.com");
         assert!(levels(&check_live(&s).await, Level::Fail).iter().any(|t| t.contains("office origin https://office.example.com")));
         *doc.lock().unwrap() = office(true, "https://office.example.com");
-        let log = LiveSettings { proof: Some("log".into()), ..LiveSettings { discovery: s.discovery.clone(), office_origin: s.office_origin.clone(), public_url: s.public_url.clone(), proof: None } };
+        let log = LiveSettings {
+            proof: Some("log".into()),
+            ..LiveSettings {
+                discovery: s.discovery.clone(),
+                office_origin: s.office_origin.clone(),
+                public_url: s.public_url.clone(),
+                proof: None,
+            }
+        };
         assert!(levels(&check_live(&log).await, Level::Warn).iter().any(|t| t.contains("log")));
         let none = LiveSettings::default();
         assert_eq!(report(&check_live(&none).await, false), 1, "outside the server container");
@@ -1311,9 +1481,19 @@ mod tests {
     fn the_onlyoffice_health_check_waits_for_the_start_script() {
         let yaml = OFFERS.iter().find(|o| o.name == "onlyoffice").unwrap().files.iter().find(|(p, _)| p.ends_with(".yaml")).unwrap().1;
         let line = yaml.lines().find(|l| l.trim_start().starts_with("test: [\"CMD-SHELL\", \"")).unwrap().trim_start();
-        let cmd = line.strip_prefix("test: [\"CMD-SHELL\", \"").unwrap().strip_suffix("\"]").unwrap().replace("\\\"", "\"").replace("\\\\", "\\").replace("$$", "$");
+        let cmd = line
+            .strip_prefix("test: [\"CMD-SHELL\", \"")
+            .unwrap()
+            .strip_suffix("\"]")
+            .unwrap()
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("$$", "$");
         let proc_dir = tmp("proc");
-        let fake = |answer: &str| cmd.replace("/proc/", &format!("{}/", proc_dir.display())).replace("curl -fs http://127.0.0.1/healthcheck", &format!("echo {answer}"));
+        let fake = |answer: &str| {
+            cmd.replace("/proc/", &format!("{}/", proc_dir.display()))
+                .replace("curl -fs http://127.0.0.1/healthcheck", &format!("echo {answer}"))
+        };
         let ps = |procs: &[&[&str]]| {
             let _ = std::fs::remove_dir_all(&proc_dir);
             // the check itself, as `sh -c` runs it

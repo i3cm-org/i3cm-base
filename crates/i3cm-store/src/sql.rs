@@ -1,7 +1,7 @@
 //! Conversion of core values to driver parameters.
 
-use i3cm_core::values::{Col, Val};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use i3cm_core::values::{Col, Val};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_postgres::types::ToSql;

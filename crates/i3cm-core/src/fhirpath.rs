@@ -135,7 +135,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             }
             d if d.is_ascii_digit() => {
                 let mut s = String::new();
-                while i < cs.len() && (cs[i].is_ascii_digit() || (cs[i] == '.' && cs.get(i + 1).map(|x| x.is_ascii_digit()).unwrap_or(false))) {
+                while i < cs.len()
+                    && (cs[i].is_ascii_digit() || (cs[i] == '.' && cs.get(i + 1).map(|x| x.is_ascii_digit()).unwrap_or(false)))
+                {
                     s.push(cs[i]);
                     i += 1;
                 }
@@ -197,10 +199,12 @@ pub enum Expr {
 }
 
 /// Calendar units of quantities (`7 days`), singular or plural.
-pub const QUANTITY_UNITS: &[&str] = &["minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years"];
+pub const QUANTITY_UNITS: &[&str] =
+    &["minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years"];
 
 /// Functions of the profile "views".
-pub const VIEW_FUNCTIONS: &[&str] = &["where", "ofType", "first", "last", "count", "exists", "empty", "not", "toString", "substring", "upper", "lower"];
+pub const VIEW_FUNCTIONS: &[&str] =
+    &["where", "ofType", "first", "last", "count", "exists", "empty", "not", "toString", "substring", "upper", "lower"];
 
 struct P<'a> {
     t: Vec<Tok>,
@@ -357,7 +361,9 @@ pub fn check_profile(e: &Expr, allowed: &[&str], src: &str) -> Result<()> {
         Expr::Member(t, _) => t.as_ref().map(|t| check_profile(t, allowed, src)).unwrap_or(Ok(())),
         Expr::Call(t, f, a) => {
             if !allowed.contains(&f.as_str()) {
-                return Err(BaseError::invalid("path.function_not_allowed", "function not allowed in this profile").with("function", f.clone()).with("expr", src));
+                return Err(BaseError::invalid("path.function_not_allowed", "function not allowed in this profile")
+                    .with("function", f.clone())
+                    .with("expr", src));
             }
             if let Some(t) = t {
                 check_profile(t, allowed, src)?;
@@ -446,7 +452,11 @@ fn cmp_vals(op: &str, a: &Item, b: &Item) -> Option<bool> {
             }
         }
         (Item::Val(x), Item::Val(y)) if op == "=" || op == "!=" => {
-            if x == y { Ordering::Equal } else { Ordering::Less }
+            if x == y {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
         }
         _ => return None,
     };
@@ -599,7 +609,9 @@ async fn call(nav: &dyn Nav, f: &str, args: &[Expr], base: Vec<Item>) -> Result<
         "upper" | "lower" => base
             .iter()
             .filter_map(|i| match i {
-                Item::Val(Value::String(s)) => Some(Item::Val(Value::String(if f == "upper" { s.to_uppercase() } else { s.to_lowercase() }))),
+                Item::Val(Value::String(s)) => {
+                    Some(Item::Val(Value::String(if f == "upper" { s.to_uppercase() } else { s.to_lowercase() })))
+                }
                 _ => None,
             })
             .collect(),
@@ -647,7 +659,9 @@ pub fn simple_prefix(e: &Expr) -> Option<(String, Option<usize>)> {
         Expr::Call(Some(t), f, args) if f == "substring" && args.len() == 2 => {
             let (a, None) = simple_prefix(t)? else { return None };
             match (&args[0], &args[1]) {
-                (Expr::Lit(Value::Number(s)), Expr::Lit(Value::Number(n))) if s.as_i64() == Some(0) => Some((a, Some(n.as_u64()? as usize))),
+                (Expr::Lit(Value::Number(s)), Expr::Lit(Value::Number(n))) if s.as_i64() == Some(0) => {
+                    Some((a, Some(n.as_u64()? as usize)))
+                }
                 _ => None,
             }
         }

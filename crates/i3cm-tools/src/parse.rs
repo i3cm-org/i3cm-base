@@ -1,7 +1,7 @@
 //! Option parsing, shared by the program and the server. Options and operands may be mixed as
 //! with GNU; `--` ends the options. An option the tool does not know is always an error.
 
-use crate::{Call, Exec, FindTest, Options, Request, Tool, ToolError, TOOLS};
+use crate::{Call, Exec, FindTest, Options, Request, TOOLS, Tool, ToolError};
 
 /// The options a tool accepts, for help and error messages.
 pub fn supported(tool: Tool) -> Vec<String> {
@@ -12,13 +12,41 @@ pub fn supported(tool: Tool) -> Vec<String> {
         Tool::Tail => &["-n [+]N", "-c [+]N", "-N", "--lines=[+]N", "--bytes=[+]N"],
         Tool::Wc => &["-l", "-w", "-c", "--lines", "--words", "--bytes"],
         Tool::Grep => &[
-            "-r", "-R", "-i", "-n", "-l", "-c", "-v", "-w", "-F", "-E", "-e PATTERN", "--recursive", "--ignore-case", "--line-number",
-            "--files-with-matches", "--count", "--invert-match", "--word-regexp", "--fixed-strings", "--extended-regexp", "--regexp=PATTERN",
-            "-A N", "-B N", "-C N", "--after-context=N", "--before-context=N", "--context=N",
+            "-r",
+            "-R",
+            "-i",
+            "-n",
+            "-l",
+            "-c",
+            "-v",
+            "-w",
+            "-F",
+            "-E",
+            "-e PATTERN",
+            "--recursive",
+            "--ignore-case",
+            "--line-number",
+            "--files-with-matches",
+            "--count",
+            "--invert-match",
+            "--word-regexp",
+            "--fixed-strings",
+            "--extended-regexp",
+            "--regexp=PATTERN",
+            "-A N",
+            "-B N",
+            "-C N",
+            "--after-context=N",
+            "--before-context=N",
+            "--context=N",
         ],
         Tool::Tree => &["-L N", "-d", "-a"],
-        Tool::Sed => &["-e SCRIPT", "-i", "-n", "-E", "-r", "--expression=SCRIPT", "--in-place", "--quiet", "--silent", "--regexp-extended"],
-        Tool::Find => &["-name P", "-iname P", "-path P", "-type f|d", "-maxdepth N", "-mindepth N", "-print", "-exec CMD {} ;", "-exec CMD {} +"],
+        Tool::Sed => {
+            &["-e SCRIPT", "-i", "-n", "-E", "-r", "--expression=SCRIPT", "--in-place", "--quiet", "--silent", "--regexp-extended"]
+        }
+        Tool::Find => {
+            &["-name P", "-iname P", "-path P", "-type f|d", "-maxdepth N", "-mindepth N", "-print", "-exec CMD {} ;", "-exec CMD {} +"]
+        }
     };
     s.iter().map(|x| x.to_string()).collect()
 }
@@ -31,7 +59,20 @@ fn fields(tool: Tool) -> &'static [&'static str] {
         Tool::Head => &["lines", "bytes"],
         Tool::Tail => &["lines", "bytes", "fromStart"],
         Tool::Wc => &["countLines", "countWords", "countBytes"],
-        Tool::Grep => &["patterns", "recursive", "ignoreCase", "lineNumber", "filesWithMatches", "count", "invert", "word", "fixed", "extended", "afterContext", "beforeContext"],
+        Tool::Grep => &[
+            "patterns",
+            "recursive",
+            "ignoreCase",
+            "lineNumber",
+            "filesWithMatches",
+            "count",
+            "invert",
+            "word",
+            "fixed",
+            "extended",
+            "afterContext",
+            "beforeContext",
+        ],
         Tool::Find => &["tests", "maxdepth", "mindepth", "exec"],
         Tool::Tree => &["level", "dirsOnly", "all"],
         Tool::Sed => &["scripts", "inPlace", "quiet", "extended"],
@@ -45,7 +86,11 @@ pub fn check(call: &Call) -> Result<(), ToolError> {
     let allowed = fields(call.tool);
     for (k, v) in set.as_object().into_iter().flatten() {
         if default.get(k) != Some(v) && !allowed.contains(&k.as_str()) {
-            return Err(ToolError { error_id: "tool.unknown_option".into(), message: format!("{}: unsupported option '{k}'", call.tool.name()), supported: allowed.iter().map(|s| s.to_string()).collect() });
+            return Err(ToolError {
+                error_id: "tool.unknown_option".into(),
+                message: format!("{}: unsupported option '{k}'", call.tool.name()),
+                supported: allowed.iter().map(|s| s.to_string()).collect(),
+            });
         }
     }
     if call.tool == Tool::Grep && call.req.options.patterns.is_empty() {
@@ -160,7 +205,14 @@ pub fn parse(argv: &[String]) -> Result<Call, ToolError> {
             // options with a value: rest of the cluster or the next argument
             let takes_value = matches!(
                 (tool, c),
-                (Tool::Head | Tool::Tail, 'n') | (Tool::Head | Tool::Tail, 'c') | (Tool::Grep, 'e') | (Tool::Grep, 'A') | (Tool::Grep, 'B') | (Tool::Grep, 'C') | (Tool::Tree, 'L') | (Tool::Sed, 'e')
+                (Tool::Head | Tool::Tail, 'n')
+                    | (Tool::Head | Tool::Tail, 'c')
+                    | (Tool::Grep, 'e')
+                    | (Tool::Grep, 'A')
+                    | (Tool::Grep, 'B')
+                    | (Tool::Grep, 'C')
+                    | (Tool::Tree, 'L')
+                    | (Tool::Sed, 'e')
             );
             if takes_value {
                 let rest: String = chars[j..].iter().collect();
@@ -261,11 +313,7 @@ fn parse_find(args: &[String]) -> Result<Call, ToolError> {
             "-maxdepth" | "-mindepth" => {
                 let v = value(&mut i, &a)?;
                 let n = v.parse::<u32>().map_err(|_| err(tool, "tool.bad_number", format!("find: invalid number '{v}'")))?;
-                if a == "-maxdepth" {
-                    o.maxdepth = Some(n)
-                } else {
-                    o.mindepth = Some(n)
-                }
+                if a == "-maxdepth" { o.maxdepth = Some(n) } else { o.mindepth = Some(n) }
             }
             "-print" => {}
             "-exec" => {

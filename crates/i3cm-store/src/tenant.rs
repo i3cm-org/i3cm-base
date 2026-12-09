@@ -1,6 +1,6 @@
 //! Tenant bootstrap and tokens.
 
-use crate::context::{db, Ctx};
+use crate::context::{Ctx, db};
 use crate::order::{Op, Order};
 use crate::schema::type_table;
 use crate::{Auth, Store};
@@ -9,7 +9,7 @@ use i3cm_core::catalog::{Model, Sign};
 use i3cm_core::rights::Subject;
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
@@ -49,25 +49,13 @@ impl Store {
 
     /// Like `init_tenant`; `development` marks a development tenant (studio). Whether
     /// the instance allows development tenants is the operator's decision, checked by the caller.
-    pub async fn init_tenant_with(
-        &self,
-        name: &str,
-        admin_login: &str,
-        development: bool,
-    ) -> Result<TenantInit> {
-        self.init_tenant_zoned(name, admin_login, development, None)
-            .await
+    pub async fn init_tenant_with(&self, name: &str, admin_login: &str, development: bool) -> Result<TenantInit> {
+        self.init_tenant_zoned(name, admin_login, development, None).await
     }
 
     /// Like `init_tenant_with`, with the tenant's time zone set at creation (an IANA name; `None`:
     /// the server's `I3CM_TIMEZONE`). An unknown name is `tenant.bad_time_zone` and nothing is created.
-    pub async fn init_tenant_zoned(
-        &self,
-        name: &str,
-        admin_login: &str,
-        development: bool,
-        time_zone: Option<&str>,
-    ) -> Result<TenantInit> {
+    pub async fn init_tenant_zoned(&self, name: &str, admin_login: &str, development: bool, time_zone: Option<&str>) -> Result<TenantInit> {
         let made = self.setup_tenant(name, admin_login, development, time_zone, false).await?;
         self.with_start_token_or_undo(name, made, None).await
     }
@@ -76,7 +64,15 @@ impl Store {
     /// or with `operator` the operator tenant; the start token carries `label` (default
     /// `command line`). A tenant of that name existing already answers `tenant.exists` and nothing
     /// changes.
-    pub async fn init_tenant_cli(&self, name: &str, admin_login: &str, development: bool, operator: bool, time_zone: Option<&str>, label: Option<&str>) -> Result<TenantInit> {
+    pub async fn init_tenant_cli(
+        &self,
+        name: &str,
+        admin_login: &str,
+        development: bool,
+        operator: bool,
+        time_zone: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<TenantInit> {
         let label = check_label(label)?;
         let made = self.setup_tenant(name, admin_login, development && !operator, time_zone, operator).await?;
         self.with_start_token_or_undo(name, made, label.as_deref()).await
@@ -109,7 +105,14 @@ impl Store {
     /// Create a tenant without any token (`token` stays empty): root room, module rooms and
     /// profiles, the group "admins" with the guardian profile and the first person in it; in the
     /// operator tenant that person also holds `base:operator`.
-    pub(crate) async fn setup_tenant(&self, name: &str, admin_login: &str, development: bool, time_zone: Option<&str>, operator: bool) -> Result<TenantInit> {
+    pub(crate) async fn setup_tenant(
+        &self,
+        name: &str,
+        admin_login: &str,
+        development: bool,
+        time_zone: Option<&str>,
+        operator: bool,
+    ) -> Result<TenantInit> {
         let time_zone = time_zone.map(str::trim).filter(|z| !z.is_empty());
         if let Some(z) = time_zone {
             self.check_zone_known(z).await?;
@@ -132,16 +135,26 @@ impl Store {
             let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
             tx.execute("INSERT INTO txn (tenant_id, id, seq) VALUES ($1,$2,$3)", &[&tenant, &txn, &seq]).await.map_err(db)?;
             tx.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
-            tx.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
+            tx.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &root, &txn])
+                .await
+                .map_err(db)?;
             // the root lies nowhere; it is its own only ancestor
-            tx.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &root]).await.map_err(db)?;
-            tx.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &root, &txn])
+            tx.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &root])
                 .await
                 .map_err(db)?;
+            tx.execute(
+                "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)",
+                &[&tenant, &root, &txn],
+            )
+            .await
+            .map_err(db)?;
             let rt = type_table(self.model.require_type("base:Room")?);
-            tx.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"), &[&tenant, &root, &txn])
-                .await
-                .map_err(db)?;
+            tx.execute(
+                &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"),
+                &[&tenant, &root, &txn],
+            )
+            .await
+            .map_err(db)?;
             // a new tenant's index is complete from the start: its objects are indexed as they
             // are written
             self.mark_index_built(&*tx, tenant, root, txn).await?;
@@ -152,7 +165,17 @@ impl Store {
         let res: Result<TenantInit> = async {
             let mut ctx = Ctx {
                 tenant,
-                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
+                subject: Subject {
+                    account: Uuid::nil(),
+                    carriers: vec![],
+                    rights: HashMap::new(),
+                    assigned_rooms: vec![],
+                    profiles: Default::default(),
+                    guardian: true,
+                    drone: false,
+                    root: Uuid::nil(),
+                    personal: Uuid::nil(),
+                },
                 root,
                 inactive: Default::default(),
                 development,
@@ -170,15 +193,31 @@ impl Store {
                 token: None,
             };
             let mut ops = vec![];
-            ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
             ops.push(Op::Create {
-                local: Some("admin".into()),
+                local: Some("admins".into()),
                 room: None,
-                types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
+                types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(),
                 same_rooms_as: None,
                 same_whole_as: None,
             });
-            ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into(), same_rooms_as: None, same_whole_as: None });
+            ops.push(Op::Create {
+                local: Some("admin".into()),
+                room: None,
+                types: [
+                    ("base:Person".into(), attrs(json!({"lastName": admin_login}))),
+                    ("base:PersonAccount".into(), attrs(json!({"login": admin_login}))),
+                ]
+                .into(),
+                same_rooms_as: None,
+                same_whole_as: None,
+            });
+            ops.push(Op::Create {
+                local: Some("m".into()),
+                room: None,
+                types: [("base:GroupMembership".into(), Map::new())].into(),
+                same_rooms_as: None,
+                same_whole_as: None,
+            });
             ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
             ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
             let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
@@ -187,14 +226,21 @@ impl Store {
             // the rooms (park rooms included) and profiles of the default modules, as the kernel
             {
                 let _turn = self.write_turn(tenant).await;
-                let mut sess = self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
+                let mut sess =
+                    self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
                 let res = async {
                     // a module sync of another instance may have reached the new tenant first: the
                     // rooms and profiles it wrote stay as it wrote them; the tenant clock row (written by
                     // the order above) is locked first so that such a sync has committed or waits
                     sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
-                    let mut have: HashMap<String, Uuid> =
-                        sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+                    let mut have: HashMap<String, Uuid> = sess
+                        .client()
+                        .query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant])
+                        .await
+                        .map_err(db)?
+                        .iter()
+                        .map(|r| (r.get(0), r.get(1)))
+                        .collect();
                     // base, the mandatory modules and the modules they require
                     let defaults = self.model.default_modules_in(development);
                     for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
@@ -202,7 +248,12 @@ impl Store {
                     }
                     for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
                         for profile in &m.profiles {
-                            let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
+                            let exists = sess
+                                .client()
+                                .query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name])
+                                .await
+                                .map_err(db)?
+                                .is_some();
                             if exists {
                                 continue;
                             }
@@ -231,7 +282,11 @@ impl Store {
             }
             let admins = created["admins"];
             // the group "admins" gets the guardian profile: an assignment in the root
-            self.execute(&mut ctx, &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() }).await?;
+            self.execute(
+                &mut ctx,
+                &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() },
+            )
+            .await?;
             let admin = created["admin"];
             // the operator tenant: its first person holds `base:operator`, assigned to the person at
             // the root (never to a group)
@@ -246,16 +301,33 @@ impl Store {
             match self.sync_new_tenant(tenant).await {
                 Ok(s) => {
                     warnings.extend(s.warnings);
-                    warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+                    warnings.extend(s.failed.iter().map(|e| {
+                        format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))
+                    }));
                 }
-                Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
+                Err(e) => warnings.push(format!(
+                    "module sync failed, repeated at the next server start: {} {}",
+                    e.error_id,
+                    Value::Object(e.params.clone())
+                )),
             }
             // mandatory modules with drone forms: their deployments wait for an operator
             match self.ensure_deployments(tenant).await {
                 Ok(w) => warnings.extend(w.into_iter().filter(|w| !operator || !w.starts_with("operator.no_tenant"))),
-                Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the mandatory modules: {}", e.error_id, e.description)),
+                Err(e) => warnings.push(format!(
+                    "{}: no deployment was requested for the drone forms of the mandatory modules: {}",
+                    e.error_id, e.description
+                )),
             }
-            Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), token_id: Uuid::nil(), warnings })
+            Ok(TenantInit {
+                tenant,
+                root_room: root,
+                admin_account: admin,
+                admin_group: admins,
+                token: String::new(),
+                token_id: Uuid::nil(),
+                warnings,
+            })
         }
         .await;
         if res.is_err() {
@@ -278,29 +350,16 @@ impl Store {
     /// unknown name is `tenant.bad_time_zone`. In force from the next query; audited.
     pub async fn set_time_zone(&self, ctx: &Ctx, zone: Option<&str>) -> Result<Option<String>> {
         if !ctx.subject.guardian {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "timeZone").hint("only a tenant administrator sets the time zone"));
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                .with("art", "timeZone")
+                .hint("only a tenant administrator sets the time zone"));
         }
         let zone = zone.map(str::trim).filter(|z| !z.is_empty());
         if let Some(z) = zone {
             self.check_zone_known(z).await?;
         }
-        let mut sess = self
-            .begin(
-                ctx,
-                &crate::session::Audit {
-                    module: None,
-                    function: Some("timeZone".into()),
-                    tool: None,
-                },
-            )
-            .await?;
-        sess.client()
-            .execute(
-                "UPDATE tenant SET time_zone=$2 WHERE id=$1",
-                &[&ctx.tenant, &zone],
-            )
-            .await
-            .map_err(db)?;
+        let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("timeZone".into()), tool: None }).await?;
+        sess.client().execute("UPDATE tenant SET time_zone=$2 WHERE id=$1", &[&ctx.tenant, &zone]).await.map_err(db)?;
         sess.mark_wrote();
         sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
         let mut c = ctx.clone();
@@ -329,11 +388,14 @@ impl Store {
     pub async fn account_by_login(&self, tenant: Uuid, login: &str) -> Result<Uuid> {
         let c = self.client().await?;
         let t = type_table(self.model.require_type("base:Account")?);
-        c.query_opt(&format!("SELECT object_id FROM {t} WHERE tenant_id=$1 AND \"login\"=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, &login])
-            .await
-            .map_err(db)?
-            .map(|r| r.get(0))
-            .ok_or_else(|| BaseError::not_found("account.not_found", "unknown login").with("login", login))
+        c.query_opt(
+            &format!("SELECT object_id FROM {t} WHERE tenant_id=$1 AND \"login\"=$2 AND valid_to IS NULL AND deleted_at IS NULL"),
+            &[&tenant, &login],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0))
+        .ok_or_else(|| BaseError::not_found("account.not_found", "unknown login").with("login", login))
     }
 
     /// Issue a token without rights check (command line, bootstrap). `ttl_days`: default 90,
@@ -357,7 +419,14 @@ impl Store {
 
     /// Issue a token without rights check; `from_session`: the request that asks for it was
     /// signed in through a browser session (or with a token made in one).
-    pub async fn issue_token_from(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>, from_session: bool) -> Result<Issued> {
+    pub async fn issue_token_from(
+        &self,
+        tenant: Uuid,
+        account: Uuid,
+        label: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+        from_session: bool,
+    ) -> Result<Issued> {
         use crate::credentials::{self as cr, CredWrite};
         let token = new_token();
         let mut c = self.client().await?;
@@ -380,14 +449,28 @@ impl Store {
 
     /// Issue a token for an account (needs the right to grant rights).
     pub async fn create_token(&self, ctx: &Ctx, account: Uuid) -> Result<String> {
-        let auth = Auth { tenant: ctx.tenant, account: ctx.me(), token: Uuid::nil(), expires_at: None, kind: "bearer".into(), from_session: false };
+        let auth = Auth {
+            tenant: ctx.tenant,
+            account: ctx.me(),
+            token: Uuid::nil(),
+            expires_at: None,
+            kind: "bearer".into(),
+            from_session: false,
+        };
         Ok(self.create_token_with(ctx, &auth, Some(account), None, None).await?.token)
     }
 
     /// Issue a token. Without `account` a caller issues one for itself (no right needed; it
     /// expires no later than the token of the request); for another account the right to grant
     /// rights is needed. `ttl_days`: default 90, at most 365.
-    pub async fn create_token_with(&self, ctx: &Ctx, auth: &Auth, account: Option<Uuid>, label: Option<&str>, ttl_days: Option<i64>) -> Result<Issued> {
+    pub async fn create_token_with(
+        &self,
+        ctx: &Ctx,
+        auth: &Auth,
+        account: Option<Uuid>,
+        label: Option<&str>,
+        ttl_days: Option<i64>,
+    ) -> Result<Issued> {
         if ctx.delegated.is_some() {
             // a second line behind the route guard: an agent a person invited makes no tokens or invitations
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
@@ -407,13 +490,24 @@ impl Store {
                     return Err(BaseError::invalid("token.not_an_account", "tokens can only be issued for accounts"));
                 }
                 // a module's carrier acts only through the module's code
-                if c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&ctx.tenant, &a]).await.map_err(db)?.is_some() {
-                    return Err(BaseError::invalid("token.carrier_account", "a module's carrier acts only through the module's code; no token is issued for it")
-                        .hint("use the module's operations"));
+                if c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&ctx.tenant, &a])
+                    .await
+                    .map_err(db)?
+                    .is_some()
+                {
+                    return Err(BaseError::invalid(
+                        "token.carrier_account",
+                        "a module's carrier acts only through the module's code; no token is issued for it",
+                    )
+                    .hint("use the module's operations"));
                 }
                 // a host controller's tokens come only from the operator routes for hosts
                 if crate::hosts::is_host_account(&**c, &self.model, ctx.tenant, a).await? {
-                    return Err(BaseError::not_found("grant.reserved", "a host controller's account gets its tokens only from the operator routes for hosts").with("reason", "host"));
+                    return Err(BaseError::not_found(
+                        "grant.reserved",
+                        "a host controller's account gets its tokens only from the operator routes for hosts",
+                    )
+                    .with("reason", "host"));
                 }
                 a
             }
@@ -448,7 +542,16 @@ impl Store {
             .map_err(db)?;
         Ok(rows
             .iter()
-            .map(|r| TokenInfo { id: r.get(0), account: r.get(1), label: r.get(2), created_at: r.get(3), expires_at: r.get(4), revoked_at: r.get(5), last_used: r.get(6), kind: r.get(7) })
+            .map(|r| TokenInfo {
+                id: r.get(0),
+                account: r.get(1),
+                label: r.get(2),
+                created_at: r.get(3),
+                expires_at: r.get(4),
+                revoked_at: r.get(5),
+                last_used: r.get(6),
+                kind: r.get(7),
+            })
             .collect())
     }
 
@@ -457,7 +560,6 @@ impl Store {
     pub async fn revoke_token(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
         self.revoke_credential(ctx, id, None).await
     }
-
 }
 
 pub const TOKEN_TTL_DAYS: i64 = 90;
@@ -472,7 +574,11 @@ pub const MAX_LABEL_CHARS: usize = 200;
 pub fn check_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) else { return Ok(None) };
     if l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control) {
-        return Err(BaseError::invalid("token.bad_label", format!("a label has at most {MAX_LABEL_CHARS} characters and no control characters")).with("maxChars", MAX_LABEL_CHARS as i64));
+        return Err(BaseError::invalid(
+            "token.bad_label",
+            format!("a label has at most {MAX_LABEL_CHARS} characters and no control characters"),
+        )
+        .with("maxChars", MAX_LABEL_CHARS as i64));
     }
     Ok(Some(l.to_string()))
 }
@@ -561,7 +667,12 @@ impl Store {
         if !exists {
             return Ok(Default::default());
         }
-        Ok(c.query("SELECT name, version, sha256 FROM module_install", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect())
+        Ok(c.query("SELECT name, version, sha256 FROM module_install", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), (r.get(1), r.get(2))))
+            .collect())
     }
 
     /// The installed packages for the operator: per module the current package (version,
@@ -571,14 +682,19 @@ impl Store {
     pub async fn package_report(&self) -> Result<Vec<serde_json::Value>> {
         let c = self.client().await?;
         let (cur, hist): (bool, bool) = {
-            let r = c.query_one("SELECT to_regclass('module_install') IS NOT NULL, to_regclass('module_install_history') IS NOT NULL", &[]).await.map_err(db)?;
+            let r = c
+                .query_one("SELECT to_regclass('module_install') IS NOT NULL, to_regclass('module_install_history') IS NOT NULL", &[])
+                .await
+                .map_err(db)?;
             (r.get(0), r.get(1))
         };
         if !cur {
             return Ok(vec![]);
         }
         let mut out = vec![];
-        for r in c.query(&format!("SELECT name, version, sha256, {} FROM module_install ORDER BY name", INSTALLED_UTC), &[]).await.map_err(db)? {
+        for r in
+            c.query(&format!("SELECT name, version, sha256, {} FROM module_install ORDER BY name", INSTALLED_UTC), &[]).await.map_err(db)?
+        {
             let name: String = r.get(0);
             let earlier: Vec<serde_json::Value> = if hist {
                 c.query(&format!("SELECT version, sha256, {} FROM module_install_history WHERE name=$1 ORDER BY installed_at DESC", INSTALLED_UTC), &[&name])
@@ -607,7 +723,12 @@ impl Store {
         if !exists {
             return Ok(Default::default());
         }
-        Ok(c.query("SELECT name, sha256, version FROM module_install_history", &[]).await.map_err(db)?.iter().map(|r| ((r.get(0), r.get(1)), r.get(2))).collect())
+        Ok(c.query("SELECT name, sha256, version FROM module_install_history", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| ((r.get(0), r.get(1)), r.get(2)))
+            .collect())
     }
 
     /// Activate a module, or with `dry_run` check and compute the same activation and roll it
@@ -619,16 +740,26 @@ impl Store {
         if !kernel && !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
-        let m = self.model.catalog.modules.iter().find(|m| m.name == name).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", name))?.clone();
+        let m = self
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", name))?
+            .clone();
         if !ctx.inactive.contains(name) {
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
         }
         if (m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development) && !ctx.development {
-            return Err(BaseError::invalid("module.development_only", "this module can only be activated in a development tenant").with("module", name));
+            return Err(BaseError::invalid("module.development_only", "this module can only be activated in a development tenant")
+                .with("module", name));
         }
         for r in &m.requires {
             if ctx.inactive.contains(r) {
-                return Err(BaseError::invalid("module.requires_inactive", "a required module is not active").with("module", name).with("requires", r.clone()));
+                return Err(BaseError::invalid("module.requires_inactive", "a required module is not active")
+                    .with("module", name)
+                    .with("requires", r.clone()));
             }
         }
         let tenant = ctx.tenant;
@@ -641,11 +772,20 @@ impl Store {
         let mut gctx = ctx.clone();
         gctx.subject.guardian = true;
         gctx.inactive.remove(name);
-        let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.into()), function: Some("activate".into()), tool: None }).await?;
+        let mut sess =
+            self.begin(&gctx, &crate::session::Audit { module: Some(name.into()), function: Some("activate".into()), tool: None }).await?;
         // checked again with the write turn held: a concurrent activation may have won
         // (an own lock, not the tenant clock: orders take the clock last)
-        sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-activate:' || ($1::uuid)::text, 0))", &[&tenant]).await.map_err(db)?;
-        let already = sess.client().query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.is_some();
+        sess.client()
+            .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-activate:' || ($1::uuid)::text, 0))", &[&tenant])
+            .await
+            .map_err(db)?;
+        let already = sess
+            .client()
+            .query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &name])
+            .await
+            .map_err(db)?
+            .is_some();
         if already {
             sess.abort().await;
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
@@ -771,7 +911,12 @@ impl Store {
                 let txn = sess.txn;
                 // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
-                let sess = if dry_run { sess } else { self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await? };
+                let sess = if dry_run {
+                    sess
+                } else {
+                    self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version }))
+                        .await?
+                };
                 for (t, n) in sess.frozen_skipped() {
                     *frozen_skipped.entry(t.clone()).or_default() += n;
                 }
@@ -784,8 +929,15 @@ impl Store {
                             // the tenant's sync record is no longer complete: the next start or
                             // retry runs the rules again
                             let c = self.client().await?;
-                            c.execute("UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog]).await.map_err(db)?;
-                            return Err(e.hint("the module is active; it waits until its placement rules are applied at the next module sync"));
+                            c.execute(
+                                "UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2",
+                                &[&tenant, &self.gate.catalog],
+                            )
+                            .await
+                            .map_err(db)?;
+                            return Err(
+                                e.hint("the module is active; it waits until its placement rules are applied at the next module sync")
+                            );
                         }
                     }
                 }
@@ -794,7 +946,8 @@ impl Store {
                 if !dry_run && m.drones.is_some() {
                     match self.ensure_deployments(tenant).await {
                         Ok(w) => warnings = w,
-                        Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
+                        Err(e) => warnings
+                            .push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
                     }
                 }
                 Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, frozen_skipped, dry_run, warnings })
@@ -814,7 +967,14 @@ impl Store {
     }
 
     /// Run a module's lifecycle hooks inside the open order (through the module runtime).
-    async fn run_lifecycle(&self, sess: crate::session::Session, tenant: Uuid, module: &str, on: &str, params: Value) -> Result<crate::session::Session> {
+    async fn run_lifecycle(
+        &self,
+        sess: crate::session::Session,
+        tenant: Uuid,
+        module: &str,
+        on: &str,
+        params: Value,
+    ) -> Result<crate::session::Session> {
         if !self.has_lifecycle(module, on) {
             return Ok(sess);
         }
@@ -836,7 +996,10 @@ impl Store {
         if !m.hooks.iter().any(|h| h.on == "activate" || h.on == "upgrade") {
             return Ok(false);
         }
-        let row = c.query_opt("SELECT version, sections IS NOT NULL FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?;
+        let row = c
+            .query_opt("SELECT version, sections IS NOT NULL FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module])
+            .await
+            .map_err(db)?;
         // a lifecycle hook in sections that has not ended
         if row.as_ref().is_some_and(|r| r.get::<_, bool>(1)) {
             return Ok(true);
@@ -847,18 +1010,31 @@ impl Store {
             // active waits for nothing; its activation runs the hooks)
             None => {
                 self.default_module_on(c, tenant, module).await?
-                    || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some()
+                    || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module])
+                        .await
+                        .map_err(db)?
+                        .is_some()
             }
             Some(v) if v == m.version => false,
-            Some(v) => !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
+            Some(v) => {
+                !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
+            }
         })
     }
 
     /// Note (or clear, `None`) that a lifecycle hook of `module` continues in sections: the hook,
     /// the state it handed on and its parameters. A module with a note waits for its hooks
     /// (`module.upgrade_pending`); the next sync continues the hook from the note.
-    pub async fn mark_sections<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str, marker: Option<&Value>) -> Result<()> {
-        c.execute("UPDATE module_version SET sections=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &module, &marker]).await.map_err(db)?;
+    pub async fn mark_sections<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        module: &str,
+        marker: Option<&Value>,
+    ) -> Result<()> {
+        c.execute("UPDATE module_version SET sections=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &module, &marker])
+            .await
+            .map_err(db)?;
         Ok(())
     }
 
@@ -870,12 +1046,22 @@ impl Store {
     }
 
     /// Like `module_carrier`, on a given connection (inside an open order: no second connection).
-    pub async fn module_carrier_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str, carrier: &str) -> Result<Uuid> {
+    pub async fn module_carrier_on<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        module: &str,
+        carrier: &str,
+    ) -> Result<Uuid> {
         c.query_opt("SELECT account FROM module_carrier WHERE tenant_id=$1 AND module=$2 AND name=$3", &[&tenant, &module, &carrier])
             .await
             .map_err(db)?
             .map(|r| r.get(0))
-            .ok_or_else(|| BaseError::not_found("module.unknown_carrier", "the module has no such carrier in this tenant").with("module", module).with("carrier", carrier))
+            .ok_or_else(|| {
+                BaseError::not_found("module.unknown_carrier", "the module has no such carrier in this tenant")
+                    .with("module", module)
+                    .with("carrier", carrier)
+            })
     }
 }
 
@@ -903,7 +1089,12 @@ pub(crate) fn room_key(module: &str, path: &str) -> String {
 /// The rows of `profile_right` for a profile of module `m`: each right's fixed room resolved
 /// (`root`, a declared path of the module or a required one, `park…` of the module itself); a
 /// room found nowhere refuses instead of landing on root.
-fn profile_rows(m: &i3cm_core::catalog::Module, p: &i3cm_core::catalog::ProfileDef, root: Uuid, rooms: &HashMap<String, Uuid>) -> Result<Vec<RightRow>> {
+fn profile_rows(
+    m: &i3cm_core::catalog::Module,
+    p: &i3cm_core::catalog::ProfileDef,
+    root: Uuid,
+    rooms: &HashMap<String, Uuid>,
+) -> Result<Vec<RightRow>> {
     p.rights
         .iter()
         .enumerate()
@@ -918,19 +1109,38 @@ fn profile_rows(m: &i3cm_core::catalog::Module, p: &i3cm_core::catalog::ProfileD
                         .with("room", r.room.clone())
                 })?),
             };
-            Ok((i as i32, sign_str(r.sign).to_string(), r.art.iter().map(|a| a.as_str().to_string()).collect(), r.types.clone(), room, r.when.clone()))
+            Ok((
+                i as i32,
+                sign_str(r.sign).to_string(),
+                r.art.iter().map(|a| a.as_str().to_string()).collect(),
+                r.types.clone(),
+                room,
+                r.when.clone(),
+            ))
         })
         .collect()
 }
 
 /// Write a profile that does not exist yet: the profile, its rights and includes.
-async fn write_profile<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
-    c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
+async fn write_profile<C: tokio_postgres::GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    p: &i3cm_core::catalog::ProfileDef,
+    rows: &[RightRow],
+) -> Result<()> {
+    c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)])
+        .await
+        .map_err(db)?;
     write_rights(c, tenant, p, rows).await
 }
 
 /// Write the rights and includes of a profile (after the old ones were removed).
-async fn write_rights<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
+async fn write_rights<C: tokio_postgres::GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    p: &i3cm_core::catalog::ProfileDef,
+    rows: &[RightRow],
+) -> Result<()> {
     for (i, sign, arts, types, room, cond) in rows {
         c.execute(
             "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
@@ -942,7 +1152,9 @@ async fn write_rights<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: 
     let mut inc = p.includes.clone();
     inc.sort();
     for i in &inc {
-        c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, i]).await.map_err(db)?;
+        c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, i])
+            .await
+            .map_err(db)?;
     }
     Ok(())
 }
@@ -951,13 +1163,23 @@ impl Store {
     /// Create the rooms a module declares where they are missing: its park room (a room without
     /// a parent) first, then the declared paths, parents before children. `have` holds the
     /// tenant's recorded rooms by key and is extended. Returns the paths created.
-    pub(crate) async fn ensure_module_rooms(&self, sess: &mut crate::session::Session, kctx: &mut Ctx, m: &i3cm_core::catalog::Module, root: Uuid, have: &mut HashMap<String, Uuid>) -> Result<Vec<String>> {
+    pub(crate) async fn ensure_module_rooms(
+        &self,
+        sess: &mut crate::session::Session,
+        kctx: &mut Ctx,
+        m: &i3cm_core::catalog::Module,
+        root: Uuid,
+        have: &mut HashMap<String, Uuid>,
+    ) -> Result<Vec<String>> {
         let tenant = kctx.tenant;
         let mut made = vec![];
         let park_key = room_key(&m.name, "park");
         if !have.contains_key(&park_key) {
             let id = self.create_park_room(sess, tenant).await?;
-            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &park_key, &id]).await.map_err(db)?;
+            sess.client()
+                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &park_key, &id])
+                .await
+                .map_err(db)?;
             have.insert(park_key, id);
             made.push("park".to_string());
         }
@@ -970,16 +1192,33 @@ impl Store {
             }
             let (parent, name) = match p.rsplit_once('/') {
                 Some((up, n)) => (
-                    *have.get(&room_key(&m.name, up)).ok_or_else(|| BaseError::invalid("rooms.bad_path", "a room path whose parent the module does not declare").with("module", m.name.clone()).with("room", p.clone()))?,
+                    *have.get(&room_key(&m.name, up)).ok_or_else(|| {
+                        BaseError::invalid("rooms.bad_path", "a room path whose parent the module does not declare")
+                            .with("module", m.name.clone())
+                            .with("room", p.clone())
+                    })?,
                     n,
                 ),
                 None => (root, p.as_str()),
             };
             let id = sess
-                .apply(self, kctx, &Op::Create { local: Some(format!("room:{key}")), room: Some(parent.to_string()), types: [("base:Room".into(), attrs(json!({"name": name})))].into(), same_rooms_as: None, same_whole_as: None })
+                .apply(
+                    self,
+                    kctx,
+                    &Op::Create {
+                        local: Some(format!("room:{key}")),
+                        room: Some(parent.to_string()),
+                        types: [("base:Room".into(), attrs(json!({"name": name})))].into(),
+                        same_rooms_as: None,
+                        same_whole_as: None,
+                    },
+                )
                 .await?
                 .ok_or_else(|| BaseError::internal("room not created"))?;
-            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &key, &id]).await.map_err(db)?;
+            sess.client()
+                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &key, &id])
+                .await
+                .map_err(db)?;
             have.insert(key, id);
             made.push(p.clone());
         }
@@ -992,19 +1231,44 @@ impl Store {
         let txn = sess.txn;
         let c = sess.client();
         c.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
         c.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &id]).await.map_err(db)?;
-        c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
-        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"), &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute(
+            &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"),
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
         sess.mark_wrote();
         Ok(id)
     }
 
     /// The assignments of a carrier's profiles at its module's park room (each right acting
     /// there): created where missing. Returns whether one was created.
-    pub(crate) async fn ensure_park_assignments(&self, sess: &mut crate::session::Session, kctx: &mut Ctx, module: &str, cr: &i3cm_core::catalog::CarrierDef, id: Uuid, have: &HashMap<String, Uuid>) -> Result<bool> {
+    pub(crate) async fn ensure_park_assignments(
+        &self,
+        sess: &mut crate::session::Session,
+        kctx: &mut Ctx,
+        module: &str,
+        cr: &i3cm_core::catalog::CarrierDef,
+        id: Uuid,
+        have: &HashMap<String, Uuid>,
+    ) -> Result<bool> {
         let Some(park) = have.get(&room_key(module, "park")).copied() else { return Ok(false) };
         let mut made = false;
         for p in &cr.profiles {
@@ -1115,7 +1379,8 @@ impl Store {
         }
         // what the sync works from, read with the tenant held
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
-        let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let development: bool =
+            lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
         let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
         let todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module after the modules it requires, otherwise in the catalog's order
@@ -1133,12 +1398,19 @@ impl Store {
             let mut committed = false;
             for m in todo {
                 if defaults.contains(&m.name) {
-                    let held_req = m.requires.iter().find(|r| failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some(r.as_str())));
+                    let held_req = m
+                        .requires
+                        .iter()
+                        .find(|r| failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some(r.as_str())));
                     if let Some(r) = held_req {
                         failed.push(
-                            BaseError::new(ErrorKind::Unavailable, "module.requirement_held", format!("{}: held because the module it requires, {r}, is held in this tenant", m.name))
-                                .with("module", m.name.clone())
-                                .with("requires", r.clone()),
+                            BaseError::new(
+                                ErrorKind::Unavailable,
+                                "module.requirement_held",
+                                format!("{}: held because the module it requires, {r}, is held in this tenant", m.name),
+                            )
+                            .with("module", m.name.clone())
+                            .with("requires", r.clone()),
                         );
                         continue;
                     }
@@ -1180,13 +1452,17 @@ impl Store {
         // the tenant opens for the running catalog; a failed module or one waiting for module
         // code stays blocked and makes the record incomplete (repeated at the next start)
         let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
-        let held: Vec<(String, String)> =
-            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        let held: Vec<(String, String)> = out
+            .failed
+            .iter()
+            .filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone())))
+            .collect();
         // placement rules that changed are applied to the stock once the modules are synced (a
         // module that failed its sync keeps its old rules and waits); until their run is done the
         // record stays incomplete, so that a run cut short (a stop, a crash) is taken up again by
         // the next start or retry
-        let skip: Vec<String> = out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(str::to_string)).collect();
+        let skip: Vec<String> =
+            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(str::to_string)).collect();
         let rules_wait = !self.pending_rules_on(&*lock, tenant).await?.iter().all(|m| skip.contains(m));
         self.record_sync_on(&*lock, tenant, &held, complete && !rules_wait).await?;
         lock.commit().await.map_err(db)?;
@@ -1204,8 +1480,11 @@ impl Store {
         out.changes.extend(changes);
         let ran = broke.is_empty();
         out.failed.append(&mut broke);
-        let held: Vec<(String, String)> =
-            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        let held: Vec<(String, String)> = out
+            .failed
+            .iter()
+            .filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone())))
+            .collect();
         let complete = complete && ran;
         let mut lc = self.client().await?;
         let lock = lc.transaction().await.map_err(db)?;
@@ -1218,11 +1497,29 @@ impl Store {
 
     /// Sync one module in a tenant, in a transaction of its own; `Ok(true)` when it changed
     /// something (committed), `Err` when it failed (nothing of it changed).
-    async fn sync_module(&self, tenant: Uuid, m: &i3cm_core::catalog::Module, root: Uuid, inactive: &std::collections::BTreeSet<String>, development: bool, out: &mut ModuleSync) -> Result<bool> {
+    async fn sync_module(
+        &self,
+        tenant: Uuid,
+        m: &i3cm_core::catalog::Module,
+        root: Uuid,
+        inactive: &std::collections::BTreeSet<String>,
+        development: bool,
+        out: &mut ModuleSync,
+    ) -> Result<bool> {
         let name = m.name.clone();
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
+            subject: Subject {
+                account: Uuid::nil(),
+                carriers: vec![],
+                rights: HashMap::new(),
+                assigned_rooms: vec![],
+                profiles: Default::default(),
+                guardian: true,
+                drone: false,
+                root: Uuid::nil(),
+                personal: Uuid::nil(),
+            },
             root,
             inactive: inactive.clone(),
             development,
@@ -1239,7 +1536,8 @@ impl Store {
             session: false,
             token: None,
         };
-        let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
+        let mut sess =
+            self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an
         // earlier failure is released in its own transaction (back with a rollback), so its own
         // lifecycle hooks are not refused as held, and the release alone is a change to commit
@@ -1247,8 +1545,13 @@ impl Store {
         // what exists, read with the tenant held
         let (have_rooms, have_profiles, have_carriers) = {
             let c = sess.client();
-            let have_rooms: HashMap<String, Uuid> =
-                c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let have_rooms: HashMap<String, Uuid> = c
+                .query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
             let have_profiles: Vec<String> = c
                 .query("SELECT name FROM profile WHERE tenant_id=$1 AND name LIKE $2", &[&tenant, &format!("{name}:%")])
                 .await
@@ -1525,7 +1828,14 @@ mod guardian_tests {
 
     #[test]
     fn only_profiles_of_base_are_stored_as_guardian() {
-        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None, assign: None };
+        let p = |name: &str| ProfileDef {
+            name: name.into(),
+            guardian: true,
+            includes: vec![],
+            rights: vec![],
+            self_service: None,
+            assign: None,
+        };
         assert!(guardian_of(&p("base:admin")));
         assert!(!guardian_of(&p("crm:boss")), "a module's guardian profile is stored without guardian");
         assert!(!guardian_of(&ProfileDef { guardian: false, ..p("base:admin") }));
@@ -1562,7 +1872,8 @@ mod requires_first_tests {
     use i3cm_core::catalog::Module;
 
     fn module(name: &str, requires: &[&str]) -> Module {
-        let mut m: Module = serde_json::from_value(serde_json::json!({"name": name, "requires": [], "rooms": [], "profiles": [], "i18n": {}})).unwrap();
+        let mut m: Module =
+            serde_json::from_value(serde_json::json!({"name": name, "requires": [], "rooms": [], "profiles": [], "i18n": {}})).unwrap();
         m.requires = requires.iter().map(|r| r.to_string()).collect();
         m
     }

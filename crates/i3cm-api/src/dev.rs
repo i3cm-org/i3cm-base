@@ -7,7 +7,7 @@
 
 use i3cm_core::{BaseError, Model};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -47,10 +47,14 @@ impl CheckLimit {
         let mine = running.get(&tenant).copied().unwrap_or(0);
         if mine >= self.per_tenant || total >= self.total {
             let scope = if mine >= self.per_tenant { "tenant" } else { "instance" };
-            return Err(BaseError::new(i3cm_core::ErrorKind::TooMany, "check.busy", "too many checks are running; repeat the check in a moment")
-                .with("scope", scope)
-                .with("maxPerTenant", self.per_tenant as i64)
-                .with("maxPerInstance", self.total as i64));
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::TooMany,
+                "check.busy",
+                "too many checks are running; repeat the check in a moment",
+            )
+            .with("scope", scope)
+            .with("maxPerTenant", self.per_tenant as i64)
+            .with("maxPerInstance", self.total as i64));
         }
         *running.entry(tenant).or_insert(0) += 1;
         Ok(CheckSlot { limit: self, tenant })
@@ -177,7 +181,9 @@ pub async fn check(body: CheckBody, installed: &[(String, Vec<String>)]) -> Resu
     let bytes: usize = body.modules.iter().flat_map(|m| m.files.iter()).map(|f| f.text.len()).sum();
     if body.modules.len() > MAX_MODULES || files > MAX_FILES || bytes > MAX_BYTES {
         return Err(BaseError::invalid("check.too_large", "too many modules, files or bytes for one check")
-            .with("maxModules", MAX_MODULES as i64).with("maxFiles", MAX_FILES as i64).with("maxBytes", MAX_BYTES as i64));
+            .with("maxModules", MAX_MODULES as i64)
+            .with("maxFiles", MAX_FILES as i64)
+            .with("maxBytes", MAX_BYTES as i64));
     }
     // removed when the check ends, also when the request is dropped halfway (client gone)
     struct Work(PathBuf);
@@ -234,8 +240,12 @@ async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String
         .await
         .map_err(|_| BaseError::internal("check: typecat timed out"))?
         .map_err(|e| BaseError::internal(format!("check: cannot run typecat: {e}")))?;
-    let mut v: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| BaseError::internal(format!("check: typecat failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>())))?;
+    let mut v: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        BaseError::internal(format!(
+            "check: typecat failed: {}",
+            String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
+        ))
+    })?;
     // file paths relative to the module (i3cm/...), not to the temporary directory
     // file names without server paths: "<module>:i3cm/...", kernel types as "kernel:<path>"
     let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
@@ -266,7 +276,8 @@ async fn check_in(work: &Path, body: CheckBody, installed: &[(String, Vec<String
                 // browser code of installed modules read along is not what is being checked
                 return i["params"]["module"].as_str().is_some_and(|m| given.contains(m));
             }
-            id != "rights.self_service" || i["params"]["profile"].as_str().and_then(|p| p.split(':').next()).is_some_and(|m| given.contains(m))
+            id != "rights.self_service"
+                || i["params"]["profile"].as_str().and_then(|p| p.split(':').next()).is_some_and(|m| given.contains(m))
         });
         for i in issues.iter_mut() {
             if let Some(f) = i["file"].as_str().map(strip) {
@@ -322,7 +333,10 @@ mod tests {
         let a1 = limit.enter(a).unwrap();
         let _a2 = limit.enter(a).unwrap();
         let e = limit.enter(a).err().unwrap();
-        assert_eq!((e.error_id.as_str(), e.kind, e.params["scope"].as_str()), ("check.busy", i3cm_core::ErrorKind::TooMany, Some("tenant")));
+        assert_eq!(
+            (e.error_id.as_str(), e.kind, e.params["scope"].as_str()),
+            ("check.busy", i3cm_core::ErrorKind::TooMany, Some("tenant"))
+        );
         // the end of a check lets the next one in
         drop(a1);
         let _a3 = limit.enter(a).unwrap();

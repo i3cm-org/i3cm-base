@@ -4,11 +4,15 @@
 //! The route list below is the source of `/openapi.json`; a test checks that it names every
 //! route of the router, so the description cannot fall behind the code.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// (method, path, summary) for every route of the API.
 pub const ROUTES: &[(&str, &str, &str)] = &[
-    ("get", "/health", "Liveness, always 200: the text ok; ?format=json gives {status: ok, failed} (tenants whose last sync failed or held a module) and, while the start syncs the tenants, syncing: {done, waiting, failed}"),
+    (
+        "get",
+        "/health",
+        "Liveness, always 200: the text ok; ?format=json gives {status: ok, failed} (tenants whose last sync failed or held a module) and, while the start syncs the tenants, syncing: {done, waiting, failed}",
+    ),
     ("get", "/", "Entry page (Markdown)"),
     ("get", "/guide/agents", "Guide for agents (Markdown)"),
     ("get", "/openapi.json", "This description"),
@@ -18,8 +22,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/orders", "Run an order (all operations or none)"),
     ("post", "/v1/objects", "Create an object"),
     ("post", "/v1/objects/batch", "Read several objects with their versions (at most 200)"),
-    ("post", "/v1/objects/default-views", "Default views of several objects (at most 200; reads only): {ids, all?, aspect?, views?: declared} -> {objects: [{id, entries}], missing}"),
-    ("get", "/v1/objects/{id}/default-views", "Default views of one object: per readable type icon, display name, description (Markdown), the views that show it, and fields and provider state of a view provider; all=true adds the other types, aspect= the texts and icons of a view, views=declared skips view providers"),
+    (
+        "post",
+        "/v1/objects/default-views",
+        "Default views of several objects (at most 200; reads only): {ids, all?, aspect?, views?: declared} -> {objects: [{id, entries}], missing}",
+    ),
+    (
+        "get",
+        "/v1/objects/{id}/default-views",
+        "Default views of one object: per readable type icon, display name, description (Markdown), the views that show it, and fields and provider state of a view provider; all=true adds the other types, aspect= the texts and icons of a view, views=declared skips view providers",
+    ),
     ("get", "/v1/objects/{id}", "Read an object (readable type parts)"),
     ("patch", "/v1/objects/{id}", "Change attributes"),
     ("delete", "/v1/objects/{id}", "Delete an object"),
@@ -32,10 +44,18 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/objects/{id}/content", "Binary content, streamed, with Range"),
     ("put", "/v1/objects/{id}/content", "Store binary content directly (deprecated; use uploads)"),
     ("post", "/v1/objects/{id}/content/ticket", "A new pickup ticket for the content of a readable object"),
-    ("post", "/v1/objects/{id}/wopi-session", "Session pass for an online office (WOPI): {mode: view|edit} -> access_token, access_token_ttl, wopiSrc, actionUrl"),
+    (
+        "post",
+        "/v1/objects/{id}/wopi-session",
+        "Session pass for an online office (WOPI): {mode: view|edit} -> access_token, access_token_ttl, wopiSrc, actionUrl",
+    ),
     ("get", "/v1/office", "Whether an online office is set up, its origin and the extensions it opens per action"),
     ("get", "/v1/objects/{id}/locks", "How an object is locked (mode, scope, holder, expiry; no lock ids)"),
-    ("get", "/v1/objects/{id}/wopi-buffer", "Autosave buffer of the online office (kept while its lock runs and 7 days after its last write)"),
+    (
+        "get",
+        "/v1/objects/{id}/wopi-buffer",
+        "Autosave buffer of the online office (kept while its lock runs and 7 days after its last write)",
+    ),
     ("delete", "/v1/objects/{id}/wopi-buffer", "Discard the autosave buffer"),
     ("post", "/v1/objects/{id}/wopi-buffer/adopt", "Take the autosave buffer as the new version"),
     ("get", "/wopi/files/{id}", "WOPI CheckFileInfo (the office calls it with access_token and proof)"),
@@ -43,11 +63,19 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/wopi/files/{id}/contents", "WOPI GetFile"),
     ("post", "/wopi/files/{id}/contents", "WOPI PutFile (save: one version; autosave: buffer)"),
     ("post", "/v1/upload-tokens", "An upload token for the caller's tenant: {url, token, expires}"),
-    ("post", "/upload/{tenant}", "With ?single=1&mediaType= and Authorization: Upload <token>: a whole file as the body (name in X-Filename); returns {sha256, size, ticket}"),
+    (
+        "post",
+        "/upload/{tenant}",
+        "With ?single=1&mediaType= and Authorization: Upload <token>: a whole file as the body (name in X-Filename); returns {sha256, size, ticket}",
+    ),
     ("post", "/upload/{tenant}/sessions", "Open an upload session for a file in parts (Authorization: Upload <token>)"),
     ("get", "/upload/{tenant}/sessions/{s}", "Parts received by an upload session"),
     ("put", "/upload/{tenant}/sessions/{s}/parts/{n}", "Send part n (from 1) of a session as the body"),
-    ("post", "/upload/{tenant}/sessions/{s}/complete", "Complete a session (JSON {sha256?, parts?, mediaType?}); returns {sha256, size, ticket}"),
+    (
+        "post",
+        "/upload/{tenant}/sessions/{s}/complete",
+        "Complete a session (JSON {sha256?, parts?, mediaType?}); returns {sha256, size, ticket}",
+    ),
     ("get", "/v1/objects/{id}/texts/{tt}", "A text"),
     ("put", "/v1/objects/{id}/texts/{tt}", "Store a text"),
     ("delete", "/v1/objects/{id}/texts/{tt}", "End a text (history kept)"),
@@ -67,8 +95,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/installs", "Install a module for the tenant from the offered catalog (administrators, base:installer)"),
     ("get", "/v1/installs/{id}", "One install and its state (administrators, base:installer)"),
     ("delete", "/v1/installs/{id}", "Take back an install that is not active (administrators, base:installer)"),
-    ("get", "/v1/workers", "Installed workers and workers named in drone configurations, with signature and the drones using them (administrators)"),
-    ("post", "/v1/workers/{name}/preview", "Run an installed worker without tools on objects or own uploads; nothing is stored (administrators)"),
+    (
+        "get",
+        "/v1/workers",
+        "Installed workers and workers named in drone configurations, with signature and the drones using them (administrators)",
+    ),
+    (
+        "post",
+        "/v1/workers/{name}/preview",
+        "Run an installed worker without tools on objects or own uploads; nothing is stored (administrators)",
+    ),
     ("get", "/v1/workers/{name}/package", "The installed package of a worker with its signature (drones, administrators)"),
     ("get", "/v1/drones/me", "A drone's own entry: configuration, state, errors, queue (drone token)"),
     ("post", "/v1/generators", "Create a generator: an own routine, or a tenant generator under an offered carrier (administrators)"),
@@ -90,7 +126,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/me", "The caller"),
     ("put", "/v1/tenant/time-zone", "The tenant's time zone for today() (tenant administrators)"),
     ("put", "/v1/tenant/search-configs", "The tenant's text search configurations; the index is rebuilt (tenant administrators)"),
-    ("get", "/v1/search", "Full-text search over the readable objects: q, types, room, where, cfg, prefix, all, limit, after (next page in I3cm-Next); each hit with its defaultViews"),
+    (
+        "get",
+        "/v1/search",
+        "Full-text search over the readable objects: q, types, room, where, cfg, prefix, all, limit, after (next page in I3cm-Next); each hit with its defaultViews",
+    ),
     ("get", "/v1/me/groups", "The caller's groups"),
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
@@ -110,35 +150,71 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/tokens", "Issue a token"),
     ("get", "/v1/tokens", "List tokens"),
     ("delete", "/v1/tokens/{id}", "Revoke a token"),
-    ("post", "/v1/agent-invitations", "Invite an agent of one's own with a copy of one's rights (base:agentInviter): {label, mode own|read, ttlMinutes? 1-60, tokenDays? 1-365}; answers the secret once"),
+    (
+        "post",
+        "/v1/agent-invitations",
+        "Invite an agent of one's own with a copy of one's rights (base:agentInviter): {label, mode own|read, ttlMinutes? 1-60, tokenDays? 1-365}; answers the secret once",
+    ),
     ("get", "/v1/agent-invitations", "The caller's agent invitations and agents: state, token end, copyWider"),
     ("delete", "/v1/agent-invitations/{id}", "Revoke an invited agent in one order (account, tokens, assignments)"),
     ("post", "/v1/agent-invitations/{id}/renew", "Extend the agent's token: {tokenDays? (default 90)}, at most 365 days from now"),
     ("post", "/v1/agent-invitations/{id}/reactivate", "Switch a deactivated invited agent on again"),
     ("get", "/v1/agent-invitations/{id}/assignments", "The invited agent's assignments and those wider than the person's rights"),
-    ("post", "/v1/agent-invitations/{id}/assignments", "Add a pair the person holds to the agent's copy: {profile, room?, profileRooms?, mask?}"),
+    (
+        "post",
+        "/v1/agent-invitations/{id}/assignments",
+        "Add a pair the person holds to the agent's copy: {profile, room?, profileRooms?, mask?}",
+    ),
     ("delete", "/v1/agent-invitations/{id}/assignments/{a}", "End an assignment of the invited agent"),
-    ("post", "/v1/invitations", "Invite oneself (another device) or, as administrator, a person: {account?, ttl? (hours)}; answers the one-time link"),
+    (
+        "post",
+        "/v1/invitations",
+        "Invite oneself (another device) or, as administrator, a person: {account?, ttl? (hours)}; answers the one-time link",
+    ),
     ("get", "/v1/invitations", "Invitations (own, or all for an administrator), without secrets"),
     ("delete", "/v1/invitations/{id}", "Revoke an open invitation"),
-    ("post", "/v1/invitations/redeem", "Redeem an invitation (no token; X-I3cm-Request: 1): {secret, deviceName?, replace?}; sets the device cookie"),
+    (
+        "post",
+        "/v1/invitations/redeem",
+        "Redeem an invitation (no token; X-I3cm-Request: 1): {secret, deviceName?, replace?}; sets the device cookie",
+    ),
     ("get", "/v1/devices", "Devices (own; an administrator: ?account=)"),
     ("delete", "/v1/devices/{id}", "Revoke a device (never the last way in of the last administrator)"),
     ("post", "/v1/session/signout", "Sign out: removes the device cookie, revokes the device where allowed"),
     ("get", "/v1/modules", "Installed modules, whether active in the tenant, their operations"),
-    ("get", "/v1/ui/pages", "The pages of the user interface the caller may see, per level, with titles in the caller's language (ETag, If-None-Match)"),
+    (
+        "get",
+        "/v1/ui/pages",
+        "The pages of the user interface the caller may see, per level, with titles in the caller's language (ETag, If-None-Match)",
+    ),
     ("post", "/v1/modules/{m}/activate", "Activate an installed module in the tenant (tenant administrator)"),
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
     ("get", "/v1/agents/{a}/pane", "A snapshot of an agent's pane from the module that offers it (read on its pane object; audited)"),
-    ("post", "/v1/agents/{a}/pane/keys", "Type into an agent's pane: {keys, enter?}, at most 1,024 characters (write on its pane object; a token not made in a browser session; audited word for word)"),
+    (
+        "post",
+        "/v1/agents/{a}/pane/keys",
+        "Type into an agent's pane: {keys, enter?}, at most 1,024 characters (write on its pane object; a token not made in a browser session; audited word for word)",
+    ),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
-    ("get", "/v1/modules/{m}/config", "The module's configuration in the tenant (its subtype of base:ModuleConfig), if the caller may read it"),
+    (
+        "get",
+        "/v1/modules/{m}/config",
+        "The module's configuration in the tenant (its subtype of base:ModuleConfig), if the caller may read it",
+    ),
     ("get", "/v1/settings", "The caller's own settings of every active module that declares some (people only)"),
     ("get", "/v1/settings/{m}", "The caller's own settings of one module: id, version (0 before the first write), values"),
     ("put", "/v1/settings/{m}", "Write the caller's own settings of one module: values, expectVersion"),
-    ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js, icons <ns>/icons/<file>.svg"),
-    ("post", "/v1/catalog/check", "Development tenant: check module sources with typecat and the catalog checker; all issues with positions"),
+    (
+        "get",
+        "/v1/ui/modules/{*path}",
+        "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js, icons <ns>/icons/<file>.svg",
+    ),
+    (
+        "post",
+        "/v1/catalog/check",
+        "Development tenant: check module sources with typecat and the catalog checker; all issues with positions",
+    ),
     ("get", "/v1/metrics", "Request counter"),
     ("get", "/v1/aspects", "Aspects (views) and built-in views"),
     ("get", "/v1/aspects/{a}/children", "Children of a node (paging: after= or offset=)"),
@@ -155,7 +231,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/aspects/{a}/drop", "New file in a folder with dropType: creates an object"),
     ("post", "/v1/aspects/{a}/files", "Several files at once"),
     ("get", "/v1/aspects/{a}/tab", "A tab of a node (json, csv, xlsx)"),
-    ("post", "/v1/qr", "A QR code as SVG: {text, ecLevel?} or {girocode: {name, iban, bic?, amount?, purpose?, reference?, remittance?, info?}} (SEPA credit transfer, EPC069-12); no side effects"),
+    (
+        "post",
+        "/v1/qr",
+        "A QR code as SVG: {text, ecLevel?} or {girocode: {name, iban, bic?, amount?, purpose?, reference?, remittance?, info?}} (SEPA credit transfer, EPC069-12); no side effects",
+    ),
     ("post", "/v1/tools/exec", "A tool in shell form (argv)"),
     ("post", "/v1/tools/{tool}", "A tool, typed form"),
 ];
@@ -300,7 +380,9 @@ every issue with file, line and column.
 
 /// The guide as a skill: a zip with `i3cm/SKILL.md` (stored, no compression).
 pub fn skill_zip() -> Vec<u8> {
-    let body = format!("---\nname: i3cm\ndescription: Work with an i3cm base through its API, the Unix tools and a FUSE mount (reading and writing).\n---\n\n{GUIDE}");
+    let body = format!(
+        "---\nname: i3cm\ndescription: Work with an i3cm base through its API, the Unix tools and a FUSE mount (reading and writing).\n---\n\n{GUIDE}"
+    );
     zip_one("i3cm/SKILL.md", body.as_bytes())
 }
 
@@ -379,7 +461,8 @@ mod tests {
         assert!(src.contains("files::upload_single"), "upload routes are listed in lib.rs");
         for line in src.lines().map(str::trim).filter(|l| l.starts_with(".route(\"")) {
             let path = line.trim_start_matches(".route(\"").split('"').next().unwrap();
-            let methods: Vec<&str> = ["get", "post", "put", "patch", "delete"].into_iter().filter(|m| line.contains(&format!("{m}("))).collect();
+            let methods: Vec<&str> =
+                ["get", "post", "put", "patch", "delete"].into_iter().filter(|m| line.contains(&format!("{m}("))).collect();
             for m in methods {
                 if !ROUTES.iter().any(|(rm, rp, _)| *rm == m && *rp == path) {
                     missing.push(format!("{m} {path}"));

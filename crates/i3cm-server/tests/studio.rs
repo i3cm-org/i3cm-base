@@ -2,9 +2,9 @@
 //! development tenants, checking module sources (typecat + catalog checker) and the sources of
 //! installed modules.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -245,7 +245,14 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
         assert_eq!(r.text().await.unwrap(), "export const a = 1;\n");
         assert_eq!(get("/v1/ui/modules/dms.html").await.unwrap().status().as_u16(), 200, "templates too");
-        for bad in ["/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/dms/.hidden.js", "/v1/ui/modules/dms/zzprobe.wasm", "/v1/ui/modules/nope.js", "/v1/ui/modules/zzprobe/zzprobe.js"] {
+        for bad in [
+            "/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js",
+            "/v1/ui/modules/..%2Fzzsecret.js",
+            "/v1/ui/modules/dms/.hidden.js",
+            "/v1/ui/modules/dms/zzprobe.wasm",
+            "/v1/ui/modules/nope.js",
+            "/v1/ui/modules/zzprobe/zzprobe.js",
+        ] {
             let r = get(bad).await.unwrap();
             assert_eq!(r.status().as_u16(), 404, "{bad}");
         }

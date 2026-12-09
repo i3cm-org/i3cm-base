@@ -15,7 +15,7 @@
 //! that type in objects of its subtypes (the attributes, texts and content declared there),
 //! never the subtypes' own parts; callers check each type part separately.
 
-use crate::catalog::{Art, Sign, ANY};
+use crate::catalog::{ANY, Art, Sign};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -33,7 +33,9 @@ impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
         // write includes read for a granted right only: a block names exactly what it stops (a
         // sealed object stays readable under `block write`)
-        let art_ok = self.arts.contains(&art) || self.arts.contains(&Art::All) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
+        let art_ok = self.arts.contains(&art)
+            || self.arts.contains(&Art::All)
+            || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
     }
@@ -57,15 +59,29 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Profile",
     "base:Registered",
     "base:Host",
-    "base:Deployment", "base:RegistryEntry", "base:Install",
-    "base:Token", "base:Invitation",
+    "base:Deployment",
+    "base:RegistryEntry",
+    "base:Install",
+    "base:Token",
+    "base:Invitation",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
 /// hosts, deployments, catalog entries and installs from their routes; the record of an invited
 /// agent from the invitation route; tokens and invitations from their routes): any other write is
 /// `base.managed`.
-pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation", "base:Token", "base:Invitation"];
+pub const MANAGED: &[&str] = &[
+    "base:Module",
+    "base:Profile",
+    "base:Registered",
+    "base:Host",
+    "base:Deployment",
+    "base:RegistryEntry",
+    "base:Install",
+    "base:Delegation",
+    "base:Token",
+    "base:Invitation",
+];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list
@@ -191,7 +207,12 @@ impl Subject {
 
     /// Whether `me` holds `art` anywhere at all, on any type (the guardian role holds every art).
     pub fn holds_anywhere(&self, art: Art) -> bool {
-        self.guardian || self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()).any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
+        self.guardian
+            || self
+                .carriers
+                .iter()
+                .flat_map(|c| self.rights.get(c).into_iter().flatten())
+                .any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
     }
 
     /// The types named by plus rights of `me` that cover `art` (`*` among them for a right on
@@ -225,7 +246,12 @@ impl Subject {
             let mut grant: Vec<Uuid> = vec![];
             if !self.root.is_nil() {
                 for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
-                    if r.sign == Sign::Plus && r.room != self.root && !r.room.is_nil() && r.covers(art, type_name) && !grant.contains(&r.room) {
+                    if r.sign == Sign::Plus
+                        && r.room != self.root
+                        && !r.room.is_nil()
+                        && r.covers(art, type_name)
+                        && !grant.contains(&r.room)
+                    {
                         grant.push(r.room);
                     }
                 }

@@ -156,9 +156,7 @@ pub struct Verdict {
 
 /// Is this a character a reader sees as damage? U+FFFD, controls, private use.
 fn is_replacement(c: char) -> bool {
-    c == '\u{FFFD}'
-        || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}')
-        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+    c == '\u{FFFD}' || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}') || ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
 /// Counts Markdown tables (a header separator line like `|---|---|`).

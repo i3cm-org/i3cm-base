@@ -15,7 +15,10 @@ fn init_stores_the_token_privately_and_tools_use_it() {
     assert_eq!(std::fs::metadata(f.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::read_to_string(&tf).unwrap().trim(), env.token);
     let cfg = std::fs::read_to_string(&f).unwrap();
-    assert!(!cfg.contains(&env.token) && cfg.contains("lang = \"de-DE\"") && cfg.contains("server = "), "the token is not in config.toml: {cfg}");
+    assert!(
+        !cfg.contains(&env.token) && cfg.contains("lang = \"de-DE\"") && cfg.contains("server = "),
+        "the token is not in config.toml: {cfg}"
+    );
 
     let out = env.run("i3cm-ls", &["/sample:mailbox"], &[], None);
     assert_eq!(text(&out), "2026-11-20\n2026-11-20.md\n");
@@ -38,7 +41,12 @@ fn init_stores_the_token_privately_and_tools_use_it() {
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
 
     // a wrong token is rejected by i3cm-init and nothing is written
-    let out = env.run("i3cm-init", &["--server", &env.url, "--tenant", "t"], &[("XDG_CONFIG_HOME", env.home.join("other").to_str().unwrap())], Some("bt_wrong\n"));
+    let out = env.run(
+        "i3cm-init",
+        &["--server", &env.url, "--tenant", "t"],
+        &[("XDG_CONFIG_HOME", env.home.join("other").to_str().unwrap())],
+        Some("bt_wrong\n"),
+    );
     assert!(!out.status.success());
     assert!(!env.home.join("other/i3cm/config.toml").exists());
 }
