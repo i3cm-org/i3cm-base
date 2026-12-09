@@ -131,9 +131,20 @@ tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature
 ## Development instance
 
 `cargo run -p i3cm-server -- dev` (or `make dev`) starts an embedded PostgreSQL in `.pgdata`, a tenant
-`dev` and the API on `127.0.0.1:8480`, and prints an admin token. Not for production.
+`dev` and the API on `127.0.0.1:8480`, and prints an admin token. Not for production. It reads the
+same switches as every command: it accepts unsigned packages only with both `I3CM_ALLOW_DEVELOPMENT`
+and `I3CM_ALLOW_UNSIGNED_PACKAGES`.
 
 ## Upgrades
+
+> **To 0.12.4: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` alone no longer
+> admits packages without a trusted signature. On a development instance that runs unsigned (or
+> foreign-signed) modules or workers, set `I3CM_ALLOW_UNSIGNED_PACKAGES=true` next to it before the
+> upgrade: otherwise, from the first start of 0.12.4, those modules stay out (`module.untrusted` in
+> `GET /v1/modules`, their browser files not served), those workers do not load (`loadError` in
+> `GET /v1/workers`), and new unsigned packages are refused. Setting `I3CM_ALLOW_UNSIGNED_PACKAGES`
+> without `I3CM_ALLOW_DEVELOPMENT` stops the start. The precompile caches take new file names and a
+> key of their own: every module and worker compiles once more at the first start.
 
 > **0.11.0 → 0.11.1 is not a rolling upgrade.** Stop every container of 0.11.0 before the first
 > container of 0.11.1 starts. 0.11.1 decides through sync records which container's module state
@@ -388,8 +399,9 @@ signature beside the module (`<modules dir>/.packages/<module>.tar.gz` and `.sig
 server checks each installed module against the trusted keys it has then and against the files in
 use: a package signed by a key that was removed from `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`,
 an unsigned package, or files that differ from the kept package (`<module>.json`, `<module>.wasm`)
-keep the module out on a production instance (`module.untrusted`); a development instance loads it,
-listed with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
+keep the module out (`module.untrusted`, the hint names both switches); an instance that allows
+unsigned packages (`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`) loads it, listed
+with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
 must also be one recorded at installation on this instance (`module_install_history`): an earlier
 installed package still loads (see [Upgrades](#upgrades)), a package never installed here keeps the
 module out even when it is validly signed. The mandatory modules of the
@@ -459,7 +471,7 @@ package is accepted only on a development instance that also allows unsigned pac
 (`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`). The server checks the
 signature again at every start, against the trusted keys it has then: remove a key from
 `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` and restart, and the workers it signed no longer load
-(on a development instance they load marked `trusted: false`, and drones get
+(on an instance that allows unsigned packages they load marked `trusted: false`, and drones get
 `I3cm-Signature-Trusted: false`). A worker that does not load is listed with its reason in
 `GET /v1/workers` (`loadError`); the server starts anyway. The worker that runs in the preview and
 the manifest that is listed are the ones in the signed package: changed copies next to it keep the
@@ -485,17 +497,20 @@ and the directory must belong to the server's user and be writable by nobody els
 not used at all (logged; every start compiles). The server cleans up itself: files of a package
 that is no longer trusted go at the start, files no worker of the container uses after an hour
 unchanged, files of other wasmtime versions (containers of two kernel versions sharing the volume)
-after 30 days. `I3CM_WORKER_CACHE=off` runs without the cache. Details:
+after 30 days. `I3CM_WORKER_CACHE=off` (or `I3CM_WASM_CACHE=off`) runs without the cache. Details:
 [workers.md](../developer/workers.md).
 
 Module code is compiled once in the same way and kept in `<modules dir>/.cache`, one file per code
-(its SHA-256), wasmtime and kernel version: a new kernel version or a new package compiles again,
+(its SHA-256), wasmtime version and kernel version: another kernel version or new module code
+compiles again,
 the log line `module loaded` says `precompiled=true` when the file was used. The same secret signs
-the files, so several containers on one modules volume and one database share them; files are
+the files, so several containers of the same user on one modules volume and one database share
+them; files are
 written to a temporary file and renamed. A damaged or foreign file is removed and compiled again,
-never a reason not to start. Each cache directory keeps at most `I3CM_WASM_CACHE_MAX_MB` (default
-2048) MiB of files beyond those in use. `I3CM_WASM_CACHE=off` runs module code and workers without
-the cache.
+never a reason not to start. Each cache directory holds at most `I3CM_WASM_CACHE_MAX_MB` (default
+2048) MiB of files in all, files in use and files of other versions included; above it, the oldest
+files unchanged for an hour go at the start, and files in use stay even above the bound (logged).
+`I3CM_WASM_CACHE=off` runs module code and workers without the caches and cleans up nothing there.
 
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with

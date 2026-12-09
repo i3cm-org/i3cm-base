@@ -36,7 +36,9 @@ same version may still use a younger one; every hit refreshes a file's time), te
 after an hour, and
 files of other wasmtime versions after 30 days unchanged, so containers of two versions can share
 the volume. `I3CM_WORKER_CACHE=off` (or `I3CM_WASM_CACHE=off`, which also covers module code)
-turns the cache off (every start compiles). If `.cache` is not the server's own directory (a link,
+turns the cache off (every start compiles, nothing is cleaned up). The directory holds at most
+`I3CM_WASM_CACHE_MAX_MB` (default 2048) MiB in all; above it the oldest files unchanged for an hour
+go at the start, files in use stay. If `.cache` is not the server's own directory (a link,
 another owner, writable by group or others), the kernel neither reads, writes nor cleans up there
 and compiles every worker (logged).
 
@@ -119,6 +121,7 @@ docker compose -f deploy/compose.yaml restart server  # workers are loaded at th
 curl -H "Authorization: Bearer $TOKEN" "$I3CM/v1/workers"   # mdplain, previewable, signature
 ```
 
-An instance trusts the key of i3cm-org and the keys in `I3CM_TRUSTED_KEYS` (operator guide). A
-development instance also takes an unsigned package, or one signed by another key; `GET
+An instance trusts the key of i3cm-org and the keys in `I3CM_TRUSTED_KEYS` (operator guide). An
+instance that allows unsigned packages (both `I3CM_ALLOW_DEVELOPMENT` and
+`I3CM_ALLOW_UNSIGNED_PACKAGES`) also takes an unsigned package, or one signed by another key; `GET
 /v1/workers` then shows `signature.trusted: false`, and drones decide by their own keys.

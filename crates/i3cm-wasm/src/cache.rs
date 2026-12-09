@@ -61,8 +61,26 @@ pub(crate) struct Cache {
     key: Option<[u8; 32]>,
     /// What is cached, for the log (`module`, `worker`).
     what: &'static str,
-    /// Bytes of precompiled files the directory may hold; files in use stay even above it.
+    /// Bytes of precompiled files the directory may hold in all; files in use count toward it but
+    /// stay even above it.
     pub(crate) max_bytes: u64,
+    /// A bad cache directory was logged already (once per cache, not once per component).
+    warned: std::sync::atomic::AtomicBool,
+}
+
+/// A `Hasher` over SHA-256: the same bytes give the same name with every Rust release (the
+/// standard library's hasher is not stable across releases).
+struct StableHasher(sha2::Sha256);
+
+impl std::hash::Hasher for StableHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        sha2::Digest::update(&mut self.0, bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        let d = sha2::Digest::finalize(self.0.clone());
+        u64::from_be_bytes(d[..8].try_into().expect("8 bytes"))
+    }
 }
 
 /// The cache directory: missing, the server's own (opened, its descriptor), or anything else.
@@ -78,12 +96,13 @@ const MAX_CACHE_FILE: u64 = 1 << 30;
 /// Temporary files of the cache older than this are removed.
 const CACHE_TMP_AGE: Duration = Duration::from_secs(3600);
 /// This engine's cache files no component of this process uses are removed after this age:
-/// another live process of the same engine on the volume may still use them.
+/// another live process of the same engine on the volume may still use them (a hit refreshes the
+/// time). The size bound never removes a younger file either.
 const CACHE_UNUSED_AGE: Duration = Duration::from_secs(3600);
 /// Cache files of other engines (wasmtime or kernel versions) are removed after this long unchanged.
 const CACHE_FOREIGN_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// Domain marker of the tag of a cache file (version 2 of the format).
-const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v2";
+/// Domain marker of the tag of a cache file (version 3 of the format).
+const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v3";
 
 /// HMAC-SHA256 (RFC 2104).
 fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
@@ -118,7 +137,7 @@ struct Entry {
 
 impl Cache {
     /// The cache in `dir` (the `.cache` directory itself). `salt` is mixed into the engine hash
-    /// (the kernel version for module code; empty for workers, whose files stay as they were).
+    /// (the kernel version for module code; empty for workers).
     pub(crate) fn new(
         dir: PathBuf,
         engine: &Engine,
@@ -127,7 +146,7 @@ impl Cache {
         what: &'static str,
     ) -> Cache {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = StableHasher(<sha2::Sha256 as sha2::Digest>::new());
         engine.precompile_compatibility_hash().hash(&mut h);
         if !salt.is_empty() {
             salt.hash(&mut h);
@@ -139,6 +158,14 @@ impl Cache {
             key,
             what,
             max_bytes: max_bytes(),
+            warned: Default::default(),
+        }
+    }
+
+    /// Log a cache directory that is not the server's own, once per cache.
+    fn warn_bad_dir(&self, doing: &str) {
+        if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled {}s is not the server's own (a link, another owner or writable by others); {doing}", self.what);
         }
     }
 
@@ -219,7 +246,7 @@ impl Cache {
             DirState::Bad => {
                 // not our own directory (a link, another owner, writable by others): neither read
                 // nor write anything there
-                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled {what}s is not the server's own; compiling without the cache");
+                self.warn_bad_dir("compiling without the cache");
                 return Ok((Component::new(&self.engine, wasm)?, true));
             }
             DirState::Missing => None,
@@ -338,7 +365,7 @@ impl Cache {
             DirState::Ok(fd) => fd,
             DirState::Missing => return None,
             DirState::Bad => {
-                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled {}s is not the server's own (a link, another owner or writable by others); not cleaned up", self.what);
+                self.warn_bad_dir("not cleaned up");
                 return None;
             }
         };
@@ -368,7 +395,11 @@ impl Cache {
 
     /// Remove the cache files of a package (every engine) at once: its signature check failed or
     /// it is no longer trusted. A file a component of this process loaded (`keep`) stays.
+    /// With the cache switched off nothing is removed (another container may use it).
     pub(crate) fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
+        if self.key.is_none() {
+            return;
+        }
         #[cfg(unix)]
         {
             let Some((fd, entries)) = self.entries() else {
@@ -394,9 +425,14 @@ impl Cache {
     /// are unchanged for an hour (another live process of the same engine on the volume may still
     /// use a younger one; a hit refreshes the time), temporary files older than an hour, and files
     /// of other engines unchanged for 30 days (a rolling deploy keeps the other version's cache).
-    /// Then the size bound: while the precompiled files left hold more than `max_bytes`, the
-    /// oldest file not in `keep` goes; files in use stay even above the bound (logged).
+    /// Then the size bound: while the precompiled files left (those in use included) hold more
+    /// than `max_bytes`, the oldest file not in `keep` and unchanged for an hour goes; files in
+    /// use here, and files young enough that another container may be using them, stay even
+    /// above the bound (logged). With the cache switched off nothing is removed.
     pub(crate) fn prune(&self, keep: &std::collections::BTreeSet<String>) {
+        if self.key.is_none() {
+            return;
+        }
         #[cfg(unix)]
         {
             let Some((fd, entries)) = self.entries() else {
@@ -425,9 +461,10 @@ impl Cache {
             if total <= self.max_bytes {
                 return;
             }
-            // oldest first; files in use by this process are never removed for the bound
+            // oldest first; files in use by this process, and files another live container may use
+            // (a hit refreshes the time), are never removed for the bound
             left.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.name.cmp(&b.name)));
-            for e in left.iter().filter(|e| !keep.contains(&e.name)) {
+            for e in left.iter().filter(|e| !keep.contains(&e.name) && e.age > CACHE_UNUSED_AGE) {
                 if total <= self.max_bytes {
                     break;
                 }
@@ -441,7 +478,7 @@ impl Cache {
                 tracing::warn!(
                     bytes = total,
                     max = self.max_bytes,
-                    "the precompiled {}s in use alone exceed the cache's size bound (I3CM_WASM_CACHE_MAX_MB); they are kept",
+                    "the precompiled {}s in use (here or, used within the hour, by another container) exceed the cache's size bound (I3CM_WASM_CACHE_MAX_MB); they are kept",
                     self.what
                 );
             }
@@ -721,16 +758,49 @@ mod tests {
             v.sort();
             v
         });
-        // room for one: B (unused here, older) goes, A (in use) stays
+        // room for one: B is unused here but young (another container may use it): it stays
         c.max_bytes = size(&fa);
+        c.prune(&BTreeSet::from([fa.clone()]));
+        assert_eq!(cwasm(&dir).len(), 2, "a young file of another container stays");
+        // unchanged for two hours: B goes, A (in use) stays
+        age(&dir.join(&fb), 2 * 3600);
         c.prune(&BTreeSet::from([fa.clone()]));
         assert_eq!(cwasm(&dir), vec![fa.clone()]);
         // below what is in use: kept anyway
         c.max_bytes = 1;
         c.prune(&BTreeSet::from([fa.clone()]));
         assert_eq!(cwasm(&dir), vec![fa.clone()]);
-        // nothing in use: it goes
+        // switched off: nothing is removed, not even over the bound
+        age(&dir.join(&fa), 2 * 3600);
+        let mut off = Cache::new(dir.clone(), &e, None, "0.12.2", "module");
+        off.max_bytes = 1;
+        off.prune(&BTreeSet::new());
+        off.drop_package(&sha(A), &BTreeSet::new());
+        assert_eq!(cwasm(&dir), vec![fa.clone()], "a cache switched off cleans up nothing");
+        // nothing in use, unchanged for two hours: it goes
         c.prune(&BTreeSet::new());
         assert!(cwasm(&dir).is_empty());
+    }
+
+    /// Two containers of different versions on one directory, over the bound: neither removes
+    /// the files the other used within the hour.
+    #[test]
+    fn size_bound_spares_other_containers() {
+        let dir = tmpdir("two");
+        let e = engine();
+        let mut a = Cache::new(dir.clone(), &e, Some([1; 32]), "0.12.3", "module");
+        let mut b = Cache::new(dir.clone(), &e, Some([1; 32]), "0.12.4", "module");
+        a.component(&sha(A), A.as_bytes()).unwrap();
+        b.component(&sha(B), B.as_bytes()).unwrap();
+        let (fa, fb) = (a.file_name(&sha(A)), b.file_name(&sha(B)));
+        a.max_bytes = 1;
+        b.max_bytes = 1;
+        a.prune(&BTreeSet::from([fa.clone()]));
+        b.prune(&BTreeSet::from([fb.clone()]));
+        assert_eq!(cwasm(&dir).len(), 2, "both stay: each is in use by its container");
+        // B's container stopped two hours ago: its file goes at A's next start
+        age(&dir.join(&fb), 2 * 3600);
+        a.prune(&BTreeSet::from([fa.clone()]));
+        assert_eq!(cwasm(&dir), vec![fa]);
     }
 }

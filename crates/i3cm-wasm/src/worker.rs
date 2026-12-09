@@ -230,7 +230,7 @@ fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
 #[serde(rename_all = "camelCase")]
 pub struct InstallRecord {
     /// Signed by a trusted key (false: accepted unsigned, or with a signature of an untrusted
-    /// key, on a development instance).
+    /// key, on an instance that allows unsigned packages).
     pub signed: bool,
     /// The trusted key that signed it (hex).
     pub key: Option<String>,

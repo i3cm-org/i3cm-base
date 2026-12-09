@@ -217,11 +217,13 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   `I3CM_REGISTRY_TOKEN` for private release assets.
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.
   customisations of your own) with `--trusted`, `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`.
+  Your keys add to the built-in key and never replace it; the built-in key itself changes only with
+  a new kernel release.
 * A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) that also sets
   `I3CM_ALLOW_UNSIGNED_PACKAGES=true` installs packages without a trusted signature, with a
   warning, so that a module under development need not be signed for every build. Do not set them
   on instances with business data. `I3CM_ALLOW_UNSIGNED_PACKAGES` without
-  `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12:** `I3CM_ALLOW_DEVELOPMENT` alone
+  `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12.4:** `I3CM_ALLOW_DEVELOPMENT` alone
   now allows development tenants only; an existing development instance refuses unsigned packages
   after the upgrade until the second switch is set.
 * Installing the same package again (same bytes, same signature, same version name) with all its

@@ -134,6 +134,7 @@ impl Env {
             match store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await {
                 Err(e) if e.error_id == "order.retry" && attempt < 5 => {
                     attempt += 1;
+                    eprintln!("init_tenant collided with another test (order.retry), attempt {attempt}");
                     tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
                 }
                 r => break r.unwrap(),
@@ -6557,5 +6558,75 @@ fn module_code_is_precompiled_once() {
         assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 1, "the damaged file is compiled again");
         assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 0);
         drop((first, second));
+    });
+}
+
+/// With `I3CM_ALLOW_DEVELOPMENT` alone the operator route refuses a module package without a
+/// trusted signature and names the second switch; with both switches a real module package
+/// without a signature, and one signed by a key nobody trusts, install with a warning.
+#[test]
+fn operator_route_and_module_install_follow_both_switches() {
+    rt().block_on(async {
+        use i3cm_server::install::{install_with, unsigned_switches, Trust};
+        let (_, _) = example();
+        let db = db_named("pkg_switches");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-pkg-switches-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let pack = root.join("tools/typecat/pack.mjs");
+        // a key nobody trusts
+        let out = Command::new("node").arg(&pack).arg("keygen").arg(&work).output().unwrap();
+        assert!(out.status.success());
+        let wasm = root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm");
+        let build = |out: &str, signed: bool| {
+            let mut c = Command::new("node");
+            c.arg(&pack).arg(root.join("types")).arg(root.join("examples/example-module")).arg("--wasm").arg(&wasm).args(["--version", "0.6.0", "--out"]).arg(work.join(out)).env_remove("I3CM_SIGNING_KEY");
+            if signed {
+                c.arg("--key").arg(work.join("signing.pem"));
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            work.join(out).join("example-0.6.0.tar.gz")
+        };
+        let foreign = build("foreign", true);
+        let unsigned = build("unsigned", false);
+        assert!(!std::path::PathBuf::from(format!("{}.sig", unsigned.display())).exists());
+        let base = i3cm_server::default_catalog();
+        let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+        // the operator route on an instance with the development switch alone
+        let dev_only = Trust::build(&shipped, &[], "", None, unsigned_switches(true, false).unwrap());
+        assert!(!dev_only.allow_unsigned);
+        let entry: Value = serde_json::from_slice(&std::fs::read(work.join("foreign/example-0.6.0.json")).unwrap()).unwrap();
+        let reg = work.join("registry.json");
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": foreign.display().to_string(), "signature": format!("{}.sig", foreign.display())
+        }]}).to_string()).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let store = Store::connect(&db, i3cm_server::load_catalog(&base).unwrap(), 4).await.unwrap();
+        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone() };
+        let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new().post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let body = r.text().await.unwrap();
+        assert_ne!(code, 200, "{body}");
+        assert!(body.contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{body}");
+        assert!(!mods.join("example.wasm").exists());
+        // the command line's way, development alone: both refused, the switch named
+        for pkg in [&foreign, &unsigned] {
+            let e = install_with(&db, &base, &mods, pkg, &dev_only).await.unwrap_err();
+            assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+        }
+        // both switches: the unsigned package installs, with a warning, and so does the foreign one
+        let both = Trust::build(&shipped, &[], "", None, unsigned_switches(true, true).unwrap());
+        let r = install_with(&db, &base, &mods, &unsigned, &both).await.unwrap();
+        assert_eq!(r.module, "example");
+        assert!(r.warnings.iter().any(|w| w.contains("I3CM_ALLOW_UNSIGNED_PACKAGES")), "{:?}", r.warnings);
+        assert!(mods.join("example.wasm").exists() && mods.join("example.json").exists());
+        let mods2 = work.join("modules2");
+        std::fs::create_dir_all(&mods2).unwrap();
+        let r = install_with(&db_named("pkg_switches2"), &base, &mods2, &foreign, &both).await.unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("does not match any trusted key")), "{:?}", r.warnings);
     });
 }

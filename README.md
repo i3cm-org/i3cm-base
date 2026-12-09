@@ -39,7 +39,7 @@ Current release: v0.12.2 (placement rules and protected room ends, personal sett
 modules as signed WebAssembly packages with installer and activation per tenant (module code that
 queries, reads references and writes from hooks; mandatory modules with their code; operations as
 buttons in the UI; the key of i3cm-org built in, operator keys, unsigned packages on development
-instances), development tenants and the studio support, and a self-description for agents at
+instances, since 0.12.4 only with a second switch), development tenants and the studio support, and a self-description for agents at
 `/guide/agents`.
 
 ## Documentation

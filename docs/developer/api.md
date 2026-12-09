@@ -379,7 +379,7 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 | Request | Who | Answer |
 |---|---|---|
 | `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "ticket": "tk_…", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
-| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; a development instance also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
+| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; an instance that allows unsigned packages, with both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`, also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
 
 Inputs are object ids (read with the caller's rights: `404` otherwise) or pickup tickets
 (not used up by a preview), never checksums or bytes (`worker.bad_input`). When the worker declares its
@@ -502,7 +502,8 @@ in full (value types, enum values, content, texts, the references that end at it
 ## Uploads
 
 Bytes go to the server first and are attached afterwards. An account asks for an upload token
-(`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
+(an agent a person invited only when it may write or create somewhere, never in read mode:
+`rights.denied`) (`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
@@ -620,13 +621,13 @@ fresh key with every order.
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
 | `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
-| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)) |
-| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room` and `profileRooms` (`?carrier=` filters), end one (an order deleting it) |
+| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>", "mask"?: "read"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)); with `mask` `read` only the profile's `read` acts, required for an agent invited read only (`agent.read_only`) |
+| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null) and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1009,8 +1010,8 @@ The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints 
 
 ## Assignments
 
-An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`)
-linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
+An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`,
+`mask`, `origin`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
 the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
 never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
 link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
@@ -1029,6 +1030,13 @@ carries `base:Registered`; the room or account itself can still be changed other
 reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
 `park.write_reserved`.
+
+`mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
+rights acts. `origin` says where an assignment comes from: empty (made by a person),
+`agentCopy` (the copy of an invited agent), `module:<m>` (made in an order of module code; the
+kernel sets it) or `rule:<m>:<r>`; only the kernel sets it (`base.managed`). `base:Delegation` is
+written by the kernel only, like the module records; see [agents a person
+invites](#agents-a-person-invites).
 
 ## Rooms and placements
 
@@ -1390,6 +1398,106 @@ days. An expired token or one of a deactivated account does not count, nor one o
 no person or cannot grant rights on all types at the root room. Setting up the first administrator, or
 one who lost every device, is always possible from the command line (`i3cm-server invite`).
 
+## Agents a person invites
+
+A person can invite agents of their own (a coding agent, an assistant) and hand them a **copy of
+their own rights**. This is the person's own route; an agent that works for a team gets an account
+and assignments from a tenant administrator instead, and none of the person's rights.
+
+Inviting needs the profile `base:agentInviter` (assigned at the root, to person accounts only;
+`grant.reserved` for any other holder or room). The invitation creates, in one order of the person:
+an agent account (`base:AgentAccount`, login `agent:<random>`, `purpose` the label, `sponsor` the
+person), its record `base:Delegation` (`mode`, `state`, `label`, `person`, `agent`), and the copy.
+Account and record lie in the park room of `base`; only the kernel writes them (`base.managed`). An
+agent account with such a record, in any state, is a **delegated account**.
+
+**The copy** is taken at the moment of the invitation and does not follow the person afterwards: one
+direct `base:Assignment` (`origin` `agentCopy`, author the person) for each pair (profile, room) that
+acts for the person, through their own assignments and through groups and nested groups; the same
+pair once (`profileRooms` when one source has it). Never copied: memberships, assignments in park
+rooms and in the person's own room (also through a profile's fixed rooms), profiles meant for
+people (`assign: "person"` declared on the profile or one it includes), assignments module code or
+a rule made (`origin` `module:<m>` or `rule:<m>:<r>`, or older ones made in an order of module
+code), and the exclusions below. In mode `read` every copied assignment carries the mask `read`;
+in mode `own` everything else goes over, also `delete`, `freeze`, `place` and `remove`. A person
+has at most 20 agents that are not revoked; an open invitation counts (`agent.limit`).
+
+**Exclusions**, in both modes and for good, wherever an assignment came from: a delegated account never
+acts with `grant`, the guardian role, `base:admin`, `base:operator`, `base:installer`,
+`base:agentInviter`, `base:backupReader`, or any profile that carries `grant` itself or through a
+profile it includes (such an assignment gives nothing at all). A block that acts for the person,
+through their own assignments or a group, acts for their agents as well. Nobody adds a delegated
+account to a group (`grant.reserved`). The module sync names, among its warnings, each agent whose
+assignment gives nothing because its profile gained `grant` or became a guardian profile.
+
+**Read mode.** The mask `read` on an assignment keeps of its profile's plus rights only `read`
+(blocks stay). An agent invited read only runs only operations declared as data sources
+(`rights.denied` otherwise, `reason: readOnlyAgent`), and an assignment for it needs the mask
+(`409 agent.read_only`, also for a tenant administrator).
+
+**What the agent does** with its token is an ordinary request, checked against its own rights; its
+orders and their audit lines record the person (the column `on_behalf_of` of `txn` and
+`txn_audit`; no route shows it yet). It never breaks a lock of someone else, takes a lock only
+with the right the lock protects (`delete` for a delete lock, `write` otherwise; an agent invited
+read only takes none), and gets an upload token only with a right to write or create somewhere
+(never in read mode). Module code acting for it as a carrier
+(`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
+marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
+`rights.denied` (`reason: delegated`), whatever its rights, at every route under these paths:
+tokens, devices, invitations (redeeming excepted), agent invitations, assignments, drones, workers,
+installations, generators, settings, the operator, hosts, deployments and backup (also routes
+added there later), and every write to the registry; and at module activation (`POST /v1/modules/{m}/activate`) and typing
+into a pane (`POST /v1/agents/{a}/pane/keys`).
+
+| Request | Who | What |
+|---|---|---|
+| `POST /v1/agent-invitations {"label", "mode", "ttlMinutes"?, "tokenDays"?}` | holder of `base:agentInviter` | invites an agent; `mode` `own` or `read`; the invitation lives `ttlMinutes` (1–60, default 60), the agent's token `tokenDays` (1–365, default 90). The answer carries `id`, `account`, `secret` (once), `tenant`, `tenantId`, `expires`, `mode`, `label` and `url` (the instance, `I3CM_PUBLIC_URL` or the request's host; never the secret); `Cache-Control: no-store`; an `Idempotency-Key` is not honoured |
+| `POST /v1/invitations/redeem {"secret"}` | the agent (no token, `X-I3cm-Request: 1`) | once: `{account, token, expires}` in the body (no cookie); the same answers as any invitation, and `invitation.inactive` while the person or the agent is deactivated |
+| `GET /v1/agent-invitations?person=<id>`? | the person; with `person` a tenant administrator | their invitations (a tenant administrator names a person: theirs, `copyWider` measured against that person): `id`, `account`, `person`, `label`, `mode`, `state` (`open`, `redeemed`, `expired`, `revoked`), `delegation` (`active`, `revoked`, `personDeleted`), `createdAt`, `expires`, `redeemedAt`, `revokedAt`, `attemptsAfterUse` (redeem attempts after it was used), `lastUsed`, `tokenExpires`, `active`, `copyWider` and `wider` |
+| `GET /v1/agent-invitations/{id}/assignments` | the person | `agent`, `mode`, `assignments` (`id`, `profile`, `room`, `profileRooms`, `origin`, `mask`), `wider` |
+| `POST /v1/agent-invitations/{id}/assignments {"profile", "room"?, "profileRooms"?, "mask"?}` | the person, with `base:agentInviter` | adds a pair the person holds now with the same `profileRooms` (`rights.denied` otherwise), minus the exclusions and what is never copied (profiles for people, park rooms, the person's own room) and `profileRooms` away from the root: `grant.reserved`; no `grant` of their own needed |
+| `DELETE /v1/agent-invitations/{id}/assignments/{a}` | the person | ends any assignment of the agent, also one an administrator made |
+| `POST /v1/agent-invitations/{id}/renew {"tokenDays"?}` | the person, with `base:agentInviter` | every valid token of the agent ends at the latest current end plus `tokenDays` (default 90), at most 365 days from now; without a valid token (expired, revoked, or the invitation not yet redeemed) `409 agent.token_expired`: invite anew |
+| `DELETE /v1/agent-invitations/{id}` | the person or a tenant administrator | revokes in one order: the invitation ends, the account is deactivated, its tokens are revoked, all its assignments end, the record says `revoked` |
+| `POST /v1/agent-invitations/{id}/reactivate` | the person (with `base:agentInviter`) or a tenant administrator | switches a deactivated agent on again while the person is active and the record not revoked (`agent.sponsor_inactive`, `agent.inactive`) |
+
+**`copyWider`** is true when the agent may do something the person may not do today (after the blocks
+of both): the person lost a right after the invitation. `wider` lists the agent's assignments that
+cause it; the person shortens the copy or leaves it. A new right of the person never reaches the
+agent.
+
+**The person's account.** Deactivating the person deactivates their agents (their assignments stay;
+reactivating the person does not reactivate them). Deleting the person leaves the agents
+deactivated, ends their `agentCopy` assignments and sets the record to `personDeleted`; the record
+and the agent keep naming the person. A person who loses `base:agentInviter` keeps their agents
+working, but can no longer invite, renew or add (`rights.denied`); shortening and revoking stay.
+
+**Assignments of a delegated account** are made and ended by its person (above), a tenant
+administrator (`POST /v1/assignments`, with `"mask"` for a read agent; `DELETE /v1/assignments/{id}`)
+and the kernel; anyone else, even with `grant`, gets `rights.denied`.
+
+**The secret** is answered once and kept only as a hash. It never goes into an audit line, the
+idempotency store, a URL or a log.
+
+| Error | Status | When |
+|---|---|---|
+| `invitation.ttl` | 400 | `ttlMinutes` outside 1–60 or `tokenDays` outside 1–365 |
+| `agent.bad_label` | 400 | a label empty or longer than 100 characters |
+| `agent.bad_mode` | 400 | a mode other than `own` or `read` |
+| `assignment.bad_mask` | 400 | a mask other than `read` |
+| `agent.read_only` | 409 | an assignment without the mask for an agent invited read only |
+| `agent.token_expired` | 409 | renewing an agent without a valid token |
+| `agent.inactive` | 409 | the agent is deactivated (renew), or its record is revoked or `personDeleted` (add, reactivate) |
+| `agent.sponsor_inactive` | 409 | reactivating while the person is deactivated or deleted (reactivating the person does not reactivate the agent) |
+| `agent.limit` | 409 | inviting a 21st agent that is not revoked |
+| `operation.human_only` | 409 | an agent account starts an operation marked `humanOnly` |
+| `assignment.not_found` | 404 | ending an assignment the agent does not hold |
+| `profile.unknown` | 400 | adding an unknown profile |
+| `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
+| `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
+| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
+| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
+
 ## Online office (WOPI)
 
 An online office (Collabora Online, ONLYOFFICE, …) edits the content of an object over WOPI. The
@@ -1462,7 +1570,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`, `module.kernel_too_old`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false, on an instance that allows unsigned packages, for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`, `module.kernel_too_old`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
 | `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), icons `<ns>/icons/<file>.svg` (from the catalog, the base's too, with a `Content-Security-Policy` that lets nothing run), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
@@ -1562,7 +1670,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
   frame's pages first, then by module, a module's pages in the order it declares them.
 * `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
   is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
-* The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
+* The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
+  `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
@@ -2011,7 +2120,7 @@ tenant.
 | `registry.stale_list` | 409 | an older list, or the same version with other entries |
 | `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
 | `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
-| `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` outside a development instance); without a version also when only pre-releases are offered; the same answer for all |
+| `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` unless both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` are set; then with `params.source` `dev` and a hint naming both switches); without a version also when only pre-releases are offered; the same answer for all |
 | `install.withdrawn` | 409 | the entry was withdrawn |
 | `install.exists` | 409 | the tenant has an install of the module that has not failed (`params.install` names it) |
 | `install.version_conflict` | 409 | another version of the package is on the instance (`params.present`) or being installed; the operator changes the version for all tenants |

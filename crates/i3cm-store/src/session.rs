@@ -100,8 +100,8 @@ pub struct Session {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, txn: i64, depth: i32, module: Option<&str>, function: Option<&str>, identity: Uuid, action: &str, target: Option<&str>) -> Result<()> {
     c.execute(
-        "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) \
-         SELECT $1, $2, coalesce(max(seq), 0) + 1, $3, $4, $5, $6, $7, $8 FROM txn_audit WHERE tenant_id=$1 AND txn=$2",
+        "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target, on_behalf_of) \
+         SELECT $1, $2, coalesce(max(seq), 0) + 1, $3, $4, $5, $6, $7, $8, (SELECT t.on_behalf_of FROM txn t WHERE t.tenant_id=$1 AND t.id=$2) FROM txn_audit WHERE tenant_id=$1 AND txn=$2",
         &[&tenant, &txn, &depth, &module, &function, &identity, &action, &target],
     )
     .await
@@ -177,8 +177,8 @@ impl Store {
         let c = s.client();
         let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
         c.execute(
-            "INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1, $2, $3, $4, $5, $6)",
-            &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool],
+            "INSERT INTO txn (tenant_id, id, account, module, function, tool, on_behalf_of) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&ctx.tenant, &txn, &ctx.me(), &audit.module, &audit.function, &audit.tool, &ctx.delegated.as_ref().map(|d| d.person)],
         )
         .await
         .map_err(db)?;
@@ -477,6 +477,15 @@ impl Session {
 
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
+        // the agents of people this order deactivated or deleted go with them
+        if !self.state.freed.is_empty() {
+            let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();
+            if let Err(e) = store.settle_agents(&mut self, ctx, &freed).await {
+                self.discard_staged(store);
+                self.abort().await;
+                return Err(e);
+            }
+        }
         if self.state.rules_dirty {
             if let Err(e) = self.settle_rules(store, ctx).await {
                 self.discard_staged(store);

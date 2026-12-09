@@ -15,7 +15,7 @@ New records start from [the template](0000-template.md).
 | [0004](0004-rights-from-profiles.md) | Rights come from profiles; data only decides where a right applies | superseded by 0014 |
 | [0005](0005-references-without-direction.md) | References have no direction | superseded by 0015 |
 | [0006](0006-files-only-through-uploads.md) | Files travel only through upload ids | superseded by 0016 |
-| [0007](0007-signed-module-packages.md) | Module packages are signed; development instances accept unsigned ones | accepted |
+| [0007](0007-signed-module-packages.md) | Module packages are signed; development instances accept unsigned ones | accepted; point 3 superseded by [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) |
 | [0008](0008-ui-frame-template-per-module.md) | The user interface is the kernel's frame, one template per module, and module code in the browser | accepted |
 | [0009](0009-optimistic-writes-and-leases.md) | Optimistic writes with the version in the object, conflicts as results, and leases | accepted |
 | [0010](0010-errors-name-the-next-step.md) | Every error names the next step | accepted |
@@ -40,9 +40,10 @@ New records start from [the template](0000-template.md).
 | [0029](0029-hosts-deployments-and-a-bridge-with-acknowledgement.md) | Hosts and deployments are objects of the operator tenant; drone tokens cross over a bridge with acknowledgement | proposed |
 | [0030](0030-direct-operations-and-agent-panes-through-their-module.md) | Some operations run only on an account's own request; agent panes go through their module | proposed |
 | [0031](0031-view-providers-assemble-default-views-with-the-callers-rights.md) | View providers assemble default views in module code, with the caller's rights | proposed |
+| [0032](0032-agents-a-person-invites-get-a-copy-of-their-rights.md) | Agents a person invites get a copy of the person's rights, never administration | proposed |
 | [0033](0033-catalog-and-installs-through-objects.md) | The catalog and installs are objects; a new package waits for the operator's window | proposed |
 | [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) | Unsigned packages need a switch of their own; module code is precompiled like workers | proposed |
 
-Records 0014 to 0022, 0024 to 0031, 0033 and 0037 (0032 is reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0033 and 0037 (0034 to 0036 are reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

@@ -303,7 +303,7 @@ impl Runtime {
         let mut changed = std::collections::BTreeSet::new();
         // precompiled module code (`<dir>/.cache`), kept under the instance's HMAC key and named
         // after the code's sha256 and the engine and kernel version (`I3CM_WASM_CACHE=off`: none)
-        let key = if cache::off(false) { None } else { Some(store.worker_cache_key()) };
+        let key = if cache::off(false) { None } else { Some(store.wasm_cache_key()) };
         let code_cache = cache::Cache::new(dir.join(".cache"), &engine, key, env!("CARGO_PKG_VERSION"), "module");
         let mut keep = BTreeSet::new();
         let mut compiled = 0u64;
@@ -355,7 +355,7 @@ impl Runtime {
         // precompiled workers are kept under the instance's HMAC key (`I3CM_WORKER_CACHE=off` or
         // `I3CM_WASM_CACHE=off`: none)
         let mut trust = trust.clone();
-        trust.cache_key = if cache::off(true) { None } else { Some(store.worker_cache_key()) };
+        trust.cache_key = if cache::off(true) { None } else { Some(store.wasm_cache_key()) };
         let workers = Arc::new(worker::Workers::load(&dir.join("workers"), &trust)?);
         store.set_workers_info(workers.list());
         let inner = Arc::new(Inner { engine, pres, changed, compiled, model: store.model.clone(), ticks, bound, synced: Default::default(), workers: workers.clone() });
@@ -459,6 +459,15 @@ impl Runtime {
         if hook_only(&self.inner.model, module, op) {
             session.abort().await;
             return Err(hook_only_error(module, op));
+        }
+        // an agent a person invited read only runs data sources only
+        if ctx.delegated.as_ref().is_some_and(|d| d.read_only) && !op_def(&self.inner.model, module, op).is_some_and(|d| d.data_source) {
+            session.abort().await;
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                .with("module", module)
+                .with("op", op)
+                .with("reason", "readOnlyAgent")
+                .hint("an agent invited read only runs only operations declared as data sources"));
         }
         // an operation only a request starts: not a schedule or generator; for `humanOnly` the
         // account is a person's
@@ -1590,6 +1599,8 @@ impl HostState {
             return Ok(Err(err(BaseError::invalid("module.read_only", format!("this handle may only read ({})", c.read_only)).with("module", c.module.clone()).with("op", c.op.clone()).with("reason", c.read_only))));
         }
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
+        // what this order creates is made by this module's code (`origin` of assignments)
+        ctx.order.module = Some(module.clone());
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
         let bad = |detail: String| {
             BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations, or an object with ops and expectVersions")
@@ -2038,6 +2049,9 @@ impl HostConnection for HostState {
             None => Some(from.subject.types_with(i3cm_core::catalog::Art::Hide)),
         };
         ctx.hides |= from.hides;
+        // an order of an agent a person invited stays one under the carrier: it creates no
+        // assignment, membership or token
+        ctx.delegated = from.delegated.clone();
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }

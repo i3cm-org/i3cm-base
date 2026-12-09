@@ -77,8 +77,8 @@ because it changes rights.
 ## Profile assignments
 
 `POST /v1/assignments` gives a profile to a group or an account; `GET /v1/assignments` lists the
-current assignments (optionally `?carrier=<id>`), `DELETE /v1/assignments/{id}` ends one. All three need the right to grant
-rights.
+current assignments (optionally `?carrier=<id>`, each with `mask` and `origin`),
+`DELETE /v1/assignments/{id}` ends one. All three need the right to grant rights.
 
 ## Deactivating accounts and the last administrator
 
@@ -89,6 +89,11 @@ and memberships, but its tokens are refused (`auth.account_inactive`) until `dea
 ```json
 {"ops": [{"op": "update", "id": "<account id>", "types": {"base:PersonAccount": {"deactivated": true}}}]}
 ```
+
+Deactivating a person also deactivates the agents they invited. Switching the person on again does
+not switch the agents on: you or the person reactivate each one
+(`POST /v1/agent-invitations/{id}/reactivate`). An agent a person invited lies in the park room of
+`base`, so this update does not reach it; revoke it instead (`DELETE /v1/agent-invitations/{id}`).
 
 A tenant always keeps an administrator who can get in: an active person account that may grant rights
 on all types at the root room and holds a valid token or device (not revoked, not expired, used within
@@ -187,6 +192,43 @@ used to issue it.
 
 The agent stores it with `i3cm-init --server … --tenant … < token.txt` and finds everything else in the
 server's self-description (`GET /guide/agents`).
+
+### Agents people invite themselves
+
+A person who holds `base:agentInviter` invites agents of their own and gives them a copy of their
+own rights at that moment (`POST /v1/agent-invitations`; the **Agents** page of the browser,
+listed as *Invite an agent*, shows them). A person has at most 20 agents that are not revoked
+(`agent.limit`). Assign the profile at the root to person accounts only:
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"profile": "base:agentInviter", "carrier": "<person account id>"}' $SERVER/v1/assignments
+```
+
+What such an agent never gets, whatever you or the person assign: `grant`, the guardian role,
+`base:admin`, `base:operator`, `base:installer`, `base:agentInviter`, `base:backupReader`, any
+profile that carries `grant` (a working profile that also carries `grant` gives it nothing; assign
+one without `grant`), and a group membership. Apart from these, an agent invited with the person's
+own rights keeps everything else, also `delete`, `freeze`, `place` and `remove`. Choose read mode or
+shorten the copy to give less. Blocks on the person act on their agents. Its orders record the
+person in the audit trail (`on_behalf_of` in `txn` and `txn_audit`); no route shows it yet.
+
+To find a person's agents, list `GET /v1/agent-invitations?person=<person account id>`: each entry
+has the invitation `id` (the one revoke and reactivate take), the agent `account`, its `state`,
+`active` and `copyWider`. `GET /v1/assignments?carrier=<agent account id>` lists what the agent
+holds. You can end any of its assignments (`DELETE /v1/assignments/{id}`), add one
+(`POST /v1/assignments`, with `"mask": "read"` for an agent invited read only), revoke it
+(`DELETE /v1/agent-invitations/{id}`) and reactivate it
+(`POST /v1/agent-invitations/{id}/reactivate`).
+
+**A copy does not follow the person.** When you take a right from a person (an assignment ends,
+they leave a group), their agents keep it; the person's list and yours (`?person=`) show
+`copyWider`. End the agent's assignments yourself or revoke the agent. Rights the person gains
+never reach an agent. Only deactivating or deleting the person stops the agents at once; deleting
+also ends their copied assignments and marks the record `personDeleted`. After a module update the
+module sync names each agent whose copied profile now carries `grant` and so gives it nothing.
+Details: [API](../developer/api.md#agents-a-person-invites) and
+[profiles and rights](profiles-and-rights.md#agents-people-invite).
 
 ## Panes of agents
 
