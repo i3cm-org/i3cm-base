@@ -883,6 +883,56 @@ async fn operator_lists_the_operator_pages() {
     assert_eq!(v, json!([{"module": "t", "moduleTitle": "Test module", "name": "health", "title": "Health"}]));
 }
 
+/// An unknown path answers `request.unknown_path` with a hint also on a server with the operator
+/// routes merged in (their default fallback once replaced the API's and answered an empty 404),
+/// under `/v1` and elsewhere, with and without a token; known paths keep working.
+#[tokio::test]
+async fn unknown_paths_are_json_with_operator_routes() {
+    let env = env().await;
+    let op = i3cm_server::Operator {
+        token: "o".repeat(40),
+        db_url: db_url(),
+        catalog: i3cm_server::test_catalog(),
+        modules_dir: data_dir(),
+        registry: None,
+        trust: i3cm_server::install::Trust::keys(&[]),
+        reload_trust: false,
+    };
+    let (addr, _t) = i3cm_server::serve_full(env.store.clone(), None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http = reqwest::Client::new();
+    let upload = format!("/v1/uploads/{}", Uuid::new_v4());
+    let cases: [(reqwest::Method, &str, bool); 5] = [
+        (reqwest::Method::GET, "/v1/nonexistent", false),
+        (reqwest::Method::GET, "/v1/nonexistent", true),
+        (reqwest::Method::DELETE, &upload, true),
+        (reqwest::Method::GET, "/nonexistent", false),
+        (reqwest::Method::GET, "/nonexistent", true),
+    ];
+    for (method, path, auth) in cases {
+        let mut req = http.request(method.clone(), format!("http://{addr}{path}"));
+        if auth {
+            req = req.bearer_auth(&env.init.token);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{method} {path} (token: {auth})");
+        assert!(r.headers().get("content-type").is_some_and(|c| c.to_str().unwrap().starts_with("application/json")), "{method} {path}: {:?}", r.headers());
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"], json!("request.unknown_path"), "{method} {path} (token: {auth}): {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{method} {path}: {v}");
+    }
+    // known paths are untouched
+    assert_eq!(http.get(format!("http://{addr}/health")).send().await.unwrap().status().as_u16(), 200);
+    let api: Value = http.get(format!("http://{addr}/openapi.json")).send().await.unwrap().json().await.unwrap();
+    assert!(api["paths"].is_object());
+    let r = http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("o".repeat(40)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "operator route merged in");
+    // 405 on a known path keeps its Allow header
+    let r = http.delete(format!("http://{addr}/v1/rooms")).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405);
+    assert!(r.headers().get("allow").is_some_and(|a| a.to_str().unwrap().contains("GET")), "{:?}", r.headers());
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("request.method_not_allowed"));
+}
+
 #[tokio::test]
 async fn unauthenticated_is_rejected() {
     let env = env().await;
