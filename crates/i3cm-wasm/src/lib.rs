@@ -2276,11 +2276,8 @@ impl HostConnection for HostState {
         }
         let mut g = self.order.session.lock().await;
         let Some(sess) = g.as_mut() else { return Ok(Err("order lost its session".into())) };
-        let res = self.order.store.module_generator(sess.client(), &c.ctx, &c.module, &req).await;
-        if res.is_ok() && !reads {
-            // generator rows are written by this order: it commits with a sequence number
-            sess.mark_wrote();
-        }
+        // generators are objects the kernel writes under this order's transaction
+        let res = self.order.store.module_generator(sess, &c.ctx, &c.module, &req).await;
         Ok(res.map(|v| v.to_string()).map_err(err))
     }
 

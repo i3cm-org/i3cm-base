@@ -837,6 +837,7 @@ test("settings, configuration, color start and profile assign", () => {
     "base/registry.ts": fs.readFileSync(path.join(typesDir, "base/registry.ts"), "utf8"),
     "base/hosts.ts": fs.readFileSync(path.join(typesDir, "base/hosts.ts"), "utf8"),
     "base/credentials.ts": fs.readFileSync(path.join(typesDir, "base/credentials.ts"), "utf8"),
+    "base/generators.ts": fs.readFileSync(path.join(typesDir, "base/generators.ts"), "utf8"),
     "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
     // the base's types name its icons
     ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
