@@ -1,9 +1,9 @@
 [
   {
     "name": "dms",
-    "version": "0.5.1",
-    "sha256": "493bff7211608267c1cd130e8b903d652a5ec13151611b52838b83ebea33096f",
-    "url": "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.1/dms-0.5.1.tar.gz"
+    "version": "0.5.2",
+    "sha256": "fb8983f0784d27e57ffcca9c807b0438110d3d87dc2ab84c8635fc6d6d6d409a",
+    "url": "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.5.2/dms-0.5.2.tar.gz"
   },
   {
     "name": "mail",
