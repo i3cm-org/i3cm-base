@@ -235,6 +235,15 @@ ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
 -- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- what the last sync for the catalog reported beyond its changes (`frozenSkipped`,
+-- `partsWidened`), kept for `upgrade-012`; NULL when it reported neither
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS report jsonb;
+-- profiles whose assignments give less or more since 0.12 (a condition, a minus right, a module
+-- not loaded), accepted per tenant by the operator with `upgrade-012 --accept-dropped`
+-- profiles a module sync replaced whose rows of an earlier package carried a condition or a minus
+-- right (their assignments act without it from then on), for `upgrade-012`
+CREATE TABLE IF NOT EXISTS profile_replaced (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, blocks boolean NOT NULL, replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
+CREATE TABLE IF NOT EXISTS upgrade_accept (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, accepted_by text NOT NULL, accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
 -- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
 -- they run, a heartbeat
 CREATE SEQUENCE IF NOT EXISTS server_generation;
@@ -448,6 +457,16 @@ fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
          EXCEPTION WHEN unique_violation THEN NULL; END $$",
         config_index_name(&tb)
     ))
+}
+
+/// The mark of a schema in `schema_state`: the system tables and the statements of the catalog.
+pub fn schema_hash(ddl: &[String]) -> String {
+    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut h, SYSTEM.as_bytes());
+    for stmt in ddl {
+        sha2::Digest::update(&mut h, stmt.as_bytes());
+    }
+    hex::encode(sha2::Digest::finalize(h))
 }
 
 pub fn catalog_ddl(m: &Model) -> Vec<String> {

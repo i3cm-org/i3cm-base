@@ -6,6 +6,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **`i3cm-server upgrade-012`: check, complete and finish the upgrade to 0.12.** The migration at
+  the start stays; the command reports it ([0044](docs/decisions/0044-upgrade-012-checks-and-completes-the-start-migration.md)).
+  Without options it only reads (one read-only transaction, no schema change, nothing written):
+  what the start still has to do, modules left out and where they are active, per tenant its state
+  and what is left, `partsWidened`, `frozenSkipped`, rows that could not be moved
+  (`credentials_unmoved`, …), and profiles whose assignments give other rights than before
+  (`dropped`). `--apply` (servers stopped) numbers transactions written before they were counted,
+  fills the history index for old versions and syncs tenants not yet synced, repeatable after an
+  abort; `--accept-dropped <tenant>` records the operator's consent; `--finish` links every content
+  file into its tenant's place, removes the files of the shared layout and drops the tables kept for
+  one release. See [docs/operator/README.md](docs/operator/README.md#checking-the-upgrade-to-012-upgrade-012).
+  The module sync now keeps its `frozenSkipped` and `partsWidened` with the tenant, and records a
+  profile it replaced whose earlier rows carried a condition or a minus right.
+
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with

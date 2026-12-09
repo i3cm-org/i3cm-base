@@ -49,6 +49,11 @@ impl FileStore {
         Ok(FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL })
     }
 
+    /// The store below `root` for naming its paths only: nothing is created, checked or written.
+    pub fn at(root: &Path) -> FileStore {
+        FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

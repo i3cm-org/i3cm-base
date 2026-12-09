@@ -39,6 +39,7 @@ pub mod settings;
 pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
+pub mod upgrade;
 pub mod uploads;
 pub mod write;
 pub mod wopi;
@@ -424,12 +425,7 @@ impl Store {
             // skip the DDL when this exact schema was applied before: DDL statements take table
             // locks even when nothing changes, which can deadlock with running orders
             let ddl = schema::catalog_ddl(&self.model);
-            let mut h = <sha2::Sha256 as sha2::Digest>::new();
-            sha2::Digest::update(&mut h, schema::SYSTEM.as_bytes());
-            for stmt in &ddl {
-                sha2::Digest::update(&mut h, stmt.as_bytes());
-            }
-            let hash = hex::encode(sha2::Digest::finalize(h));
+            let hash = schema::schema_hash(&ddl);
             c.batch_execute("CREATE TABLE IF NOT EXISTS schema_state (hash text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())").await.map_err(db)?;
             let done: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM schema_state WHERE hash=$1)", &[&hash]).await.map_err(db)?.get(0);
             if !done {

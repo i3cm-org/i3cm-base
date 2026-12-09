@@ -6754,6 +6754,14 @@ fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
         // in any other order it stays the error (above); a sync without a new version lists nothing
         let s = e.store.sync_modules(e.tenant).await.unwrap();
         assert!(s.frozen_skipped.is_empty() && s.parts_widened.is_empty(), "{s:?}");
+        // what the sync with the new version reported is kept with the tenant (a later sync that
+        // reports nothing leaves it), and the upgrade check names it
+        let kept: Value = c.query_one("SELECT report FROM tenant_sync WHERE tenant_id=$1 AND report IS NOT NULL", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(kept["frozenSkipped"]["example:Template"], json!(1), "{kept}");
+        let rep = i3cm_store::upgrade::check_on(&**c, &e.store.model, None, &Default::default()).await.unwrap();
+        let t = rep["tenants"].as_array().unwrap().iter().find(|t| t["id"] == json!(e.tenant)).unwrap();
+        assert_eq!(t["frozenSkipped"]["example:Template"], json!(1), "{t}");
+        assert!(t["partsWidened"].as_array().unwrap().contains(&json!({"part": "example:Doc", "end": "note", "whole": "example:Note", "reference": "example:Doc.note"})), "{t}");
 
         // a freeze hook in the phase commit refuses on the end state
         let note = |title: &'static str| {

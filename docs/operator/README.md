@@ -638,7 +638,66 @@ Upgrading to 0.12: the first start counts once, per tenant, the contents, office
 and tickets that exist already, so the collector knows what each tenant still uses. Writes to these
 tables wait meanwhile; nothing is to be run by hand. The database must be PostgreSQL 14 or later.
 Content files written before 0.12 stay where they were (the shared `blobs/` of the data directory)
-and are still read from there; the collector and `purge-object` do not remove them yet.
+and are still read from there; the collector and `purge-object` do not remove them;
+`upgrade-012 --finish` does (below).
+
+### Checking the upgrade to 0.12: `upgrade-012`
+
+The server migrates a 0.11 database at its start (above); `i3cm-server upgrade-012` says what that
+start would do or has done, completes what it leaves out, and removes at the end what one release
+kept for the way back. Run it with the same settings as the server (`I3CM_DATABASE_URL`,
+`I3CM_CATALOG`, `I3CM_MODULES_DIR`, `I3CM_DATA_DIR`, the trust settings), for example
+`docker compose -f deploy/compose.yaml run --rm server i3cm-server upgrade-012`. It prints JSON on
+stdout and a short summary on stderr.
+
+* **`upgrade-012`** (or `--check`) only reads: one read-only transaction on a connection of its own,
+  no schema change, no file written; safe on a running instance. It loads the modules as a serving
+  instance would and reports:
+  * `startPending`: what the start still has to do (`schema`, the one-time data migrations);
+  * `modules.notLoaded`: modules left out (a package with a condition, `module.conditions_unsupported`,
+    an untrusted signature, …) and the tenants they are active in;
+  * per tenant (`tenants[]`): `state` (`done`, `pending`, `attention`), `outstanding` (`start`,
+    `sync`, `seq`, `object_change`, `token.waiting` and the like for rows waiting to be moved into
+    objects), `attention` (`module.not_loaded:<m>`, `module.held:<m>`, `dropped:<profile>`), the
+    number of objects and transactions, `withoutSeq`, `objectChangeMissing`, `unmoved` (rows that
+    could not be moved, per table: `credentials_unmoved`, `generators_unmoved`), `partsWidened`
+    (parts whose whole's rights now reach them: what the next sync brings and what the last sync
+    reported), `frozenSkipped` (writes of `upgrade` hooks to frozen objects left out, as the last
+    sync reported them), `dropped` (below) and the `seconds` the check took for the tenant;
+  * `partsWidened` for the whole catalog, `oldTables` (tables kept for one release, with their
+    rows), `unmoved` per table, `blobs` (files of the shared layout, blobs without a file of their
+    tenant, contents still in the database) and `ready` (every tenant `done`).
+* **`--apply`**, with every server stopped (refused with `upgrade.server_running` while one is
+  live): makes the start migration and then, per tenant, numbers the transactions written before
+  the kernel counted them (those first, by id; a backup reader starts over afterwards), adds the
+  missing rows of the history index for old versions, and runs the module sync of a tenant not
+  synced for the installed modules (with the module code, so `upgrade` hooks run). Each step is in
+  transactions of its own and finds what an earlier run wrote: a run that was cut off is simply
+  started again. One line per tenant on stderr names what it did and how long it took. Refused
+  before anything is written while a module active in a tenant is not loaded
+  (`upgrade.modules_not_ready`; `--allow-not-loaded` goes on, the module's profiles then give
+  nothing). `--tenant <name>` limits the check and `--apply` to one tenant.
+* **`dropped`** lists per tenant the assigned profiles that give other rights than before 0.12:
+  `reason` `condition` or `minus` (a right with a condition or a minus sign: the profile gives
+  nothing until its module's new package is synced, then its rights without the condition),
+  `module_not_loaded` (it gives nothing); `blocks` says that it blocked something (other profiles
+  give more without it), `afterSync` what the next sync does (`acts_without_condition`, `replaced`
+  when it did so already, `gives_nothing`). Such a profile puts the tenant in `attention`.
+  The server still serves the tenant; end or replace the assignments as needed (the module's
+  `upgrade` hook may build new ones from the data), then accept with
+  **`--accept-dropped <tenant>`** (repeatable; recorded with who and when, and in the audit trail).
+* **`--finish`**, with every server stopped and every tenant `done`: runs `--apply`, moves contents
+  still held in the database to files, links every blob a tenant names to its tenant's place,
+  removes the files of the shared layout and drops the tables kept for one release (`*_moved`, the
+  former `assignment`). Refused with `upgrade.not_finished` and the tenants that are not done. The
+  backup taken before the upgrade (database, data directory, modules volume together) is the only
+  way back, before and after `--finish`.
+
+A trial run on a copy: restore a dump of the instance into a database of its own, copy the data
+directory and the modules volume, and run `upgrade-012` against the copy, then `--apply` and
+`--finish`; the copy shows what the real upgrade does and how long it takes. On the test stock the
+run takes about RATE seconds per million objects (numbering and history index; the module sync
+depends on the modules' hooks).
 
 A warning `two or more live configurations of one type in a tenant` at the start (with the tenant
 and the type, logged at every start until it is resolved): the tenant holds two configurations of
