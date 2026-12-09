@@ -243,15 +243,13 @@ CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catal
 CREATE TABLE IF NOT EXISTS instance_secret (name text PRIMARY KEY, value bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
-CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
-CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator (tenant_id uuid NOT NULL, id uuid NOT NULL, origin text NOT NULL, module text, name text, identity uuid NOT NULL, owner uuid, rrule text NOT NULL, target jsonb NOT NULL, rules jsonb NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', failures int NOT NULL DEFAULT 0, runs bigint NOT NULL DEFAULT 0, since timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id));
-CREATE UNIQUE INDEX IF NOT EXISTS generator_module_name ON generator (tenant_id, module, name) WHERE origin = 'module';
-CREATE INDEX IF NOT EXISTS generator_owner ON generator (tenant_id, owner) WHERE origin = 'user';
-CREATE TABLE IF NOT EXISTS generator_template (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, id uuid NOT NULL, ord int NOT NULL, data jsonb NOT NULL, PRIMARY KEY (tenant_id, generator_id, id));
-CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, error jsonb, created jsonb, PRIMARY KEY (tenant_id, generator_id, due));
-CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
+-- generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`), each
+-- run a version of its generator with what it created; the rows of the former tables
+-- `generator`, `generator_template`, `generator_run` and `generator_notice` are moved into
+-- objects at start (`migrate_generators`, each tenant recorded in `kern_migration`), and the
+-- tables, with all their rows, are then renamed `*_moved`; rows that cannot be moved are copied
+-- to `generators_unmoved` (not tried again).
+CREATE TABLE IF NOT EXISTS generators_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 -- hidden objects (their parts are hidden through them, computed when read): the current state
 -- only, no version of the object; hiding and showing again are lines in txn_audit
@@ -307,11 +305,20 @@ END $$;
 CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- templates of an earlier version name blobs by hash until they are moved into objects
+DO $$ BEGIN
+IF to_regclass('generator_template') IS NOT NULL THEN
+  CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+END IF;
+END $$;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
--- so every row is counted exactly once (the triggers count from here on)
+-- so every row is counted exactly once (the triggers count from here on; a new database has no
+-- templates of an earlier version)
 DO $$ BEGIN
 IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
+  IF to_regclass('generator_template') IS NULL THEN
+    CREATE TEMP TABLE generator_template (tenant_id uuid, data jsonb) ON COMMIT DROP;
+  END IF;
   LOCK TABLE content, wopi_buffer, pickup, generator_template IN SHARE MODE;
   INSERT INTO tenant_blob AS b (tenant_id, sha256, size, refs)
     SELECT tenant_id, sha256, size, count(*) FROM (

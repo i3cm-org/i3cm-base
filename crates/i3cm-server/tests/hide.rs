@@ -546,7 +546,11 @@ async fn many_hidden_objects_stay_cheap() {
     let list0_ms = t.elapsed().as_millis();
     let hide: Vec<Uuid> = mails[..hidden_n].to_vec();
     db.execute("INSERT INTO object_hidden (tenant_id, object_id, by_account) SELECT $1, unnest($2::uuid[]), $3", &[&e.tenant, &hide, &admin]).await.unwrap();
-    db.execute("ANALYZE object_hidden", &[]).await.unwrap();
+    // current statistics of every table the lists read, as the store and autovacuum keep them: the
+    // plans must not depend on whether they have been gathered yet (with statistics of the links
+    // Postgres expects a far larger set of hidden objects than without)
+    let tb = i3cm_store::schema::type_table(model().type_def("h:Mail").unwrap());
+    db.batch_execute(&format!("ANALYZE object_hidden; ANALYZE r_h_att_mail; ANALYZE {tb}")).await.unwrap();
     let (_, r) = e.user("h:reader").await;
     let _ = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
     let t = std::time::Instant::now();
@@ -563,14 +567,13 @@ async fn many_hidden_objects_stay_cheap() {
     let _ = found;
     // the predicate forms over the whole table: an array, a probe per row plus a hashed set of
     // the parts, and one hashed set of everything (the form in use)
-    let tb = i3cm_store::schema::type_table(model().type_def("h:Mail").unwrap());
     let links = "SELECT a_id, b_id FROM r_h_att_mail WHERE tenant_id=$1 AND valid_to IS NULL";
     let all = format!("WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
     let parts = format!("WITH RECURSIVE hd(id, d) AS (SELECT l.a_id, 1 FROM object_hidden h JOIN ({links}) l ON l.b_id = h.object_id WHERE h.tenant_id=$1 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < 16) SELECT id FROM hd");
     let forms = [
         ("array", format!("NOT (x.object_id = ANY(ARRAY({all})))")),
         ("probe+hashed parts", format!("NOT (EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1 AND h.object_id=x.object_id) OR x.object_id IN ({parts}))")),
-        ("hashed all", format!("NOT (x.object_id IN ({all}))")),
+        ("hashed all", format!("NOT (x.object_id IN ({}))", all.replace("SELECT id FROM hd", "SELECT DISTINCT id FROM hd"))),
     ];
     let mut report = format!("{hidden_n} hidden, {visible_n} visible, {parts_n} parts: list of 100 {list_ms} ms (before hiding {list0_ms} ms), list of parts {parts_ms} ms, search {search_ms} ms");
     for (name, pred) in &forms {

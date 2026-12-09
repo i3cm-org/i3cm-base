@@ -187,6 +187,12 @@ impl Store {
             tx.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,NULL,NULL,$3,$4)", &[&tenant, &txn, &by.function(), &by.tool()])
                 .await
                 .map_err(db)?;
+            // the settings object of the tenant, under the same transaction (the columns follow it)
+            if !now_dev {
+                let since_v = since.map(|s| serde_json::Value::String(s.to_rfc3339())).unwrap_or(serde_json::Value::Null);
+                let mut w = crate::credentials::CredWrite::at(tenant, Uuid::nil(), txn);
+                crate::tenant_settings::write(&*tx, &self.model, &mut w, tenant, crate::credentials::values([("development", serde_json::Value::Bool(true)), ("developmentSince", since_v)])).await?;
+            }
             crate::session::audit_line(
                 &*tx,
                 tenant,

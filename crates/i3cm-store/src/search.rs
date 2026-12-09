@@ -789,7 +789,12 @@ impl Store {
         }
         drop(c);
         let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("searchConfigs".into()), tool: None }).await?;
-        sess.client().execute("UPDATE tenant SET search_configs=$2 WHERE id=$1", &[&ctx.tenant, &list]).await.map_err(db)?;
+        // the settings object of the tenant, and the column derived from it (a tenant without
+        // its object yet: the column alone)
+        let v = list.as_ref().map(|l| serde_json::json!(l)).unwrap_or(serde_json::Value::Null);
+        if !crate::tenant_settings::write_in(&mut sess, &self.model, ctx.tenant, ctx.me(), crate::credentials::values([("searchConfigs", v)])).await? {
+            sess.client().execute("UPDATE tenant SET search_configs=$2 WHERE id=$1", &[&ctx.tenant, &list]).await.map_err(db)?;
+        }
         sess.mark_wrote();
         let shown = list.as_ref().map(|l| l.join(",")).unwrap_or_default();
         sess.audit(ctx, 0, None, Some("searchConfigs"), "tenant.search_configs", Some(&shown)).await?;

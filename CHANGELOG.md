@@ -17,6 +17,46 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `measure` starts from a copy and appends one JSON line per run. The same source builds against
   0.11, where the members' rights come from a room condition instead of assignments. `--probe
   case=ms` adds a `pg_sleep` to one case, to check the thresholds of a comparison.
+- **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
+  every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
+  zone, development mode, search configurations), all in the park room of `base`. Creating,
+  changing, deleting and resuming a generator, each run, `PUT /v1/tenant/time-zone`,
+  `PUT /v1/tenant/search-configs` and the switch to development mode write versions with a commit
+  number; an order that writes, places, removes, deletes or links one answers `base.managed`. No
+  profile reads generators and templates through the object API (their routes stay the way to
+  them); `base:admin` reads the settings. A run keeps what it created in its version
+  (`lastRun.created`); the list of recent runs is read from the versions; which container ran a
+  run is no longer kept. Versions are never trimmed: measured at about 2.4 KB a run, some 3.5 MB a
+  day per module schedule that runs every minute (tenant and user generators run at most hourly).
+  At the first start existing rows move with their ids; only the latest run of each generator
+  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release.
+  No rolling update across this change
+  ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
+- **Changed: templates take their content when the run happens.** A template names the object it
+  takes its content from and no longer keeps the hash of the content it was given: a run clones
+  the content that object has then. If it has none, the run fails with `content.none`; if it was
+  deleted, with `template.source_gone`; if the generator's account cannot read it, with
+  `rights.denied`; three failures in a row put the generator to rest. Creating or replacing a
+  template checks that the generator's account can read the object (`template.source_unreadable`).
+  `GET /v1/generators/{id}` shows the content's details only to a caller who may read that object.
+  Right after the upgrade, a template whose object still holds the content it was given goes on as
+  before; where that object changed or went since, the content it was given is kept for it as a
+  `base:TemplateContent` of the kernel (logged), so no run takes other content than before.
+- **Changed: new answers on the generator and settings routes.** Changing, deleting or resuming a
+  generator and changing its templates wait at most 5 seconds for a run of it in progress and then
+  answer `409 generator.running`; these routes, `PUT /v1/tenant/time-zone` and
+  `PUT /v1/tenant/search-configs` can also answer `409 tenant.busy` or `409 order.retry`, as
+  writes of tokens do. Repeat the request. `GET /v1/generators/{id}/preview` builds the next run's
+  operations with the rights of the generator's account, as the run does.
+- **Changed: a passing conflict leaves the occurrence open.** A run that meets `lock.held`,
+  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
+  `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
+  the due one. Real failures are logged and counted as before.
+- **Fixed: lists in a tenant with many hidden objects stay fast once Postgres has statistics of
+  the part links.** With statistics, Postgres expected the set of hidden objects (the parts below
+  hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
+  row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
+  the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.

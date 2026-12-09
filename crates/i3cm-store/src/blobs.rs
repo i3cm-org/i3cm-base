@@ -749,15 +749,22 @@ impl Store {
         Ok(n)
     }
 
-    /// Rows that name a blob of a tenant: content versions, autosave buffers, tickets and
-    /// generator templates (the cross-check of the collector).
+    /// Rows that name a blob of a tenant: content versions, autosave buffers, tickets and, until
+    /// they are moved into objects, generator templates of an earlier version (the cross-check of
+    /// the collector).
     async fn blob_users<C: GenericClient>(c: &C, tenant: Uuid, sha: &str, size: i64) -> Result<i64> {
+        let templates = if old_templates(c).await? {
+            " + (SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND data->'content'->>'sha256' = $2 AND (data->'content'->>'size')::bigint = $3)"
+        } else {
+            ""
+        };
         let n: i64 = c
             .query_one(
-                "SELECT (SELECT count(*) FROM content WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM wopi_buffer WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM pickup WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND data->'content'->>'sha256' = $2 AND (data->'content'->>'size')::bigint = $3)",
+                &format!(
+                    "SELECT (SELECT count(*) FROM content WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
+                          + (SELECT count(*) FROM wopi_buffer WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
+                          + (SELECT count(*) FROM pickup WHERE tenant_id=$1 AND sha256=$2 AND size=$3){templates}"
+                ),
                 &[&tenant, &sha, &size],
             )
             .await
@@ -840,13 +847,15 @@ impl Store {
                         // meanwhile; any row of any tenant that names the bytes keeps them
                         // (also rows written before blobs were counted per tenant)
                         tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
+                        let templates = if old_templates(&*tx).await? { " AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)" } else { "" };
                         tx.execute(
-                            "DELETE FROM blob WHERE sha256=$1 \
-                             AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
+                            &format!(
+                                "DELETE FROM blob WHERE sha256=$1 \
+                                 AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
+                                 AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                                 AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
+                                 AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1){templates}"
+                            ),
                             &[&sha],
                         )
                         .await
@@ -956,4 +965,10 @@ mod tests {
         assert_eq!(ticket_hash(&a), ha);
         assert_ne!(ha, a);
     }
+}
+
+/// Whether generator templates of an earlier version are still waiting to become objects (until
+/// then they name blobs by hash; templates as objects name the object they take the content from).
+async fn old_templates<C: GenericClient>(c: &C) -> Result<bool> {
+    Ok(c.query_one("SELECT to_regclass('generator_template') IS NOT NULL", &[]).await.map_err(db)?.get(0))
 }
