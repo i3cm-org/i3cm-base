@@ -929,6 +929,15 @@ async fn write_profile<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p:
     write_rights(c, tenant, p, rows).await
 }
 
+/// How the rows of a profile an earlier package wrote (`have`) differ from the new ones
+/// (`want`) in what the upgrade check reports: a condition, a minus right, a block the new rows
+/// lack, and whether the old rows blocked anything.
+fn replaced_rows(have: &[RightRow], want: &[RightRow]) -> (bool, bool, bool, bool) {
+    let blocks = |rows: &[RightRow]| -> Vec<(Vec<String>, Vec<String>, Option<Uuid>)> { rows.iter().filter(|r| r.1 == "block").map(|r| (r.2.clone(), r.3.clone(), r.4)).collect() };
+    let (old, new) = (blocks(have), blocks(want));
+    (have.iter().any(|r| r.5.is_some()), have.iter().any(|r| r.1 == "-"), old.iter().any(|b| !new.contains(b)), !old.is_empty())
+}
+
 /// Write the rights and includes of a profile (after the old ones were removed).
 async fn write_rights<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
     for (i, sign, arts, types, room, cond) in rows {
@@ -1309,15 +1318,10 @@ impl Store {
                     // since 0.12; replaced, the profile's assignments act without them. A block
                     // the new package no longer has opens to others what it kept from them.
                     // Recorded for the operator (`upgrade-012` lists it until accepted).
-                    let condition = have.iter().any(|r| r.5.is_some());
-                    let minus = have.iter().any(|r| r.1 == "-");
-                    let blocks_of = |rows: &[RightRow]| -> Vec<(Vec<String>, Vec<String>, Option<Uuid>)> {
-                        rows.iter().filter(|r| r.1 == "block").map(|r| (r.2.clone(), r.3.clone(), r.4)).collect()
-                    };
-                    let (old_blocks, new_blocks) = (blocks_of(&have), blocks_of(&want));
-                    let block_removed = old_blocks.iter().any(|b| !new_blocks.contains(b));
+                    // plain values only across the awaits below (the sync's future stays small)
+                    let (condition, minus, block_removed, had_blocks) = replaced_rows(&have, &want);
                     if condition || minus || block_removed {
-                        let blocks = minus || !old_blocks.is_empty();
+                        let blocks = minus || had_blocks;
                         let reason = if condition {
                             "condition"
                         } else if minus {
