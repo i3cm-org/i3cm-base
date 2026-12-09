@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.4 (2026-12-09)
+## 0.12.5 (unreleased)
 
 - **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
   `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`, or the operator secret)
@@ -22,6 +22,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
 - **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in
   `purge_log` names it (new column `txn`).
+
+## 0.12.4 (2026-12-09)
+
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with
