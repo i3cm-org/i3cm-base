@@ -113,8 +113,26 @@ impl CredWrite {
         w
     }
 
-    fn upgrade(tenant: Uuid) -> Self {
+    pub(crate) fn upgrade(tenant: Uuid) -> Self {
         CredWrite { function: "upgrade", ..Self::new(tenant, Uuid::nil()) }
+    }
+
+    /// The same write recorded under another function name (`txn.function`) when it takes a
+    /// transaction of its own.
+    pub(crate) fn function(mut self, f: &'static str) -> Self {
+        self.function = f;
+        self
+    }
+
+    /// A write under the transaction `txn` of an open order (see `Session::kernel_lock`): it
+    /// takes no number of its own.
+    pub(crate) fn at(tenant: Uuid, by: Uuid, txn: i64) -> Self {
+        CredWrite { txn: Some(txn), ..Self::new(tenant, by) }
+    }
+
+    /// The tenant the write is in.
+    pub(crate) fn tenant(&self) -> Uuid {
+        self.tenant
     }
 
     /// The transaction time of the write (`now()` of the database).
@@ -189,6 +207,14 @@ impl CredWrite {
         values.insert("hash".into(), Value::String(hash.to_string()));
         let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
         let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
+        self.create_object(c, m, t, id, values).await?;
+        c.execute("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)", &[&hash, &self.tenant, &kind, &id, &account]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Create an object of the kernel's type `t` with the id `id` and `values` in the park room of
+    /// `base` (no hash, no index: generators, their templates, the settings of the tenant).
+    pub(crate) async fn create_object<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, values: Map<String, Value>) -> Result<()> {
         let park = self.park(c).await?;
         let txn = self.number(c).await?;
         let tenant = self.tenant;
@@ -203,7 +229,57 @@ impl CredWrite {
         }
         insert_row(c, m, t, tenant, id, txn, &Value::Object(values)).await?;
         c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)", &[&hash, &tenant, &kind, &id, &account]).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Delete the object `id` of the kernel's type `t`: a last version marked deleted (state, type
+    /// row, type entries), as an order deletes. An object that is gone already is passed over.
+    pub(crate) async fn delete<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid) -> Result<()> {
+        self.lock(c, &[id]).await?;
+        let tb = type_table(m.require_type(t)?);
+        let tenant = self.tenant;
+        let live = c
+            .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &id])
+            .await
+            .map_err(db)?
+            .is_some();
+        if !live {
+            return Ok(());
+        }
+        let txn = self.number(c).await?;
+        for table in ["object_state", tb.as_str()] {
+            // the current row is closed and continued under this transaction (or, written by it
+            // already, changed in place), marked deleted
+            c.execute(
+                &format!(
+                    "WITH old AS (UPDATE {table} SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND valid_from < $3 RETURNING *) \
+                     INSERT INTO {table} SELECT (jsonb_populate_record(NULL::{table}, to_jsonb(old) || jsonb_build_object('valid_from', $3::bigint, 'valid_to', NULL))).* FROM old"
+                ),
+                &[&tenant, &id, &txn],
+            )
+            .await
+            .map_err(db)?;
+            c.execute(&format!("UPDATE {table} SET deleted_at=now() WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"), &[&tenant, &id, &txn]).await.map_err(db)?;
+        }
+        let types: Vec<(String, bool)> = c
+            .query("SELECT type_name, implied FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        for (ty, implied) in types {
+            c.execute("UPDATE object_type SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND valid_to IS NULL AND valid_from<$4", &[&tenant, &id, &ty, &txn]).await.map_err(db)?;
+            c.execute(
+                "INSERT INTO object_type (tenant_id, object_id, type_name, implied, deleted_at, valid_from) VALUES ($1,$2,$3,$4,now(),$5) \
+                 ON CONFLICT (tenant_id, object_id, type_name, valid_from) DO UPDATE SET deleted_at=now()",
+                &[&tenant, &id, &ty, &implied, &txn],
+            )
+            .await
+            .map_err(db)?;
+        }
+        c.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
         Ok(())
     }
 

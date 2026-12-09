@@ -442,6 +442,37 @@ Checks that became stricter (a module that passed before may be refused on insta
     not be moved"; nobody of that tenant signs in until a later start or module sync moves them.
     A row that cannot become an object (no account, or an object has its id) is logged and kept
     in the table `credentials_unmoved`; it lets nobody in. Issue that account a new token.
+- **0.12.5:** generators become objects (`base:Generator`), their templates too
+  (`base:GeneratorTemplate`), each with its id; the latest run of a generator, with what it
+  created, and its open notice move into it. A template's content becomes the object it was taken
+  from; where that object changed or went since the template was made, the content the template
+  was given is kept for it as an object of the kernel (`base:TemplateContent`, logged), so no run
+  takes other content than before. The time zone, development mode and search configurations of a
+  tenant become its `base:TenantSettings`; the columns of `tenant` stay, derived from it and
+  rebuilt at every start (development mode is never switched off by that). Take a backup first.
+  - **No rolling update, no way back without the dump.** Stop every older server before starting
+    the new one: an older server neither sees nor runs the moved generators. Going back means
+    restoring the dump taken before.
+  - The rows of the tables `generator`, `generator_template`, `generator_run` and
+    `generator_notice` stay where they are; once every tenant is moved, the tables are renamed
+    `generator_moved`, `generator_template_moved`, `generator_run_moved` and
+    `generator_notice_moved`, with all their rows. They are dropped in a later release, and you may
+    drop them yourself: dropping `generator_run_moved` drops the runs from before 0.12.5 for good
+    (only the latest run of each generator is in the objects). The unused table `schedule_run` is
+    no longer created; you may drop it. A tenant from a version before park rooms is moved after its
+    first module sync; until then its generators do not run, and the tables keep their names.
+  - A tenant whose move fails keeps its rows and logs "generators of the tenant could not be
+    moved"; they do not run until a later start or module sync moves them, and until then the
+    tables keep their names. A row that cannot be moved (no id or identity, an object has its id, a
+    template whose generator was not moved) is logged and copied to `generators_unmoved`
+    (`tenant_id`, `kind`: `generator` or `template`, `reason`, `row`: the whole row as JSON, `at`);
+    the row itself stays in its table. Such rows are not tried again: recreate the generator
+    through the routes from `row`.
+  - Each successful run is a version of its generator, and versions are never trimmed: measured at
+    about 2.4 KB with indexes and the run's transaction, about 3.5 MB a day per generator that runs
+    every minute. Only module schedules can run that often; tenant and user generators run at most
+    hourly (about 58 KB a day each). Occurrences of a module that is missing or inactive are
+    versions too.
 - **0.12.3:** the first start adds:
   - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
     browser session; the token an operator session was opened with; provisional);
@@ -666,7 +697,7 @@ These commands bypass versioning; they record who removed what and when in `purg
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
   removes expired pickup tickets, upload sessions and autosave buffers past their time (the
   server does the same every minute), then per tenant the blobs no row names any more (no content
-  version, office buffer, template or valid ticket) for longer than `I3CM_BLOB_GC_GRACE`. Every
+  version, office buffer or valid ticket) for longer than `I3CM_BLOB_GC_GRACE`. Every
   blob carries a counter the database keeps; before removing one the collector counts the rows
   again, and when they disagree it corrects the counter, removes nothing and logs
   `blob.refs_mismatch`. It leaves a tenant after `I3CM_BLOB_GC_BUDGET` and goes on with the next
