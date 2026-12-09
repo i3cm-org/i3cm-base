@@ -1052,16 +1052,42 @@ impl Model {
         self.module_subtype(module, MODULE_CONFIG)
     }
 
-    /// Whether a module is active in every tenant by itself: `base` and the modules mandatory
-    /// everywhere (not those mandatory in development tenants only; see [`Self::is_default_module_in`]).
+    /// Whether a module is active in every tenant by itself: `base`, the modules mandatory
+    /// everywhere and the modules they require (not those mandatory in development tenants only;
+    /// see [`Self::is_default_module_in`]).
     pub fn is_default_module(&self, name: &str) -> bool {
-        name == "base" || self.mandatory_of(name) == Mandatory::Yes
+        self.is_default_module_in(name, false)
     }
 
     /// Whether a module is active by itself in a tenant that is (`development`) or is not a
-    /// development tenant.
+    /// development tenant (see [`Self::default_modules_in`]).
     pub fn is_default_module_in(&self, name: &str, development: bool) -> bool {
-        name == "base" || self.mandatory_of(name).in_tenant(development)
+        name == "base" || self.default_modules_in(development).contains(name)
+    }
+
+    /// The modules a tenant that is (`development`) or is not a development tenant has without
+    /// activation: `base`, the modules mandatory there, and every module of the catalog they
+    /// require, directly or through other modules. A module only for development tenants
+    /// (`developmentOnly`, or mandatory there only) is never in the set of other tenants, not even
+    /// when a mandatory module requires it.
+    pub fn default_modules_in(&self, development: bool) -> BTreeSet<String> {
+        let allowed = |m: &Module| development || !(m.development_only || m.mandatory == Mandatory::Development);
+        let mut out: BTreeSet<String> = BTreeSet::from(["base".to_string()]);
+        let mut todo: Vec<&Module> = self.catalog.modules.iter().filter(|m| m.mandatory.in_tenant(development) && allowed(m)).collect();
+        while let Some(m) = todo.pop() {
+            if !out.insert(m.name.clone()) {
+                continue;
+            }
+            for r in &m.requires {
+                if out.contains(r) {
+                    continue;
+                }
+                if let Some(q) = self.catalog.modules.iter().find(|q| &q.name == r).filter(|q| allowed(q)) {
+                    todo.push(q);
+                }
+            }
+        }
+        out
     }
 
     /// How a module of the catalog is mandatory (`No` for one the catalog lacks).
@@ -1342,5 +1368,52 @@ mod mandatory_tests {
         assert!(v.get("minKernel").is_none());
         let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "mandatory": "development", "developmentOnly": true, "minKernel": "0.12.1"}"#).unwrap();
         assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::Development, Some("0.12.1")));
+    }
+
+    fn module(name: &str, requires: &[&str], mandatory: Mandatory, development_only: bool) -> serde_json::Value {
+        serde_json::json!({"name": name, "requires": requires, "rooms": [], "profiles": [], "i18n": {}, "mandatory": mandatory, "developmentOnly": development_only})
+    }
+
+    #[test]
+    fn mandatory_modules_bring_the_modules_they_require() {
+        use Mandatory::*;
+        let modules = vec![
+            module("base", &[], No, false),
+            module("dms", &["base"], No, false),
+            module("contacts", &["base"], No, false),
+            module("mail", &["base", "dms", "contacts"], Yes, false),
+            module("crm", &["base", "contacts"], No, false),
+            module("devtool", &["base"], No, true),
+            module("studio", &["base", "devtool", "crm"], Development, false),
+            module("broken", &["base", "devtool"], Yes, false),
+        ];
+        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []})).unwrap();
+        let m = Model::new(c).unwrap();
+        let set = |dev: bool| m.default_modules_in(dev).into_iter().collect::<Vec<_>>();
+        // mail brings dms and contacts with it, directly required, and so on down the chain
+        assert_eq!(set(false), vec!["base", "broken", "contacts", "dms", "mail"]);
+        // in a development tenant studio is mandatory, and with it devtool and crm
+        assert_eq!(set(true), vec!["base", "broken", "contacts", "crm", "devtool", "dms", "mail", "studio"]);
+        assert!(m.is_default_module("contacts") && !m.is_default_module("crm"));
+        assert!(m.is_default_module_in("crm", true) && !m.is_default_module_in("devtool", false));
+    }
+
+    #[test]
+    fn a_cycle_in_requires_ends_the_chain() {
+        use Mandatory::*;
+        let modules = vec![
+            module("base", &[], No, false),
+            module("ringa", &["base", "ringb"], Yes, false),
+            module("ringb", &["base", "ringc"], No, false),
+            module("ringc", &["base", "ringa"], No, false),
+            module("selfish", &["base", "selfish"], No, false),
+            module("usesselfish", &["selfish"], Yes, false),
+            module("outside", &["ringa"], No, false),
+        ];
+        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []})).unwrap();
+        let m = Model::new(c).unwrap();
+        let set = m.default_modules_in(false).into_iter().collect::<Vec<_>>();
+        assert_eq!(set, vec!["base", "ringa", "ringb", "ringc", "selfish", "usesselfish"]);
+        assert!(!m.is_default_module("outside"));
     }
 }

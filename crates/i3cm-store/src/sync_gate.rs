@@ -171,6 +171,16 @@ struct Failing {
     error: BaseError,
 }
 
+/// The pass that syncs every tenant not yet synced for the running catalog (`GET /health` names
+/// it while it runs): the tenants still waiting, those done, those failed (the sync failed as a
+/// whole, or a module of it failed and is held).
+#[derive(Default)]
+struct Pass {
+    waiting: HashSet<Uuid>,
+    done: usize,
+    failed: usize,
+}
+
 /// Per process: the catalog's fingerprint, its start, what was seen open, the queue, the slots.
 pub(crate) struct SyncGate {
     pub(crate) catalog: String,
@@ -206,6 +216,11 @@ pub(crate) struct SyncGate {
     items: Arc<tokio::sync::Semaphore>,
     workers: AtomicBool,
     background_done: AtomicBool,
+    /// The start pass under way: the tenants it still waits for, and how many it finished.
+    pass: Mutex<Option<Pass>>,
+    /// Tenants whose last sync in this process failed as a whole or left a module held
+    /// (`GET /health?format=json` counts them until a later sync of the tenant succeeds).
+    troubled: Mutex<HashSet<Uuid>>,
     slots: Arc<tokio::sync::Semaphore>,
     pub(crate) slot_count: usize,
     active: AtomicUsize,
@@ -237,6 +252,8 @@ impl SyncGate {
             items: Arc::new(tokio::sync::Semaphore::new(0)),
             workers: AtomicBool::new(false),
             background_done: AtomicBool::new(false),
+            pass: Mutex::new(None),
+            troubled: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             slot_count: slots,
             active: AtomicUsize::new(0),
@@ -269,10 +286,36 @@ fn env_secs(name: &str, default: u64) -> u64 {
 }
 
 /// How many syncs may run at a time with a pool of `pool_size` connections: a sync holds up to
-/// three, and `SYNC_POOL_RESERVE` stay for requests. A configured number is capped to that.
+/// three, and `SYNC_POOL_RESERVE` stay for requests. Without a configured number as many as the
+/// pool allows; a configured number is capped to that.
 pub(crate) fn slots_for(pool_size: usize, configured: Option<usize>) -> usize {
     let most = (pool_size.saturating_sub(SYNC_POOL_RESERVE) / 3).max(1);
     configured.unwrap_or(most).clamp(1, most)
+}
+
+/// The configured number of syncs at a time: `I3CM_SYNC_PARALLEL`, or the older name
+/// `I3CM_MODULE_SYNC_SLOTS` when only that is set (an empty value counts as not set). A value
+/// that is not a whole number of at least 1 stops the start.
+pub(crate) fn configured_parallel() -> Result<Option<usize>> {
+    let new = std::env::var("I3CM_SYNC_PARALLEL").ok();
+    let old = std::env::var("I3CM_MODULE_SYNC_SLOTS").ok();
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if set(&new) && set(&old) {
+        tracing::warn!("I3CM_SYNC_PARALLEL and I3CM_MODULE_SYNC_SLOTS are both set: I3CM_SYNC_PARALLEL counts, remove the older name");
+    }
+    parse_parallel(new.as_deref(), old.as_deref())
+}
+
+fn parse_parallel(new: Option<&str>, old: Option<&str>) -> Result<Option<usize>> {
+    for (name, v) in [("I3CM_SYNC_PARALLEL", new), ("I3CM_MODULE_SYNC_SLOTS", old)] {
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { continue };
+        return match v.parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(BaseError::new(ErrorKind::Invalid, "config.bad_value", format!("{name}={v:?}: expected a whole number of at least 1 (syncs at a time)"))
+                .with("setting", name).with("value", v)),
+        };
+    }
+    Ok(None)
 }
 
 /// The running catalog: kernel version and build revision (when the build names one), every
@@ -845,6 +888,7 @@ impl Store {
                         (t, force, q.waiters.remove(&t).unwrap_or_default())
                     };
                     let res = store.sync_modules_with(tenant, force).await;
+                    store.count_in_pass(tenant, &res);
                     match &res {
                         Err(e) => tracing::error!(%tenant, error = %e.error_id, description = %e.description, "module sync failed as a whole; the tenant stays closed and is tried again"),
                         Ok(s) => {
@@ -887,8 +931,10 @@ impl Store {
                 let c = self.client().await?;
                 c.query("SELECT tenant_id FROM tenant_sync WHERE catalog=$1 AND state='complete'", &[&self.gate.catalog]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
             };
+            let todo: Vec<Uuid> = tenants.into_iter().filter(|t| !done.contains(t)).collect();
+            *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pass { waiting: todo.iter().copied().collect(), ..Default::default() });
             let mut waits = vec![];
-            for t in tenants.into_iter().filter(|t| !done.contains(t)) {
+            for t in todo {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.enqueue(t, false, force, Some(tx));
                 waits.push((t, rx));
@@ -915,8 +961,37 @@ impl Store {
             Ok(out)
         }
         .await;
+        *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.gate.background_done.store(true, Ordering::SeqCst);
         res
+    }
+
+    /// A tenant of the start pass finished its sync: done, or failed (as a whole, or with a
+    /// module held).
+    fn count_in_pass(&self, tenant: Uuid, res: &Result<ModuleSync>) {
+        let mut p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pass) = p.as_mut() else { return };
+        if !pass.waiting.remove(&tenant) {
+            return;
+        }
+        match res {
+            Ok(s) if s.failed.is_empty() => pass.done += 1,
+            _ => pass.failed += 1,
+        }
+    }
+
+    /// While the start pass runs: how many of its tenants are synced (`done`), still waiting
+    /// (`waiting`, the running ones included) and failed (`failed`); `None` once it is over.
+    /// Read from this process's memory only (`GET /health` never touches the database).
+    pub fn sync_progress(&self) -> Option<Value> {
+        let p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map(|p| json!({ "done": p.done, "waiting": p.waiting.len(), "failed": p.failed }))
+    }
+
+    /// How many tenants' last sync in this process failed as a whole or left a module held; a
+    /// later sync of the tenant that succeeds takes it out again. From memory only.
+    pub fn sync_failing(&self) -> usize {
+        self.gate.troubled.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// A new tenant's first sync: through the queue, at the front.
@@ -944,6 +1019,19 @@ impl Store {
         let slot = Slot { gate: &self.gate, _permit: permit };
         let res = self.sync_tenant_locked(tenant, force).await;
         drop(slot);
+        {
+            let mut t = self.gate.troubled.lock().unwrap_or_else(|e| e.into_inner());
+            match &res {
+                Ok(s) if s.failed.is_empty() => {
+                    t.remove(&tenant);
+                }
+                // waiting for another instance's sync of the tenant says nothing about it
+                Err(e) if e.error_id == LOCK_TIMEOUT_ID => {}
+                _ => {
+                    t.insert(tenant);
+                }
+            }
+        }
         let Err(e) = &res else {
             self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
             self.gate.reclaimed(tenant);
@@ -1244,5 +1332,23 @@ mod tests {
         assert_eq!(slots_for(4, None), 1);
         assert_eq!(slots_for(16, Some(10)), 4, "capped");
         assert_eq!(slots_for(16, Some(2)), 2);
+        // without a setting as many as the pool allows: (32 - 3) / 3 with the default pool
+        assert_eq!(slots_for(32, None), 9);
+        assert_eq!(slots_for(64, Some(8)), 8);
+    }
+
+    #[test]
+    fn an_unreadable_sync_setting_stops_the_start() {
+        assert_eq!(parse_parallel(None, None).unwrap(), None);
+        assert_eq!(parse_parallel(Some(""), Some(" ")).unwrap(), None, "empty counts as not set");
+        assert_eq!(parse_parallel(Some(" 6 "), None).unwrap(), Some(6));
+        assert_eq!(parse_parallel(Some("6"), Some("12")).unwrap(), Some(6), "the new name counts");
+        assert_eq!(parse_parallel(None, Some("12")).unwrap(), Some(12));
+        for bad in ["eight", "0", "-1", "4.5"] {
+            let e = parse_parallel(Some(bad), Some("12")).unwrap_err();
+            assert_eq!(e.error_id, "config.bad_value", "{bad}");
+            assert_eq!(e.params["setting"], "I3CM_SYNC_PARALLEL");
+        }
+        assert_eq!(parse_parallel(None, Some("x")).unwrap_err().params["setting"], "I3CM_MODULE_SYNC_SLOTS");
     }
 }

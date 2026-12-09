@@ -19,8 +19,13 @@ They come from two places, both read by the image build (`deploy/Dockerfile`, st
   `ui/<name>/`). It is unpacked with `tools/typecat/bundle.mjs`; nothing of these modules is kept
   in the repository. To bundle a new version, change its entry; to add a module, add one. A change
   takes effect with the next image build (`docker compose -f deploy/compose.yaml up -d --build`)
-  and the start after it. A bundled module is active in tenants only when it is mandatory;
-  otherwise tenant administrators activate it.
+  and the start after it. A bundled module is active in tenants only when it is mandatory (or a
+  mandatory module requires it); otherwise tenant administrators activate it. A module that the
+  new image brings as mandatory for the first time is activated by the module sync in every
+  existing tenant at that start, with the modules it requires. The mandatory modules `mail`,
+  `text` and the colour schemes (`colors`) get their entries here in a later release, once their
+  signed packages are published; the transport modules of mail (`mail-smtp`, `mail-imap`, …) are
+  not bundled.
 - **Modules kept in this directory** until they have a published package: `tasks`, `dms` and
   `office`. `SOURCES` names where each comes from; `tools/bundle-modules.sh` exports them from
   their repositories and writes the files here (`<name>.json`, `<name>.wasm`, `ui/`, `src/`). Once

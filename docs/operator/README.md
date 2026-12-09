@@ -15,9 +15,12 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 
 ## Install
 
-The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
+The kernel image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
 kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). The build
+module `office` (not mandatory: tenants activate it when an online office is set up). The
+mandatory modules `mail`, `text` and the colour schemes (`colors`) join them in a later release,
+as published packages; the module sync then activates them in every tenant by itself
+([tenants-and-modules.md](tenants-and-modules.md#mandatory-modules)). The build
 takes the bundled modules from two places: published packages named with version and SHA-256 in
 `deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
 modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
@@ -37,23 +40,83 @@ data. The operator tenant is where you work as the operator: its first person ho
 hosts that run drones and approve the deployments modules ask for
 ([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)).
 
-Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
-(linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
-elsewhere) against `cosign.pub` from the tagged state of the repository before running it:
+### Published images
+
+Each release publishes two images, each for `linux/amd64` and `linux/arm64` in one index and
+signed with cosign:
+
+| Image | Content |
+|---|---|
+| `ghcr.io/i3cm-org/i3cm-kernel:<tag>` | the server and the command line (entry point `i3cm-server`, command `serve`), catalog, typecat, bundled modules; port 8480 |
+| `ghcr.io/i3cm-org/i3cm-ui:<tag>` | the browser UI: nginx without root (uid 101) with the files of `ui/`, port 8080, the API passed to the kernel |
+
+The tag is the release's tag (`v0.12.4`); there is no `latest`, and a published tag never
+changes. Releases 0.12.1 to 0.12.3 published the kernel as `ghcr.io/i3cm-org/i3cm-base` (amd64
+only). **0.12.4 is the last release under that name:** it publishes the same image (same digest,
+signed) as `ghcr.io/i3cm-org/i3cm-base:v0.12.4` too; later releases only as `i3cm-kernel`. Change
+`image:` lines and scripts to `i3cm-kernel` when you upgrade to 0.12.4.
+
+Check an image with cosign v2 (v3 looks for the signature elsewhere) against `cosign.pub` from the
+tagged state of the repository before running it:
 
 ```sh
-cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-kernel:v0.12.4
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-ui:v0.12.4
 ```
 
-To run the published image instead of building, replace `build:` of the service `server` in
-`deploy/compose.yaml` by `image: ghcr.io/i3cm-org/i3cm-base:<version>`.
+To run the published images instead of building, replace `build:` of the service `server` in
+`deploy/compose.yaml` (and of `web` in `deploy/compose.ui.yaml`) by the `image:` line given in a
+comment there. The labels of an image name its version, revision, source and license
+(`org.opencontainers.image.*`), its role (`org.i3cm.role`: `kernel` or `ui`) and, on the kernel,
+the features of `GET /v1/version` (`org.i3cm.kernel.features`, comma-separated).
+
+### Running the kernel image
 
 The server runs as user `i3cm` (uid 10001). Installed modules and contents are state: the compose files
-keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`) and the file store on the
-volume `data` (`/var/lib/i3cm/data`), so both survive a new container. When you run the image
-yourself, mount volumes there that uid 10001 can write; the server refuses to start otherwise. A volume created earlier by root (or restored from a backup) gets the
-right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. The image has a health check (`i3cm-server health`, which asks the
-local `GET /health`); compose restarts the server unless it was stopped.
+keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`, with the precompile
+cache) and the file store on the volume `data` (`/var/lib/i3cm/data`), so both survive a new
+container. The image declares no volume (from 0.12.4 on): when you run it yourself, mount volumes
+there that uid 10001 can write; the server refuses to start otherwise. A volume created earlier by root (or restored from a backup) gets the
+right owner with `docker run --rm -v <volume>:/d debian chown -R 10001:10001 /d`. Nothing else is
+written: the image runs with a read-only root file system, no capabilities and
+`no-new-privileges`, with a tmpfs on `/tmp` for temporary files. The compose files run it that
+way; by hand:
+
+```sh
+docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --user 10001:10001 --tmpfs /tmp \
+  -v modules:/var/lib/i3cm/modules -v data:/var/lib/i3cm/data \
+  -e I3CM_DATABASE_URL=postgresql://… -p 8480:8480 ghcr.io/i3cm-org/i3cm-kernel:v0.12.4
+# the same image as the command line, with the same mounts
+docker run --rm --read-only … ghcr.io/i3cm-org/i3cm-kernel:v0.12.4 init-tenant acme
+```
+
+The image has a health check (`i3cm-server health`, which asks the
+local `GET /health`); compose restarts the server unless it was stopped. `GET /health` needs no
+token and answers 200 with the text `ok` while the server runs, also during the start's module
+sync. `GET /health?format=json` gives counts for monitoring: `failed`, the tenants whose last sync
+failed or left a module held, and while the start's sync runs `syncing` with the tenants done,
+waiting and failed (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed":
+0}}`; [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)). It
+names no tenant; through the UI image it is reachable from outside like `/health` itself.
+
+### Running the UI image
+
+The UI image serves the files of `ui/` and passes `/v1`, `/wopi`, `/health` and the
+self-description to the kernel at `I3CM_KERNEL_URL` (default `http://server:8480`): scheme, host
+and port only, no path and no trailing slash; the container refuses to start with any other form
+and says why. It listens on `I3CM_LISTEN_PORT` (default 8080, 1024 or above) and writes only to
+`/tmp`, so it runs with `--read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs
+/tmp`. `I3CM_OFFICE_ORIGIN` names an online office for the content security policy
+([office.md](office.md)). Requests to the kernel go over HTTP/1.1 and wait up to 90 seconds for
+an answer (the kernel's long polls wait up to 60); request bodies are passed on as they arrive,
+up to 200 MiB (256 MiB for the online office), the kernel's own limits apply on top. nginx looks
+up the kernel's address once at start: after the kernel container was recreated with a new
+address, restart the UI container too (compose does that when both are recreated together).
+
+```sh
+docker run --read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs /tmp \
+  -e I3CM_KERNEL_URL=http://kernel:8480 -p 8090:8080 ghcr.io/i3cm-org/i3cm-ui:v0.12.4
+```
 
 The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
 fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
@@ -76,7 +139,7 @@ proxy in `I3CM_TRUSTED_PROXIES` (addresses or CIDR ranges, for compose the netwo
 container, e.g. `172.16.0.0/12`): only from there does the server believe the `X-Real-IP` the bundled
 nginx sets; otherwise every request counts for the proxy's own address.
 
-`deploy/compose.ui.yaml` adds the browser UI: a static file server (nginx) delivers `ui/` at `/` and
+`deploy/compose.ui.yaml` adds the browser UI: the UI image (nginx) delivers `ui/` at `/` and
 passes everything under `/v1`, `/health`, `/guide/agents`, `/openapi.json` and `/skill.zip` to the server under the
 same origin, `http://localhost:8090` by default (`I3CM_UI_PORT`). The server's own entry page `/` is
 not reachable there (it is the UI). In this setup the server port 8480 is not published: call the API
@@ -112,7 +175,7 @@ tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature
 
   ```sh
   docker run -p 127.0.0.1:8480:8480 -e I3CM_PUBLIC_URL=http://localhost:8480 \
-    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-base:<version>
+    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-kernel:<tag>
   ```
 
   With Docker's default port forwarding every connection through the published port arrives from
@@ -136,6 +199,41 @@ same switches as every command: it accepts unsigned packages only with both `I3C
 and `I3CM_ALLOW_UNSIGNED_PACKAGES`.
 
 ## Upgrades
+
+> **To 0.12.4: new image names, no volumes in the image, the UI as an image.**
+>
+> * **Names.** The kernel image is now `ghcr.io/i3cm-org/i3cm-kernel`, the UI image
+>   `ghcr.io/i3cm-org/i3cm-ui`. If your compose files or scripts pull
+>   `ghcr.io/i3cm-org/i3cm-base:v0.12.x`, change them to `i3cm-kernel`: 0.12.4 also publishes the
+>   kernel as `ghcr.io/i3cm-org/i3cm-base:v0.12.4` (same digest, signed), the last release under
+>   that name. Tags carry the `v` (`v0.12.4`); an example without it never existed as a tag.
+> * **No volumes in the image.** The kernel image no longer declares
+>   `VOLUME /var/lib/i3cm/modules /var/lib/i3cm/data`: a setup that relied on the anonymous
+>   volumes Docker created for it (a `docker run` without `-v` for these paths) loses the modules
+>   directory and the file store with the next container. Before the upgrade, find them with
+>   `docker inspect <container> --format '{{json .Mounts}}'` and mount them by name
+>   (`-v <volume name>:/var/lib/i3cm/modules`, the same for `data`). The compose files always
+>   mounted named volumes; for volumes they are not affected.
+> * **The UI is an image.** Up to 0.12.3 the `web` service of `compose.ui.yaml` was
+>   `nginx:1.27-alpine` with `ui/` and `nginx.conf` mounted from the checkout, so a `git pull`
+>   changed it at once. Now it is built from the checkout (or pulled as `i3cm-ui`): upgrade with
+>   `docker compose -f deploy/compose.ui.yaml up -d --build` (with the offer files, if you use
+>   an online office), otherwise the old UI keeps running against the new kernel. It listens on
+>   port 8080 instead of 80: a proxy or port mapping that pointed at port 80 of the web container
+>   points at 8080 (`I3CM_UI_PORT` of `compose.ui.yaml` already does). `docker run` users set
+>   `I3CM_KERNEL_URL` instead of editing `nginx.conf`.
+> * **Both containers run read-only.** The compose files now run `server` and `web` with a
+>   read-only root file system, no capabilities and a tmpfs on `/tmp`; `web` runs as uid 101.
+>   Check your own overrides: a server override that writes outside `/tmp` and the two volumes
+>   fails; a `web` override that mounts its own template with `listen 80` or files into
+>   `/etc/nginx/conf.d` no longer works (the image reads only the templates in
+>   `/etc/nginx/templates`, written to `/tmp/nginx` at start, and listens above 1024).
+> * **`GET /health` is unchanged** (200, the text `ok`); counts for monitoring come with
+>   `?format=json`.
+> * **Mandatory modules.** The module sync activates modules that become mandatory, with the
+>   modules they require, in every tenant at the start, without a command of your own. Tenants in
+>   which one stayed held show in `GET /v1/operator/modules/sync` and in the `failed` count of
+>   `GET /health?format=json`.
 
 > **To 0.12.4: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` alone no longer
 > admits packages without a trusted signature. On a development instance that runs unsigned (or
@@ -634,7 +732,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (among them `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy; `?format=json` for sync counts); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (among them `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

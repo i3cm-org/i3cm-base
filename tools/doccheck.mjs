@@ -95,7 +95,7 @@ for (const d of docs) {
     if (n === "i3cm-bin") continue; // directory name in examples
     if (["i3cm-theme", "i3cm-changed"].includes(n)) continue; // events of the frame
     if (["i3cm-runner", "i3cm-drone", "i3cm-start"].includes(n)) continue; // programs of other projects (drones, starter), not of the kernel
-    if (/^i3cm-(base|org|server|core|store|api|client|tools|cli|wasm|loadtest|text|sdk|tasks|dms|mail|studio|example|registry|ui|module)$/.test(n)) continue;
+    if (/^i3cm-(base|org|server|core|store|api|client|tools|cli|wasm|loadtest|text|sdk|tasks|dms|mail|studio|example|registry|ui|module|kernel)$/.test(n)) continue;
     checked.commands.add(n);
     const tool = n.slice(5);
     if (!cliNames.has(n) && !tools.has(tool) && tool !== "links") problems.push(`${where}: program name ${n} is not handled`);
