@@ -4,6 +4,15 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.5 (unreleased)
+
+- **Search in the browser:** the header of the UI has a search field. Enter shows the hits of
+  `GET /v1/search` instead of tree and detail pane (address `#s=<words>`), each with the icon,
+  name, type, description, fields and views of its default view and the snippet with the matches
+  marked; "More results" pages with `I3cm-Next`, a click opens the object. `/` focuses the field,
+  Escape clears it. Empty answers and errors (refused query, no right, signed out) are shown in
+  place, in English and German ([ui.md](docs/developer/ui.md#search)).
+
 ## 0.12.4 (2026-12-09)
 
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and

@@ -1,0 +1,175 @@
+// The search field and its hits: request, rendering from the default views, empty answers,
+// errors, paging, opening an object, keyboard.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { fakeApi, installDom, settle } from "../lib/testing.js";
+import { searchPath, nextMarker, hitView, snippetParts, searchMessage, focusesSearch } from "../lib/search.js";
+
+const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
+const ID2 = "0e5a3c1b-2d4f-4a6b-8c9d-1e2f3a4b5c6d";
+const HIT = {
+  id: ID, types: ["wiki:Page"], rank: 0.42, displayName: "Garden", snippet: "The **zucchini** grows fast.", truncated: false,
+  defaultViews: [{
+    type: "wiki:Page", icon: "/v1/ui/modules/wiki/icons/page.svg", displayName: "Garden (wiki)", description: "A page about *plants*.",
+    views: [{ aspect: "wiki:pages", label: "Pages", node: `o:${ID}`, href: `#a=wiki:pages&n=o:${ID}` }, { label: "evil", href: "javascript:alert(1)" }],
+    fields: [{ key: "author", label: "Author", value: "Ada" }], provider: null,
+  }],
+};
+
+test("the request: query trimmed, page size, the marker of the next page", () => {
+  assert.equal(searchPath({ q: "  rechnung mai " }), "/v1/search?q=rechnung+mai&limit=20");
+  assert.equal(searchPath({ q: "a&b", after: "xyz", limit: 5 }), "/v1/search?q=a%26b&limit=5&after=xyz");
+  assert.equal(nextMarker(new Map([["i3cm-next", "m2"]])), "m2");
+  assert.equal(nextMarker(new Map()), null);
+});
+
+test("a hit shows what its default view declares; the hit itself stands in without one", () => {
+  const v = hitView(HIT);
+  assert.equal(v.title, "Garden (wiki)");
+  assert.equal(v.type, "wiki:Page");
+  assert.equal(v.icon, "/v1/ui/modules/wiki/icons/page.svg");
+  assert.equal(v.href, `#a=_id&n=o:${ID}`);
+  assert.deepEqual(v.views, [{ label: "Pages", href: `#a=wiki:pages&n=o:${ID}` }], "only frame addresses become links");
+  assert.deepEqual(v.fields, [{ label: "Author", value: "Ada" }]);
+  assert.equal(v.room, null, "no room unless the hit names one");
+  const bare = hitView({ id: ID2, types: ["dms:Doc"], displayName: "Scan", snippet: "", defaultViews: [] });
+  assert.deepEqual([bare.title, bare.type, bare.icon, bare.views.length], ["Scan", "dms:Doc", null, 0]);
+  assert.equal(hitView({ id: ID2, roomName: "Finance" }).room, "Finance");
+  assert.equal(hitView({ id: ID2, defaultViews: [{ icon: "https://evil/x.svg" }] }).icon, null, "icons only from the API");
+  assert.equal(hitView({ id: "not-an-id" }).href, null);
+});
+
+test("the snippet marks the matches the server put between **", () => {
+  assert.deepEqual(snippetParts("The **zucchini** grows **fast**."), [
+    { text: "The ", mark: false }, { text: "zucchini", mark: true }, { text: " grows ", mark: false }, { text: "fast", mark: true }, { text: ".", mark: false },
+  ]);
+  assert.deepEqual(snippetParts(""), []);
+});
+
+test("errors in plain words: not signed in, not allowed, a refused query with its hint", () => {
+  assert.equal(searchMessage({ status: 401 })[0], "Sign in again to search.");
+  assert.equal(searchMessage({ status: 403, hint: "ask an administrator" })[1], "ask an administrator");
+  assert.deepEqual(searchMessage({ status: 400, description: "too many words", hint: "use at most 32" }), ["too many words", "use at most 32"]);
+});
+
+test("/ focuses the field only when no field has the focus", () => {
+  assert.equal(focusesSearch({ key: "/" }, { localName: "body" }), true);
+  assert.equal(focusesSearch({ key: "/" }, { localName: "input" }), false);
+  assert.equal(focusesSearch({ key: "/" }, { localName: "textarea" }), false);
+  assert.equal(focusesSearch({ key: "/" }, { localName: "fluent-text-input" }), false);
+  assert.equal(focusesSearch({ key: "/" }, { localName: "div", isContentEditable: true }), false);
+  assert.equal(focusesSearch({ key: "/", ctrlKey: true }, { localName: "body" }), false);
+  assert.equal(focusesSearch({ key: "a" }, { localName: "body" }), false);
+});
+
+// ---- components ----
+installDom();
+await import("../components/search.js");
+/** All text below an element (the test DOM keeps textContent of a parent from the time of append). */
+const text = (e) => (e?.children ?? []).map((c) => (typeof c === "string" ? c : c?.children?.length ? text(c) : c?.textContent ?? "")).join("");
+/** Elements below e whose class list contains cls. */
+const all = (e, cls) => { const out = []; const walk = (x) => { for (const c of x?.children ?? []) if (typeof c === "object") { if ((c.getAttribute?.("class") ?? "").split(" ").includes(cls)) out.push(c); walk(c); } }; walk(e); return out; };
+const one = (e, cls) => all(e, cls)[0];
+const results = (api) => {
+  const r = document.createElement("base-search-results");
+  Object.assign(r, { api, t: (s) => s, describe: (md) => `[${md}]` });
+  return r;
+};
+
+test("a query renders its hits from the default views, with snippet and fields", async () => {
+  const api = fakeApi({ "GET /v1/search?q=zucchini&limit=20": { body: { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Scan", snippet: "", defaultViews: [] }], total: 2, ranked: "full", complete: true } } });
+  const r = results(api);
+  r.query = "zucchini";
+  await settle();
+  assert.equal(api.calls.length, 1);
+  assert.equal(api.calls[0].path, "/v1/search?q=zucchini&limit=20");
+  const hits = all(r, "sr-hit");
+  assert.equal(hits.length, 2);
+  assert.equal(text(one(hits[0], "sr-title")), "Garden (wiki)");
+  assert.equal(one(hits[0], "sr-title").getAttribute("href"), `#a=_id&n=o:${ID}`);
+  assert.equal(text(one(hits[0], "sr-type")), "wiki:Page");
+  assert.equal(text(one(hits[0], "sr-desc")), "[A page about *plants*.]", "the description goes through the description renderer");
+  const snippet = one(hits[0], "sr-snippet");
+  assert.equal(text(snippet), "The zucchini grows fast.");
+  assert.equal(snippet.querySelector("mark").textContent, "zucchini");
+  assert.ok(text(one(hits[0], "sr-fields")).includes("Ada"));
+  assert.equal(all(one(hits[0], "sr-views"), "link").length, 1);
+  assert.equal(text(one(hits[1], "sr-title")), "Scan");
+  assert.equal(one(hits[1], "sr-snippet"), undefined);
+  assert.equal(text(one(r, "sr-status")), "2 results");
+  assert.equal(one(r, "sr-more"), undefined, "no next page, no button");
+});
+
+test("an empty result says so", async () => {
+  const r = results(fakeApi({ "GET /v1/search?q=nothing&limit=20": { body: { hits: [], total: 0, ranked: "full", complete: true } } }));
+  r.query = "nothing";
+  await settle();
+  assert.equal(all(r, "sr-hit").length, 0);
+  assert.equal(text(one(r, "sr-status")), "No results for “nothing”.");
+});
+
+test("an error is shown with its hint; 401 and 403 in plain words", async () => {
+  const r = results(fakeApi({ "GET /v1/search?q=a&limit=20": { status: 400, body: { error_id: "search.too_many_terms", description: "too many words", hint: "use at most 32 words" } } }));
+  r.query = "a";
+  await settle();
+  const err = one(r, "sr-error");
+  assert.equal(err.getAttribute("role"), "alert");
+  assert.equal(text(err), "too many wordsuse at most 32 words");
+  for (const [status, msg] of [[401, "Sign in again to search."], [403, "You may not search here."]]) {
+    const x = results(fakeApi({ "GET /v1/search?q=b&limit=20": { status, body: { error_id: "rights.denied" } } }));
+    x.query = "b";
+    await settle();
+    assert.ok(text(one(x, "sr-error")).startsWith(msg));
+    assert.equal(all(x, "sr-hit").length, 0);
+  }
+});
+
+test("clicking a hit opens the object at its stable address", async () => {
+  const r = results(fakeApi({ "GET /v1/search?q=zucchini&limit=20": { body: { hits: [HIT], total: 1 } } }));
+  const opened = [];
+  r.addEventListener("open", (ev) => opened.push(ev.detail));
+  r.query = "zucchini";
+  await settle();
+  let prevented = false;
+  one(r, "sr-title").dispatchEvent({ type: "click", preventDefault: () => (prevented = true) });
+  assert.deepEqual(opened, [{ id: ID, href: `#a=_id&n=o:${ID}` }]);
+  assert.ok(prevented, "the frame sets the address itself");
+  assert.equal(text(one(r, "sr-status")), "1 result");
+});
+
+test("more results follow the marker of I3cm-Next", async () => {
+  const api = fakeApi({
+    "GET /v1/search?q=zucchini&limit=20": { body: { hits: [HIT], totalAtLeast: 10000, ranked: "partial", complete: false, progress: 40 }, headers: { "i3cm-next": "p2" } },
+    "GET /v1/search?q=zucchini&limit=20&after=p2": { body: { hits: [{ ...HIT, id: ID2 }], totalAtLeast: 10000 } },
+  });
+  const r = results(api);
+  r.query = "zucchini";
+  await settle();
+  assert.ok(text(one(r, "sr-status")).startsWith("More than 10000 results"));
+  assert.ok(text(one(r, "sr-status")).includes("40 %"), "a note while the index is built");
+  one(r, "sr-more").dispatchEvent({ type: "click" });
+  await settle();
+  assert.equal(api.calls[1].path, "/v1/search?q=zucchini&limit=20&after=p2");
+  assert.equal(all(r, "sr-hit").length, 2);
+  assert.equal(one(r, "sr-more"), undefined, "the last page has no marker");
+});
+
+test("the field: a labelled search form, Enter searches, Escape clears", async () => {
+  const f = document.connect(document.createElement("base-search"));
+  f.t = (s) => (s === "Search objects" ? "Objekte durchsuchen" : s);
+  const form = f.querySelector("form");
+  assert.equal(form.getAttribute("role"), "search");
+  const label = f.querySelector("label");
+  assert.equal(label.getAttribute("for"), "search-q");
+  assert.equal(label.textContent, "Objekte durchsuchen");
+  const asked = [];
+  f.addEventListener("query", (ev) => asked.push(ev.detail));
+  f.value = "  ";
+  form.dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.deepEqual(asked, [], "an empty query is not sent");
+  f.value = " zucchini ";
+  form.dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.deepEqual(asked, ["zucchini"]);
+  f.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(f.value, "");
+});

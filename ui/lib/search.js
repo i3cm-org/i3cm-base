@@ -1,0 +1,76 @@
+// Full-text search in the frame: the request of GET /v1/search and what a hit shows (pure, no DOM).
+//   searchPath({ q, after, limit })  the path of one page of hits
+//   hitView(hit)                     title, type, icon, description, fields, views, snippet of a hit
+//   snippetParts(snippet)            the snippet as [{ text, mark }] (matches between `**`)
+//   searchMessage(e)                 [text, hint] of an error answer, for people
+//   focusesSearch(ev, active)        whether a key press `/` should move the focus to the field
+import { objectHref } from "./i3cm-ui.js";
+
+/** Hits per page (the endpoint allows 1 to 100). */
+export const SEARCH_PAGE = 20;
+
+/** The path of one page of hits; `after` is the marker of `I3cm-Next` from the previous page. */
+export function searchPath({ q, after = null, limit = SEARCH_PAGE }) {
+  const p = new URLSearchParams({ q: String(q ?? "").trim(), limit: String(limit) });
+  if (after) p.set("after", after);
+  return `/v1/search?${p}`;
+}
+
+/** The marker of the next page in an answer's headers (Headers or a Map), or null at the end. */
+export function nextMarker(headers) {
+  const v = headers?.get?.("i3cm-next");
+  return v ? String(v) : null;
+}
+
+const ICON_PATH = /^\/v1\/ui\/modules\/[A-Za-z0-9._~\/%-]+$/;
+const VIEW_HREF = /^#a=[^&\s]+&n=[^\s]*$/;
+
+/**
+ * What a hit shows, from its default view: the first entry of `defaultViews` (the server orders
+ * them by icon weight) gives title, type, icon, description, fields and views; without one the
+ * hit's own display name and types stand in. `href` is the frame's stable address of the object.
+ * The room comes from the hit where the endpoint names one (`roomName`, else none).
+ */
+export function hitView(hit) {
+  const entry = Array.isArray(hit?.defaultViews) ? hit.defaultViews.find((e) => e && typeof e === "object") : null;
+  const types = Array.isArray(hit?.types) ? hit.types.filter((t) => typeof t === "string") : [];
+  let href = null;
+  try { href = objectHref(hit?.id); } catch {}
+  return {
+    id: hit?.id ?? null,
+    href,
+    title: entry?.displayName || hit?.displayName || (hit?.id ? String(hit.id).slice(0, 8) : ""),
+    type: entry?.type || types[0] || "",
+    icon: typeof entry?.icon === "string" && ICON_PATH.test(entry.icon) ? entry.icon : null,
+    description: typeof entry?.description === "string" ? entry.description : "",
+    fields: Array.isArray(entry?.fields) ? entry.fields.filter((f) => f && f.label != null && f.value != null).map((f) => ({ label: String(f.label), value: String(f.value) })) : [],
+    views: Array.isArray(entry?.views) ? entry.views.filter((v) => typeof v?.href === "string" && VIEW_HREF.test(v.href)).map((v) => ({ label: String(v.label ?? v.aspect ?? ""), href: v.href })) : [],
+    room: typeof hit?.roomName === "string" && hit.roomName ? hit.roomName : null,
+    snippet: typeof hit?.snippet === "string" ? hit.snippet : "",
+  };
+}
+
+/** The snippet as parts: the matches the server put between `**` are marked, the rest is text. */
+export function snippetParts(snippet) {
+  return String(snippet ?? "").split("**").map((text, i) => ({ text, mark: i % 2 === 1 })).filter((p) => p.text);
+}
+
+/**
+ * The text of an error answer for the result list, with the frame's texts `T`: not signed in (401)
+ * and not allowed (403) in plain words, a query the endpoint refuses (400) with its description and
+ * hint, anything else with its message.
+ */
+export function searchMessage(e, T = (s) => s) {
+  if (e?.status === 401) return [T("Sign in again to search."), null];
+  if (e?.status === 403) return [T("You may not search here."), e.hint ?? null];
+  if (e?.status === 400) return [e.description || e.message || T("The search failed."), e.hint ?? null];
+  return [e?.message || T("The search failed."), e?.hint ?? null];
+}
+
+/** `/` focuses the search field unless a field, an editor or a control has the focus already. */
+export function focusesSearch(ev, active) {
+  if (ev?.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+  const tag = String(active?.localName ?? active?.tagName ?? "").toLowerCase();
+  if (["input", "textarea", "select"].includes(tag) || /^fluent-(text|textarea|combobox|dropdown)/.test(tag)) return false;
+  return !active?.isContentEditable;
+}
