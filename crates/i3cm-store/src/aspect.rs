@@ -33,6 +33,8 @@ const TAB_READ_PARALLEL: usize = 8;
 
 /// Entries of a directory up to which `pathName` is computed (the complete listing is needed).
 pub const MAX_PATH_NAMED: usize = 10_000;
+/// Objects whose names are read in one go for the path names of a listing.
+const NAMES_CHUNK: usize = 2_000;
 
 /// Built-in view: every object by its id (the stable address; the root lists nothing).
 pub const VIEW_ID: &str = "_id";
@@ -939,7 +941,8 @@ impl Store {
             names = Some(Some(Self::path_names_of(&out)));
         }
         Self::set_names(&mut out);
-        if path_names {
+        // an empty page has nothing to name: the listing is not read
+        if path_names && !out.is_empty() {
             let names = match names {
                 Some(n) => n,
                 None => self.path_names_below(ctx, &nav, aspect, node, lang, MAX_PATH_NAMED).await?,
@@ -1679,6 +1682,12 @@ impl Store {
     /// Names in paths of the entries below `node` from its complete listing (see
     /// [`Self::path_names_of`]); `None` when it has more than `max` entries.
     async fn path_names_below(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str, max: usize) -> Result<Option<HashMap<String, String>>> {
+        // a level of objects: ids and names set-based, no object read one by one
+        if let Some(listing) = self.object_level_names(ctx, aspect, node, lang, max).await? {
+            let Some(mut all) = listing else { return Ok(None) };
+            Self::set_names(&mut all);
+            return Ok(Some(Self::path_names_of(&all)));
+        }
         let mut all: Vec<NodeOut> = vec![];
         let mut offset = 0;
         loop {
@@ -1696,6 +1705,148 @@ impl Store {
         }
         Self::set_names(&mut all);
         Ok(Some(Self::path_names_of(&all)))
+    }
+
+    /// The complete listing of a level of a module aspect that lists objects (the root or a
+    /// group at full depth), with the names only: the ids in one query (rights and view filter
+    /// as in [`Self::group_level`]), the names by [`Self::object_names`]. `None` for any other
+    /// level, `Some(None)` when it has more than `max` entries (nothing else is read then).
+    async fn object_level_names(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str, max: usize) -> Result<Option<Option<Vec<NodeOut>>>> {
+        if is_builtin(aspect) {
+            return Ok(None);
+        }
+        let a = self.aspect_def(aspect)?;
+        let prefix = match parse_node(node)? {
+            NodeRef::Root => vec![],
+            NodeRef::Group(keys) => keys,
+            _ => return Ok(None),
+        };
+        let cols = self.group_cols(a)?;
+        if prefix.len() != cols.len() {
+            return Ok(None);
+        }
+        let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
+        if access.is_empty() {
+            return Ok(Some(Some(vec![])));
+        }
+        let def = self.model.require_type(&a.entry.type_name)?;
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        let conds = self.group_conds(ctx, a, &cols, &prefix, &mut params)?;
+        let from = Self::entry_from(def);
+        let branches = self.rights_branches(&access, ctx, &mut params)?;
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
+        // one more than `max` tells that the listing is longer
+        let cap = if max == usize::MAX { String::new() } else { format!(" LIMIT {}", max + 1) };
+        let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id{cap})")).collect();
+        let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id{cap}", parts.join(" UNION "));
+        let c = self.client().await?;
+        crate::read::trip();
+        let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        if ids.len() > max {
+            return Ok(Some(None));
+        }
+        let mut all = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(NAMES_CHUNK) {
+            all.extend(self.object_names(&**c, ctx, a, chunk, lang).await?);
+        }
+        Ok(Some(Some(all)))
+    }
+
+    /// The entries of objects of aspect `a` with display and fallback names exactly as
+    /// [`Self::object_out`] gives them (from the parts the caller may read), in the order of
+    /// `ids`, without size, time or inode: one query for the carried types, one per part type and
+    /// one for upload file names, whatever the number of objects. Objects the caller cannot read
+    /// are left out.
+    async fn object_names<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, a: &AspectDef, ids: &[Uuid], lang: &str) -> Result<Vec<NodeOut>> {
+        use std::collections::BTreeMap;
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        // the carried types (types of inactive modules do not exist for the tenant)
+        crate::read::trip();
+        let rows = c
+            .query("SELECT object_id, type_name, implied FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NULL", &[&ctx.tenant, &ids])
+            .await
+            .map_err(db)?;
+        let mut carried: HashMap<Uuid, BTreeMap<String, bool>> = HashMap::new();
+        for r in &rows {
+            let t: String = r.get(1);
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            carried.entry(r.get(0)).or_default().insert(t, r.get(2));
+        }
+        // the readable parts: one query per part type for all objects
+        let mut tables_of: HashMap<Uuid, BTreeSet<String>> = HashMap::new();
+        let mut by_part: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+        for (id, set) in &carried {
+            let tables = self.model.table_types(&set.keys().cloned().collect());
+            for t in &tables {
+                by_part.entry(t.clone()).or_default().push(*id);
+            }
+            tables_of.insert(*id, tables);
+        }
+        let me = ctx.me();
+        let mut readable: HashMap<Uuid, HashMap<String, Map<String, Value>>> = HashMap::new();
+        for (t, part_ids) in &by_part {
+            let mut got = self.rows_json_readable(c, ctx, part_ids, t).await?;
+            // the caller may always read the login parts of its own object
+            if part_ids.contains(&me) && self.model.is_a(t, "base:Carrier") && !got.contains_key(&me) {
+                got.extend(self.rows_json(c, ctx.tenant, &[me], t).await?);
+            }
+            for (id, attrs) in got {
+                readable.entry(id).or_default().insert(t.clone(), attrs);
+            }
+        }
+        // the stored upload file name, for objects whose content part is readable
+        let with_content: Vec<Uuid> = ids
+            .iter()
+            .filter(|id| {
+                let (Some(tables), Some(parts)) = (tables_of.get(id), readable.get(id)) else { return false };
+                tables.iter().any(|t| self.model.type_def(t).is_some_and(|d| d.content.is_some()) && parts.contains_key(t))
+            })
+            .copied()
+            .collect();
+        let mut files: HashMap<Uuid, Value> = HashMap::new();
+        if !with_content.is_empty() {
+            crate::read::trip();
+            for r in c
+                .query("SELECT object_id, to_jsonb(filename) FROM content WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL", &[&ctx.tenant, &with_content])
+                .await
+                .map_err(db)?
+            {
+                let f: Option<Value> = r.get(1);
+                if let Some(f) = f.filter(|f| !f.is_null()) {
+                    files.insert(r.get(0), f);
+                }
+            }
+        }
+        let mut out = vec![];
+        for id in ids {
+            let (Some(set), Some(tables), Some(parts)) = (carried.get(id), tables_of.get(id), readable.get(id)) else { continue };
+            // the types the object shows as (as in its view): an own or supertype part readable
+            let shown: Vec<(&String, bool)> = set.iter().filter(|(t, _)| self.model.ancestors(t).iter().any(|x| parts.contains_key(&x.name))).map(|(t, i)| (t, *i)).collect();
+            let names: BTreeSet<String> = shown.iter().map(|(t, _)| (*t).clone()).collect();
+            let t = self.model.aspect_node(a, &names).map(|(t, _)| t).or_else(|| shown.iter().find(|(_, implied)| !implied).map(|(t, _)| (*t).clone())).unwrap_or_default();
+            let mut attrs = Map::new();
+            for p in tables {
+                if let Some(x) = parts.get(p) {
+                    attrs.extend(x.clone());
+                }
+            }
+            if let Some(f) = files.get(id) {
+                attrs.insert("_content.filename".into(), f.clone());
+            }
+            for anc in self.model.ancestors(&t) {
+                for x in &anc.attributes {
+                    attrs.entry(x.name.clone()).or_insert_with(|| Value::String(String::new()));
+                }
+            }
+            let (n, d) = self.i18n.names_in(Some(&a.name), lang, &t, &attrs);
+            let fallback_display = self.i18n.fallback_in(Some(&a.name), lang, &t, &attrs);
+            out.push(NodeOut { node: format!("o:{id}"), file: false, display_name: n, display_description: d, count: None, type_name: Some(t), id: Some(*id), fallback_display, ..Default::default() });
+        }
+        Ok(out)
     }
 
     /// The name in paths of a node in the directory of its parent node (`None` for the top of the

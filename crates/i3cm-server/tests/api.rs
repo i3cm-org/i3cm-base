@@ -4695,6 +4695,48 @@ async fn path_names_match_the_file_system() {
     }
 }
 
+/// A page of children with `pathName` asks the database a number of times that does not grow
+/// with the listing: the names of the whole listing come from a set-based read, not from one
+/// object read per child, and they are the names the complete listing gives.
+#[tokio::test]
+async fn aspect_pages_do_not_read_every_child() {
+    let env = env().await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let mut trips = vec![];
+    let mut made = 0;
+    for total in [40usize, 240] {
+        let mut o = Order::new();
+        for i in made..total {
+            // seven subjects only: the plain names collide and take ` ~2`, ` ~3`, …
+            o.create(&format!("m{i}"), None, json!({"sample:Mail": {"receivedAt": "2026-10-03T10:00:00+01:00", "sender": "bob@example.org", "subject": format!("Plan {}", i % 7)}}));
+        }
+        env.admin.order(&o).await.unwrap();
+        made = total;
+        let day = env.store.aspect_children(&ctx, "sample:mailbox", "", "en").await.unwrap().into_iter().find(|n| n.name == "2026-10-03").expect("the day");
+        let all = env.store.aspect_children(&ctx, "sample:mailbox", &day.node, "en").await.unwrap();
+        assert_eq!(all.len(), total);
+        for offset in [10, 35] {
+            let page = i3cm_store::aspect::Page { offset, limit: Some(5), after: None };
+            let (kids, t) = i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+            let kids = kids.unwrap();
+            assert_eq!(kids.len(), 5);
+            for k in &kids {
+                let whole = all.iter().find(|x| x.node == k.node).expect("in the complete listing");
+                assert!(k.path_name.is_some(), "{k:?}");
+                assert_eq!(k.path_name, whole.path_name, "the name of the complete listing");
+            }
+            trips.push(t);
+        }
+        // an empty page reads nothing for names
+        let page = i3cm_store::aspect::Page { offset: total as i64, limit: Some(5), after: None };
+        let (kids, t) = i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+        assert!(kids.unwrap().is_empty());
+        assert!(t < 10, "an empty page asked the database {t} times");
+    }
+    println!("trips per page of 5: 40 children {:?}, 240 children {:?}", &trips[..2], &trips[2..]);
+    assert!(trips[2] <= trips[0] + 10 && trips[3] <= trips[1] + 10, "six times the children must not cost a read per child: {trips:?}");
+}
+
 /// Parts of the same type nest at most four levels below the topmost whole of that type.
 #[tokio::test]
 async fn parts_of_the_same_type_nest_four_levels() {
