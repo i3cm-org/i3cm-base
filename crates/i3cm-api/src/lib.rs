@@ -596,19 +596,25 @@ fn svg_policy(resp: &mut Response) {
     resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("default-src 'none'; sandbox"));
 }
 
-/// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
-/// over the caller's list (`If-None-Match` answers 304).
-/// Liveness, without a token: always 200 while the server runs. `{"status": "ok"}`, and while
-/// the start's module sync of the tenants runs, `syncing` with how many are done, waiting and
-/// failed (from memory, never from the database: it answers also with the pool exhausted).
-async fn health(State(s): State<Store>) -> Json<Value> {
-    let mut v = json!({"status": "ok"});
+/// Liveness, without a token: always 200 while the server runs. The body is the text `ok`, as
+/// before; `?format=json` asks for `{"status": "ok", "failed": n}` instead, where `failed` counts
+/// the tenants whose last sync in this process failed as a whole or held a module, and while the
+/// start's module sync of the tenants runs, `syncing` with how many of them are done, waiting and
+/// failed. Counts only, no names; from memory, never from the database: it answers also with the
+/// pool exhausted.
+async fn health(State(s): State<Store>, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    if q.get("format").map(String::as_str) != Some("json") {
+        return "ok".into_response();
+    }
+    let mut v = json!({"status": "ok", "failed": s.sync_failing()});
     if let Some(p) = s.sync_progress() {
         v["syncing"] = p;
     }
-    Json(v)
+    Json(v).into_response()
 }
 
+/// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
+/// over the caller's list (`If-None-Match` answers 304).
 async fn ui_pages(State(s): State<Store>, h: HeaderMap) -> R<Response> {
     let r = auth(&s, &h).await?;
     let facts = s.page_facts(&r.ctx).await?;

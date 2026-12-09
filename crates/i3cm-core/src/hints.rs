@@ -190,6 +190,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("instance.no_generation", "start the instance again; if it keeps failing, check the server_generation sequence of the database"),
     ("worker.out_of_memory", "give the worker smaller inputs; work that needs more memory belongs in a drone"),
     ("module.requires_inactive", "activate the modules this one requires first"),
+    ("module.requirement_held", "the module it requires (requires) is held in this tenant; fix the cause of that module's failure, then the operator repeats the sync with POST /v1/operator/modules/sync, which sets up both"),
     ("module.too_many_uploads", "split the work into several orders or let a drone upload the files"),
     ("module.trap", "the module code failed; report it to the module's authors"),
     ("module.unknown_carrier", "use a carrier the module declares"),

@@ -1387,4 +1387,23 @@ mod mandatory_tests {
         assert!(m.is_default_module("contacts") && !m.is_default_module("crm"));
         assert!(m.is_default_module_in("crm", true) && !m.is_default_module_in("devtool", false));
     }
+
+    #[test]
+    fn a_cycle_in_requires_ends_the_chain() {
+        use Mandatory::*;
+        let modules = vec![
+            module("base", &[], No, false),
+            module("ringa", &["base", "ringb"], Yes, false),
+            module("ringb", &["base", "ringc"], No, false),
+            module("ringc", &["base", "ringa"], No, false),
+            module("selfish", &["base", "selfish"], No, false),
+            module("usesselfish", &["selfish"], Yes, false),
+            module("outside", &["ringa"], No, false),
+        ];
+        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []})).unwrap();
+        let m = Model::new(c).unwrap();
+        let set = m.default_modules_in(false).into_iter().collect::<Vec<_>>();
+        assert_eq!(set, vec!["base", "ringa", "ringb", "ringc", "selfish", "usesselfish"]);
+        assert!(!m.is_default_module("outside"));
+    }
 }

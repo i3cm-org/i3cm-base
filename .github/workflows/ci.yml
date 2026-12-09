@@ -2,10 +2,15 @@
 # on every push, without publishing them: the kernel image ghcr.io/i3cm-org/i3cm-kernel
 # (deploy/Dockerfile) and the UI image ghcr.io/i3cm-org/i3cm-ui (deploy/ui/Dockerfile), each for
 # linux/amd64 and linux/arm64 in one index. The job image-smoke runs the kernel image as operators
-# are told to (read-only, no capabilities, mounted volumes only).
+# are told to (read-only, no capabilities, mounted volumes only) and the UI image in front of it.
 # On a tag v<x.y.z> the release jobs push both images to ghcr.io by digest, sign them with cosign
 # (cosign.pub) and attach the release, only after the checks passed. For 0.12.4 only, the kernel
 # image is also published under its old name ghcr.io/i3cm-org/i3cm-base (same digest, signed).
+# A pre-release tag v<x.y.z>-<pre> (e.g. v0.12.4-rc.1, a probe before the real tag) runs the same
+# path: every image gets only that tag, and the GitHub release is a pre-release, never the latest.
+# The packages i3cm-kernel and i3cm-ui are created private by their first push: an owner of the
+# i3cm-org organisation makes each public once (package settings, change visibility), right after
+# the first tag run, before the release is announced.
 name: ci
 
 on:
@@ -19,7 +24,7 @@ permissions:
 
 jobs:
   ci:
-    uses: i3cm-org/.github/.github/workflows/push.yml@a7495a48910e715169e766f96eb98ed52537f68f  # several images per run: pinned
+    uses: i3cm-org/.github/.github/workflows/push.yml@b4a0d790d31f0539e6f4e17aaf4749483589a9ad  # several images per run: pinned
     with:
       kind: rust-workspace
       public: true
@@ -48,7 +53,7 @@ jobs:
       timeout-minutes: 150
 
   ui:
-    uses: i3cm-org/.github/.github/workflows/push.yml@a7495a48910e715169e766f96eb98ed52537f68f  # several images per run: pinned
+    uses: i3cm-org/.github/.github/workflows/push.yml@b4a0d790d31f0539e6f4e17aaf4749483589a9ad  # several images per run: pinned
     with:
       kind: image
       public: true
@@ -63,6 +68,7 @@ jobs:
   # system, no capabilities, no-new-privileges, user 10001, a tmpfs on /tmp and the two mounted
   # volumes. GET /health answers, the container has no anonymous volume, the same image runs
   # init-tenant as a command, and the label org.i3cm.kernel.features equals GET /v1/version.
+  # Then the UI image in front of it.
   image-smoke:
     if: github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
@@ -110,18 +116,54 @@ jobs:
           served=$(curl -fsS http://127.0.0.1:8480/v1/version | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["features"]))')
           [ "$label" = "$served" ] || { echo "::error::label org.i3cm.kernel.features '$label' differs from GET /v1/version '$served'"; exit 1; }
           [ "$(docker image inspect i3cm-kernel:smoke --format '{{index .Config.Labels "org.i3cm.role"}}')" = kernel ]
+          # the JSON form of /health
+          curl -fsS 'http://127.0.0.1:8480/health?format=json' | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v); assert v["status"] == "ok" and v["failed"] == 0'
           docker logs smoke-kernel 2>&1 | tail -20
+      # The UI image (linux/amd64) in front of the running kernel, as compose.ui.yaml runs it:
+      # read-only, no capabilities, user 101, port 8080. A kernel address with a path stops its
+      # start; the page, its policy header and the API through the proxy answer.
+      - name: Run the UI image in front of the kernel
+        run: |
+          docker build -f deploy/ui/Dockerfile -t i3cm-ui:smoke .
+          [ "$(docker image inspect i3cm-ui:smoke --format '{{index .Config.Labels "org.i3cm.role"}}')" = ui ]
+          [ "$(docker image inspect i3cm-ui:smoke --format '{{json .Config.Volumes}}')" = null ] || { echo "::error::the UI image declares a VOLUME"; exit 1; }
+          ui() {
+            docker run --network smoke --read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs /tmp "$@"
+          }
+          # a wrong kernel address: the container stops at once with a message
+          if timeout 60 docker run --name smoke-ui-bad --read-only --tmpfs /tmp -e I3CM_KERNEL_URL=http://smoke-kernel:8480/ i3cm-ui:smoke >ui-bad.log 2>&1; then
+            cat ui-bad.log; echo "::error::the UI image started with a kernel address ending in /"; exit 1
+          fi
+          grep -q 'i3cm-ui: I3CM_KERNEL_URL' ui-bad.log || { cat ui-bad.log; echo "::error::no message about I3CM_KERNEL_URL"; exit 1; }
+          ui -d --name smoke-ui -e I3CM_KERNEL_URL=http://smoke-kernel:8480 -p 127.0.0.1:8090:8080 i3cm-ui:smoke
+          ok=
+          for _ in $(seq 30); do
+            if [ "$(curl -fsS http://127.0.0.1:8090/health 2>/dev/null)" = ok ]; then ok=1; break; fi
+            sleep 1
+          done
+          [ -n "$ok" ] || { docker logs smoke-ui; echo "::error::GET /health through the UI did not answer ok"; exit 1; }
+          # the page from the image, with its policy
+          curl -fsS -D ui-headers.txt -o ui-index.html http://127.0.0.1:8090/
+          grep -qi '^content-security-policy: default-src' ui-headers.txt || { cat ui-headers.txt; echo "::error::no Content-Security-Policy on /"; exit 1; }
+          grep -q 'importmap' ui-index.html || { head -c 400 ui-index.html; echo "::error::/ is not the UI's page"; exit 1; }
+          curl -fsS -o /dev/null http://127.0.0.1:8090/config.json
+          # the API through the proxy: the same answer as from the kernel itself
+          direct=$(curl -fsS http://127.0.0.1:8480/v1/version)
+          proxied=$(curl -fsS http://127.0.0.1:8090/v1/version)
+          [ "$direct" = "$proxied" ] || { echo "::error::GET /v1/version through the UI: '$proxied', from the kernel: '$direct'"; exit 1; }
+          curl -fsS 'http://127.0.0.1:8090/health?format=json' | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+          docker logs smoke-ui 2>&1 | tail -20
       - name: Clean up
         if: always()
         run: |
-          docker rm -f smoke-kernel smoke-db >/dev/null 2>&1 || true
+          docker rm -f smoke-ui smoke-ui-bad smoke-kernel smoke-db >/dev/null 2>&1 || true
           docker volume rm smoke-modules smoke-data >/dev/null 2>&1 || true
           docker network rm smoke >/dev/null 2>&1 || true
 
   release:
     needs: ci
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@a7495a48910e715169e766f96eb98ed52537f68f  # holds the signing step: pinned
+    uses: i3cm-org/.github/.github/workflows/release.yml@b4a0d790d31f0539e6f4e17aaf4749483589a9ad  # holds the signing step: pinned
     permissions:
       contents: write
       packages: write
@@ -144,7 +186,7 @@ jobs:
   release-ui:
     needs: [ci, ui, release]
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@a7495a48910e715169e766f96eb98ed52537f68f  # holds the signing step: pinned
+    uses: i3cm-org/.github/.github/workflows/release.yml@b4a0d790d31f0539e6f4e17aaf4749483589a9ad  # holds the signing step: pinned
     permissions:
       contents: write
       packages: write

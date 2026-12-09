@@ -4,13 +4,15 @@
 #   docker buildx build -f deploy/ui/Dockerfile --platform linux/amd64,linux/arm64 .
 # Runs with a read-only root file system: everything it writes goes to /tmp (mount a tmpfs there).
 # No command of the build runs on the target platform.
+# Base images are pinned by digest (the tag beside it says which line it follows): the same
+# source gives the same layers; to update, resolve the tag's current digest and change both.
 
-FROM --platform=$BUILDPLATFORM busybox:1.37 AS files
+FROM --platform=$BUILDPLATFORM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS files
 COPY ui /ui
 # the tests of the UI are not served
 RUN rm -rf /ui/test
 
-FROM nginxinc/nginx-unprivileged:1.28-alpine
+FROM nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
 COPY deploy/ui/nginx-main.conf /etc/nginx/nginx.conf
 COPY deploy/ui/nginx.conf /etc/nginx/templates/default.conf.template
 COPY deploy/ui/05-i3cm-tmp.sh /docker-entrypoint.d/05-i3cm-tmp.sh

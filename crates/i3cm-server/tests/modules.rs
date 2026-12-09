@@ -1272,9 +1272,11 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
 
 /// A module that a new catalog makes mandatory is activated by the module sync in every existing
 /// tenant, with the modules it requires: their rooms and profiles are written and the module's
-/// `activate` hooks run. While the start's sync runs, the server takes requests, `GET /health`
-/// names it with tenants done, waiting and failed, and a tenant not yet synced answers
-/// `503 tenant.syncing`; a tenant in which the activation fails holds up no other.
+/// `activate` hooks run. While the start's sync runs, the server takes requests,
+/// `GET /health?format=json` names it with tenants done, waiting and failed (plain `GET /health`
+/// stays `ok`), and a tenant not yet synced answers `503 tenant.syncing`; a tenant in which the
+/// activation of a required module fails holds up no other and holds the mandatory module too,
+/// until a later sync succeeds.
 #[test]
 fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_requires() {
     rt().block_on(async {
@@ -1310,9 +1312,13 @@ fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_require
         let http = reqwest::Client::new();
         let health = || {
             let http = http.clone();
-            async move { http.get(format!("http://{addr}/health")).send().await.unwrap().json::<Value>().await.unwrap() }
+            async move { http.get(format!("http://{addr}/health?format=json")).send().await.unwrap().json::<Value>().await.unwrap() }
         };
-        assert_eq!(health().await, json!({"status": "ok"}));
+        let plain = || {
+            let http = http.clone();
+            async move { http.get(format!("http://{addr}/health")).send().await.unwrap().text().await.unwrap() }
+        };
+        assert_eq!(health().await, json!({"status": "ok", "failed": 0}));
         // the start's sync of all tenants; a's sync waits for its lock
         let hold = after.client().await.unwrap();
         hold.execute("SELECT pg_advisory_lock(hashtextextended('i3cm-sync:' || ($1::uuid)::text, 0))", &[&a.tenant]).await.unwrap();
@@ -1320,7 +1326,7 @@ fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_require
             let s = after.clone();
             async move { s.sync_modules_all_with(false).await }
         });
-        let want = json!({"status": "ok", "syncing": {"done": 0, "waiting": 1, "failed": 1}});
+        let want = json!({"status": "ok", "failed": 1, "syncing": {"done": 0, "waiting": 1, "failed": 1}});
         let mut seen = Value::Null;
         for _ in 0..300 {
             seen = health().await;
@@ -1330,13 +1336,14 @@ fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_require
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(seen, want, "b failed (fibu held), a still waits");
+        assert_eq!(plain().await, "ok", "the plain answer stays as it was");
         // a is not synced yet: it answers 503 while the server takes requests
         let r = http.get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&a.token).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 503);
         assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "tenant.syncing");
         hold.execute("SELECT pg_advisory_unlock_all()", &[]).await.unwrap();
         let all = pass.await.unwrap().unwrap();
-        assert_eq!(health().await, json!({"status": "ok"}), "the pass is over");
+        assert_eq!(health().await, json!({"status": "ok", "failed": 1}), "the pass is over, b still holds modules");
         // a: example and fibu are active, set up, and example's activate hook ran
         let sa = all.iter().find(|s| s.tenant == a.tenant).unwrap_or_else(|| panic!("{all:?}"));
         assert!(sa.failed.is_empty(), "{sa:?}");
@@ -1347,14 +1354,25 @@ fn a_module_made_mandatory_is_activated_in_existing_tenants_with_what_it_require
         }
         let r = http.get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&a.token).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        // b: fibu failed and is held, example is active, b is open
+        // b: fibu failed and is held; example, which requires it, is held too and not set up; b is open
         let sb = all.iter().find(|s| s.tenant == b.tenant).unwrap_or_else(|| panic!("{all:?}"));
         assert!(sb.failed.iter().any(|e| e.params.get("module") == Some(&json!("fibu")) && e.params.get("sqlstate") == Some(&json!("23514"))), "{sb:?}");
-        assert!(sb.changes.contains(&"example: version 1.1.0 recorded".to_string()), "{sb:?}");
-        assert!(after.tenant_synced(b.tenant).await.unwrap(), "b opens with fibu held");
-        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='fibu'", &[&b.tenant]).await.unwrap().get(0);
-        assert_eq!(held, 1);
+        assert!(
+            sb.failed.iter().any(|e| e.error_id == "module.requirement_held" && e.params.get("module") == Some(&json!("example")) && e.params.get("requires") == Some(&json!("fibu"))),
+            "{sb:?}"
+        );
+        assert!(!sb.changes.iter().any(|c| c.starts_with("example:")), "{sb:?}");
+        assert!(after.tenant_synced(b.tenant).await.unwrap(), "b opens with fibu and example held");
+        let held: Vec<String> = c.query("SELECT module FROM module_held WHERE tenant_id=$1 ORDER BY module", &[&b.tenant]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        assert_eq!(held, ["example", "fibu"]);
         c.batch_execute("DROP TRIGGER test_refuse_fibu ON profile; DROP FUNCTION test_refuse_fibu();").await.unwrap();
+        // once fibu can be set up, a later sync of b sets up both and /health counts no failure
+        let sb = after.sync_modules(b.tenant).await.unwrap();
+        assert!(sb.failed.is_empty(), "{sb:?}");
+        assert!(sb.changes.contains(&"example: version 1.1.0 recorded".to_string()), "{sb:?}");
+        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&b.tenant]).await.unwrap().get(0);
+        assert_eq!(held, 0);
+        assert_eq!(health().await, json!({"status": "ok", "failed": 0}));
         // a new tenant has both from the start
         let n = after.init_tenant(&format!("nm-n-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         for m in ["example", "fibu"] {

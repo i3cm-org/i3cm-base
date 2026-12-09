@@ -266,7 +266,7 @@ impl Store {
         // module syncs share slots; each holds up to three connections while it runs (the
         // tenant's sync lock, the module's transaction, one for module code), and a reserve of
         // the pool stays for requests
-        let slots = sync_gate::slots_for(pool_size, sync_gate::configured_parallel());
+        let slots = sync_gate::slots_for(pool_size, sync_gate::configured_parallel()?);
         let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
         let gate = Arc::new(sync_gate::SyncGate::new(&model, slots, lock_secs));
         let mut store = Store {
