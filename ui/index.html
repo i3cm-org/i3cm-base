@@ -233,6 +233,45 @@
   .of-options { list-style: none; margin: 4px 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--colorNeutralStroke2); border-radius: 4px; max-width: 520px; }
   .of-options li { padding: 4px 8px; cursor: pointer; } .of-options li:hover, .of-options li:focus { background: var(--colorNeutralBackground1Hover); outline: none; }
   .of-options li[aria-selected="true"] { font-weight: var(--fontWeightSemibold); }
+  /* ---- search: field in the header, hits on the frame's page ---- */
+  base-search { display: block; flex: 0 1 320px; min-width: 140px; }
+  .sb { margin: 0; }
+  .sb-input {
+    width: 100%; font: inherit; padding: 5px 10px; border-radius: var(--borderRadiusMedium, 4px);
+    border: 1px solid transparent; background: var(--colorNeutralBackground1); color: var(--colorNeutralForeground1);
+  }
+  .sb-input::placeholder { color: var(--colorNeutralForeground3); }
+  .sb-input:focus { outline: 2px solid var(--colorStrokeFocus2); outline-offset: 1px; }
+  base-search-results { display: block; max-width: 960px; }
+  base-search-results h2 { margin: 0 0 4px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
+  base-search-results h2:focus { outline: none; }
+  .sr-hint { color: var(--colorNeutralForeground3); }
+  .sr-status { color: var(--colorNeutralForeground3); margin: 0 0 8px; }
+  .sr-notes { list-style: none; margin: 0 0 6px; padding: 4px 10px; font-size: var(--fontSizeBase200); color: var(--colorNeutralForeground2);
+    border-left: 3px solid var(--colorPaletteMarigoldBorder2, #eaa300); background: color-mix(in srgb, var(--colorPaletteYellowBackground2, #fef7b2) 30%, transparent); }
+  .sr-notes:empty { display: none; }
+  .sr-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .sr-hit {
+    display: grid; grid-template-columns: 24px 1fr; gap: 2px 10px; padding: 10px 12px;
+    background: var(--colorNeutralBackground1); border-radius: var(--borderRadiusMedium, 4px); box-shadow: var(--shadow2);
+  }
+  .sr-hit > :not(.sr-icon) { grid-column: 2; }
+  .sr-icon { grid-row: span 4; width: 20px; height: 20px; margin-top: 2px; color: var(--colorBrandForeground1); background-color: currentColor;
+    -webkit-mask: var(--sr-icon) center / contain no-repeat; mask: var(--sr-icon) center / contain no-repeat; }
+  .sr-icon-none { background-color: transparent; border: 1.5px solid currentColor; border-radius: 3px; width: 16px; height: 18px; }
+  .sr-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .sr-title { color: var(--colorBrandForeground1); font-weight: var(--fontWeightSemibold); font-size: var(--fontSizeBase400); text-decoration: none; }
+  .sr-title:hover, .sr-title:focus-visible { text-decoration: underline; }
+  .sr-type, .sr-room { color: var(--colorNeutralForeground3); font-size: var(--fontSizeBase200); }
+  .sr-type { font-family: var(--fontFamilyMonospace); }
+  .sr-room::before { content: "· "; }
+  .sr-desc { color: var(--colorNeutralForeground2); }
+  .sr-desc p { margin: 2px 0; }
+  .sr-snippet { margin: 2px 0; color: var(--colorNeutralForeground2); }
+  .sr-snippet mark { background: color-mix(in srgb, var(--colorPaletteYellowBackground3, #fde300) 45%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
+  .sr-fields { display: grid; grid-template-columns: max-content 1fr; gap: 0 12px; margin: 4px 0 0; font-size: var(--fontSizeBase200); }
+  .sr-fields dt { color: var(--colorNeutralForeground3); } .sr-fields dd { margin: 0; }
+  .sr-views { display: flex; gap: 12px; font-size: var(--fontSizeBase200); }
   #syncing { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 100; padding: 4px 12px; border-radius: 0 0 4px 4px; background: var(--colorNeutralBackground3); color: var(--colorNeutralForeground1); border: 1px solid var(--colorNeutralStroke2); }
   @media (max-width: 720px) {
     main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
@@ -262,6 +301,7 @@
     <span class="title app-name">i3cm</span>
     <span id="pages"></span>
     <span class="spacer"></span>
+    <base-search id="search"></base-search>
     <span class="user" id="user"></span>
     <fluent-button appearance="transparent" id="theme-toggle" title="Light or dark" data-t-title>Dark</fluent-button>
     <fluent-button appearance="transparent" id="new" title="Create an object" data-t data-t-title hidden>New…</fluent-button>

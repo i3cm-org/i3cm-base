@@ -327,8 +327,16 @@ uses another image than the one of the instance.
 
 A main container serves one version (from 0.11.1 on, several main containers of different versions
 can share a database within one major version; not 0.11.0 together with 0.11.1, see the note
-above). The schema migrates itself on start; migrations run only when the
-schema version changes. Installed modules are in force after the next start.
+above). The schema migrates itself on start; only the schema statements the database has not
+applied yet run, so a start against a current schema runs no DDL. Containers starting at once
+apply new statements one after the other. A container stops with `database.schema_busy` (and is
+started again by its orchestrator) when a due statement does not get its table lock within 5
+seconds in three tries (about 18 seconds per statement), or when it waits longer than 60 seconds
+for the schema lock of another container. That container may hold it for minutes during an upgrade
+with a long data migration or index build on a large database: restart the stopped container
+afterwards, or start the containers one after another for such upgrades
+([tenants-and-modules.md](tenants-and-modules.md#installing-modules)). Installed modules are in
+force after the next start.
 
 The bundled modules come with the image. At start the server copies them into the modules
 directory when they are missing there, or when the copy there came from an older image (all files

@@ -488,8 +488,14 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
     }
     let catalog = crate::sync_gate::fingerprint(model);
     // the instance: schema, data migrations, tables moved and kept
-    let hash = crate::schema::schema_hash(&crate::schema::catalog_ddl(model));
-    let schema_current = have.contains("schema_state") && count(c, "SELECT count(*) FROM schema_state WHERE hash=$1", &[&hash]).await? > 0;
+    // current: every statement of this schema is recorded, or an earlier version recorded this
+    // very schema under one fingerprint (the next start adopts it, see `schema_ensure::adopt`)
+    let ddl = crate::schema::catalog_ddl(model);
+    let mut stmts = crate::schema::statements(crate::schema::SYSTEM);
+    stmts.extend(ddl.iter().cloned());
+    let whole = crate::schema_ensure::whole_hash(crate::schema::SYSTEM, &ddl);
+    let schema_current = have.contains("schema_state")
+        && (count(c, "SELECT count(*) FROM schema_state WHERE hash=$1", &[&whole]).await? > 0 || !Box::pin(crate::schema_ensure::due(c, &stmts)).await?);
     let mut migrations = Map::new();
     let done_names: BTreeSet<String> = if have.contains("kern_migration") {
         c.query("SELECT name FROM kern_migration", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
