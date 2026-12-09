@@ -4632,6 +4632,172 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
 }
 
+/// Reads of many objects (a batch, a page of an end, of a room, of a list with `where`, an end at
+/// a version) read the placements of the whole page in one query, and show each object exactly as
+/// a read of it alone does: rooms in the same order, origins, no room the caller may not read,
+/// deleted and hidden objects left out as before.
+#[tokio::test]
+async fn pages_of_objects_read_their_placements_at_once() {
+    use i3cm_store::read::{count_trips, ListQuery as StoreQuery, Shown};
+    let env = env().await;
+    let rooms = rooms_under(&env, env.rooms["root"], &["ra", "rb", "rc"]).await;
+    let (ra, rb, rc) = (rooms[0], rooms[1], rooms[2]);
+    // a scan in ra; its pages lie in rb (own), in ra (through the scan), every third also in rc
+    let mut o = Order::new();
+    o.create("s", Some(ra), json!({"t:Scan": {"label": "many"}}));
+    let scan = env.admin.order(&o).await.unwrap().created["s"];
+    let mut pages = vec![];
+    let mut v0 = 0;
+    for chunk in 0..3 {
+        let mut o = Order::new();
+        for i in 0..100 {
+            let n = chunk * 100 + i;
+            let p = format!("p{n}");
+            o.create(&p, Some(rb), json!({"t:Page": {"n": n}}));
+            o.link("t:Page.scan", p.as_str(), scan);
+            if n % 3 == 0 {
+                o.place(p.as_str(), rc);
+            }
+        }
+        let r = env.admin.order(&o).await.unwrap();
+        pages.extend((0..100).map(|i| r.created[&format!("p{}", chunk * 100 + i)]));
+        if chunk == 0 {
+            // the version of the scan with the first hundred pages
+            v0 = r.txn;
+        }
+    }
+    // after that version some of the first pages move on (the end at the version shows the
+    // placements of now to a reader with `history`, rights where they lie now)
+    let mut o = Order::new();
+    for p in &pages[1..20] {
+        o.place(*p, rc);
+    }
+    env.admin.order(&o).await.unwrap();
+    // a deleted and a hidden page at the end and in rc
+    let mut o = Order::new();
+    for (k, n) in [("gone", 1000), ("veiled", 1001)] {
+        o.create(k, Some(rb), json!({"t:Page": {"n": n}}));
+        o.link("t:Page.scan", k, scan);
+        o.place(k, rc);
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let (gone, veiled) = (r.created["gone"], r.created["veiled"]);
+    env.admin.order(Order::new().delete(gone)).await.unwrap();
+    let mut all = pages.clone();
+    all.extend([gone, veiled]);
+    // a member who makes pages in ra only: reads every page, but only the room ra
+    let (member_id, _) = env.person(&format!("pager{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign_in("t:page-maker", member_id, ra).await.unwrap();
+    // a summary as a list shows it, from an object read alone (`at`: of an end at a version)
+    let summary = |v: &Value, at: Option<i64>| {
+        let types: Vec<Shown> = serde_json::from_value(v["types"].clone()).unwrap();
+        let mut s = json!({"id": v["id"], "displayName": env.store.main_type(&types).map(|t| t.display_name.clone()).unwrap_or_default(), "types": types.iter().map(|t| t.type_name.clone()).collect::<Vec<_>>()});
+        if let Some(a) = at {
+            s["at"] = json!(a);
+        }
+        s
+    };
+    // the entries of a page without their link, by id
+    let entries = |l: &[i3cm_store::read::Summary], linked: bool| -> std::collections::BTreeMap<Uuid, Value> {
+        l.iter()
+            .map(|s| {
+                assert_eq!(s.link.is_some(), linked, "{s:?}");
+                let mut v = serde_json::to_value(s).unwrap();
+                v.as_object_mut().unwrap().remove("link");
+                (s.id, v)
+            })
+            .collect()
+    };
+    // first without hidden objects (no read asks for them then), then with the page `veiled`
+    // hidden, which every view asks about on its own
+    for hiding in [false, true] {
+        if hiding {
+            env.admin.order(Order::new().hide(veiled, Some("test"))).await.unwrap();
+        }
+        let admin = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+        let member = env.store.ctx(env.init.tenant, member_id).await.unwrap();
+        // no round trip per object for the placements: a fixed number per page (with hidden objects
+        // one more per object, the hidden state)
+        let bound = |n: usize| if hiding { n as u64 + 10 } else { 10 };
+        for (who, ctx) in [("admin", &admin), ("member", &member)] {
+            let who = format!("{who}{}", if hiding { " (hiding)" } else { "" });
+            let who = who.as_str();
+            // each object read alone: its view, or none where it is not found
+            let mut alone: std::collections::BTreeMap<Uuid, Option<Value>> = Default::default();
+            for id in &all {
+                alone.insert(*id, match env.store.get_object(ctx, *id, None, "en").await {
+                    Ok(v) => Some(serde_json::to_value(v).unwrap()),
+                    Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{who}: {e:?}"),
+                });
+            }
+            assert!(alone[&gone].is_none(), "{who}: the deleted page is not found");
+            // in a list: neither deleted nor hidden
+            let listed = |id: &Uuid| alone[id].as_ref().filter(|v| !v["deleted"].as_bool().unwrap() && v["hidden"].is_null()).map(|v| summary(v, None));
+            let rooms_of = |v: &Value| v["rooms"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().parse::<Uuid>().unwrap()).collect::<Vec<_>>();
+            for (n, id) in pages.iter().enumerate() {
+                let v = alone[id].as_ref().unwrap_or_else(|| panic!("{who}: page {n} readable"));
+                let want = if who.starts_with("member") { 1 } else if n % 3 == 0 || (1..20).contains(&n) { 3 } else { 2 };
+                assert_eq!(rooms_of(v).len(), want, "{who}: page {n}: {v}");
+                if who.starts_with("member") {
+                    assert_eq!(rooms_of(v), vec![ra], "{who}: only the room it may read: {v}");
+                }
+            }
+            // a batch with the deleted, the hidden, an unknown and a repeated id
+            let mut ids: Vec<Uuid> = pages[..196].to_vec();
+            ids.extend([gone, veiled, Uuid::new_v4(), pages[0]]);
+            let (got, trips) = count_trips(env.store.get_objects(ctx, &ids, "en")).await;
+            let (found, missing) = got.unwrap();
+            let want_found: Vec<&Value> = ids[..198].iter().filter_map(|id| alone[id].as_ref()).collect();
+            let want_missing: Vec<Uuid> = ids[..199].iter().filter(|id| alone.get(*id).is_none_or(|v| v.is_none())).copied().collect();
+            assert_eq!(found.iter().map(|f| serde_json::to_value(f).unwrap()).collect::<Vec<_>>(), want_found.into_iter().cloned().collect::<Vec<_>>(), "{who}: the batch shows each object as a read of it alone");
+            assert_eq!(missing, want_missing, "{who}");
+            assert!(trips <= bound(200), "{who}: a batch of 200 asked the database {trips} times");
+            // the end of the scan, a page of a room and a list with `where`: the entries of objects
+            // read alone, none else
+            let want_end: std::collections::BTreeMap<Uuid, Value> = all.iter().filter_map(|id| listed(id).map(|s| (*id, s))).collect();
+            let (r, trips) = count_trips(env.store.ends_page(ctx, scan, "pages", 1000, 0, "en")).await;
+            assert_eq!(entries(&r.unwrap().0, true), want_end, "{who}: the end");
+            assert!(trips <= bound(want_end.len() + 1), "{who}: a page of {} entries of an end asked the database {trips} times", want_end.len());
+            let in_rc: Vec<Uuid> = all.iter().enumerate().filter(|(n, _)| n % 3 == 0 || (1..20).contains(n) || *n >= 300).map(|(_, id)| *id).collect();
+            let want_rc: std::collections::BTreeMap<Uuid, Value> = in_rc.iter().filter_map(|id| listed(id).map(|s| (*id, s))).collect();
+            let (r, trips) = count_trips(env.store.room_objects_page(ctx, rc, 1000, 0, "en")).await;
+            assert_eq!(entries(&r.unwrap().0, false), want_rc, "{who}: the room");
+            assert!(trips <= bound(want_rc.len() + 1), "{who}: a page of {} objects of a room asked the database {trips} times", want_rc.len());
+            let q = StoreQuery { where_: Some("n >= 0".into()), limit: Some(500), ..Default::default() };
+            let (r, trips) = count_trips(env.store.list(ctx, "t:Page", &q, "en")).await;
+            assert_eq!(entries(&r.unwrap(), false), want_end, "{who}: the list with `where`");
+            assert!(trips <= bound(want_end.len() + 1), "{who}: a list page with `where` asked the database {trips} times");
+            // the end at the version with the first hundred pages: each entry in its state then, as
+            // read alone through the scan at that version
+            let (r, trips) = count_trips(env.store.ends_page_at(ctx, scan, "pages", Some(v0), 1000, 0, "en")).await;
+            let mut want_at = std::collections::BTreeMap::new();
+            let mut denied = None;
+            for id in &pages[..100] {
+                match env.store.get_object_at(ctx, *id, Some(v0), Some((scan, "pages")), "en").await {
+                    Ok(v) => {
+                        want_at.insert(*id, summary(&serde_json::to_value(v).unwrap(), Some(v0)));
+                    }
+                    Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => denied = Some(e.error_id),
+                    Err(e) => panic!("{who}: {e:?}"),
+                }
+            }
+            match r {
+                Ok((l, _)) => {
+                    assert_eq!(entries(&l, true), want_at, "{who}: the end at a version");
+                    // the state at the version is read per entry; the placements of now once
+                    assert!(trips <= bound(100) + 100, "{who}: the end at a version asked the database {trips} times");
+                }
+                // without `history` on the scan: refused as reading each entry through it is
+                Err(e) => assert_eq!((Some(e.error_id.clone()), want_at.len()), (denied, 0), "{who}: {e:?}"),
+            }
+            if who.starts_with("admin") {
+                assert_eq!(want_at.len(), 100, "the administrator reads the end at the version");
+            }
+        }
+    }
+}
+
 /// `GET /v1/rooms/{id}/objects` pages with `I3cm-Next` like the other lists.
 #[tokio::test]
 async fn room_objects_page_with_next() {
