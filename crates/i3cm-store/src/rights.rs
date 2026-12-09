@@ -259,6 +259,12 @@ impl Store {
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
     /// `x` without `OR`. Pushes the parameters.
+    ///
+    /// TODO: each branch carries its own copy of the hidden-object condition, so the set of
+    /// hidden objects is built and hashed once per branch (and, in a search, per configuration).
+    /// Measured with 100,000 hidden objects: three branches 132 ms and about 90 MB at the peak, one
+    /// branch 39 ms and 31 MB. One set per statement (a CTE at the top, or an array passed as a
+    /// parameter) needs the callers that assemble the branches to share it.
     pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
         let mut out = Self::direct_branches(a, params);
         if !out.iter().any(|p| p == "true") {
@@ -392,24 +398,38 @@ impl Store {
         if parts.is_empty() { None } else { Some(parts.join(" UNION ALL ")) }
     }
 
-    /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole. The set of
-    /// hidden objects (the parts below hidden wholes included) is an uncorrelated subquery:
-    /// Postgres builds it once per statement and probes it as a hash per row (measured with ten
-    /// thousand hidden objects: faster than a probe of `object_hidden` per row, and far faster
-    /// than `= ANY` of an array, which compares each row with every element). The set ends in
-    /// `DISTINCT`: Postgres hashes such a subquery only if it expects it to fit in `work_mem`, and
-    /// once the link tables have statistics it guesses a recursive union at ten rounds of the
-    /// first (a third of a million rows for ten thousand hidden objects); it would then scan the
-    /// set again for every row (seconds instead of milliseconds). The distinct ids of a set without
-    /// statistics are guessed at a few hundred, so the set is hashed whatever its size.
-    pub(crate) fn is_hidden_sql(&self) -> String {
+    /// The set of hidden objects of tenant `$1` (the parts below hidden wholes included) as a
+    /// query of one column; an id may come more than once.
+    fn hidden_set_sql(&self) -> String {
         match self.part_links_sql() {
-            None => "x.object_id IN (SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1)".to_string(),
+            None => "SELECT h.object_id FROM object_hidden h WHERE h.tenant_id=$1".to_string(),
             Some(links) => format!(
-                "x.object_id IN (WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
-                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT DISTINCT id FROM hd)"
+                "WITH RECURSIVE hd(id, d) AS (SELECT h.object_id, 0 FROM object_hidden h WHERE h.tenant_id=$1 \
+                 UNION SELECT l.a_id, hd.d + 1 FROM hd JOIN ({links}) l ON l.b_id = hd.id WHERE hd.d < {HIDDEN_DEPTH}) SELECT id FROM hd"
             ),
         }
+    }
+
+    /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole.
+    ///
+    /// Each copy of the condition builds the set once (an InitPlan into an array) and probes every
+    /// row in a hash of it, whatever Postgres expects of the set's size and whatever `work_mem` is.
+    /// Postgres hashes an uncorrelated `IN` only if it expects the set to fit in `work_mem`, and it
+    /// guesses a recursive union at ten rounds of the first (a third of a million rows for ten
+    /// thousand hidden objects): over the set itself it may then read the whole set again for
+    /// every row (seconds instead of milliseconds). Over `unnest` of an array it always guesses 10
+    /// rows, which fit in the smallest `work_mem`. The array and the hash hold the real set in
+    /// memory, not bounded by `work_mem`: measured at roughly 300 bytes per hidden object and copy
+    /// at the backend's peak (a query with several branches, such as a search, has a copy per
+    /// branch; see [`Store::rights_branches`]).
+    ///
+    /// An anti join (`NOT EXISTS`) is no remedy: with the same guess Postgres expects it to keep
+    /// few rows and, below a `LIMIT`, runs it again for every row of another table (measured: 10 s
+    /// for a list of a thousand parts, 5 ms with this form). The ids are never `NULL`, so
+    /// `NOT (… IN …)` is a plain negation, as before. Under `NOT` (or `OR`) the `IN` stays a
+    /// subplan; a positive use must not stand alone among `AND`s (see `Filter::Hidden`).
+    pub(crate) fn is_hidden_sql(&self) -> String {
+        format!("x.object_id IN (SELECT unnest(ARRAY({})))", self.hidden_set_sql())
     }
 
     /// ` AND …` on object `x` for a read access: not hidden, or (lists asked with
@@ -979,7 +999,11 @@ impl Store {
                     // nothing is hidden in the tenant
                     return Ok(if *yes { "false".to_string() } else { "true".to_string() });
                 }
-                format!("{}({})", if *yes { "" } else { "NOT " }, self.is_hidden_sql())
+                // the positive form under a double `NOT`: an `IN` among the `AND`s of a `WHERE` would
+                // become a semi join, which Postgres may run as a nested loop over the set (it
+                // expects 10 rows); under `NOT` it stays the hashed subplan (`NOT NOT` is folded
+                // only after that decision)
+                format!("{}({})", if *yes { "NOT NOT " } else { "NOT " }, self.is_hidden_sql())
             }
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();
