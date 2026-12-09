@@ -300,7 +300,10 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     let rooms = admin.rooms().await?;
     let bench = *rooms.get("bench").context("module room bench missing (is the gauge catalog loaded?)")?;
     let items_total = size.items();
-    println!("building {} ({} cases, {} rooms, {items_total} items, {} notes, {} users), kernel {}", size.name, size.cases, size.rooms(), items_total / NOTE_EVERY, size.users, env!("CARGO_PKG_VERSION"));
+    let per_case = move |c: usize| items_total / size.cases + usize::from(c < items_total % size.cases);
+    // one note on every NOTE_EVERY-th item of each case
+    let notes_total: usize = (0..size.cases).map(|c| per_case(c).div_ceil(NOTE_EVERY)).sum();
+    println!("building {} ({} cases, {} rooms, {items_total} items, {notes_total} notes, {} users), kernel {}", size.name, size.cases, size.rooms(), size.users, env!("CARGO_PKG_VERSION"));
 
     // users: 0 is the member of 3 cases, 1 the member of 200, the others share the cases
     let t = Instant::now();
@@ -442,7 +445,6 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     // items: per case, spread over its four rooms, every tenth with a note; one worker per case
     // at a time, so two orders never link the same case
     let t = Instant::now();
-    let per_case = move |c: usize| items_total / size.cases + usize::from(c < items_total % size.cases);
     let wanted: std::collections::BTreeSet<usize> = r3.iter().chain(r200.iter().take(3)).copied().chain(0..3.min(size.cases)).collect();
     let kept: Arc<Mutex<BTreeMap<usize, (Vec<(Uuid, usize)>, Vec<Uuid>)>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let done = Arc::new(AtomicUsize::new(0));
@@ -543,7 +545,7 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     counts.insert("cases".into(), size.cases);
     counts.insert("rooms".into(), size.rooms());
     counts.insert("items".into(), items_total);
-    counts.insert("notes".into(), items_total.div_ceil(NOTE_EVERY));
+    counts.insert("notes".into(), notes_total);
     counts.insert("users".into(), size.users);
     counts.insert("memberships".into(), pairs.len());
     Ok(State { kernel: env!("CARGO_PKG_VERSION").into(), size: size.name.into(), tenant: tenant.into(), aspect, counts, readers, build_seconds: t_all.elapsed().as_secs_f64() })
@@ -669,9 +671,13 @@ async fn run_case(key: &str, f: Op, o: &Opts, store: &i3cm_server::i3cm_store::S
         offset += count;
         let secs = t0.elapsed().as_secs_f64();
         let errors = errors.load(Ordering::Relaxed);
-        let ran = next.load(Ordering::Relaxed).min(count);
-        if errors * 100 > ran.max(1) {
-            bail!("{key}: {errors} of {ran} requests failed");
+        // requests that ran: workers that stopped on the budget drew a number without running it
+        let ran = lat.lock().unwrap().len() + errors;
+        // more than 1 % errors fails the case, but its numbers are kept, so that one hot case
+        // does not cost the measurements of the whole run
+        let failed = errors * 100 > ran.max(1);
+        if failed {
+            eprintln!("{key}: {errors} of {ran} requests failed");
         }
         if phase == "measure" {
             let (db_ms, calls, top) = db_time(store).await.unwrap_or((0.0, 0, String::new()));
@@ -684,6 +690,9 @@ async fn run_case(key: &str, f: Op, o: &Opts, store: &i3cm_server::i3cm_store::S
                 "rows": rows.load(Ordering::Relaxed), "db_ms_per_req": db_ms / n as f64, "db_calls_per_req": calls as f64 / n as f64, "top_statement": top});
             if let Some(ms) = sleep {
                 out["probe_sleep_ms"] = json!(ms);
+            }
+            if failed {
+                out["failed"] = json!(true);
             }
         }
     }
@@ -791,8 +800,14 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
     }
     // writes: create in a room and link two items, as the administrator and as a member of 3
     // cases; `place` (no counterpart in 0.11) is reported without a gate
-    for name in ["admin", "member3"] {
+    for (shift, name) in ["admin", "member3"].into_iter().enumerate() {
+        // the readers share the items of case 0; a shift per reader keeps member3 from
+        // repeating the pairs admin has just written
+        let shift = shift * 5;
         let (c, r) = reader(name)?;
+        if r.items.len() < 2 || r.rooms.len() < 2 {
+            bail!("{name}: too few items or rooms for the write cases");
+        }
         let r = Arc::new(r);
         let home_room = r.rooms[0];
         let mut cases: Vec<(&str, Op)> = vec![
@@ -813,7 +828,9 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
                     let (c, r) = (c.clone(), r.clone());
                     async move {
                         let n = r.items.len();
-                        let (a, b) = (r.items[i % n].0, r.items[(i + 1 + i / n) % n].0);
+                        let b = (i + 1 + shift + i / n) % n;
+                        let b = if b == i % n { (b + 1) % n } else { b };
+                        let (a, b) = (r.items[i % n].0, r.items[b].0);
                         let mut o = Order::new();
                         o.link("bench:Item.related", a, b);
                         order_once(&c, &o).await
@@ -830,7 +847,7 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
                         let n = r.items.len();
                         let (item, own) = r.items[i % n];
                         let rooms = r.rooms.len();
-                        let target = r.rooms[(own + 1 + (i / n) % (rooms - 1)) % rooms];
+                        let target = r.rooms[(own + 1 + (shift + i / n) % (rooms - 1)) % rooms];
                         let mut o = Order::new();
                         // `Order::place` is not in the 0.11 client this file also builds against
                         o.ops.push(json!({"op": "place", "id": item, "room": target}));
