@@ -7,7 +7,7 @@ use crate::{Auth, Store};
 use chrono::{DateTime, Duration, Utc};
 use i3cm_core::catalog::{Model, Sign};
 use i3cm_core::rights::Subject;
-use i3cm_core::{BaseError, Result};
+use i3cm_core::{BaseError, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -195,10 +195,12 @@ impl Store {
                     sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
                     let mut have: HashMap<String, Uuid> =
                         sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                    // base, the mandatory modules and the modules they require
+                    let defaults = self.model.default_modules_in(development);
+                    for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
                         self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
                     }
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                    for m in self.model.catalog.modules.iter().filter(|m| defaults.contains(&m.name)) {
                         for profile in &m.profiles {
                             let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
                             if exists {
@@ -209,7 +211,8 @@ impl Store {
                         }
                     }
                     // their records as objects (the module sync that follows adds versions and carriers)
-                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                    let everywhere = self.model.default_modules_in(false);
+                    for m in self.model.catalog.modules.iter().filter(|m| everywhere.contains(&m.name)) {
                         self.mirror_module(&mut sess, &mut ctx, m).await?;
                     }
                     sess.mark_wrote();
@@ -1118,7 +1121,12 @@ impl Store {
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
         let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
-        let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
+        let todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
+        // a module after the modules it requires, otherwise in the catalog's order
+        let mut todo = requires_first(todo);
+        // a mandatory module (or one a mandatory module brings) whose requirement is held in this
+        // sync is held too, instead of running on without it
+        let defaults = self.model.default_modules_in(development);
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
         // another module of the same sync committed, as long as that makes progress
@@ -1128,6 +1136,17 @@ impl Store {
             let mut waiting = vec![];
             let mut committed = false;
             for m in todo {
+                if defaults.contains(&m.name) {
+                    let held_req = m.requires.iter().find(|r| failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some(r.as_str())));
+                    if let Some(r) = held_req {
+                        failed.push(
+                            BaseError::new(ErrorKind::Unavailable, "module.requirement_held", format!("{}: held because the module it requires, {r}, is held in this tenant", m.name))
+                                .with("module", m.name.clone())
+                                .with("requires", r.clone()),
+                        );
+                        continue;
+                    }
+                }
                 match self.sync_module(tenant, &m, root, &inactive, development, &mut out).await {
                     Ok(c) => committed |= c,
                     // no connection in time, a fault of the database: the sync failed as a whole;
@@ -1514,5 +1533,53 @@ mod guardian_tests {
         assert!(guardian_of(&p("base:admin")));
         assert!(!guardian_of(&p("crm:boss")), "a module's guardian profile is stored without guardian");
         assert!(!guardian_of(&ProfileDef { guardian: false, ..p("base:admin") }));
+    }
+}
+
+/// The modules in the order a sync takes them: each after the modules of the list it requires,
+/// otherwise in the given order (a cycle in `requires` keeps the given order for its members).
+fn requires_first(modules: Vec<i3cm_core::catalog::Module>) -> Vec<i3cm_core::catalog::Module> {
+    fn visit(i: usize, modules: &[i3cm_core::catalog::Module], seen: &mut Vec<bool>, order: &mut Vec<usize>) {
+        if seen[i] {
+            return;
+        }
+        seen[i] = true;
+        for r in &modules[i].requires {
+            if let Some(j) = modules.iter().position(|m| &m.name == r) {
+                visit(j, modules, seen, order);
+            }
+        }
+        order.push(i);
+    }
+    let mut seen = vec![false; modules.len()];
+    let mut order = Vec::with_capacity(modules.len());
+    for i in 0..modules.len() {
+        visit(i, &modules, &mut seen, &mut order);
+    }
+    let mut slots: Vec<Option<i3cm_core::catalog::Module>> = modules.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+#[cfg(test)]
+mod requires_first_tests {
+    use super::requires_first;
+    use i3cm_core::catalog::Module;
+
+    fn module(name: &str, requires: &[&str]) -> Module {
+        let mut m: Module = serde_json::from_value(serde_json::json!({"name": name, "requires": [], "rooms": [], "profiles": [], "i18n": {}})).unwrap();
+        m.requires = requires.iter().map(|r| r.to_string()).collect();
+        m
+    }
+
+    fn names(ms: Vec<Module>) -> Vec<String> {
+        ms.into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn a_module_comes_after_what_it_requires_and_a_cycle_ends() {
+        let ms = vec![module("base", &[]), module("example", &["base", "fibu"]), module("fibu", &["base"]), module("tasks", &["base"])];
+        assert_eq!(names(requires_first(ms)), ["base", "fibu", "example", "tasks"]);
+        let ms = vec![module("a", &["b"]), module("b", &["a"]), module("c", &["c"])];
+        assert_eq!(names(requires_first(ms)), ["b", "a", "c"]);
     }
 }

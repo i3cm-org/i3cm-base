@@ -328,6 +328,38 @@ says from when on its data cannot be trusted as such.
 Source checks (`POST /v1/catalog/check`) run a Node process each; at most 2 run at the same time per
 tenant and 4 per instance, one more is answered with 429 `check.busy`.
 
+### Mandatory modules
+
+A module that declares `mandatory: true` is active in every tenant without activation, and so is
+every module it requires, directly or through other modules (its `requires` chain), also one that
+is not mandatory itself. A new tenant has them from its creation. When a module becomes mandatory
+(the image or an install brings a version that declares it, or a mandatory module starts to
+require another module), the module sync activates it in every existing tenant at the next start,
+with its chain: its rooms, profiles and carriers are created and its `activate` hooks run, as for
+an activation by the tenant administrator. A tenant in which that fails opens with the module held
+and does not keep the others waiting ([When a sync fails](#when-a-sync-fails)). A module of the
+chain waits for the modules it requires: when one of them is held in a tenant, the module is not
+set up or upgraded there either but held too, with `module.requirement_held` naming the
+requirement (`requires`), so it never runs without a module it builds on; the next sync that
+gets the requirement through sets up both. The sync takes the modules in the order of their
+`requires`. Such a module stays active: activating it by hand answers `module.active`, and an install of it cannot be withdrawn
+(`install.mandatory`). A module only for development tenants is never brought into another tenant
+this way, not even when a mandatory module requires it.
+
+The mandatory modules of the image are `tasks` and `dms`. `mail`, `text` and the colour schemes
+(`colors`) join them in a later release, as published packages in `deploy/modules.lock.json`
+([deploy/modules/README.md](../../deploy/modules/README.md)); the module sync then activates them
+in every tenant at the start, as described. Tenants in which one stayed held show in
+`GET /v1/operator/modules/sync` and in the `failed` count of `GET /health?format=json`.
+
+A module that only a mandatory module's chain kept active becomes inactive in every tenant when
+the mandatory module no longer requires it (or is no longer mandatory): nobody deactivates it,
+but from the next start on its rooms and data are hidden like those of any inactive module (they
+are not removed). While the chain keeps it active it cannot be activated by hand
+(`module.active`); a tenant that wants to keep using it activates it after such an upgrade, and
+its rooms and data are visible again. Module authors keep a requirement as long as tenants may
+depend on it, or say in their release notes that it goes.
+
 ## Installing modules
 
 Installing is the operator's job and applies to the whole instance; activating is the tenant
@@ -540,9 +572,12 @@ Every sync of a tenant, whoever asks for it (the start pass, a request, the sche
 operator, a new tenant), takes one of the container's slots and then the tenant's sync lock, which
 it holds to the end, its record included.
 
-* **Slots** (`I3CM_MODULE_SYNC_SLOTS`): a sync holds up to three database connections, and three
-  connections of the pool stay for requests, so the slots are at most (`--pool` − 3) / 3, at least
-  1. That is the default; a larger setting is lowered to it.
+* **Slots** (`I3CM_SYNC_PARALLEL`; the older name `I3CM_MODULE_SYNC_SLOTS` is read when the new
+  one is not set): a sync holds up to three database connections, and three connections of the
+  pool stay for requests, so the slots are at most (`--pool` − 3) / 3, at least 1. That is also
+  the default (9 with the default pool of 32); a larger setting is lowered to it. A value that is
+  not a whole number of at least 1 stops the start (`config.bad_value`, naming the setting); an
+  empty one counts as not set. Each slot syncs one tenant at a time.
 * **Queue:** tenants asked for by a request, a new tenant and the operator's come first, then the
   background pass, which gets at least every fourth turn. A tenant is queued once; whoever waits
   for a tenant whose sync is under way gets a fresh sync after it.
@@ -560,6 +595,15 @@ it holds to the end, its record included.
 
 `I3CM_MODULE_SYNC_BUDGET` and `I3CM_MODULE_SYNC_PARALLEL` are no longer used (no released version
 read them); a start that still sets one logs a warning.
+
+`GET /health` (no token, always 200) answers the text `ok`. `GET /health?format=json` adds counts
+for monitoring, from the container's memory: `failed`, the tenants whose last sync in this
+container failed as a whole or left a module held (a later sync of the tenant that succeeds takes
+it out again), and while the start's pass runs `syncing` with the tenants of the pass that are
+done, still waiting (running ones included) and failed at their sync in this pass:
+`{"status": "ok", "failed": 1, "syncing": {"done": 3, "waiting": 9, "failed": 1}}`. Once the pass
+is over `syncing` is left out and `failed` keeps counting. No tenant is named; the details,
+which tenants and why, are in `GET /v1/operator/modules/sync`.
 
 ### When a sync fails
 
