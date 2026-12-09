@@ -442,7 +442,7 @@ Checks that became stricter (a module that passed before may be refused on insta
     not be moved"; nobody of that tenant signs in until a later start or module sync moves them.
     A row that cannot become an object (no account, or an object has its id) is logged and kept
     in the table `credentials_unmoved`; it lets nobody in. Issue that account a new token.
-- **0.12.4:** generators become objects (`base:Generator`), their templates too
+- **0.12.5:** generators become objects (`base:Generator`), their templates too
   (`base:GeneratorTemplate`), each with its id; the latest run of a generator, with what it
   created, and its open notice move into it. A template's content becomes the object it was taken
   from; where that object changed or went since the template was made, the content the template
@@ -457,7 +457,7 @@ Checks that became stricter (a module that passed before may be refused on insta
     `generator_notice` stay where they are; once every tenant is moved, the tables are renamed
     `generator_moved`, `generator_template_moved`, `generator_run_moved` and
     `generator_notice_moved`, with all their rows. They are dropped in a later release, and you may
-    drop them yourself: dropping `generator_run_moved` drops the runs from before 0.12.4 for good
+    drop them yourself: dropping `generator_run_moved` drops the runs from before 0.12.5 for good
     (only the latest run of each generator is in the objects). The unused table `schedule_run` is
     no longer created; you may drop it. A tenant from a version before park rooms is moved after its
     first module sync; until then its generators do not run, and the tables keep their names.

@@ -4,7 +4,45 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.4 (unreleased)
+## 0.12.5 (unreleased)
+
+- **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
+  every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
+  zone, development mode, search configurations), all in the park room of `base`. Creating,
+  changing, deleting and resuming a generator, each run, `PUT /v1/tenant/time-zone`,
+  `PUT /v1/tenant/search-configs` and the switch to development mode write versions with a commit
+  number; an order that writes, places, removes, deletes or links one answers `base.managed`. No
+  profile reads generators and templates through the object API (their routes stay the way to
+  them); `base:admin` reads the settings. A run keeps what it created in its version
+  (`lastRun.created`); the list of recent runs is read from the versions; which container ran a
+  run is no longer kept. Versions are never trimmed: measured at about 2.4 KB a run, some 3.5 MB a
+  day per module schedule that runs every minute (tenant and user generators run at most hourly).
+  At the first start existing rows move with their ids; only the latest run of each generator
+  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release.
+  No rolling update across this change
+  ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
+- **Changed: templates take their content when the run happens.** A template names the object it
+  takes its content from and no longer keeps the hash of the content it was given: a run clones
+  the content that object has then. If it has none, the run fails with `content.none`; if it was
+  deleted, with `template.source_gone`; if the generator's account cannot read it, with
+  `rights.denied`; three failures in a row put the generator to rest. Creating or replacing a
+  template checks that the generator's account can read the object (`template.source_unreadable`).
+  `GET /v1/generators/{id}` shows the content's details only to a caller who may read that object.
+  Right after the upgrade, a template whose object still holds the content it was given goes on as
+  before; where that object changed or went since, the content it was given is kept for it as a
+  `base:TemplateContent` of the kernel (logged), so no run takes other content than before.
+- **Changed: new answers on the generator and settings routes.** Changing, deleting or resuming a
+  generator and changing its templates wait at most 5 seconds for a run of it in progress and then
+  answer `409 generator.running`; these routes, `PUT /v1/tenant/time-zone` and
+  `PUT /v1/tenant/search-configs` can also answer `409 tenant.busy` or `409 order.retry`, as
+  writes of tokens do. Repeat the request. `GET /v1/generators/{id}/preview` builds the next run's
+  operations with the rights of the generator's account, as the run does.
+- **Changed: a passing conflict leaves the occurrence open.** A run that meets `lock.held`,
+  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
+  `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
+  the due one. Real failures are logged and counted as before.
+
+## 0.12.4 (2026-12-09)
 
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
@@ -190,44 +228,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
   `409 order.retry`. Existing rows move at the first start; no rolling update across this change
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
-- **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
-  every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
-  zone, development mode, search configurations), all in the park room of `base`. Creating,
-  changing, deleting and resuming a generator, each run, `PUT /v1/tenant/time-zone`,
-  `PUT /v1/tenant/search-configs` and the switch to development mode write versions with a commit
-  number; an order that writes, places, removes, deletes or links one answers `base.managed`. No
-  profile reads generators and templates through the object API (their routes stay the way to
-  them); `base:admin` reads the settings. A run keeps what it created in its version
-  (`lastRun.created`); the list of recent runs is read from the versions; which container ran a
-  run is no longer kept. Versions are never trimmed: measured at about 2.4 KB a run, some 3.5 MB a
-  day per module schedule that runs every minute (tenant and user generators run at most hourly).
-  At the first start existing rows move with their ids; only the latest run of each generator
-  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release.
-  No rolling update across this change
-  ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
-- **Changed: templates take their content when the run happens.** A template names the object it
-  takes its content from and no longer keeps the hash of the content it was given: a run clones
-  the content that object has then. If it has none, the run fails with `content.none`; if it was
-  deleted, with `template.source_gone`; if the generator's account cannot read it, with
-  `rights.denied`; three failures in a row put the generator to rest. Creating or replacing a
-  template checks that the generator's account can read the object (`template.source_unreadable`).
-  `GET /v1/generators/{id}` shows the content's details only to a caller who may read that object.
-  Right after the upgrade, a template whose object still holds the content it was given goes on as
-  before; where that object changed or went since, the content it was given is kept for it as a
-  `base:TemplateContent` of the kernel (logged), so no run takes other content than before.
-- **Changed: new answers on the generator and settings routes.** Changing, deleting or resuming a
-  generator and changing its templates wait at most 5 seconds for a run of it in progress and then
-  answer `409 generator.running`; these routes, `PUT /v1/tenant/time-zone` and
-  `PUT /v1/tenant/search-configs` can also answer `409 tenant.busy` or `409 order.retry`, as
-  writes of tokens do. Repeat the request. `GET /v1/generators/{id}/preview` builds the next run's
-  operations with the rights of the generator's account, as the run does.
-- **Changed: a passing conflict leaves the occurrence open.** A run that meets `lock.held`,
-  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
-  `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
-  the due one. Real failures are logged and counted as before.
-
-## 0.12.3 (2026-12-08)
-
 - **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
   `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
   (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
@@ -237,6 +237,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag (file and line
   on stderr, `warnings` in the result); it still packs. typecat now depends on `smol-toml`
   ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
+
+## 0.12.3 (2026-12-08)
+
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as
