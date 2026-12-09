@@ -197,6 +197,19 @@ impl Store {
                 .with("rooms", children.to_string())
                 .hint("move or purge the rooms inside the room first"));
         }
+        // a frozen object stays, and so does a frozen part: frozen objects keep their data
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT object_id FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND frozen ORDER BY (object_id = $3) DESC, object_id LIMIT 1",
+                &[&tenant, &ids, &id],
+            )
+            .await
+            .map_err(db)?
+        {
+            return Err(BaseError::conflict("object.frozen", "an object the purge would remove (the object, a part of it, or for an account an object in its room) is frozen: purging is for objects that are not frozen")
+                .with("id", row.get::<_, Uuid>(0).to_string())
+                .hint("frozen objects keep their data and cannot be purged"));
+        }
         // what a frozen object points to through a datum end stays (as for a delete)
         for r in &self.model.catalog.references {
             let mut sides = vec![("b_id", "a_id")];

@@ -701,7 +701,7 @@ log ends with a line `ready` that names address, version and revision.
 
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy; `?format=json` for sync counts); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (for example `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`; the kernel image's label `org.i3cm.kernel.features` lists all of them).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy; `?format=json` for sync counts); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (among them `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`).
 * `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).

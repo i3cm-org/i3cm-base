@@ -1129,6 +1129,32 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
     });
 }
 
+/// An ordinary tenant switched to development mode gets the modules mandatory in development
+/// tenants at once (room, profile, active), like one created as a development tenant.
+#[test]
+fn a_tenant_switched_to_development_gets_the_modules_mandatory_there() {
+    rt().block_on(async {
+        let out = root().join("target/devmand-switch.json");
+        let mut cmd = Command::new("node");
+        cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--module").arg(root().join("tests/modules/devmand"));
+        assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+        let store = Store::connect(&db_named("devswitch_test"), i3cm_server::load_catalog(&out).unwrap(), 4).await.unwrap();
+        store.set_development_allowed(true);
+        let name = format!("switch-{}", uuid::Uuid::new_v4());
+        let t = store.init_tenant(&name, "admin").await.unwrap();
+        assert!(!store.module_active(t.tenant, "devmand").await.unwrap());
+        let s = store.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.tenant, true, Some(&name)).await.unwrap();
+        assert!(!s.unchanged && s.development_since.is_some(), "{s:?}");
+        assert!(!s.warnings.iter().any(|w| w.contains("module sync failed")), "{s:?}");
+        assert!(store.module_active(t.tenant, "devmand").await.unwrap());
+        let c = store.client().await.unwrap();
+        assert!(c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t.tenant]).await.unwrap().is_some());
+        assert!(c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t.tenant]).await.unwrap().is_some());
+        let ctx = store.ctx(t.tenant, t.admin_account).await.unwrap();
+        assert!(ctx.development && !ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
+    });
+}
+
 /// Aspects of a module appear only once it is active (mail from `i3cm-mail` next to the kernel
 /// checkout); skipped when the module checkouts are not present.
 #[test]
@@ -2065,6 +2091,67 @@ fn type_listing_honours_where() {
         assert!(names(&v).contains(&"w-open".to_string()) && !names(&v).contains(&"w-done".to_string()), "{v}");
         let (code, v) = e.get("/v1/types/example:Note/objects?where=status%20%3D%20%27done%27&attr=title").await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("list.where_combined")), "{v}");
+    });
+}
+
+/// A filter over a list end (`children.empty()`, the notes without children): as a named filter,
+/// in a listing and in a lock by filter (the work list of a drone), it finds the objects without a
+/// link at that end, and it follows when a link ends. It is a path: no events, and not written
+/// into a query directly.
+#[test]
+fn a_filter_over_a_list_end_finds_objects_without_links() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "k-parent", "status": "open"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "k-child", "status": "open"}}},
+                    {"op": "create", "ref": "l", "types": {"example:Note": {"title": "k-lone", "status": "open"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (parent, child, lone) = (id("p"), id("c"), id("l"));
+        let names = |v: &Value| {
+            let mut n: Vec<String> = v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).filter(|n| n.starts_with("k-")).collect();
+            n.sort();
+            n
+        };
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string()], "{v}");
+        // the path only as a named filter of the catalog, not written into a query
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=children.empty%28%29").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.path_not_allowed")), "{v}");
+        // the work list of a drone
+        let (code, d) = e.post("/v1/drones", json!({"name": "archiver", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dtoken = d["token"]["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:childless", "limit": 10, "ttl": 60})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let lock: Value = r.json().await.unwrap();
+        let mut locked: Vec<String> = lock["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        locked.sort();
+        let mut want = vec![child.clone(), lone.clone()];
+        want.sort();
+        assert_eq!(locked, want, "{lock}");
+        let r = e.http.delete(format!("{}/v1/locks/{}", e.base, lock["lock"].as_str().unwrap())).bearer_auth(&dtoken).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        // the link ends: the parent has no children any more
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": child, "end": "parent"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string(), "k-parent".to_string()], "{v}");
+        let _ = parent;
+        // a path carries no events
+        let (code, v) = e.get("/v1/filters/example:childless/events").await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("filter.not_bindable"), Some("path")), "{v}");
     });
 }
 
@@ -6595,6 +6682,101 @@ fn a_package_with_conditions_is_left_out_at_start() {
     assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
     assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
     assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
+}
+
+/// Frozen objects and module code: an object created with an `@autoFreeze` type is frozen at
+/// the end of the creating order (here the templates the activation sets up), still writable
+/// within it; an `upgrade` hook writing a frozen object does not fail, the write is left out
+/// and the sync reports it per type as `frozenSkipped`; a `freeze` hook in the phase `commit`
+/// refuses on the end state of the order. A new version of a module lists the parts whose
+/// whole's rights now reach them (`partsWidened`).
+#[test]
+fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("autofreeze", |cat| {
+            for t in cat["types"].as_array_mut().unwrap() {
+                if t["name"] == "example:Template" {
+                    t["autoFreeze"] = json!(true);
+                }
+            }
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.retain(|h| !(h["type"] == "example:Note" && h["phase"] == "commit"));
+            hooks.push(json!({"type": "example:Note", "on": "freeze", "phase": "commit", "op": "checkAtEnd"}));
+            // a before hook of the update the upgrade hook leaves out: undone with it
+            hooks.push(json!({"type": "example:Template", "on": "update", "phase": "before", "op": "echo"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let template = |purpose: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/types/example:Template/objects?attr=purpose&eq={purpose}")).await;
+                assert_eq!(code, 200, "{v}");
+                let id = v[0]["id"].as_str().unwrap().to_string();
+                let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+                o
+            }
+        };
+        let log = template("setup-log").await;
+        assert_eq!(log["frozen"], json!(true), "frozen at the end of the activation: {log}");
+        let log_title = |o: &Value| o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").map(|p| p["attributes"]["title"].clone()).unwrap_or(Value::Null);
+        assert_eq!(log_title(&log), json!("activate - -> 1.1.0"));
+        // written within the creating order, frozen after it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "t", "types": {"example:Template": {"purpose": "mine", "title": "a"}}}, {"op": "update", "id": "t", "types": {"example:Template": {"title": "b"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let mine = v["created"]["t"].as_str().unwrap().to_string();
+        let (_, o) = e.get(&format!("/v1/objects/{mine}")).await;
+        assert_eq!((o["frozen"].clone(), log_title(&o)), (json!(true), json!("b")), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": mine, "types": {"example:Template": {"title": "c"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.frozen")), "{v}");
+
+        // an upgrade: the hook's write of the frozen log is left out and counted, with its
+        // before hook (whose run leaves no line in the audit trail)
+        let c = e.store.client().await.unwrap();
+        let echoes = || {
+            let c = &c;
+            let t = e.tenant;
+            async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND module='example' AND function='echo'", &[&t]).await.unwrap().get::<_, i64>(0) }
+        };
+        let echoes_before = echoes().await;
+        assert!(echoes_before > 0, "the before hook ran for the update in the order above");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.frozen_skipped.get("example:Template"), Some(&1), "{s:?}");
+        assert_eq!(log_title(&template("setup-log").await), json!("activate - -> 1.1.0"), "the frozen object kept its data");
+        assert_eq!(echoes().await, echoes_before, "the before hook of the skipped update left nothing");
+        assert!(s.parts_widened.iter().any(|p| p == &json!({"part": "example:Doc", "end": "note", "whole": "example:Note", "reference": "example:Doc.note"})), "{s:?}");
+        // in any other order it stays the error (above); a sync without a new version lists nothing
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.frozen_skipped.is_empty() && s.parts_widened.is_empty(), "{s:?}");
+
+        // a freeze hook in the phase commit refuses on the end state
+        let note = |title: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": title, "status": "open"}}})).await;
+                assert_eq!(code, 200, "{v}");
+                v["created"]["new"].as_str().unwrap().to_string()
+            }
+        };
+        let veto = note("veto").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": veto}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "{v}");
+        let fine = note("fine").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}, {"op": "update", "id": fine, "types": {"example:Note": {"title": "now a veto"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "written after the freeze, seen by the commit hook: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(false), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(true), "{o}");
+    });
 }
 
 /// The public ed25519 key of i3cm-org built into the server.

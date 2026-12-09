@@ -49,6 +49,26 @@ pub(crate) fn datum_side(r: &i3cm_core::catalog::RefDef) -> &'static str {
     if r.is_datum(Side::Target) { "(a_id=$2 OR b_id=$2)" } else { "a_id=$2" }
 }
 
+/// How a read at an earlier version is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtMode {
+    /// The kernel's own reads: the rights where the object lay then, no `history`.
+    Kernel,
+    /// A caller's `?at=`: read now and `history` on each part shown.
+    History,
+    /// A state the caller may read without `history` (the version an object was frozen in,
+    /// or a target reached through a frozen object): read now on each part shown.
+    Via,
+}
+
+/// `rights.denied` for an earlier version of a part read without `history`.
+pub(crate) fn history_denied(t: &str) -> BaseError {
+    BaseError::not_found("rights.denied", "reading an earlier version needs the right `history`")
+        .with("art", "history")
+        .with("type", t)
+        .hint("ask for a profile with `history` on the type, or read the current state without `at`")
+}
+
 /// The state of an object: its deletion mark and where it lies.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
@@ -96,6 +116,12 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
         }
     }
     Ok(Some(st))
+}
+
+/// The version an object was frozen in (freezing is never undone), if it is frozen.
+pub(crate) async fn frozen_version<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<Option<i64>> {
+    trip();
+    Ok(c.query_one("SELECT min(valid_from) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND frozen", &[&tenant, &id]).await.map_err(db)?.get(0))
 }
 
 /// How a filter expression of a caller is checked: one named filter of the catalog alone
@@ -229,6 +255,10 @@ pub struct Summary {
     pub link: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
+    /// The version the entry shows the object in (a datum end of a frozen object, or an end read
+    /// at a version): read it with `GET /v1/objects/{id}?at=<at>&via=<object>&end=<end>`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -344,7 +374,21 @@ impl Store {
         }))
     }
 
+    /// An object as the caller sees it, now or at version `at`, without asking for `history`
+    /// (the kernel's own reads; callers go through [`Store::get_object_at`]).
     pub(crate) async fn view<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str) -> Result<ObjectView> {
+        self.view_mode(c, ctx, id, at, lang, AtMode::Kernel).await
+    }
+
+    pub(crate) async fn view_mode<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str, mode: AtMode) -> Result<ObjectView> {
+        self.view_known(c, ctx, id, at, None, lang, mode).await
+    }
+
+    /// [`Store::view_mode`] for a version `at` the caller already knows to be one of the
+    /// object's (`known`, as [`Store::state_by_seq`] answers it): the newest change at or
+    /// before it is not looked up again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn view_known<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, known: Option<i64>, lang: &str, mode: AtMode) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
         let st = state_of(c, ctx.tenant, id, at).await?.ok_or_else(nf)?;
         if st.deleted.is_some() && at.is_none() {
@@ -353,7 +397,12 @@ impl Store {
         let deleted = st.deleted;
         // `me` may always read its own login parts (me can always be queried after login)
         let own = id == ctx.me();
-        let path = st.places.clone();
+        // a caller reading an earlier version needs the rights of now (where the object lies now;
+        // where it lay then for an object deleted since)
+        let path = match (at, mode) {
+            (Some(_), AtMode::History | AtMode::Via) => Self::live_places(c, ctx.tenant, id).await?.unwrap_or_else(|| st.places.clone()),
+            _ => st.places.clone(),
+        };
         // a hidden object (as it is now, also when read at an earlier version) exists only for a
         // caller who may hide it
         let mut hidden = if ctx.hides { self.hidden_of(c, ctx, id).await? } else { None };
@@ -372,8 +421,15 @@ impl Store {
         let tables = self.model.table_types(&set.keys().cloned().collect());
         let mut parts = vec![];
         let mut readable: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        // a part readable now whose earlier version needs `history` the caller lacks
+        let mut without_history: Option<String> = None;
         for t in &tables {
             if !((own && self.model.is_a(t, "base:Carrier")) || self.may_obj_raw(c, ctx, Art::Read, t, &path, id).await?) {
+                continue;
+            }
+            // `me` reads the history of its own login parts as it reads them
+            if at.is_some() && mode == AtMode::History && !(own && self.model.is_a(t, "base:Carrier")) && !self.may_obj_raw(c, ctx, Art::History, t, &path, id).await? {
+                without_history.get_or_insert_with(|| t.clone());
                 continue;
             }
             if let Some(attrs) = self.row_json(c, ctx.tenant, id, t, at).await? {
@@ -382,7 +438,10 @@ impl Store {
             }
         }
         if parts.is_empty() {
-            return Err(nf());
+            return Err(match without_history {
+                Some(t) => history_denied(&t),
+                None => nf(),
+            });
         }
         let mut types = vec![];
         for (t, implied) in &set {
@@ -472,28 +531,26 @@ impl Store {
         let version: i64 = match at {
             None => obj.get(2),
             // the newest change at or before `at`: what an `If-Match` on this state names
+            Some(_) if known.is_some() => known.unwrap_or_default(),
             Some(v) => {
-                let mut unions = vec![
-                    "SELECT created_txn AS t FROM object WHERE tenant_id=$1 AND id=$2".to_string(),
-                    "SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                    "SELECT valid_from FROM object_type WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                    "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                    "SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                    "SELECT valid_from FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                    "SELECT valid_to FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
-                ];
-                for t in &tables {
-                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?)));
-                }
-                // links count where the object has a datum end (a lookup end gives it no version)
-                for r in &self.model.catalog.references {
-                    unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
-                    unions.push(format!("SELECT valid_to FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
-                }
-                let sql = format!("SELECT max(t) FROM ({}) u(t) WHERE t <= $3", unions.join(" UNION ALL "));
+                let unions = self.version_unions(&ever_types(&self.model, c, ctx.tenant, id).await?)?;
+                let sql = format!("SELECT max(t) FROM ({unions}) u(t) WHERE t <= $3");
                 let m: Option<i64> = c.query_one(&sql, &[&ctx.tenant, &id, &v]).await.map_err(db)?.get(0);
                 m.unwrap_or_else(|| obj.get(2))
             }
+        };
+        // a pinned state (read through a frozen object, or the frozen version itself) shows the
+        // placements of now: where it lay then is history
+        let live;
+        let st = match (at, mode) {
+            (Some(_), AtMode::Via) => match state_of(c, ctx.tenant, id, None).await? {
+                Some(l) => {
+                    live = l;
+                    &live
+                }
+                None => &st,
+            },
+            _ => &st,
         };
         // the rooms the caller may read (an earlier state shows all of them)
         let visible: Vec<usize> = (0..st.rooms.len())
@@ -513,6 +570,109 @@ impl Store {
         // the first visible room; none visible: no room (a room the caller may not read is not named)
         let room = rooms.first().copied();
         Ok(ObjectView { id, room, rooms, placements, deleted: deleted.is_some(), created_by: obj.get(0), created_at: obj.get(1), types, parts, content, texts, version, frozen: frozen_version.is_some(), frozen_version, hidden })
+    }
+
+    /// The orders that changed object `$2` of tenant `$1` (raised its `_version`), as one
+    /// `UNION ALL` of a column `t` (may hold nulls), for `ever`, the types the object ever
+    /// carried: their type tables and the references with an end at them.
+    fn version_unions(&self, ever: &BTreeSet<String>) -> Result<String> {
+        let tables = self.model.table_types(ever);
+        let mut unions = vec![
+            "SELECT created_txn AS t FROM object WHERE tenant_id=$1 AND id=$2".to_string(),
+            "SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2".to_string(),
+            "SELECT valid_from FROM object_type WHERE tenant_id=$1 AND object_id=$2".to_string(),
+            "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
+            "SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2".to_string(),
+            "SELECT valid_from FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
+            "SELECT valid_to FROM text_part WHERE tenant_id=$1 AND object_id=$2".to_string(),
+        ];
+        for t in &tables {
+            unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?)));
+        }
+        // links count where the object has a datum end (a lookup end gives it no version)
+        let mut refs: Vec<&i3cm_core::catalog::RefDef> = self.model.ends_for(ever).into_iter().map(|(r, _)| r).collect();
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        refs.dedup_by(|a, b| a.name == b.name);
+        for r in refs {
+            unions.push(format!("SELECT valid_from FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
+            unions.push(format!("SELECT valid_to FROM {} WHERE tenant_id=$1 AND {}", ref_table(r), datum_side(r)));
+        }
+        Ok(unions.join(" UNION ALL "))
+    }
+
+    /// The state of object `id` that belongs with version `v` of another object: its last
+    /// version committed no later than `v` (by the tenant's commit sequence, not by the order
+    /// numbers, which follow the start of the orders).
+    pub(crate) async fn state_by_seq<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, v: i64) -> Result<i64> {
+        let seq = commit_seq(c, tenant, v).await?;
+        self.state_at_seq(c, tenant, id, v, seq).await
+    }
+
+    /// [`Store::state_by_seq`] with the commit number of `v` looked up already (once per page).
+    pub(crate) async fn state_at_seq<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, v: i64, seq: Option<i64>) -> Result<i64> {
+        let Some(seq) = seq else { return Ok(v) };
+        let ever = ever_types(&self.model, c, tenant, id).await?;
+        let unions = self.version_unions(&ever)?;
+        // orders of earlier versions without a commit number count by their number
+        let sql = format!(
+            "SELECT u.t FROM ({unions}) u(t) JOIN txn x ON x.tenant_id=$1 AND x.id=u.t \
+             WHERE x.seq <= $3 OR (x.seq IS NULL AND u.t <= $4) ORDER BY x.seq DESC NULLS LAST, u.t DESC LIMIT 1"
+        );
+        trip();
+        Ok(c.query_opt(&sql, &[&tenant, &id, &seq, &v]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(v))
+    }
+
+    /// [`Store::state_at_seq`] for several objects in one query (the entries of a page of an end).
+    pub(crate) async fn states_at_seq<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid], v: i64, seq: Option<i64>) -> Result<BTreeMap<Uuid, i64>> {
+        let Some(seq) = seq else { return Ok(ids.iter().map(|id| (*id, v)).collect()) };
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ever: BTreeSet<String> = c
+            .query("SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2)", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some())
+            .collect();
+        let mut unions = vec![
+            "SELECT id AS o, created_txn AS t FROM object WHERE tenant_id=$1 AND id = ANY($2)".to_string(),
+            "SELECT object_id, valid_from FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+            "SELECT object_id, valid_from FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+            "SELECT object_id, valid_from FROM content WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+            "SELECT object_id, valid_to FROM content WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+            "SELECT object_id, valid_from FROM text_part WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+            "SELECT object_id, valid_to FROM text_part WHERE tenant_id=$1 AND object_id = ANY($2)".to_string(),
+        ];
+        for t in &self.model.table_types(&ever) {
+            unions.push(format!("SELECT object_id, valid_from FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", type_table(self.model.require_type(t)?)));
+        }
+        let mut refs: Vec<&i3cm_core::catalog::RefDef> = self.model.ends_for(&ever).into_iter().map(|(r, _)| r).collect();
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        refs.dedup_by(|a, b| a.name == b.name);
+        for r in refs {
+            let mut sides = vec!["a_id"];
+            if r.is_datum(Side::Target) {
+                sides.push("b_id");
+            }
+            for side in sides {
+                for col in ["valid_from", "valid_to"] {
+                    unions.push(format!("SELECT {side}, {col} FROM {} WHERE tenant_id=$1 AND {side} = ANY($2)", ref_table(r)));
+                }
+            }
+        }
+        let sql = format!(
+            "SELECT DISTINCT ON (u.o) u.o, u.t FROM ({}) u(o, t) JOIN txn x ON x.tenant_id=$1 AND x.id=u.t \
+             WHERE x.seq <= $3 OR (x.seq IS NULL AND u.t <= $4) ORDER BY u.o, x.seq DESC NULLS LAST, u.t DESC",
+            unions.join(" UNION ALL ")
+        );
+        trip();
+        let mut out: BTreeMap<Uuid, i64> = c.query(&sql, &[&tenant, &ids, &seq, &v]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        for id in ids {
+            out.entry(*id).or_insert(v);
+        }
+        Ok(out)
     }
 
     /// The type that names an object: an attached (not implied) type that is not a facet of
@@ -693,7 +853,7 @@ impl Store {
 
     /// Ids (with link id) of the objects at the named end of an object, without checking that
     /// they are readable; `None` when the object has no such end.
-    async fn end_rows<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, end: &str, limit: i64, offset: i64) -> Result<Option<Vec<(Uuid, Uuid)>>> {
+    async fn end_rows<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, end: &str, at: Option<i64>, limit: i64, offset: i64) -> Result<Option<Vec<(Uuid, Uuid)>>> {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
         let Some((def, side)) = self.model.end_by_name(&set, end) else { return Ok(None) };
         let (this, other) = match side {
@@ -703,10 +863,15 @@ impl Store {
         let order = if def.ordered { "x.rank NULLS LAST, x.seq" } else { "x.seq" };
         let sql = format!(
             "SELECT x.{other}, x.id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-             WHERE x.tenant_id=$1 AND x.{this}=$2 AND x.valid_to IS NULL ORDER BY {order} LIMIT $3 OFFSET $4",
-            ref_table(def)
+             WHERE x.tenant_id=$1 AND x.{this}=$2 AND {} ORDER BY {order} LIMIT $3 OFFSET $4",
+            ref_table(def),
+            at_cond("x.", at, 5)
         );
-        let rows = c.query(&sql, &[&ctx.tenant, &id, &limit, &offset]).await.map_err(db)?;
+        let rows = match at {
+            None => c.query(&sql, &[&ctx.tenant, &id, &limit, &offset]).await,
+            Some(v) => c.query(&sql, &[&ctx.tenant, &id, &limit, &offset, &v]).await,
+        }
+        .map_err(db)?;
         Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
     }
 
@@ -714,7 +879,7 @@ impl Store {
     pub async fn end_ids_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, end: &str, offset: i64, limit: i64) -> Result<Vec<Uuid>> {
         self.view(c, ctx, id, None, "en").await?;
         let rows = self
-            .end_rows(c, ctx, id, end, limit, offset)
+            .end_rows(c, ctx, id, end, None, limit, offset)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let mut out = vec![];
@@ -753,7 +918,7 @@ impl Store {
             let mut offset = 0i64;
             let mut cut = false;
             'pages: for page in 0..REFS_SCAN_PAGES {
-                let Some(rows) = self.end_rows(c, ctx, id, &n, per_end + 1, offset).await? else { break };
+                let Some(rows) = self.end_rows(c, ctx, id, &n, None, per_end + 1, offset).await? else { break };
                 let full = rows.len() as i64 > per_end;
                 for (other, _) in rows.into_iter().take(per_end as usize) {
                     if self.readable(c, ctx, other).await? {
@@ -792,9 +957,116 @@ impl Store {
         }
     }
 
+    /// An object as a caller reads it, now or at version `at` (see [`Store::get_object_at`]).
     pub async fn get_object(&self, ctx: &Ctx, id: Uuid, at: Option<i64>, lang: &str) -> Result<ObjectView> {
+        self.get_object_at(ctx, id, at, None, lang).await
+    }
+
+    /// An object as a caller reads it: now; at version `at`, with `history` on each part shown
+    /// (at the version the object was frozen in, reading it now is enough); or, with `via`
+    /// (`(F, end)`), as it was when it hung at the datum end `end` of the frozen object F in
+    /// F's version `at`, without `history` on it (one step only).
+    pub async fn get_object_at(&self, ctx: &Ctx, id: Uuid, at: Option<i64>, via: Option<(Uuid, &str)>, lang: &str) -> Result<ObjectView> {
         let c = self.client().await?;
-        self.view(&**c, ctx, id, at, lang).await
+        Ok(self.read_at(&**c, ctx, id, at, via, lang).await?.0)
+    }
+
+    /// [`Store::get_object_at`] with the version the rows of the object are read at (`None`:
+    /// the current rows).
+    pub(crate) async fn read_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, at: Option<i64>, via: Option<(Uuid, &str)>, lang: &str) -> Result<(ObjectView, Option<i64>)> {
+        match (at, via) {
+            (None, None) => Ok((self.view(c, ctx, id, None, lang).await?, None)),
+            (None, Some(_)) => Err(BaseError::invalid("via.incomplete", "`via` reads a target at a version of the frozen object: `at` and `end` are needed as well")
+                .hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
+            (Some(v), None) => {
+                let mode = if frozen_version(c, ctx.tenant, id).await? == Some(v) { AtMode::Via } else { AtMode::History };
+                Ok((self.view_mode(c, ctx, id, Some(v), lang, mode).await?, Some(v)))
+            }
+            (Some(v), Some((f, end))) => {
+                let (def, side, pinned) = self.end_at(c, ctx, f, end, v).await?;
+                let (this, other) = match side {
+                    Side::Holder => ("a_id", "b_id"),
+                    Side::Target => ("b_id", "a_id"),
+                };
+                let hung = c
+                    .query_opt(
+                        &format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 AND {} LIMIT 1", ref_table(def), at_cond("", Some(v), 4)),
+                        &[&ctx.tenant, &f, &id, &v],
+                    )
+                    .await
+                    .map_err(db)?
+                    .is_some();
+                if !hung {
+                    // no detour to earlier states; and the same answer as for an object the caller
+                    // cannot read, so that the answer does not tell whether it hung there
+                    return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+                }
+                let tv = self.state_by_seq(c, ctx.tenant, id, v).await?;
+                // only the frozen state pins its targets; another version of F needs `history`
+                // on the target as well
+                let mode = if pinned { AtMode::Via } else { AtMode::History };
+                Ok((self.view_known(c, ctx, id, Some(tv), Some(tv), lang, mode).await?, Some(tv)))
+            }
+        }
+    }
+
+    /// Checks for reading end `end` of object `f` at version `v`: the caller reads `f` and the
+    /// part declaring the end now, the end is a datum end of `f` (else `ends.at_unsupported`),
+    /// and `v` is the version `f` was frozen in or, with `history` on that part, a version of
+    /// `f`. Answers the reference, the side of `f` and whether `v` is the frozen version (only
+    /// then are the targets pinned: read without `history` on them).
+    async fn end_at<'s, C: GenericClient>(&'s self, c: &C, ctx: &Ctx, f: Uuid, end: &str, v: i64) -> Result<(&'s i3cm_core::catalog::RefDef, Side, bool)> {
+        let nf = || BaseError::not_found("object.not_found", "object not found").with("id", f.to_string());
+        self.view(c, ctx, f, None, "en").await?;
+        let set: BTreeSet<String> = types_of(c, ctx.tenant, f, None).await?.into_keys().collect();
+        let (def, side) = self
+            .model
+            .end_by_name(&set, end)
+            .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
+        if !def.is_datum(side) {
+            return Err(BaseError::invalid("ends.at_unsupported", "a lookup end has no earlier states: its links belong to the objects at the other end")
+                .with("end", end)
+                .hint("read the end without `at`"));
+        }
+        let declared = match side {
+            Side::Holder => def.holder.type_name.clone(),
+            Side::Target => def.target.type_name.clone(),
+        };
+        let places = Self::live_places(c, ctx.tenant, f).await?.ok_or_else(nf)?;
+        // the parts that declare the end (a whole of any type: every part of the object)
+        let parts: Vec<String> = if declared == i3cm_core::catalog::ANY { self.model.table_types(&set).into_iter().collect() } else { vec![declared] };
+        let mut readable = vec![];
+        for t in &parts {
+            if self.may_obj_raw(c, ctx, Art::Read, t, &places, f).await? {
+                readable.push(t.clone());
+            }
+        }
+        if readable.is_empty() {
+            return Err(nf());
+        }
+        if frozen_version(c, ctx.tenant, f).await? == Some(v) {
+            return Ok((def, side, true));
+        }
+        let mut history = false;
+        for t in &readable {
+            if self.may_obj_raw(c, ctx, Art::History, t, &places, f).await? {
+                history = true;
+                break;
+            }
+        }
+        if !history {
+            return Err(history_denied(&readable[0]).with("via", f.to_string()));
+        }
+        // a version of F (an order that changed it), not any number
+        let is_version = match self.view(c, ctx, f, Some(v), "en").await {
+            Ok(x) => x.version == v,
+            Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        if !is_version {
+            return Err(BaseError::invalid("version.unknown", "not a version of the object").with("id", f.to_string()).with("version", v.to_string()).hint("take a version from GET /v1/objects/{id}/versions"));
+        }
+        Ok((def, side, false))
     }
 
     /// Several objects with their versions in one read (at most [`MAX_BATCH_READ`]), in the
@@ -833,11 +1105,39 @@ impl Store {
                 types: v.types.iter().map(|t| t.type_name.clone()).collect(),
                 link: None,
                 value: None,
+                at: None,
             })),
             Ok(_) => Ok(None),
             Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// An object as an entry of an end read at version `v` of the object holding the end: in
+    /// its state then (see [`Store::state_by_seq`]), if the caller reads it now.
+    #[allow(clippy::too_many_arguments)]
+    async fn summary_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, v: i64, tv: i64, mode: AtMode, lang: &str) -> Result<Option<Summary>> {
+        // the read check is the view's (an object the caller cannot read now is left out)
+        // AtMode::History for an end read at a version other than the frozen one: a target
+        // without `history` is left out
+        match self.view_known(c, ctx, id, Some(tv), Some(tv), lang, mode).await {
+            Ok(x) => Ok(Some(Summary {
+                id,
+                display_name: self.main_type(&x.types).map(|t| t.display_name.clone()).unwrap_or_default(),
+                types: x.types.iter().map(|t| t.type_name.clone()).collect(),
+                link: None,
+                value: None,
+                at: Some(v),
+            })),
+            Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `end` is a datum end of object `id` (false for an unknown end).
+    pub(crate) async fn is_datum_end<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, end: &str) -> Result<bool> {
+        let set: BTreeSet<String> = types_of(c, tenant, id, None).await?.into_keys().collect();
+        Ok(self.model.end_by_name(&set, end).is_some_and(|(def, side)| def.is_datum(side)))
     }
 
     /// Every order that changed the object (raised `_version`), oldest first, with time and
@@ -858,6 +1158,14 @@ impl Store {
 
     /// `versions_page` on a given connection (module code: the open order's).
     pub async fn versions_page_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool) -> Result<(Vec<Value>, Option<i64>)> {
+        self.versions_inner(c, ctx, id, after, limit, newest_first, true).await
+    }
+
+    /// The versions of an object; with `history`, only those parts count on which the caller
+    /// has the right `history` (none: `rights.denied`). Without it: the kernel's own reads (the
+    /// last change of an object in a view, which belongs to its current state).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn versions_inner<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, after: Option<i64>, limit: i64, newest_first: bool, history: bool) -> Result<(Vec<Value>, Option<i64>)> {
         use std::collections::{BTreeMap, BTreeSet};
         let limit = limit.clamp(1, MAX_VERSIONS_PAGE) as usize;
         self.view(c, ctx, id, None, "en").await?;
@@ -876,11 +1184,21 @@ impl Store {
         let mut readable: BTreeSet<String> = BTreeSet::new();
         let own = id == ctx.me();
         // hidden: the view above has decided already
+        let mut without_history: Option<String> = None;
         for t in &tables {
-            if (own && self.model.is_a(t, "base:Carrier")) || self.may_obj_raw(c, ctx, Art::Read, t, &path, id).await? {
+            let own_part = own && self.model.is_a(t, "base:Carrier");
+            if own_part || self.may_obj_raw(c, ctx, Art::Read, t, &path, id).await? {
+                if history && !own_part && !self.may_obj_raw(c, ctx, Art::History, t, &path, id).await? {
+                    without_history.get_or_insert_with(|| t.clone());
+                    continue;
+                }
                 readable.insert(t.clone());
             }
         }
+        if let (true, Some(t)) = (readable.is_empty(), &without_history) {
+            return Err(history_denied(t));
+        }
+        let partial_history = without_history.is_some();
         // who created or deleted the object is a detail of the whole object: shown only to who
         // reads every type it carries now
         // the types it carries now as stored, not as the caller's view shows them (that view
@@ -984,6 +1302,9 @@ impl Store {
                 "content" => content_visible,
                 "type" | "attributes" => detail.as_ref().map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x))).unwrap_or(false),
                 "text" => detail.as_ref().and_then(|tt| self.model.text_type(tt)).map(|d| readable.contains(&d.owner)).unwrap_or(false),
+                // the reference row does not name its declaring part: a caller lacking `history`
+                // on a part it reads sees no link changes in detail
+                "reference" if partial_history => false,
                 "reference" => match detail.as_ref().and_then(|o| o.parse::<Uuid>().ok()) {
                     Some(o) => match other_readable.get(&o) {
                         Some(b) => *b,
@@ -1037,17 +1358,49 @@ impl Store {
     /// targets are left out after paging, so a short or empty page is not the end; the offset
     /// counts the links read, readable or not.
     pub async fn ends_page(&self, ctx: &Ctx, id: Uuid, end: &str, limit: i64, offset: i64, lang: &str) -> Result<(Vec<Summary>, Option<i64>)> {
+        self.ends_page_at(ctx, id, end, None, limit, offset, lang).await
+    }
+
+    /// [`Store::ends_page`] at version `at` of the object (a datum end only): the links of
+    /// then, each object in its state then. A datum end of a frozen object always shows its
+    /// objects as they were when it was frozen. Such entries carry `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ends_page_at(&self, ctx: &Ctx, id: Uuid, end: &str, at: Option<i64>, limit: i64, offset: i64, lang: &str) -> Result<(Vec<Summary>, Option<i64>)> {
         let c = self.client().await?;
-        self.view(&**c, ctx, id, None, lang).await?;
+        let v = self.view(&**c, ctx, id, None, lang).await?;
+        let (at, mode) = match at {
+            Some(a) => {
+                let (_, _, pinned) = self.end_at(&**c, ctx, id, end, a).await?;
+                (Some(a), if pinned { AtMode::Via } else { AtMode::History })
+            }
+            // nothing at a datum end of a frozen object changes, but the objects there do
+            None => match v.frozen_version {
+                Some(fv) if self.is_datum_end(&**c, ctx.tenant, id, end).await? => (Some(fv), AtMode::Via),
+                _ => (None, AtMode::Via),
+            },
+        };
         // one more row than asked tells whether there is a next page
         let mut rows = self
-            .end_rows(&**c, ctx, id, end, limit + 1, offset)
+            .end_rows(&**c, ctx, id, end, at, limit + 1, offset)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let next = if rows.len() as i64 > limit { rows.truncate(limit as usize); Some(offset + limit) } else { None };
         let mut out = vec![];
+        // the state of each entry at `at`, for the whole page at once
+        let states = match at {
+            Some(a) => {
+                let seq = commit_seq(&**c, ctx.tenant, a).await?;
+                let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
+                self.states_at_seq(&**c, ctx.tenant, &ids, a, seq).await?
+            }
+            None => BTreeMap::new(),
+        };
         for (other, link) in rows {
-            if let Some(mut s) = self.summary(&**c, ctx, other, lang).await? {
+            let s = match at {
+                None => self.summary(&**c, ctx, other, lang).await?,
+                Some(a) => self.summary_at(&**c, ctx, other, a, states.get(&other).copied().unwrap_or(a), mode, lang).await?,
+            };
+            if let Some(mut s) = s {
                 s.link = Some(link);
                 out.push(s);
             }
@@ -1139,6 +1492,7 @@ impl Store {
                     types: v.types.iter().map(|x| x.type_name.clone()).collect(),
                     link: None,
                     value: None,
+                    at: None,
                 })
                 .collect());
         }
@@ -1239,7 +1593,7 @@ impl Store {
                 self.fill_missing(h, &mut attrs);
             }
             let (n, _) = self.i18n.names(lang, t, &attrs);
-            out.push(Summary { id, display_name: n, types: vec![t.to_string()], link: None, value });
+            out.push(Summary { id, display_name: n, types: vec![t.to_string()], link: None, value, at: None });
         }
         Ok(out)
     }
@@ -1301,7 +1655,7 @@ impl Store {
             if let Some(s) = self.summary(&**c, ctx, *g, lang).await? {
                 out.push(s);
             } else {
-                out.push(Summary { id: *g, display_name: String::new(), types: vec!["base:Group".into()], link: None, value: None });
+                out.push(Summary { id: *g, display_name: String::new(), types: vec!["base:Group".into()], link: None, value: None, at: None });
             }
         }
         Ok(out)
@@ -1466,6 +1820,52 @@ impl Store {
         let (sha, size): (String, i64) = (r.get(0), r.get(3));
         let body = self.body_of(&**c, ctx.tenant, &sha, size as u64).await?;
         Ok(crate::uploads::ContentInfo { body, media_type: r.get(1), filename: r.get(2), sha256: sha, size: size as u64 })
+    }
+
+    /// [`Store::content_info`] at version `at`, or through a frozen object (`via`), with the
+    /// rights of [`Store::get_object_at`].
+    pub async fn content_info_at(&self, ctx: &Ctx, id: Uuid, at: Option<i64>, via: Option<(Uuid, &str)>) -> Result<crate::uploads::ContentInfo> {
+        if at.is_none() && via.is_none() {
+            return self.content_info(ctx, id).await;
+        }
+        let c = self.client().await?;
+        let (v, rv) = self.read_at(&**c, ctx, id, at, via, "en").await?;
+        let none = || BaseError::not_found("content.none", "the object had no content in that version");
+        if v.content.is_none() {
+            return Err(none());
+        }
+        let r = c
+            .query_opt(&format!("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND {}", at_cond("", rv, 3)), &[&ctx.tenant, &id, &rv])
+            .await
+            .map_err(db)?
+            .ok_or_else(none)?;
+        let (sha, size): (String, i64) = (r.get(0), r.get(3));
+        let body = self.body_of(&**c, ctx.tenant, &sha, size as u64).await?;
+        Ok(crate::uploads::ContentInfo { body, media_type: r.get(1), filename: r.get(2), sha256: sha, size: size as u64 })
+    }
+
+    /// [`Store::get_text`] at version `at`, or through a frozen object (`via`), with the rights of
+    /// [`Store::get_object_at`]. A derived text is read as it is now.
+    pub async fn get_text_at(&self, ctx: &Ctx, id: Uuid, text_type: &str, at: Option<i64>, via: Option<(Uuid, &str)>) -> Result<(String, String)> {
+        if at.is_none() && via.is_none() {
+            return self.get_text(ctx, id, text_type).await;
+        }
+        let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type"))?.clone();
+        let c = self.client().await?;
+        let (v, rv) = self.read_at(&**c, ctx, id, at, via, "en").await?;
+        let none = || BaseError::not_found("text.none", "the object had no such text in that version");
+        if !v.texts.iter().any(|t| t == text_type) {
+            return Err(none());
+        }
+        let rv = if def.derived { None } else { rv };
+        let sql = format!("SELECT content, media_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND {}", at_cond("", rv, 4));
+        let r = match rv {
+            None => c.query_opt(&sql, &[&ctx.tenant, &id, &text_type]).await,
+            Some(x) => c.query_opt(&sql, &[&ctx.tenant, &id, &text_type, &x]).await,
+        }
+        .map_err(db)?
+        .ok_or_else(none)?;
+        Ok((r.get(0), r.get(1)))
     }
 
     /// Content of an object as bytes (read whole; streaming callers use `content_info`).
@@ -1647,4 +2047,20 @@ pub(crate) fn end_step<'a>(m: &i3cm_core::Model, types: impl Iterator<Item = &'a
         0 => Err(BaseError::invalid("reference.unknown_end", "the object has no reference end with this name").with("end", end).hint("name an end of one of the object's types")),
         _ => Err(BaseError::invalid("path.ambiguous", "several references of the object have an end with this name").with("end", end).hint("name the reference with `reference`")),
     }
+}
+
+/// The commit number of order `v` (none for orders committed before commit numbers existed).
+pub(crate) async fn commit_seq<C: GenericClient>(c: &C, tenant: Uuid, v: i64) -> Result<Option<i64>> {
+    Ok(c.query_opt("SELECT seq FROM txn WHERE tenant_id=$1 AND id=$2", &[&tenant, &v]).await.map_err(db)?.and_then(|r| r.get(0)))
+}
+
+/// Every type object `id` ever carried, as far as the catalog knows it.
+pub(crate) async fn ever_types<C: GenericClient>(model: &i3cm_core::Model, c: &C, tenant: Uuid, id: Uuid) -> Result<BTreeSet<String>> {
+    Ok(c.query("SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .filter(|t| model.type_def(t).is_some())
+        .collect())
 }

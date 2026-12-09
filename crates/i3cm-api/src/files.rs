@@ -49,6 +49,16 @@ pub(crate) async fn idem_run<F>(s: Store, ctx: Ctx, idem: Idem, work: F) -> R<Re
 where
     F: std::future::Future<Output = R<Value>> + Send + 'static,
 {
+    idem_run_secret(s, ctx, idem, false, work).await
+}
+
+/// As [`idem_run`]; `secret`: the answer carries a secret (an operation marked `secretResult`), so
+/// only a marker is recorded, a repeat answers `idempotency.secret_result`, and the answer goes out
+/// with `Cache-Control: no-store`.
+pub(crate) async fn idem_run_secret<F>(s: Store, ctx: Ctx, idem: Idem, secret: bool, work: F) -> R<Response>
+where
+    F: std::future::Future<Output = R<Value>> + Send + 'static,
+{
     if let Idem::Replay(r) = idem {
         return Ok(r);
     }
@@ -56,7 +66,8 @@ where
         let res = work.await;
         match (idem, res) {
             (Idem::Key(k), Ok(v)) => {
-                s.idem_finish(&ctx, &k, 200, &v).await.map_err(ApiError::from)?;
+                let kept = if secret { i3cm_store::uploads::secret_result_answer() } else { v.clone() };
+                s.idem_finish(&ctx, &k, 200, &kept).await.map_err(ApiError::from)?;
                 Ok(v)
             }
             (Idem::Key(k), Err(e)) => {
@@ -72,7 +83,11 @@ where
         }
     });
     let v = task.await.map_err(|e| BaseError::internal(format!("request task: {e}")))??;
-    Ok(Json(v).into_response())
+    let mut r = Json(v).into_response();
+    if secret {
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(r)
 }
 
 fn chunks(body: Body) -> Chunks<'static> {

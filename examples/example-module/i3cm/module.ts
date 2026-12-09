@@ -104,6 +104,9 @@ export const filters: Record<string, FilterDef> = {
   late: { type: "example:Note", where: "due < now() and status != 'done'" },
   /** Notes to be stamped by the module's carrier (hook `stampHook`). */
   stampMe: { type: "example:Note", where: "title = 'stamp me'" },
+  /** Over a list end: notes without children. A path, so no events and no hooks, but queries and
+   * drones use it (`POST /v1/locks {"filter": "@example:childless"}`). */
+  childless: { type: "example:Note", where: "children.empty()" },
 };
 export const hooks: HookDef[] = [
   // lifecycle: the templates the module needs, set up by purpose (idempotent), on activation and upgrade

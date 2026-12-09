@@ -412,6 +412,40 @@ fn place_rules_follow_their_trigger_and_fall_back() {
     });
 }
 
+/// A placement rule on a type of a module it requires, its target a room of its own: a note of
+/// `example` that is done lies in the archive of `rules` while it is done. The placement is the
+/// rule's: neither the administrator nor the carrier of the module the type belongs to takes it
+/// away; it goes when the trigger ends.
+#[test]
+fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
+    rt().block_on(async {
+        let cat = variant("foreign", |m| {
+            m["requires"].as_array_mut().unwrap().push(json!("example"));
+            for p in m["profiles"].as_array_mut().unwrap() {
+                if p["name"] == "rules:worker" {
+                    p["rights"][0]["types"].as_array_mut().unwrap().push(json!("example:Note"));
+                }
+            }
+            m["placements"].as_array_mut().unwrap().push(json!({"name": "doneNotes", "type": "example:Note", "on": "status", "is": ["done"], "action": "place", "target": "@rules/archive", "fallback": "@rules"}));
+        });
+        let e = Env::new(&cat, &db_named("rules_foreign")).await;
+        let (root, archive) = (e.root().await, e.module_room("rules/archive").await);
+        let (code, v) = e.order(json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": "filed", "status": "done"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+        let (code, v) = e.order(json!([{"op": "remove", "id": n, "room": archive}])).await;
+        refused(code, &v, "placement.owned");
+        // nor the carrier of the type's module: it may not remove from that room at all
+        let (code, v) = e.post("/v1/modules/example/ops/orderAsSystem", json!({"order": [{"op": "remove", "id": n, "room": archive}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        assert!(e.rooms(n).await.contains(&(archive, "rule:rules:doneNotes".into())));
+        let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, vec![(root, String::new())]);
+    });
+}
+
 fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
     v.sort();
     v

@@ -70,8 +70,10 @@ export class JournalLine {
   chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
-  none), and refuses a declared chain of parts deeper than four levels (`partOf.too_deep`; a type
-  that is a part of itself is fine and inherits to the fourth level). The server holds such data
+  none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
+  it under `partsWidened` when a new version of the module reaches a tenant, not at its first
+  activation), and refuses a declared chain of parts deeper than four levels
+  (`partOf.too_deep`; a type that is a part of itself is fine and inherits to the fourth level). The server holds such data
   to the same depth: a link that would put a part of the same type as its whole more than four
   levels below the topmost whole of that type is refused with `partOf.too_deep` (409); chains that
   are already deeper stay, only new links are checked.
@@ -336,12 +338,19 @@ again, are not versions.
 | Type | Attributes |
 |---|---|
 | `base:Token` | `hash` (`@unique`), `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
-| `base:Invitation` | `hash` (`@unique`), `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked) |
+| `base:Invitation` | `hash` (`@unique`), `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked; mode `module` for a redemption code a module issued for one of its agent accounts) |
 
 Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
 both types in the park room of `base` through the object API, with accounts, labels, times and
 hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
 too.
+
+`base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
+carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
+sets it, and it never changes (`409 base.managed`). Such an account also carries
+`deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
+deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
+(`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 ## Aspects (views)
 

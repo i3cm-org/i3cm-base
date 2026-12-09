@@ -273,6 +273,10 @@ tenant-busy = wiederhole die Anfrage gleich
 operator-unknown_job = Abgleichsaufträge leben im Serverprozess, der sie gestartet hat (die letzten 100); frage diesen Container oder starte den Abgleich neu
 tenant-syncing = wiederhole die Anfrage nach Retry-After Sekunden; der Mandant wird auf die installierten Modulversionen gebracht
 module_sync-lock_timeout = der Abgleich eines anderen Containers hielt die Sperre des Mandanten zu lange (ein hängender Modul-Hook?); sieh in dessen Log nach oder erhöhe I3CM_MODULE_SYNC_LOCK_TIMEOUT; der Abgleich wird wiederholt
+tenant-development_not_allowed = der Betreiber erlaubt Entwicklungsmandanten auf der Instanz mit I3CM_ALLOW_DEVELOPMENT=true und einem Neustart
+tenant-development_not_confirmed = wiederhole mit dem Namen des Mandanten als Bestätigung: der Wechsel in den Entwicklungsmodus lässt sich nicht zurücknehmen
+tenant-development_one_way = der Entwicklungsmodus ist eine Einbahnstraße; für einen gewöhnlichen Mandanten lege einen neuen an und übernimm die Daten, denen du traust
+tenant-development_operator = der Betreibermandant bleibt ein gewöhnlicher Mandant; wechsle einen anderen Mandanten oder lege einen Entwicklungsmandanten an
 tenant-exists = wähle einen anderen Mandantennamen
 tenant-last_admin = mache zuerst ein anderes Konto zum Verwalter
 tenant-last_admin--description = danach hätte der Mandant keinen Verwalter mehr, der sich anmelden kann

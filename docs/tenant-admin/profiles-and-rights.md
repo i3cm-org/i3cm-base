@@ -52,8 +52,11 @@ leader of one team). Profiles come with the modules (`profiles` in `module.ts`) 
   the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
   objects lie, as with any assignment (see below). The right acts like the others: only on those
   types and only downwards from that room.
-- `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
-  versions.
+- `history`: read earlier versions: the version list of an object and its state, content and
+  texts at an earlier version. Without it a person reads the current state only, and the version
+  an object was frozen in; objects a frozen object points to are read in their state then through
+  that object. `base:admin` holds it, `*` includes it, `write` does not. Give it in the profiles
+  of the people who need the versions tab.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -130,6 +133,25 @@ only the `read` of the profile acts, and an assignment without the mask is refus
 (`agent.read_only`). Only the person, a tenant administrator and the kernel make or end assignments
 of such an agent; anyone else, even with `grant`, gets `rights.denied`. Nobody makes it a member of a
 group (`grant.reserved`).
+
+### Agent accounts of modules
+
+A module that connects agents (a messaging bridge, an assistant) may make agent accounts for the
+person who asks it to. Such an account has `origin` `module:<module>`, the person is its `sponsor`,
+and it lies in a room of the module. It is no copy of the person's rights: it starts without any
+assignment, and only the module's carrier and the sponsor give it profiles and memberships. You
+cannot give it any (`grant.agent_reserved`), but you can end them, as any assignment.
+
+- It never holds a profile that administers, grants, places, removes or blocks, also not through
+  a group: such a profile gives it nothing.
+- A person sponsors at most 20 accounts of one module.
+- Deactivating or deleting the sponsor deactivates the sponsor's module agents.
+- Switching one off yourself is an ordinary update (`"deactivated": true`); the kernel records
+  that it was not the module (`deactivatedBy` `admin`), and then the module cannot switch it on
+  again. Only you switch it on again (`"deactivated": false`), and only while its sponsor is
+  active (`agent.sponsor_inactive`).
+- `GET /v1/assignments` shows its assignments with `origin` `module:<m>` where the module's carrier
+  made them.
 
 ## How rights act
 

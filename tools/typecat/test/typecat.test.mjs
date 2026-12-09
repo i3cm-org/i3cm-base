@@ -543,6 +543,13 @@ test("operations only a request starts: kept in the catalog, never hooks or sche
   const cat = buildCatalog(base(ops, { pane: pane(`{ type: "P", show: "s", keys: "k" }`) }));
   const m = cat.modules.find((x) => x.name === "m");
   assert.deepEqual(m.operations.map((o) => [o.name, o.directOnly ?? false, o.humanOnly ?? false]), [["s", true, false], ["k", false, true], ["plain", false, false]]);
+  const secret = buildCatalog(base(`[{ name: "code", secretResult: true }, { name: "plain", secretResult: false }]`)).modules.find((x) => x.name === "m");
+  assert.deepEqual(secret.operations.map((o) => [o.name, o.secretResult ?? false]), [["code", true], ["plain", false]]);
+  assert.ok(!("secretResult" in secret.operations[1]), "secretResult only when set");
+  // an answer never kept answers a request: no data source, no hook-only operation, no pane operation
+  assert.throws(() => buildCatalog(base(`[{ name: "code", secretResult: true, dataSource: true }]`)), (e) => e.id === "typecat.secret_result");
+  assert.throws(() => buildCatalog(base(`[{ name: "code", secretResult: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "code" }]` })), (e) => e.id === "typecat.secret_result");
+  assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true }, { name: "k", directOnly: true, secretResult: true }]`, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`) })), (e) => e.id === "typecat.secret_result");
   assert.deepEqual(m.pane, { type: "m:P", show: "s", keys: "k" });
   assert.ok(!("pane" in buildCatalog(base(ops)).modules.find((x) => x.name === "m")), "no pane unless declared");
   assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "s" }]` })), (e) => e.id === "typecat.direct_only_hook");
@@ -680,6 +687,8 @@ test("parts always take the rights of their whole; chains deeper than four level
   const issues = [];
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   for (const r of ["x:P.w", "x:Q.w", "x:Sub.parent"]) assert.equal(cat.references.find((x) => x.name === r).inheritRights, true, r);
+  // the parts the widening reaches are marked for the module sync's `partsWidened`
+  assert.deepEqual(cat.references.filter((x) => x.rightsWidened).map((x) => x.name).sort(), ["x:P.w", "x:Sub.parent"]);
   assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "partOf.rights_widened" && i.params.type === "x:P"));
   assert.ok(issues.some((i) => i.severity === "info" && i.error_id === "inheritsRights.redundant" && i.params.type === "x:Q"));
   assert.ok(!issues.some((i) => i.severity === "error"), "a type that is a part of itself is no chain too deep: " + JSON.stringify(issues));
@@ -701,7 +710,7 @@ test("a part of any object takes no rights", () => {
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   const r = cat.references.find((x) => x.name === "x:Note.about");
   assert.equal(r.partOf, true);
-  assert.ok(!r.inheritRights, "no type of a whole to take rights from: " + JSON.stringify(r));
+  assert.ok(!r.inheritRights && !r.rightsWidened, "no type of a whole to take rights from: " + JSON.stringify(r));
   assert.ok(!issues.some((i) => i.error_id === "partOf.rights_widened"), JSON.stringify(issues));
 });
 

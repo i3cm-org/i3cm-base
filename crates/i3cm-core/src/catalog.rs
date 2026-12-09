@@ -206,6 +206,11 @@ pub struct OperationDef {
     /// carrier, an invited agent) is refused with `operation.human_only`.
     #[serde(rename = "humanOnly", default, skip_serializing_if = "std::ops::Not::not")]
     pub human_only: bool,
+    /// The answer carries a secret (a redemption code from `issue-redeem-code`): it is not kept
+    /// for a repeat with the same `Idempotency-Key` (a repeat answers
+    /// `idempotency.secret_result`), nor as the result of a generator run.
+    #[serde(rename = "secretResult", default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret_result: bool,
 }
 
 impl OperationDef {
@@ -618,6 +623,11 @@ pub struct RefDef {
     /// `partOf` (set when the model is built; `@inheritsRights` is accepted and changes nothing).
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
+    /// A part reference declared without `@inheritsRights`: before kernel 0.12 the part did not
+    /// take the rights on its whole, now it does (the module sync lists it as `partsWidened`
+    /// whenever a new version of the module reaches a tenant).
+    #[serde(rename = "rightsWidened", default, skip_serializing_if = "std::ops::Not::not")]
+    pub rights_widened: bool,
     pub ordered: bool,
     /// Both ends are data of their objects (`@mutual`): linking needs write on both, and both
     /// get a version. Otherwise only the holder's end is a datum; the target's end is a lookup.

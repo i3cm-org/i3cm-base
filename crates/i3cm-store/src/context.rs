@@ -43,6 +43,10 @@ pub struct Ctx {
     /// device), not module code acting on its own (schedules, generators, carriers): only then
     /// may module code read the person's settings.
     pub requested: bool,
+    /// The request rests on a browser session: the device cookie, or a token made through it.
+    /// Page code of a module could send it, so it never counts as the person asking where a
+    /// module makes or hands out an agent account for them.
+    pub session: bool,
     /// The order is made by an agent a person invited (a delegated account), also where module
     /// code acts for it as a carrier (`impersonate` carries it over): such an order never creates
     /// assignments, memberships or tokens, and its audit names the person (`onBehalfOf`).
@@ -178,6 +182,9 @@ impl Store {
              SELECT id FROM c"
         );
         let delegated = self.delegation_of(c, tenant, account).await?;
+        // an agent account a module made: never grants, and never acts with a profile that moves
+        // or grants (see `crate::module_agents`)
+        let module_agent = delegated.is_none() && self.agent_origin(c, tenant, account).await?.is_some();
         // a delegated account is never a member of a group: only its own assignments count
         let carriers: Vec<Uuid> = if delegated.is_some() { vec![account] } else { c.query(&sql, &[&tenant, &account]).await.map_err(db)?.iter().map(|r| r.get(0)).collect() };
 
@@ -197,6 +204,9 @@ impl Store {
         let mut profile_rights: HashMap<String, Vec<EffRight>> = HashMap::new();
         // profiles that carry `grant` (a plus right): a delegated account never acts with them
         let mut grants: BTreeSet<String> = BTreeSet::new();
+        // profiles that move, grant or block (a plus right with `place`, `remove` or `grant`, or
+        // any block): an agent account of a module never acts with them
+        let mut moves: BTreeSet<String> = BTreeSet::new();
         let mut guardians = BTreeSet::new();
         for r in c.query("SELECT name, guardian FROM profile WHERE tenant_id=$1", &[&tenant]).await.map_err(db)? {
             if r.get::<_, bool>(1) {
@@ -238,6 +248,9 @@ impl Store {
             if sign == Sign::Plus && arts.contains(&Art::Grant) {
                 grants.insert(profile.clone());
             }
+            if sign == Sign::Block || (sign == Sign::Plus && arts.iter().any(|a| matches!(a, Art::Grant | Art::Place | Art::Remove))) {
+                moves.insert(profile.clone());
+            }
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: fixed.unwrap_or_default(), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
@@ -278,6 +291,11 @@ impl Store {
             // a delegated account: an assignment whose profile is, or includes, one it never acts
             // with gives nothing at all (also when the profile gained `grant` after the copy)
             if delegated.is_some() && expand(&profile).iter().any(|x| excluded(x)) {
+                continue;
+            }
+            // an agent account of a module: the same, and also a profile that moves objects or
+            // blocks (also through a group): the whole profile gives nothing
+            if module_agent && expand(&profile).iter().any(|x| excluded(x) || moves.contains(x)) {
                 continue;
             }
             if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
@@ -348,6 +366,16 @@ impl Store {
             }
         }
 
+        // an agent account of a module never grants and is never a guardian
+        if module_agent {
+            subject.guardian = false;
+            for rs in subject.rights.values_mut() {
+                for r in rs.iter_mut() {
+                    r.arts.retain(|a| *a != Art::Grant);
+                }
+            }
+        }
+
         // a drone acts with the abilities of its profiles, never with the right to grant rights
         if self.is_drone(c, tenant, account).await? {
             subject.drone = true;
@@ -371,7 +399,7 @@ impl Store {
             .unwrap_or((false, None, None, false, false));
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
-        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, pane_op: None, delegated, token: None })
+        Ok(Ctx { tenant, subject, root, inactive, development, operator, time_zone, search_configs, hides, show_hidden: false, hide_limit: None, order: Default::default(), requested: false, session: false, pane_op: None, delegated, token: None })
     }
 
     /// Whether `account` is a delegated account (an agent a person invited: a `base:Delegation`

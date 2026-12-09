@@ -94,6 +94,9 @@ Deactivating a person also deactivates the agents they invited. Switching the pe
 not switch the agents on: you or the person reactivate each one
 (`POST /v1/agent-invitations/{id}/reactivate`). An agent a person invited lies in the park room of
 `base`, so this update does not reach it; revoke it instead (`DELETE /v1/agent-invitations/{id}`).
+Deactivating or deleting a person also deactivates the agent accounts modules made for that person;
+only you switch those on again, while the person is active
+([agent accounts of modules](profiles-and-rights.md#agent-accounts-of-modules)).
 
 A tenant always keeps an administrator who can get in: an active person account that may grant rights
 on all types at the root room and holds a valid token or device (not revoked, not expired, used within

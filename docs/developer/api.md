@@ -587,7 +587,9 @@ writes nothing. For orders and module operations the answer is stored in the sam
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
 while the first request still runs is `409 idempotency.in_progress`. Only successful answers are
 stored: after an error (4xx or 5xx) the key is free again. The client library and the tools send a
-fresh key with every order.
+fresh key with every order. A module operation marked `secretResult` (its answer carries a secret, such
+as a redemption code) keeps only a marker: a repeat with its key answers
+`409 idempotency.secret_result`; send a new key to get a new answer.
 
 ## Endpoints
 
@@ -597,18 +599,18 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
-| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
+| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for an earlier state (needs `history`, see [Earlier versions](#earlier-versions)); `?at=&via=&end=` for an object reached through a frozen object |
 | `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
-| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
+| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
+| `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
-| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
 | `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
 | `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
@@ -630,7 +632,7 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1221,7 +1223,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   `content`, `delete`; `text` for a text type that is content (`params.textType`); `link` and
   `unlink` at a datum end the object holds (so also new and removed parts, and `@mutual` links);
   `delete` of an object a frozen object points to through a datum end, and of a whole with a
-  frozen part; `purge-object` of such a target alike.
+  frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
+  an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
   frozen object gets no version), `place`, `remove` and locks.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
@@ -1232,6 +1235,61 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * What freezing takes along is checked again at the end of the order: a type marked `@noFreeze`
   attached in the same order, a part created or linked before or after the `freeze`, a block on
   `freeze` at a part.
+* In the order of a module's `activate` or `upgrade` hook (and when an activation imprints types
+  on existing objects), what would fail with `object.frozen` is left out instead: the operation
+  is undone with its `before` hooks (what they wrote, their lines in the audit trail) and
+  counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
+  (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
+  by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
+  the activation reports it as well; imprinting
+  leaves frozen objects without the new type. New required attributes do not reach frozen
+  objects. In every other order it stays the error.
+* Reading through a frozen object: see [Earlier versions](#earlier-versions).
+
+### Earlier versions
+
+* **The right `history`.** `GET /v1/objects/{id}/versions` and `?at=<version>` on an object, its
+  content and its texts need `history` on the part read, besides reading it now (the rights of
+  now, where the object lies now). A part without it is left out; without `history` on any part
+  readable now the answer is `rights.denied` with `params.art: "history"`. The current state with
+  `_version` stays readable without it. `write` does not include `history`; `*` does, and so does
+  `base:admin`. Modules give it in their own profiles. A person reads the earlier states of the
+  login parts of its own account without it, as it reads them now.
+* **The version an object was frozen in** is read with `?at=<frozenVersion>` without `history`:
+  it is the same as the object's current state apart from `_version`. Rooms and placements are
+  shown as they are now (placements stay free on a frozen object; where it lay then is history),
+  derived texts as they are now.
+* **Ends at a version.** `GET /v1/objects/{F}/ends/{end}?at=<version>` lists a datum end of F as
+  it was in that version, each object in its state then; a lookup end answers 400
+  `ends.at_unsupported`. At F's `frozenVersion` the caller needs no `history`. At any other
+  version they need `history` on the part of F that declares the end (else `rights.denied`), and
+  objects at the end on which they lack `history` are left out. A version that is not one of
+  F's answers 400 `version.unknown`. An object deleted since is left out (at a frozen F this
+  cannot happen: what it points to cannot be deleted).
+* **A frozen object pins what it points to.** `ends` of a frozen object F lists the objects at
+  its datum ends as they were when F was frozen; each entry carries `"at": <frozenVersion>`.
+  Lookup ends list their objects as they are now, without `at`.
+* **`via`, one step.** `GET /v1/objects/{X}?at=<v>&via=<F>&end=<end>` reads X in that state
+  without `history` on X, when the caller reads F and the part of F declaring `end` now, `v` is
+  F's `frozenVersion`, X hung at the datum end `end` of F in version `v`, and the caller reads X
+  now. Another version of F needs `history` on that part of F and on X: `via` is then no detour
+  around the right on X. Only the parts of X the caller reads now are shown; attributes, datum
+  ends, content and content texts come in the state then, derived texts, rooms and placements as
+  they are now. The state of X is its last version committed no later than `v` (by the tenant's
+  commit sequence, so an order that began before the freeze and committed after it is not part
+  of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
+  Errors: an X that did not hang at F, and an F or X the caller cannot read now, answer
+  `object.not_found` alike (the answer does not tell whether an object hung there); another
+  version of F, or a second step, without `history` `rights.denied` (`params.art: "history"`);
+  a number that is not a version of F 400 `version.unknown`; `via` without `at` or `end` 400
+  `via.incomplete`. Content and texts take the same parameters.
+* **Views.** Below the node of a frozen object (`o:<F>`, also in its folders) an aspect shows the
+  objects at F's datum ends pinned: node `p:<F>:<X>`, with `"pinned": true`, `at`, `via` and
+  `end`, display name and plain attributes in their state when F was frozen; attribute paths
+  over links follow the links of now, and `_changedBy`, `_changedAt` and `changedAt` are left
+  out. A pinned node has no children, no files, no tabs and no functions; read it through the
+  object API with `via`. `GET /v1/aspects/{aspect}/node` and `…/data` take such node ids. Objects
+  reached over lookup ends show as they are now.
 
 ### Hiding
 
@@ -1516,6 +1574,33 @@ idempotency store, a URL or a log.
 | `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
 | `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
 
+### Agent accounts of a module
+
+A module can make agent accounts itself, for the person who asks, through its carrier
+([module code](modules.md#agent-accounts-of-a-module),
+[0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)). Such an
+account carries `origin` `module:<module>`, is no delegated account and has no
+`base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are
+`base:Invitation` objects (kind `agent`, mode `module`) and are redeemed like an agent invitation at
+`POST /v1/invitations/redeem` (a bearer token of 90 days), but do not show in or count for
+`/v1/agent-invitations`. Answers that carry a code go out with `Cache-Control: no-store`.
+Deactivating or deleting the sponsor deactivates the sponsor's module agents. The kernel records
+who switched such an account off (`deactivatedBy`: `module`, `sponsor` or `admin`; only the kernel
+writes it): the module switches on only what it switched off, in a request of the sponsor; an
+administrator switches on the rest with an ordinary update (`"deactivated": false`), but never while
+the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
+administers, grants, places, removes or blocks gives it nothing, also through a group. A person
+sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
+module's carrier and its sponsor:
+
+| Error | Status | When |
+|---|---|---|
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
+| `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
+| `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
+| `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
+
 ## Online office (WOPI)
 
 An online office (Collabora Online, ONLYOFFICE, …) edits the content of an object over WOPI. The
@@ -1775,6 +1860,13 @@ that declares `mandatory: "development"` is active in every development tenant w
 and never elsewhere. `GET /v1/modules` gives `mandatory` as `true`, `false` or `"development"`
 (a string, so a client that only tests it for truth reads it as mandatory everywhere).
 
+An existing tenant can be switched to development mode later, for good (`i3cm-server
+set-development <tenant> --confirm <tenant>`, or `PUT /v1/operator/tenants/{id}/development`
+below); it never goes back (409 `tenant.development_one_way`). `_tenant.development` of
+`GET /v1/me` turns `true` with the next request, and `developmentSince` says when; modules mandatory
+in development tenants are active right after the switch. What the mode unlocks and why it is one
+way: [the operator documentation](../operator/tenants-and-modules.md#development-tenants).
+
 `POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
 ```json
@@ -1829,9 +1921,11 @@ These routes take a person holding `base:operator`, and the operator secret wher
 |---|---|
 | `POST /v1/operator/session` | with the person's own token (not the secret): `{"token", "id", "expiresAt"}`, an operator session |
 | `DELETE /v1/operator/session` | with the session itself: it ends; `{"ended": "<id>"}` |
-| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator` |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator`, `development`, and `developmentSince` for development tenants |
 | `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
 | `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
+| `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
+| `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
@@ -1849,9 +1943,20 @@ These routes take a person holding `base:operator`, and the operator secret wher
   concurrent call), is 400 `claim.bad_hash`. Tenant, claim and audit stand or fall together: when
   one fails, the tenant is removed again. The administrator redeems the secret with
   `POST /v1/invitations/redeem`, once and within 7 days; every failure is 409 `claim.invalid`.
-* **Audit.** Opening and ending a session, creating a tenant, a new claim and listing the tenants
+* **Development mode.** `PUT /v1/operator/tenants/{id}/development` needs an instance that allows
+  development tenants (409 `tenant.development_not_allowed`) and the tenant's name in `confirm`
+  (400 `tenant.development_not_confirmed`); the operator tenant is 409
+  `tenant.development_operator`, an unknown id 404 `tenant.not_found`, a body without `development`
+  400 `operator.bad_request`. `"development": false` and `DELETE` are always 409
+  `tenant.development_one_way`. A development tenant answers `"unchanged": true` without a
+  confirmation (and runs the module sync again), as long as the instance still allows development
+  tenants. After the switch the modules mandatory in development tenants are synced into the
+  tenant; what failed is listed in `warnings` and repeated at the next start.
+* **Audit.** Opening and ending a session, creating a tenant, a new claim, switching a tenant to
+  development mode (`tenant.development_on`, also when unchanged) and listing the tenants
   write a line in `txn_audit` of the operator tenant (`function` `operator`, the person as identity);
-  creating a tenant and a new claim write one in that tenant as well, with the target
+  creating a tenant, a new claim and the switch write one in that tenant as well (the switch in the
+  same transaction as the change, with the target `<id> <name>`), otherwise with the target
   `operator:<login>` (the transaction's `tool` names it too). Listing the operator pages writes
   nothing. With the operator secret the actor is `operator:secret`, from the host `operator:host`.
 

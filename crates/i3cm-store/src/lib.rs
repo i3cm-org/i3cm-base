@@ -16,9 +16,11 @@ pub mod hosts;
 pub mod installs;
 pub mod invitations;
 pub mod leases;
+pub mod module_agents;
 pub mod context;
 pub mod credentials;
 pub mod defaultview;
+pub mod development;
 pub mod drones;
 pub mod operator;
 pub mod order;
@@ -135,6 +137,8 @@ pub struct Store {
     pub(crate) view_cache: Arc<defaultview::ViewCache>,
     /// View providers running at once in this process (see `defaultview::provider_slots`).
     pub(crate) provider_slots: Arc<tokio::sync::Semaphore>,
+    /// The instance allows development tenants (`I3CM_ALLOW_DEVELOPMENT`; see `development`).
+    pub(crate) allow_development: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -294,6 +298,7 @@ impl Store {
             upload_slots: Default::default(),
             view_cache: Default::default(),
             provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
+            allow_development: Arc::new(std::sync::atomic::AtomicBool::new(development::env_on("I3CM_ALLOW_DEVELOPMENT"))),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")

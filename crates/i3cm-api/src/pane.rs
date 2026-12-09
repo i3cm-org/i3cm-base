@@ -106,7 +106,10 @@ pub(crate) async fn keys(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<
         ctx.order.idem = Some(k.clone());
     }
     let target = json!({ "agent": agent, "keys": b.keys, "enter": b.enter }).to_string();
-    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+    // an answer with a secret is not kept for a repeat (typecat refuses `secretResult` on a pane
+    // operation; a catalog made otherwise is still kept safe here)
+    let secret = rt.secret_result(&t.module, &t.keys);
+    files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
         let line = Some(AuditLine { action: "pane.keys", target: &target });
         let check = Some(PaneCheck { agent, object: t.object, write: true });
         let v: Value = match rt.run_op_lined(&ctx, &t.module, &t.keys, &params, Some("pane"), line, check).await {

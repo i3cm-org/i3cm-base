@@ -24,7 +24,8 @@ export class Token {
 }
 
 /** An invitation: a one-time link for a new device of a person account (`kind` `device`), for an
- * agent a person invites (`agent`, with `label`, `mode`, `tokenDays` as asked; the redemption
+ * agent a person invites (`agent`, with `label`, `mode`, `tokenDays` as asked; `mode` `module`
+ * for a redemption code a module issued for one of its agent accounts; the redemption
  * attempts after use are a counter of the kernel, not an attribute), or (`claim`) the claim of a
  * new tenant's administrator. Lies in the park room of `base` and is written only by the kernel
  * (`base.managed` for every order); `hash` as for a token.
