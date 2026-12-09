@@ -126,6 +126,11 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
 
 /// The current states of several objects (a page of a list or a batch) in one query, as
 /// [`state_of`] reads each of them; an object without a state is missing from the map.
+///
+/// The states are read once per page, before the views of its objects: every view of the page
+/// sees the placements as of that one moment (not as of the start of its own view). A view stays
+/// consistent in itself, as its placements and the rights checked on them come from the same
+/// state; a write between the two may show an object as it lay a moment earlier.
 pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<States> {
     let mut out = States::new();
     if ids.is_empty() {
@@ -1457,16 +1462,15 @@ impl Store {
         let next = if rows.len() as i64 > limit { rows.truncate(limit as usize); Some(offset + limit) } else { None };
         let mut out = vec![];
         // the state of each entry at `at`, for the whole page at once
+        let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
         let states = match at {
             Some(a) => {
                 let seq = commit_seq(&**c, ctx.tenant, a).await?;
-                let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
                 self.states_at_seq(&**c, ctx.tenant, &ids, a, seq).await?
             }
             None => BTreeMap::new(),
         };
         // the current placements of the whole page in one query
-        let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
         let pre = states_of(&**c, ctx.tenant, &ids).await?;
         for (other, link) in rows {
             let s = match at {
