@@ -846,7 +846,7 @@ impl Store {
     ///
     /// A test of this one row, not a set: the object carries a current part of that type, and the
     /// rights clause of the part holds for `x` (it looks only at the object's placements and
-    /// hidden state, which all its type parts share). The callers join the current, not deleted
+    /// hidden state, which all its type parts share, so it is checked on `x` itself). The callers join the current, not deleted
     /// state of `x` already. A set of all readable objects of the other type (`x.object_id IN
     /// (…)`) would be built in full before a query's limit could stop it: seconds on a tenant
     /// with a hundred thousand such objects.
@@ -860,10 +860,12 @@ impl Store {
         } else {
             let clause = self.rights_clause(&a, q.ctx, params)?;
             let tb = type_table(self.model.require_type(owner)?);
-            let carries = format!(
-                "EXISTS (SELECT 1 FROM {tb} rp WHERE rp.tenant_id=x.tenant_id AND rp.object_id=x.object_id AND rp.valid_to IS NULL AND rp.deleted_at IS NULL)"
-            );
-            if clause == "true" { carries } else { format!("({carries} AND {clause})") }
+            // `OFFSET 0` keeps the test a lookup per row: without it Postgres may turn the
+            // `EXISTS` into a hashed set of all objects of the type (or of all placements in the
+            // rooms) whenever it expects to test many rows, and build that set before the limit
+            format!(
+                "EXISTS (SELECT 1 FROM {tb} rp WHERE rp.tenant_id=x.tenant_id AND rp.object_id=x.object_id AND rp.valid_to IS NULL AND rp.deleted_at IS NULL AND {clause} OFFSET 0)"
+            )
         };
         q.readable.insert(owner.to_string(), c.clone());
         Ok(c)
