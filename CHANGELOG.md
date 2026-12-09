@@ -46,6 +46,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
   row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
   the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
+- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
+  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
+  404; it now answers 404 `request.unknown_path` with a hint, as documented.
 
 ## 0.12.4 (2026-12-09)
 
