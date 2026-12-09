@@ -41,11 +41,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
   `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
   the due one. Real failures are logged and counted as before.
-- **Fixed: lists in a tenant with many hidden objects stay fast once Postgres has statistics of
-  the part links.** With statistics, Postgres expected the set of hidden objects (the parts below
-  hidden wholes included) to be far larger than it is, did not hash it, and read it again for every
-  row: with ten thousand hidden objects a list of 100 took a quarter of a second and a count over
-  the type several seconds. The set is now always hashed (a list of 100 in some 20 ms).
+- **Fixed: lists, counts and search in a tenant with many hidden objects stay fast.** Postgres
+  could decide to read the whole set of hidden objects (the parts below hidden wholes included)
+  again for every row when it expected the set to be large or memory to be short: with ten thousand
+  hidden objects a list of 100 took a quarter of a second and a count over the type several
+  seconds. The set is now built once for each place a query needs it and always looked up through
+  a hash, whatever Postgres estimates. It is held in memory, not limited by `work_mem`: measured at
+  roughly 300 bytes per hidden object for each place (a query with several branches, such as a
+  search, has one per branch), about 30 MB with a hundred thousand hidden objects.
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
