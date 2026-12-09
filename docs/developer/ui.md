@@ -151,6 +151,10 @@ A module may bring its own web components and further code for the browser:
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
   (`TypeError`).
+* **Pinned entries:** below a frozen object the tree shows the objects at its datum ends as nodes
+  `p:<F>:<X>` (see [api.md](api.md#earlier-versions)). The frame treats them as any node the
+  server sends: a leaf without children, files, tabs or functions, with the display name and
+  attributes in the state when F was frozen. It does not mark them as pinned yet.
 * **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
   page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
   each encoded with `encodeURIComponent`. A module name starts with a letter and continues with
@@ -454,7 +458,8 @@ update is available.
 
 `<base-version-history>` (`ui/components/version-history.js`) shows the versions of one object,
 the object as it was at a version, and the differences between two versions. The frame puts it
-into the **Versions** tab of every object (see Layout).
+into the **Versions** tab of every object (see Layout). It needs the right `history` on the
+object; without it the server answers `rights.denied` and the tab shows that error with its hint.
 
 * **List:** read only from `GET /v1/objects/{id}/versions?newest=true`, newest first: version, time
   (in the browser's language), account and what changed. The server lists every version the

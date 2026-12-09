@@ -8,7 +8,7 @@ export const rooms: string[] = [];
 export const park = { types: ["base:Module", "base:Profile", "base:Registered", "base:AgentAccount", "base:Delegation", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation"] };
 export const profiles: ProfileDef[] = [
   { name: "admin", guardian: true, rights: [
-    { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant"], types: ["*"], room: "root" },
+    { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "grant", "history"], types: ["*"], room: "root" },
     // the guardian role does not reach park rooms: the modules of the tenant are read here
     { sign: "+", art: ["read"], types: ["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Token", "base:Invitation"], room: "park" } ] },
   // the operator of the instance: assigned only in the operator tenant, at its root, to person

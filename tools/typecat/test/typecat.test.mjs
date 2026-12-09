@@ -680,6 +680,8 @@ test("parts always take the rights of their whole; chains deeper than four level
   const issues = [];
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   for (const r of ["x:P.w", "x:Q.w", "x:Sub.parent"]) assert.equal(cat.references.find((x) => x.name === r).inheritRights, true, r);
+  // the parts the widening reaches are marked for the module sync's `partsWidened`
+  assert.deepEqual(cat.references.filter((x) => x.rightsWidened).map((x) => x.name).sort(), ["x:P.w", "x:Sub.parent"]);
   assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "partOf.rights_widened" && i.params.type === "x:P"));
   assert.ok(issues.some((i) => i.severity === "info" && i.error_id === "inheritsRights.redundant" && i.params.type === "x:Q"));
   assert.ok(!issues.some((i) => i.severity === "error"), "a type that is a part of itself is no chain too deep: " + JSON.stringify(issues));
@@ -701,7 +703,7 @@ test("a part of any object takes no rights", () => {
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   const r = cat.references.find((x) => x.name === "x:Note.about");
   assert.equal(r.partOf, true);
-  assert.ok(!r.inheritRights, "no type of a whole to take rights from: " + JSON.stringify(r));
+  assert.ok(!r.inheritRights && !r.rightsWidened, "no type of a whole to take rights from: " + JSON.stringify(r));
   assert.ok(!issues.some((i) => i.error_id === "partOf.rights_widened"), JSON.stringify(issues));
 });
 

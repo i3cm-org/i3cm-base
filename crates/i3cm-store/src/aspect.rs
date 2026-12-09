@@ -93,14 +93,21 @@ impl<'a> StoreNav<'a> {
         Ok(v)
     }
 
+    /// Read object `id` as `v` from now on (an object pinned at a frozen object).
+    fn pin(&self, id: Uuid, v: ObjectView) {
+        self.cache.lock().unwrap().insert(id, Some(Arc::new(v)));
+        // its last change now is history for a pinned state: left out
+        self.changed.lock().unwrap().insert(id, None);
+    }
+
     /// Last change of any readable part: time and account (from the history).
     async fn changed(&self, id: Uuid) -> Result<Option<(DateTime<Utc>, Option<Uuid>)>> {
         if let Some(c) = self.changed.lock().unwrap().get(&id) {
             return Ok(*c);
         }
         let last = match self.client {
-            Some(c) => self.store.versions_page_on(c, self.ctx, id, None, 1, true).await?.0.pop(),
-            None => self.store.versions_page(self.ctx, id, None, 1, true).await?.0.pop(),
+            Some(c) => self.store.versions_inner(c, self.ctx, id, None, 1, true, false).await?.0.pop(),
+            None => self.store.versions_inner(&**self.store.client().await?, self.ctx, id, None, 1, true, false).await?.0.pop(),
         };
         let c = last.map(|v| {
             let at = v["at"].as_str().and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|x| x.with_timezone(&Utc)).unwrap_or_default();
@@ -244,6 +251,17 @@ pub struct NodeOut {
     /// Where the bytes of a file come from (content or a text).
     #[serde(skip)]
     pub src: Option<Item>,
+    /// An object at a datum end of a frozen object, shown as it was when that object was frozen
+    /// (`p:<frozen object>:<object>`): no children; read it with
+    /// `GET /v1/objects/{id}?at=<at>&via=<via>&end=<end>`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub via: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub end: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +387,8 @@ enum NodeRef {
     Group(Vec<String>),
     Object(Uuid),
     Folder(Uuid, String),
+    /// An object (second) at a datum end of a frozen object (first), in its state then.
+    Pinned(Uuid, Uuid),
 }
 
 fn esc(k: &str) -> String {
@@ -392,6 +412,10 @@ fn parse_node(s: &str) -> Result<NodeRef> {
     if let Some(f) = s.strip_prefix("f:") {
         let (id, label) = f.split_once(':').ok_or_else(bad)?;
         return Ok(NodeRef::Folder(Uuid::parse_str(id).map_err(|_| bad())?, label.to_string()));
+    }
+    if let Some(p) = s.strip_prefix("p:") {
+        let (f, x) = p.split_once(':').ok_or_else(bad)?;
+        return Ok(NodeRef::Pinned(Uuid::parse_str(f).map_err(|_| bad())?, Uuid::parse_str(x).map_err(|_| bad())?));
     }
     Err(bad())
 }
@@ -450,6 +474,88 @@ impl Store {
                 v
             })
             .collect()
+    }
+
+    /// The datum end of the frozen object `f` that object `x` hangs at now (nothing at a datum
+    /// end of a frozen object changes), if any.
+    async fn datum_end_to(&self, ctx: &Ctx, f: Uuid, x: Uuid) -> Result<Option<String>> {
+        let c = self.client().await?;
+        let set: BTreeSet<String> = crate::read::types_of(&**c, ctx.tenant, f, None).await?.into_keys().collect();
+        let ends: Vec<(String, String)> = self
+            .model
+            .ends_for(&set)
+            .into_iter()
+            .filter(|(r, side)| r.is_datum(*side))
+            .map(|(r, side)| {
+                let (this, other, end) = match side {
+                    i3cm_core::catalog::Side::Holder => ("a_id", "b_id", r.holder.end.clone()),
+                    i3cm_core::catalog::Side::Target => ("b_id", "a_id", r.target.end.clone()),
+                };
+                (end, format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 AND valid_to IS NULL", crate::schema::ref_table(r)))
+            })
+            .filter(|(end, _)| !end.is_empty())
+            .collect();
+        for (end, sql) in ends {
+            if c.query_opt(&format!("{sql} LIMIT 1"), &[&ctx.tenant, &f, &x]).await.map_err(db)?.is_some() {
+                return Ok(Some(end));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The entry of object `x` under the frozen object `f` (`frozen_version`): `None` when `x`
+    /// hangs at no datum end of `f` (it is shown as it is now); `Some(None)` when it does but the
+    /// caller cannot read it so; else the pinned entry, with `x` read in its state then into `nav`.
+    async fn pinned_out_on(&self, nav: &StoreNav<'_>, ctx: &Ctx, a: Option<&AspectDef>, f: Uuid, frozen_version: i64, x: Uuid, lang: &str) -> Result<Option<Option<NodeOut>>> {
+        let Some(end) = self.datum_end_to(ctx, f, x).await? else { return Ok(None) };
+        let c = self.client().await?;
+        let v = match self.read_at(&**c, ctx, x, Some(frozen_version), Some((f, &end)), lang).await {
+            Ok((v, _)) => v,
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(Some(None)),
+            Err(e) => return Err(e),
+        };
+        drop(c);
+        nav.pin(x, v);
+        let out = match a {
+            Some(a) => self.object_out(nav, a, x, lang).await?,
+            None => self.plain_object_out(nav, x, lang).await?,
+        };
+        Ok(Some(out.map(|mut n| {
+            n.node = format!("p:{f}:{x}");
+            n.pinned = true;
+            n.at = Some(frozen_version);
+            n.via = Some(f);
+            n.end = Some(end);
+            n
+        })))
+    }
+
+    /// Entries of objects below object `f`: those at a datum end of a frozen `f` pinned (in
+    /// their state when it was frozen, without children), the others as they are now.
+    async fn entries_below(&self, nav: &StoreNav<'_>, ctx: &Ctx, a: Option<&AspectDef>, f: &ObjectView, ids: Vec<Uuid>, lang: &str) -> Result<Vec<NodeOut>> {
+        let mut out = vec![];
+        for x in ids {
+            if let Some(fv) = f.frozen_version {
+                // a navigator of its own: the object may show elsewhere in its current state
+                if let Some(p) = self.pinned_out_on(&StoreNav::new(self, ctx), ctx, a, f.id, fv, x, lang).await? {
+                    out.extend(p);
+                    continue;
+                }
+            }
+            out.extend(match a {
+                Some(a) => self.object_out(nav, a, x, lang).await?,
+                None => self.plain_object_out(nav, x, lang).await?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// A pinned node `p:<f>:<x>`: `x` read into `nav` in its state when `f` was frozen, and its
+    /// entry; `object.not_found` when it is no such node for the caller.
+    async fn enter_pinned(&self, nav: &StoreNav<'_>, ctx: &Ctx, a: Option<&AspectDef>, f: Uuid, x: Uuid, lang: &str) -> Result<NodeOut> {
+        let nf = || BaseError::not_found("object.not_found", "object not found").with("id", x.to_string());
+        let fv = crate::read::frozen_version(&**self.client().await?, ctx.tenant, f).await?.ok_or_else(nf)?;
+        self.pinned_out_on(nav, ctx, a, f, fv, x, lang).await?.flatten().ok_or_else(nf)
     }
 
     async fn object_out(&self, nav: &StoreNav<'_>, a: &AspectDef, id: Uuid, lang: &str) -> Result<Option<NodeOut>> {
@@ -580,6 +686,13 @@ impl Store {
             NodeRef::Root => vec![],
             NodeRef::Group(keys) => grp(&keys),
             NodeRef::Object(id) => obj_chain(id).await?,
+            // below the frozen object (its node, or a folder of it)
+            NodeRef::Pinned(f, x) => {
+                let mut v = obj_chain(f).await?;
+                let a = if is_builtin(aspect) { None } else { Some(self.aspect_def(aspect)?) };
+                v.push(self.enter_pinned(&StoreNav::new(self, ctx), ctx, a, f, x, lang).await?);
+                v
+            }
             NodeRef::Folder(id, label) => {
                 let mut v = obj_chain(id).await?;
                 v.push(NodeOut { node: node.to_string(), file: false, display_name: label, ..Default::default() });
@@ -889,9 +1002,7 @@ impl Store {
                             type_name: None,
                             id: None, ..Default::default() });
                     } else {
-                        for x in ids {
-                            out.extend(self.object_out(nav, a, x, lang).await?);
-                        }
+                        out.extend(self.entries_below(nav, ctx, Some(a), &v, ids, lang).await?);
                     }
                 }
                 // entries in the order of the definition (files block and sub-node block)
@@ -904,16 +1015,15 @@ impl Store {
                 }
             }
             NodeRef::Folder(id, label) => {
-                let (_, _, n) = self.node_def(nav, a, id).await?;
+                let (v, _, n) = self.node_def(nav, a, id).await?;
                 let s = n
                     .and_then(|n| n.sub_nodes.iter().find(|s| s.label == label))
                     .ok_or_else(|| BaseError::invalid("aspect.bad_node", "unknown folder").with("folder", label.clone()))?;
-                let mut out = vec![];
-                for x in self.objects_of(nav, id, &s.path).await? {
-                    out.extend(self.object_out(nav, a, x, lang).await?);
-                }
-                (out, false)
+                let ids = self.objects_of(nav, id, &s.path).await?;
+                (self.entries_below(nav, ctx, Some(a), &v, ids, lang).await?, false)
             }
+            // an object pinned at a frozen object has no children
+            NodeRef::Pinned(..) => (vec![], false),
         })
     }
 
@@ -924,8 +1034,14 @@ impl Store {
         }
         let a = self.aspect_def(aspect)?;
         let nav = StoreNav::new(self, ctx);
+        let mut pinned = None;
         let id = match parse_node(node)? {
             NodeRef::Object(id) => id,
+            // in its state when the frozen object was frozen; a leaf without tabs, files and functions
+            NodeRef::Pinned(f, x) => {
+                pinned = Some(self.enter_pinned(&nav, ctx, Some(a), f, x, lang).await?);
+                x
+            }
             NodeRef::Group(keys) => {
                 // a group exists for the caller only with at least one readable object below it
                 if !self.group_readable(ctx, a, &keys).await? {
@@ -1003,6 +1119,9 @@ impl Store {
                 o
             })
             .collect();
+        if let Some(p) = pinned {
+            return Ok(NodeDetail { node: p, attributes, tabs: vec![], files: vec![], functions: vec![] });
+        }
         Ok(NodeDetail { node: out, attributes, tabs, files, functions })
     }
 
@@ -1030,8 +1149,14 @@ impl Store {
             Some(c) => StoreNav::on(self, ctx, c),
             None => StoreNav::new(self, ctx),
         };
+        let mut pinned = false;
         let id = match parse_node(node)? {
             NodeRef::Object(id) => id,
+            NodeRef::Pinned(f, x) => {
+                self.enter_pinned(&nav, ctx, Some(a), f, x, "en").await?;
+                pinned = true;
+                x
+            }
             _ => return Err(BaseError::invalid("aspect.bad_node", "data exist for object nodes (o:<id>)").with("node", node)),
         };
         self.object_out(&nav, a, id, "en").await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
@@ -1044,7 +1169,7 @@ impl Store {
             attributes.insert(x.label.clone(), Value::Array(vals.iter().map(|i| i.to_json()).collect()));
         }
         let mut tabs = serde_json::Map::new();
-        for t in &n.tabs {
+        for t in n.tabs.iter().filter(|_| !pinned) {
             let mut rows = vec![];
             for row in self.objects_of(&nav, id, &t.path).await? {
                 if self.plain_object_out(&nav, row, "en").await?.is_none() {
@@ -1285,8 +1410,11 @@ impl Store {
     /// The files of an object node with what stands behind them (content or text).
     pub async fn files_of_node(&self, ctx: &Ctx, aspect: &str, node: &str) -> Result<Vec<(String, Item)>> {
         let nav = StoreNav::new(self, ctx);
-        let NodeRef::Object(id) = parse_node(node)? else {
-            return Err(BaseError::invalid("aspect.bad_node", "files belong to object nodes"));
+        let id = match parse_node(node)? {
+            NodeRef::Object(id) => id,
+            // a pinned object is a leaf: no files
+            NodeRef::Pinned(..) => return Ok(vec![]),
+            _ => return Err(BaseError::invalid("aspect.bad_node", "files belong to object nodes")),
         };
         if is_builtin(aspect) {
             let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
@@ -1437,10 +1565,15 @@ impl Store {
             (_, NodeRef::Folder(id, end)) => {
                 let mut out = vec![];
                 for s in self.ends(ctx, id, &end, limit, page.offset, lang).await? {
-                    out.extend(self.plain_object_out(nav, s.id, lang).await?);
+                    // at a datum end of a frozen object: in its state then
+                    match s.at {
+                        Some(fv) => out.extend(self.pinned_out_on(&StoreNav::new(self, ctx), ctx, None, id, fv, s.id, lang).await?.flatten()),
+                        None => out.extend(self.plain_object_out(nav, s.id, lang).await?),
+                    }
                 }
                 (out, true)
             }
+            (_, NodeRef::Pinned(..)) => (vec![], false),
             _ => return Err(BaseError::invalid("aspect.bad_node", "unknown node id").with("node", node)),
         })
     }
@@ -1455,8 +1588,13 @@ impl Store {
                 g.display_description = n;
                 Ok(empty(g))
             }
-            (_, NodeRef::Object(id)) => {
-                let out = self.plain_object_out(&nav, id, lang).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+            (_, r @ (NodeRef::Object(_) | NodeRef::Pinned(..))) => {
+                let (id, out) = match r {
+                    NodeRef::Pinned(f, x) => (x, self.enter_pinned(&nav, ctx, None, f, x, lang).await?),
+                    NodeRef::Object(id) => (id, self.plain_object_out(&nav, id, lang).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?),
+                    _ => unreachable!("matched above"),
+                };
+                let pinned = out.pinned;
                 let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
                 let mut attributes = vec![
                     LabeledValues { key: "_id".into(), label: "_id".into(), values: vec![Value::String(id.to_string())], display: vec![] },
@@ -1477,7 +1615,7 @@ impl Store {
                         attributes.push(LabeledValues { key: k.clone(), label: k.clone(), values, display: vec![] });
                     }
                 }
-                let files = Self::plain_files(&v).into_iter().map(|(n, _)| n).collect();
+                let files = if pinned { vec![] } else { Self::plain_files(&v).into_iter().map(|(n, _)| n).collect() };
                 Ok(NodeDetail { node: out, attributes, tabs: vec![], files, functions: vec![] })
             }
             _ => Err(BaseError::invalid("aspect.bad_node", "details exist for objects and types")),
@@ -1576,19 +1714,12 @@ impl Store {
         Ok(self.path_names_below(ctx, nav, aspect, &parent, lang, MAX_PATH_NAMED).await?.and_then(|m| m.get(&entry_key(n)).cloned()))
     }
 
-    /// The index of a node as Markdown. Objects: front matter with the reserved fields and the
-    /// readable attributes, then the display name and references as `[[links]]` (relative below
-    /// `dir`, otherwise `/_id/<id>`). Groups and folders: their name.
-    async fn index_for(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, n: &NodeOut, dir: &str, lang: &str) -> Result<String> {
-        let id = match parse_node(&n.node)? {
-            NodeRef::Object(id) => id,
-            NodeRef::Root => return Ok(Self::group_index(&self.aspect_display(aspect, lang))),
-            _ => return Ok(Self::group_index(&n.display_name)),
-        };
-        let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+    /// The front matter of an object's index (reserved fields and readable attributes), its
+    /// display name and description.
+    fn front_matter(v: &ObjectView, n: &NodeOut, dir: &str) -> String {
         let j = |x: &Value| serde_json::to_string(x).unwrap_or_default();
         let mut s = String::from("---\n");
-        s.push_str(&format!("_id: {}\n", j(&Value::String(id.to_string()))));
+        s.push_str(&format!("_id: {}\n", j(&Value::String(v.id.to_string()))));
         s.push_str(&format!("_type: {}\n", j(&Value::Array(v.types.iter().map(|t| Value::String(t.type_name.clone())).collect()))));
         if let Some(r) = v.room {
             s.push_str(&format!("_room: {}\n", j(&Value::String(r.to_string()))));
@@ -1596,7 +1727,7 @@ impl Store {
         s.push_str(&format!("_version: {}\n", v.version));
         // the directory name the links below start from (the name in paths in the listing)
         s.push_str(&format!("_pathName: {}\n", j(&Value::String(dir.to_string()))));
-        for (k, x) in StoreNav::attrs(&v) {
+        for (k, x) in StoreNav::attrs(v) {
             if !x.is_null() {
                 s.push_str(&format!("{k}: {}\n", j(&x)));
             }
@@ -1605,6 +1736,27 @@ impl Store {
         if !n.display_description.is_empty() {
             s.push_str(&format!("\n{}\n", n.display_description));
         }
+        s
+    }
+
+    /// The index of a node as Markdown. Objects: front matter with the reserved fields and the
+    /// readable attributes, then the display name and references as `[[links]]` (relative below
+    /// `dir`, otherwise `/_id/<id>`). Groups and folders: their name.
+    async fn index_for(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, n: &NodeOut, dir: &str, lang: &str) -> Result<String> {
+        let id = match parse_node(&n.node)? {
+            NodeRef::Object(id) => id,
+            NodeRef::Root => return Ok(Self::group_index(&self.aspect_display(aspect, lang))),
+            NodeRef::Pinned(f, x) => {
+                let pn = StoreNav::new(self, ctx);
+                let a = if is_builtin(aspect) { None } else { Some(self.aspect_def(aspect)?) };
+                self.enter_pinned(&pn, ctx, a, f, x, lang).await?;
+                let v = pn.view(x).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+                return Ok(Self::front_matter(&v, n, dir));
+            }
+            _ => return Ok(Self::group_index(&n.display_name)),
+        };
+        let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        let mut s = Self::front_matter(&v, n, dir);
         let link = |target: String, label: &str| format!("- [[{target}|{}]]\n", label.replace('|', "-"));
         let ends = self.filled_ends(ctx, &v).await?;
         // links name exactly the entry a listing shows (unique names by fallback rule and key)
@@ -1673,6 +1825,7 @@ impl Store {
                 None => self.plain_object_out(nav, id, lang).await?.ok_or_else(nf)?,
             },
             NodeRef::Group(keys) => Self::group_out(node.to_string(), keys.last().cloned().unwrap_or_default(), None),
+            NodeRef::Pinned(f, x) => self.enter_pinned(nav, nav.ctx, a, f, x, lang).await?,
             NodeRef::Folder(id, label) => {
                 nav.view(id).await?.ok_or_else(nf)?;
                 let d = match a {

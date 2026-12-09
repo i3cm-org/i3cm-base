@@ -6,6 +6,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
+  `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
+  without it are left out, and with none left the answer is 404 `rights.denied` with
+  `params.art: "history"`. A role without `history` loses the version list and `?at=` (the
+  **Versions** tab shows the error). The current state stays readable. `base:admin` and profiles
+  with `*` hold it; `write` does not include it. Modules give `history` in their own profiles
+  where their users need versions. The version an object was frozen in is read without it, with
+  the rooms and placements of now. Rights for an earlier version are those of now, where the
+  object lies now ([0034](docs/decisions/0034-earlier-states-need-history-and-frozen-objects-pin-what-they-point-to.md)).
+  While a caller lacks `history` on a part it reads, link changes in the version list show as
+  `hidden`.
+- **Content and texts at a version:** `GET /v1/objects/{id}/content` and
+  `GET /v1/objects/{id}/texts/{textType}` take `?at=` (with `history`) and `?at=&via=&end=`; a
+  derived text always comes as it is now.
+- **Reading through a frozen object:** `GET /v1/objects/{id}/ends/{end}?at=<version>` lists a
+  datum end as it was then (`ends.at_unsupported`, 400, for a lookup end; `version.unknown` for a
+  version that is not one of the object's). **Changed:** a datum end of a frozen object now lists
+  its objects in their state when it was frozen, each entry with `"at": <frozenVersion>`.
+  `GET /v1/objects/{id}?at=<v>&via=<F>&end=<end>` reads such an object in that state without
+  `history` on it, one step only, for F's `frozenVersion` (other versions of F need `history` on
+  F and on the object); the state is the object's last version committed no later than `v`, its
+  rooms and placements those of now. Errors: `object.not_found` (also for an object that did not
+  hang at F), `rights.denied` (`params.art: "history"`), `version.unknown`, `via.incomplete`.
+- **Pinned entries in views:** below a frozen object an aspect shows the objects at its datum ends
+  as nodes `p:<F>:<id>` with `"pinned": true`, `at`, `via` and `end`, in their state when it was
+  frozen, without children, files or their last change. Objects over lookup ends show as they
+  are now.
+- **Frozen objects and module updates:** in the order of an `activate` or `upgrade` hook an
+  operation that would fail with `object.frozen` is left out with its `before` hooks and counted;
+  the module sync and the activation report `frozenSkipped`. Imprinting at activation skips
+  frozen objects.
+- **Changed:** `purge-object` refuses a frozen object, and an object with a frozen part, with 409
+  `object.frozen`.
+- **`partsWidened`:** typecat marks a `@partOf` without `@inheritsRights` as
+  `"rightsWidened": true` in the catalog; the module sync lists those references
+  (`{"part", "end", "whole", "reference"}`) when a new version of the module reaches a tenant
+  (not at its first activation).
+- **Rust client:** `get_object_via`, `ends_at`, `get_content_at` and `get_text_at`; `Summary.at`.
 - **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
   development tenants only. Module packages (command line, operator routes, loading at the start),
   worker packages and catalog entries of the source `dev` without a trusted signature are accepted
