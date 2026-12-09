@@ -77,8 +77,8 @@ templates of the module `base` (mailbox, recipients).
 
 ### Header and the frame's own pages
 
-The header shows the application name, one button per tool page (see Tool pages), the name of
-the person (`displayName` of `GET /v1/me`) and the buttons Light/Dark, **New…** (see Object
+The header shows the application name, one button per tool page (see Tool pages), the search
+field (see Search), the name of the person (`displayName` of `GET /v1/me`) and the buttons Light/Dark, **New…** (see Object
 forms), **Modules** (see Module console), **Drones**, **Devices** and **Sign out**. Modules and
 Drones are shown to tenant administrators only: the frame probes `GET /v1/workers` once at the
 start and shows both when it answers with a 2xx status. The probe only decides whether the
@@ -187,8 +187,8 @@ A module may bring its own web components and further code for the browser:
   Never insert the SVG into the page: show it as a CSS mask in the colour of the text, so that it
   takes the page's colour as `currentColor` would (an `<img>` would draw it black), for example a
   `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
-  `url(<icon>) center / contain no-repeat`. The frame's lists will show icons the same way; they do
-  not use the default views yet.
+  `url(<icon>) center / contain no-repeat`. The frame's search hits show icons this way; its tree
+  and lists do not use the default views yet.
 * **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
   plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
   `state` (`null` without one). Show the fields as text below the description, in the order
@@ -1148,13 +1148,50 @@ content is shown there is not decided yet.
   period of an invitation, a list of the person's agents and invitations with "Extend" and
   "Revoke", and a page around the dialog.
 
-## Planned: search in the frame
+## Search
 
-The kernel's full-text search (`GET /v1/search`, see [api.md](api.md#full-text-search)) and the
-default views of its hits (`defaultViews`, [api.md](api.md#default-views)) are available; the frame
-does not offer them yet. Planned: one search field on the main view, hits shown with icon, display
-name, description (`renderDescription`) and the fields of a view provider, and their views as
-links; the reference picker of the object form searching through the same route.
+The header holds a search field (`<base-search>`, `ui/components/search.js`): a form with
+`role="search"` and a label ("Search objects"). Enter searches with the words typed; `/` moves the
+focus to the field when no other field has it, Escape clears the field (and leaves it when it is
+empty). There is no search while typing.
+
+The hits replace tree and detail pane, like the frame's own pages, at the address `#s=<words>`, so
+Back from an object returns to them and the address can be kept. `<base-search-results>` asks
+`GET /v1/search?q=<words>&limit=20` ([api.md](api.md#full-text-search)) and shows the hits best
+first, each from the first entry of its `defaultViews` ([api.md](api.md#default-views)): the icon
+(as a CSS mask, see above), the display name as a link, the type, the description
+(`renderDescription`), the fields of a view provider as text and the views of the entry as links;
+without a default view the hit's own `displayName` and first type stand in. Below, the `snippet`
+with the matches the server put between `**` marked (`<mark>`, text only). Search hits do not name
+the room of an object; a hit that carries `roomName` shows it. A click on the name opens the
+object at its stable address `#a=_id&n=o:<id>`.
+
+Above the list the number of matches (`total`, or "More than n" with `totalAtLeast`), or "No
+results" for none. The frame does not send `all=true`: like the endpoint by default, it searches
+only types that have a default view, so a module whose objects should be found gives its types
+one. Because the endpoint warns about this only when `types` is named, an empty answer says so
+("Only types that have a default view are searched.") and offers **Search all types**, which
+repeats the query with `all=true` at the address `#s=<words>&all=1`. Above the number, a short
+note lists what the answer warns about, so that few or no hits do not read as "nothing there":
+the index still being built (`complete: false`, with `progress`), a rebuild running
+(`rebuilding`), and each entry of `warnings` (`search.no_default_view`, `config.fallback`,
+`config.unknown` in the frame's words; another id with the server's `description` and `hint`).
+
+"More results" asks the next page with the marker of `I3cm-Next` (`after`); the last page has
+none. When a later page fails, the error shows and the button stays, to try the same page again.
+A new search cancels the request still running (`AbortController`), and an answer that arrives
+late is dropped. After the first page the focus moves to the heading of the hits; the line with
+the number is one live region (`role="status"`) for the page's life, so screen readers announce it.
+
+The endpoint filters by rights; the frame shows what it answers. An error shows in place
+(`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
+description and hint (in the language the frame asked for, where the server has it), 404
+`rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
+available right now. Try again later."; 401 signs out, as every request of the frame does. The
+snippet's marks are found by splitting at `**`, so a text that itself contains `**` may be marked
+in the wrong places (text only, never mark-up). The texts are English and German, like the rest
+of the frame (a test checks that each has a German entry). The reference picker of the object
+form does not search yet.
 
 ## Running it
 

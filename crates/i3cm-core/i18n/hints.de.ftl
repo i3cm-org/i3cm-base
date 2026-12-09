@@ -50,6 +50,7 @@ create-no_part_reference = lege das Objekt ohne sameWholeAs an und verknüpfe es
 create-no_rooms = gib einen Ersatzraum an: "sameRoomsAs": {"of": "<id>", "fallback": "<room>"}
 create-one_room = lege einen Raum oder eine Zuweisung mit room in einem Raum an
 create-room_and_same_rooms = gib entweder room oder sameRoomsAs an
+database-schema_busy = versuche es erneut, wenn die Server der Datenbank ruhen, oder halte sie für das Upgrade an
 device-bad_name = benenne das Gerät mit höchstens 100 Zeichen
 device-not_found = liste deine Geräte mit GET /v1/devices
 device-too_many = widerrufe ein Gerät, das du nicht mehr nutzt (DELETE /v1/devices/{id}), und löse dann eine neue Einladung ein
