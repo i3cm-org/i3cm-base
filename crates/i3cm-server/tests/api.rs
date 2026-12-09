@@ -5497,10 +5497,10 @@ async fn modules_profiles_and_registered_rooms_are_objects() {
 }
 
 /// Tokens and invitations are objects in the park room of `base`: an order cannot make or change
-/// one, issuing and revoking write versions with a commit number, the hash of the secret is in
-/// `token_hash` and in no version of the object, and every hash names a live object of its kind.
+/// one, issuing and revoking write versions with a commit number, each version carries the hash of
+/// the secret and never the secret, and `token_hash` equals what the objects say.
 #[tokio::test]
-async fn tokens_and_invitations_are_objects_without_their_secret() {
+async fn tokens_and_invitations_are_objects_with_their_hash_not_their_secret() {
     let env = env().await;
     let mut o = Order::new();
     o.create("t", None, json!({"base:Token": {"account": env.init.admin_account.to_string(), "kind": "bearer"}}));
@@ -5510,45 +5510,65 @@ async fn tokens_and_invitations_are_objects_without_their_secret() {
     let mut o = Order::new();
     o.update(t.id, json!({"base:Token": {"revokedAt": "2030-01-01T00:00:00Z"}}));
     assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("base.managed"));
-    // the administrator reads it through the object API, without a secret
+    // the administrator reads it through the object API, with the hash, never the secret
+    let hash = i3cm_store::tenant::hash_token(&t.token);
     let r = reqwest::Client::new().get(format!("{}/v1/objects/{}", env.admin.base_url(), t.id)).bearer_auth(&env.init.token).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let text = r.text().await.unwrap();
-    assert!(text.contains("objects") && !text.contains(&t.token) && !text.contains(&i3cm_store::tenant::hash_token(&t.token)), "{text}");
+    assert!(text.contains("objects") && !text.contains(&t.token) && text.contains(&hash), "{text}");
     env.admin.revoke_token(t.id).await.unwrap();
     let c = env.store.client().await.unwrap();
-    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>)> = c
+    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>)> = c
         .query(
-            "SELECT x.\"revokedAt\", t.seq FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
+            "SELECT x.\"revokedAt\", t.seq, x.\"hash\" FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
             &[&t.id],
         )
         .await
         .unwrap()
         .iter()
-        .map(|r| (r.get(0), r.get(1)))
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
     assert_eq!(versions.len(), 2, "{versions:?}");
     assert!(versions[0].0.is_none() && versions[1].0.is_some());
     assert!(versions.iter().all(|v| v.1.is_some()), "each version has a commit number: {versions:?}");
-    let hash = i3cm_store::tenant::hash_token(&t.token);
+    assert!(versions.iter().all(|v| v.2.as_deref() == Some(hash.as_str())), "each version carries the hash: {versions:?}");
     for tb in ["t_base_token", "t_base_invitation"] {
-        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {tb} x WHERE to_jsonb(x)::text LIKE '%' || $1 || '%'"), &[&hash]).await.unwrap().get(0);
-        assert_eq!(n, 0, "no hash in {tb}");
+        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {tb} x WHERE to_jsonb(x)::text LIKE '%' || $1 || '%'"), &[&t.token]).await.unwrap().get(0);
+        assert_eq!(n, 0, "no secret in {tb}");
     }
     let n: i64 = c.query_one("SELECT count(*) FROM token_hash WHERE hash=$1 AND object_id=$2", &[&hash, &t.id]).await.unwrap().get(0);
     assert_eq!(n, 1);
-    // every hash names a live object of its kind, account and tenant
-    let stray: i64 = c
-        .query_one(
-            "SELECT count(*) FROM token_hash h WHERE NOT EXISTS (SELECT 1 FROM t_base_token x WHERE h.kind='token' AND x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"account\"::uuid=h.account) \
-             AND NOT EXISTS (SELECT 1 FROM t_base_invitation x WHERE h.kind='invitation' AND x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"account\"::uuid=h.account)",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(stray, 0);
+    // token_hash equals a rebuild from the objects
+    assert_eq!(env.store.rebuild_token_hash(None).await.unwrap(), (0, 0, 0));
     // the revoked token is still told apart from an unknown one
     let e = Client::new(env.admin.base_url(), &t.token).me().await.unwrap_err();
     assert_eq!(e.error_id(), Some("auth.revoked_token"));
+}
+
+/// The objects are what counts: with `token_hash` gone (a restore of the objects), the rebuild
+/// brings back every token and invitation, so an old token signs in again, a revoked one is still
+/// revoked and an open invitation redeems.
+#[tokio::test]
+async fn tokens_sign_in_again_after_token_hash_is_rebuilt() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, _) = env.person("lea-rebuild", &[]).await;
+    let keep = env.admin.issue_token(None, Some("keep"), Some(5)).await.unwrap();
+    let gone = env.admin.issue_token(None, Some("gone"), Some(5)).await.unwrap();
+    env.admin.revoke_token(gone.id).await.unwrap();
+    let (st, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    assert_eq!(st, 200, "{inv}");
+    let c = env.store.client().await.unwrap();
+    let before: i64 = c.query_one("SELECT count(*) FROM token_hash WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap().get(0);
+    c.execute("DELETE FROM token_hash WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap();
+    assert!(env.store.authenticate(&keep.token).await.is_err(), "without the index nobody signs in");
+    let (added, removed, conflicts) = env.store.rebuild_token_hash(Some(env.init.tenant)).await.unwrap();
+    assert_eq!((added as i64, removed, conflicts), (before, 0, 0));
+    assert_eq!(env.store.rebuild_token_hash(None).await.unwrap(), (0, 0, 0), "a second rebuild changes nothing");
+    let a = env.store.authenticate(&keep.token).await.unwrap();
+    assert_eq!(a.token, keep.id);
+    let e = Client::new(env.admin.base_url(), &gone.token).me().await.unwrap_err();
+    assert_eq!(e.error_id(), Some("auth.revoked_token"));
+    let (st, _, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    assert_eq!(st, 200, "{v}");
 }

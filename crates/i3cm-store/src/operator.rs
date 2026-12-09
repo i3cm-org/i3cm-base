@@ -358,10 +358,11 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let vals = cr::values([("account", cr::id(account)), ("createdBy", cr::id(by)), ("expiresAt", cr::ts(expires)), ("claim", json!(true))]);
-        // a hash given before (also by a concurrent call) meets the key of `token_hash`
+        // a hash given before (also by a concurrent call) meets the unique hash of the invitations
+        // or the key of `token_hash`
         match CredWrite::new(tenant, by).create(&*tx, &self.model, cr::INVITATION, claim, vals).await {
             Ok(_) => {}
-            Err(e) if e.error_id == "value.not_unique" && e.params.get("constraint").and_then(|v| v.as_str()) == Some("token_hash_pkey") => {
+            Err(e) if e.error_id == "value.not_unique" && matches!(e.params.get("constraint").and_then(|v| v.as_str()), Some("token_hash_pkey" | "t_base_invitation_hash_u")) => {
                 return Err(bad_hash("this hash was given before; the administrator creates a new secret"));
             }
             Err(e) => return Err(e),

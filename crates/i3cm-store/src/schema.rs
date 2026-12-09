@@ -154,15 +154,18 @@ CREATE INDEX IF NOT EXISTS room_grant_holder ON room_grant (tenant_id, holder);
 CREATE INDEX IF NOT EXISTS room_grant_room ON room_grant (tenant_id, room_id);
 -- a right without a fixed room acts only at the room of an assignment
 ALTER TABLE profile_right ALTER COLUMN room_id DROP NOT NULL;
--- tokens and invitations are objects (`base:Token`, `base:Invitation`); the hash of each secret
--- lives here, outside the objects, so that they and their backups carry no secret. The row stays
--- when the token or invitation is revoked, used or expired (the sign-in tells a revoked token from
--- an unknown one). The former tables `token` and `invitation` are moved into objects at start
--- (`migrate_credentials`) and then dropped.
+-- tokens and invitations are objects (`base:Token`, `base:Invitation`) carrying the hash of their
+-- secret, never the secret; this table is derived from them (written with each object, rebuilt
+-- at start and on demand, `rebuild_token_hash`) and keyed by the hash for the sign-in. The row
+-- stays while the object exists, also when the token or invitation is revoked, used or expired
+-- (the sign-in tells a revoked token from an unknown one). The former tables `token` and
+-- `invitation` are moved into objects at start (`migrate_credentials`) and then renamed
+-- `token_moved` and `invitation_moved`; rows that cannot be moved stay in `credentials_unmoved`.
 CREATE TABLE IF NOT EXISTS token_hash (hash text PRIMARY KEY, tenant_id uuid NOT NULL, kind text NOT NULL, object_id uuid NOT NULL, account uuid NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS token_hash_object ON token_hash (tenant_id, object_id);
 CREATE INDEX IF NOT EXISTS token_hash_account ON token_hash (tenant_id, account);
 -- when a token was last used: fleeting, not part of the object
+CREATE TABLE IF NOT EXISTS credentials_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS token_use (tenant_id uuid NOT NULL, object_id uuid NOT NULL, last_used timestamptz NOT NULL, PRIMARY KEY (tenant_id, object_id));
 -- redemption attempts after an agent invitation was used (shown to its sponsor): a counter, not a
 -- version of the object, so that repeating a used secret writes no history

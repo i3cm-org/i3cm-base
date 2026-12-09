@@ -5,10 +5,15 @@
 //!   agent invitation, a claim of a new tenant's administrator) an object `base:Invitation`. Both
 //!   lie in the park room of `base`, carry `@noFreeze` and are written only by the kernel
 //!   (`base.managed` for every order). Each change is a version with its transaction and `seq`.
-//! - The hash of the secret is not in the object: it lives in `token_hash`, keyed by the hash (a
-//!   sign-in and a redemption know only the hash, not the tenant). The objects, and so a backup of
-//!   them, carry no secret. The row stays when a token or invitation is revoked, used or expired:
-//!   the sign-in tells a revoked token from an unknown one, and the hash exists nowhere else.
+//! - The object carries the hash of its secret (`hash`, `@unique`), never the secret: a sign-in
+//!   hashes the secret it is shown and never accepts a hash. So a backup of the objects holds the
+//!   hashes, and a tenant restored whole under its id lets its tokens in again.
+//! - `token_hash` is derived from the objects, keyed by the hash (a sign-in and a redemption know
+//!   only the hash, not the tenant): written with each object in the same transaction, and
+//!   rebuilt from the objects at every start (after a restore too) and on demand
+//!   ([`crate::Store::rebuild_token_hash`]). Its row stays while the object exists, also when the
+//!   token or invitation is revoked, used or expired: the sign-in tells a revoked token from an
+//!   unknown one.
 //! - When a token was last used is fleeting and stays in `token_use`; the redemption attempts after
 //!   an agent invitation was used are a counter in `invitation_attempt`.
 //!
@@ -37,11 +42,10 @@ pub const HASH_INVITATION: &str = "invitation";
 /// The current tokens with the columns of the former table `token`: `hash`, `tenant_id`, `id`,
 /// `account`, `label`, `created_at`, `expires_at`, `revoked_at`, `last_used`, `kind`,
 /// `from_session`, `parent`, `provisional`. Used as `FROM {TOKENS} t`.
-pub(crate) const TOKENS: &str = "(SELECT h.hash, x.tenant_id, x.object_id AS id, x.\"account\"::uuid AS account, x.\"label\" AS label, o.created_at, \
+pub(crate) const TOKENS: &str = "(SELECT x.\"hash\" AS hash, x.tenant_id, x.object_id AS id, x.\"account\"::uuid AS account, x.\"label\" AS label, o.created_at, \
      x.\"expiresAt\" AS expires_at, x.\"revokedAt\" AS revoked_at, u.last_used, x.\"kind\" AS kind, coalesce(x.\"fromSession\", false) AS from_session, \
      x.\"parent\"::uuid AS parent, coalesce(x.\"provisional\", false) AS provisional \
      FROM t_base_token x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
-     LEFT JOIN token_hash h ON h.tenant_id=x.tenant_id AND h.object_id=x.object_id \
      LEFT JOIN token_use u ON u.tenant_id=x.tenant_id AND u.object_id=x.object_id \
      WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
 
@@ -49,12 +53,11 @@ pub(crate) const TOKENS: &str = "(SELECT h.hash, x.tenant_id, x.object_id AS id,
 /// `account`, `hash`, `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at`, `device`,
 /// `device_expires_at`, `claim`, `kind` (`device` or `agent`), `label`, `mode`, `attempts_after_use`,
 /// `token_days`. Used as `FROM {INVITATIONS} i`.
-pub(crate) const INVITATIONS: &str = "(SELECT x.object_id AS id, x.tenant_id, x.\"account\"::uuid AS account, h.hash, x.\"createdBy\"::uuid AS created_by, o.created_at, \
+pub(crate) const INVITATIONS: &str = "(SELECT x.object_id AS id, x.tenant_id, x.\"account\"::uuid AS account, x.\"hash\" AS hash, x.\"createdBy\"::uuid AS created_by, o.created_at, \
      x.\"expiresAt\" AS expires_at, x.\"usedAt\" AS used_at, x.\"revokedAt\" AS revoked_at, x.\"device\"::uuid AS device, \
      x.\"deviceExpiresAt\" AS device_expires_at, coalesce(x.\"claim\", false) AS claim, coalesce(x.\"kind\", 'device') AS kind, x.\"label\" AS label, \
      x.\"mode\" AS mode, coalesce(a.attempts, 0) AS attempts_after_use, x.\"tokenDays\"::int AS token_days \
      FROM t_base_invitation x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
-     LEFT JOIN token_hash h ON h.tenant_id=x.tenant_id AND h.object_id=x.object_id \
      LEFT JOIN invitation_attempt a ON a.tenant_id=x.tenant_id AND a.object_id=x.object_id \
      WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
 
@@ -174,14 +177,16 @@ impl CredWrite {
         Ok(p)
     }
 
-    /// Create a token or invitation (`t`) with `values`, its secret's hash in `token_hash`.
+    /// Create a token or invitation (`t`) with `values` and the hash of its secret (in the object
+    /// and in `token_hash`).
     pub(crate) async fn create<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, hash: &str, values: Map<String, Value>) -> Result<Uuid> {
         let id = Uuid::new_v4();
         self.create_with(c, m, t, id, hash, values).await?;
         Ok(id)
     }
 
-    async fn create_with<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, hash: &str, values: Map<String, Value>) -> Result<()> {
+    async fn create_with<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, hash: &str, mut values: Map<String, Value>) -> Result<()> {
+        values.insert("hash".into(), Value::String(hash.to_string()));
         let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
         let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
         let park = self.park(c).await?;
@@ -306,6 +311,14 @@ pub(crate) async fn by_hash<C: GenericClient>(c: &C, hash: &str) -> Result<Optio
 
 // ---------------------------------------------------------------------- migration
 
+/// A row of the former tables that cannot become an object: kept in `credentials_unmoved` (as it
+/// was, with its hash, never a secret) and logged; it lets nobody in.
+async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &Value, why: &str) -> Result<()> {
+    c.execute("INSERT INTO credentials_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row]).await.map_err(db)?;
+    tracing::warn!(tenant = %tenant, kind, id = ?row.get("id"), reason = why, "a row of the former tables could not become an object; kept in credentials_unmoved");
+    Ok(())
+}
+
 fn text(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(String::from)
 }
@@ -393,8 +406,16 @@ impl crate::Store {
                 .await
                 .map_err(db)?
                 .get(0);
+            // kept under another name for one release (a way back with the dump of the old
+            // version needs them not; an operator may drop them)
             if !left {
-                c.batch_execute("DROP TABLE token; DROP TABLE invitation").await.map_err(db)?;
+                let free: bool = c.query_one("SELECT to_regclass('token_moved') IS NULL AND to_regclass('invitation_moved') IS NULL", &[]).await.map_err(db)?.get(0);
+                if free {
+                    c.batch_execute("ALTER TABLE token RENAME TO token_moved; ALTER TABLE invitation RENAME TO invitation_moved").await.map_err(db)?;
+                    tracing::info!("the former tables token and invitation are now token_moved and invitation_moved");
+                } else {
+                    c.batch_execute("DROP TABLE token; DROP TABLE invitation").await.map_err(db)?;
+                }
             }
             Ok::<_, BaseError>(())
         }
@@ -406,6 +427,56 @@ impl crate::Store {
                 Err(e)
             }
         }
+    }
+
+    /// Rebuild `token_hash` from the objects, of one tenant or of all: a row for every current
+    /// token and invitation with a hash, none for anything else. At every start (after a restore
+    /// too) and on demand (`i3cm-server repair token-hash`). A hash another tenant's object holds
+    /// already stays with that tenant (a tenant restored under another id does not take over the
+    /// tokens of the original) and is counted under `conflicts`. Returns
+    /// `(added, removed, conflicts)`.
+    pub async fn rebuild_token_hash(&self, tenant: Option<Uuid>) -> Result<(u64, u64, u64)> {
+        let c = self.client().await?;
+        self.rebuild_token_hash_on(&**c, tenant).await
+    }
+
+    pub(crate) async fn rebuild_token_hash_on<C: GenericClient>(&self, c: &C, tenant: Option<Uuid>) -> Result<(u64, u64, u64)> {
+        let have: bool = c.query_one("SELECT to_regclass('t_base_token') IS NOT NULL AND to_regclass('t_base_invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        if !have {
+            return Ok((0, 0, 0));
+        }
+        // what the objects say (rows of a write in flight are seen by neither side, so it keeps
+        // its own)
+        let derived = format!(
+            "SELECT x.\"hash\" AS hash, x.tenant_id, '{HASH_TOKEN}' AS kind, x.object_id, x.\"account\"::uuid AS account FROM t_base_token x \
+             WHERE x.valid_to IS NULL AND x.deleted_at IS NULL AND x.\"hash\" IS NOT NULL AND ($1::uuid IS NULL OR x.tenant_id=$1) \
+             UNION ALL SELECT x.\"hash\", x.tenant_id, '{HASH_INVITATION}', x.object_id, x.\"account\"::uuid FROM t_base_invitation x \
+             WHERE x.valid_to IS NULL AND x.deleted_at IS NULL AND x.\"hash\" IS NOT NULL AND ($1::uuid IS NULL OR x.tenant_id=$1)"
+        );
+        let removed = c
+            .execute(
+                &format!("DELETE FROM token_hash h WHERE ($1::uuid IS NULL OR h.tenant_id=$1) AND NOT EXISTS (SELECT 1 FROM ({derived}) d WHERE d.hash=h.hash AND d.tenant_id=h.tenant_id AND d.object_id=h.object_id AND d.kind=h.kind AND d.account=h.account)"),
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
+        let added = c
+            .execute(
+                &format!("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) SELECT d.hash, d.tenant_id, d.kind, d.object_id, d.account FROM ({derived}) d \
+                          WHERE NOT EXISTS (SELECT 1 FROM token_hash h WHERE h.tenant_id=d.tenant_id AND h.object_id=d.object_id) ON CONFLICT DO NOTHING"),
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
+        let conflicts: i64 = c
+            .query_one(&format!("SELECT count(*) FROM ({derived}) d WHERE NOT EXISTS (SELECT 1 FROM token_hash h WHERE h.hash=d.hash AND h.tenant_id=d.tenant_id AND h.object_id=d.object_id)"), &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
+        if removed > 0 || added > 0 || conflicts > 0 {
+            tracing::warn!(added, removed, conflicts, "token_hash did not match the tokens and invitations and was rebuilt");
+        }
+        Ok((added, removed, conflicts as u64))
     }
 
     /// [`Self::migrate_credentials`] after a module sync (on a connection of its own).
@@ -432,11 +503,11 @@ impl crate::Store {
             // tables of early versions had no id column
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
             let Some(account) = uuid_of(v, "account") else {
-                tracing::warn!(tenant = %tenant, token = %id, "a token without an account is not moved");
+                keep_unmoved(c, tenant, "token", v, "no account").await?;
                 continue;
             };
             if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
-                tracing::warn!(tenant = %tenant, token = %id, "a token whose id an object has already is not moved");
+                keep_unmoved(c, tenant, "token", v, "an object has its id").await?;
                 continue;
             }
             let vals = values([
@@ -461,11 +532,11 @@ impl crate::Store {
         for (hash, v) in &invitations {
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
             let Some(account) = uuid_of(v, "account") else {
-                tracing::warn!(tenant = %tenant, invitation = %id, "an invitation without an account is not moved");
+                keep_unmoved(c, tenant, "invitation", v, "no account").await?;
                 continue;
             };
             if c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.map_err(db)?.is_some() {
-                tracing::warn!(tenant = %tenant, invitation = %id, "an invitation whose id an object has already is not moved");
+                keep_unmoved(c, tenant, "invitation", v, "an object has its id").await?;
                 continue;
             }
             let vals = values([

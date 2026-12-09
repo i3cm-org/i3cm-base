@@ -536,7 +536,7 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
     }
     drop(old);
     // the start of the new version: the rows became objects with their ids, the hashes moved to
-    // token_hash, the former tables are gone
+    // token_hash and into the objects, the former tables are renamed
     let s = store(&url).await;
     assert_eq!(s.operator_tenant().await.unwrap(), None);
     let a = s.authenticate(&t.token).await.unwrap();
@@ -544,8 +544,15 @@ async fn an_existing_instance_gets_its_operator_tenant_after_the_upgrade() {
     assert_eq!(a.token, token_id);
     {
         let c = s.client().await.unwrap();
-        let left: bool = c.query_one("SELECT to_regclass('token') IS NULL AND to_regclass('invitation') IS NULL", &[]).await.unwrap().get(0);
-        assert!(left, "the former tables are dropped");
+        let left: bool = c
+            .query_one("SELECT to_regclass('token') IS NULL AND to_regclass('invitation') IS NULL AND to_regclass('token_moved') IS NOT NULL AND to_regclass('invitation_moved') IS NOT NULL", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(left, "the former tables are renamed");
+        // the objects carry the hashes, and token_hash equals a rebuild from them
+        let carried: i64 = c.query_one("SELECT count(*) FROM token_hash h JOIN t_base_token x ON x.tenant_id=h.tenant_id AND x.object_id=h.object_id AND x.valid_to IS NULL AND x.\"hash\"=h.hash", &[]).await.unwrap().get(0);
+        assert!(carried >= 1);
         let objects: i64 = c.query_one("SELECT count(*) FROM token_hash h JOIN object_type t ON t.tenant_id=h.tenant_id AND t.object_id=h.object_id AND t.valid_to IS NULL", &[]).await.unwrap().get(0);
         assert_eq!(objects, 2);
     }

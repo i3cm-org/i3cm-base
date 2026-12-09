@@ -229,6 +229,14 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum RepairCmd {
+    /// Rebuild the index of token and invitation hashes from the objects (all tenants, or one);
+    /// the server does this at every start too. Prints what it added, removed and could not add
+    /// (a hash another tenant holds)
+    TokenHash {
+        /// Only this tenant (name)
+        #[arg(long)]
+        tenant: Option<String>,
+    },
     /// Set or clear a room end of a module's placement rule or assurance (only the module's
     /// carrier sets it otherwise); one order with who and why in the history, the rules evaluated
     /// again at its end
@@ -621,6 +629,16 @@ async fn main() -> Result<()> {
             let who = format!("cli:{}", std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::Repair { cmd: RepairCmd::TokenHash { tenant } } => {
+            let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            let err = |e: i3cm_core::BaseError| anyhow::anyhow!("{}: {}", e.error_id, e.description);
+            let t = match tenant {
+                Some(n) => Some(store.tenant_by_name(&n).await.map_err(err)?),
+                None => None,
+            };
+            let (added, removed, conflicts) = store.rebuild_token_hash(t).await.map_err(err)?;
+            println!("{}", serde_json::json!({"added": added, "removed": removed, "conflicts": conflicts}));
         }
         Cmd::Repair { cmd: RepairCmd::RoomEnd { tenant, object, end, room, clear: _, who, reason } } => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;

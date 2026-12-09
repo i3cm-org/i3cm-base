@@ -54,8 +54,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
-| wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
-| wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
+| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device or invitation write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
@@ -1328,9 +1328,12 @@ the server as one order over all files.
 ## Tokens
 
 A token belongs to an account; the server stores only its hash. Tokens and invitations are objects
-(`base:Token`, `base:Invitation`, [types](types.md#tokens-and-invitations)) that only these routes
-write; the hash is kept apart from them, so an object, its versions and a backup of them hold no
-secret. An order that creates or changes one answers `409 base.managed`. Without `account`, a caller
+(`base:Token`, `base:Invitation`, [types](types.md#tokens-and-invitations)) that only the kernel
+writes, through its routes; each carries the hash of its secret, never the secret, so a tenant
+restored whole under its id lets its tokens in again. An order that creates or changes one answers
+`409 base.managed`. Issuing, revoking and redeeming tokens, devices and invitations wait for the
+tenant's write turn like orders and can answer `409 tenant.busy` or `409 order.retry`; repeat the
+request. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
 request. A token for another account needs the right to grant rights; a module's carrier account
 gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days

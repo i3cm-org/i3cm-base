@@ -1,16 +1,18 @@
-import { ns, indexed, noFreeze, Int, DateTime } from "../lib";
+import { ns, indexed, unique, noFreeze, Int, DateTime } from "../lib";
 
 /** A token: a bearer token (`kind` `bearer`), a device (`device`, its cookie) or an operator
  * session (`operator`). Lies in the park room of `base` and is written only by the kernel, through
- * the routes for tokens, devices, invitations, drones, hosts and operator sessions (`base.managed`
- * for every order). The hash of its secret is not here: it lives in the kernel's table
- * `token_hash`, so that neither the object nor a backup of it carries a secret. `account` is the
+ * its routes and commands (`base.managed` for every order). `hash` is the SHA-256 of its secret,
+ * never the secret: a sign-in hashes the secret it is shown and never accepts a hash; the kernel
+ * derives its index of hashes (`token_hash`) from it, so a tenant restored whole under its id lets
+ * its tokens in again. `account` is the
  * account it lets in; `fromSession`: a request signed in through a browser session made it (never
  * valid at operator routes); `parent`: the token an operator session was opened with (it ends with
  * it); `provisional`: issued over the bridge or by a controller's renewal and not yet
  * acknowledged. */
 @ns("base") @noFreeze
 export class Token {
+  @unique hash!: string;
   @indexed account!: string;
   kind!: string;
   label?: string;
@@ -23,13 +25,15 @@ export class Token {
 
 /** An invitation: a one-time link for a new device of a person account (`kind` `device`), for an
  * agent a person invites (`agent`, with `label`, `mode`, `tokenDays` as asked; the redemption
- * attempts after use are a counter of the kernel, not an attribute), or (`claim`) the claim of a new tenant's administrator. Lies in the park room of `base` and is written only by the
- * kernel (`base.managed` for every order); the hash of its secret lives in `token_hash`, not here.
+ * attempts after use are a counter of the kernel, not an attribute), or (`claim`) the claim of a
+ * new tenant's administrator. Lies in the park room of `base` and is written only by the kernel
+ * (`base.managed` for every order); `hash` as for a token.
  * `createdBy` is the account that invited; `device` the token its redemption made;
  * `deviceExpiresAt` the latest expiry of that device (a self-invitation never outlives the token
  * it was made with). */
 @ns("base") @noFreeze
 export class Invitation {
+  @unique hash!: string;
   @indexed account!: string;
   createdBy?: string;
   expiresAt!: DateTime;

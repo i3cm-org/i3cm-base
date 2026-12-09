@@ -317,18 +317,29 @@ Checks that became stricter (a module that passed before may be refused on insta
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
 - **0.12.4:** tokens and invitations become objects (`base:Token`, `base:Invitation`) with their
-  ids; the hashes of their secrets move to the table `token_hash`, the times of last use to
-  `token_use`, the attempts after an agent invitation was used to `invitation_attempt`, and the
-  tables `token` and `invitation` are dropped once every tenant is moved. A tenant from a version
-  before park rooms is moved after its first module sync; until then its tokens and invitations
-  are not accepted. Take a backup first. Existing tokens, devices and invitations keep working.
+  ids and the hashes of their secrets (never the secrets); the index of hashes `token_hash` is
+  derived from them and rebuilt at every start (`i3cm-server repair token-hash` rebuilds it on
+  demand). The times of last use move to `token_use`, the attempts after an agent invitation was
+  used to `invitation_attempt`. Take a backup first. Existing tokens, devices and invitations keep
+  working.
+  - **No rolling update, no way back without the dump.** Stop every older server before starting
+    the new one. An older server does not see the moved tokens: nobody signs in through it, and
+    tokens it issues land in its own table. Going back means restoring the dump taken before.
+  - The tables `token` and `invitation` are renamed `token_moved` and `invitation_moved` once
+    every tenant is moved; they are dropped in a later release, and you may drop them yourself.
+    A tenant from a version before park rooms is moved after its first module sync; until then
+    its tokens and invitations are not accepted.
+  - A tenant whose move fails keeps its rows and logs "tokens and invitations of the tenant could
+    not be moved"; nobody of that tenant signs in until a later start or module sync moves them.
+    A row that cannot become an object (no account, or an object has its id) is logged and kept
+    in the table `credentials_unmoved`; it lets nobody in. Issue that account a new token.
 - **0.12.3:** the first start adds:
   - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
     browser session; the token an operator session was opened with; provisional);
   - the tables of hosts and the bridge (`host_state`, `host_generation`, `host_renewal`,
     `bridge_token`) and the types `base:Host` and `base:Deployment`;
   - the tables of the catalog and installs (`registry_source`, `install_request`), the types
-    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one);
+    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one).
 
   An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
   nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
@@ -560,6 +571,10 @@ log ends with a line `ready` that names address, version and revision.
   --who <name> --reason <text>` sets or clears a room end of a module's placement rule or
   assurance that the module cannot fix itself; see
   [tenants and modules](tenants-and-modules.md#placement-rules-of-a-module).
+* `i3cm-server repair token-hash [--tenant <name>]` rebuilds the index of token and invitation
+  hashes from the objects (the server does this at every start as well) and prints what it added,
+  removed and could not add (`conflicts`: a hash another tenant holds, as after restoring a tenant
+  under another id beside the original).
 
 ## Checking an instance
 

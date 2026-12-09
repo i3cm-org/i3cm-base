@@ -444,6 +444,9 @@ impl Store {
             self.migrate_assignments(&**c).await?;
             // tokens and invitations of an earlier version become objects
             self.migrate_credentials(&**c).await?;
+            // the index of the hashes, derived from the tokens and invitations (after a restore it
+            // is rebuilt here)
+            self.rebuild_token_hash_on(&**c, None).await?;
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
@@ -495,12 +498,12 @@ impl Store {
         let row = c
             .query_opt(
                 &format!(
-                    "SELECT tenant_id, account, id, expires_at, revoked_at IS NOT NULL, expires_at IS NOT NULL AND expires_at <= now(), \
-                     last_used IS NULL OR last_used < now() - interval '1 minute', \
-                     coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session, \
-                     parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
-                     provisional \
-                     FROM {TOKENS} token WHERE hash=$1"
+                    "SELECT token.tenant_id, token.account, token.id, token.expires_at, token.revoked_at IS NOT NULL, token.expires_at IS NOT NULL AND token.expires_at <= now(), \
+                     token.last_used IS NULL OR token.last_used < now() - interval '1 minute', \
+                     coalesce(token.last_used, token.created_at) < now() - interval '90 days', token.kind, token.from_session, \
+                     token.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
+                     token.provisional \
+                     FROM token_hash h JOIN {TOKENS} token ON token.tenant_id=h.tenant_id AND token.id=h.object_id AND token.hash=h.hash WHERE h.hash=$1 AND h.kind='token'"
                 ),
                 &[&hash],
             )

@@ -295,7 +295,7 @@ impl Store {
                 return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.used", "this invitation was already redeemed"));
             }
             let why = tx
-                .query_opt(&format!("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM {INVITATIONS} i WHERE hash=$1"), &[&hash])
+                .query_opt(&format!("SELECT used_at IS NOT NULL, revoked_at IS NOT NULL, expires_at <= now(), claim FROM token_hash h JOIN {INVITATIONS} i ON i.tenant_id=h.tenant_id AND i.id=h.object_id AND i.hash=h.hash WHERE h.hash=$1 AND h.kind='invitation'"), &[&hash])
                 .await
                 .map_err(db)?;
             // a claim (a secret of `i3cm claim new`, or anything that is no invitation secret)
