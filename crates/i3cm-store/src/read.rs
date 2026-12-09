@@ -11,6 +11,12 @@ use i3cm_core::values::{to_val, Col};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// Condition: the entry object `x` has a current, not deleted state. A lookup per row
+/// (`OFFSET 0`) rather than a join, for the paged queries of module code: with a join Postgres
+/// may walk the states in id order and read the type table as a whole beside them, so a limit
+/// no longer stops the walk over the type.
+const CURRENT_STATE: &str = "EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL OFFSET 0)";
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -735,9 +741,10 @@ impl Store {
         self.view(c, ctx, id, None, lang).await
     }
 
-    /// Objects of a type whose own attributes equal the given values, inside an open order;
-    /// only objects the caller can read, at most `limit`.
-    pub async fn find_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64, lang: &str) -> Result<Vec<ObjectView>> {
+    /// The statement of [`Store::find_in`] with its parameters; none when the caller may read no
+    /// object of the type. For tests and diagnosis (`EXPLAIN`).
+    #[doc(hidden)]
+    pub fn find_sql(&self, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
         let def = self.model.require_type(t)?;
         let tb = type_table(def);
         let mut cond = vec![];
@@ -757,15 +764,23 @@ impl Store {
         // rights in the query, before the limit: objects the caller may not read do not use up places
         let access = self.access(ctx, Art::Read, t)?;
         if access.is_empty() {
-            return Ok(vec![]);
+            return Ok(None);
         }
         let branches = self.rights_branches(&access, ctx, &mut params)?;
-        let from = format!("FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL");
         let parts: Vec<String> = branches
             .iter()
-            .map(|b| format!("(SELECT x.object_id {from} WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{wh} AND {b} ORDER BY x.object_id LIMIT {limit})"))
+            .map(|b| format!("(SELECT x.object_id FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{wh} AND {b} ORDER BY x.object_id LIMIT {limit})"))
             .collect();
         let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
+        Ok(Some((sql, params)))
+    }
+
+    /// Objects of a type whose own attributes equal the given values, inside an open order;
+    /// only objects the caller can read, at most `limit`.
+    pub async fn find_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64, lang: &str) -> Result<Vec<ObjectView>> {
+        let Some((sql, params)) = self.find_sql(ctx, t, filter, limit)? else {
+            return Ok(vec![]);
+        };
         let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
         let mut out = vec![];
         for r in rows {
@@ -833,11 +848,8 @@ impl Store {
             params.push(Box::new(a));
             conds.push_str(&format!(" AND x.object_id > ${}", params.len()));
         }
-        let from = format!(
-            "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
-            type_table(def)
-        );
-        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
+        let from = format!("FROM {} x", type_table(def));
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");
         // one branch per part of the access, merged by UNION (no OR)
         let branches = self.rights_branches(&access, ctx, &mut params)?;
         let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id LIMIT {limit})")).collect();

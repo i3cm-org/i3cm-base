@@ -53,9 +53,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   of the object.** A condition on an attribute of another type the objects carry (a mail query
   testing the document hash, say) first built the set of every object of that type the caller may
   read, then filtered: more than 14 seconds on a tenant with about 100,000 mails and 150,000
-  documents, past the module time limit. Whether the caller may read that type is now checked for
-  each row as the query walks the objects in id order, so it stops after `limit` hits. Results
-  are unchanged: an attribute of a type the caller cannot read still counts as absent.
+  documents, past the module time limit. Whether the caller may read that type, and whether an
+  object is current, is now checked for each row as the query walks the objects in id order, so
+  it stops after `limit` hits; lookups by attribute values (`find`) do the same. Results are
+  unchanged: an attribute of a type the caller cannot read still counts as absent.
 
 ## 0.12.4 (2026-12-09)
 
