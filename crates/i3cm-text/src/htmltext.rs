@@ -389,7 +389,7 @@ mod tests {
     fn rendering_at_the_depth_limit_fits_a_small_stack() {
         for h in ["<div>".repeat(1_900) + "x", "<table><tr><td>".repeat(450) + "x"] {
             let t = std::time::Instant::now();
-            let r = std::thread::Builder::new().stack_size(512 << 10).spawn(move || text(&h)).unwrap().join().unwrap();
+            let r = crate::tests::on_small_stack(move || text(&h));
             assert!(r.unwrap().contains('x'));
             assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
         }
