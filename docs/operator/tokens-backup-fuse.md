@@ -17,7 +17,10 @@ a person holding `base:operator` ([tenants-and-modules.md](tenants-and-modules.m
 one issued through a browser session never does. Tenant administrators issue and revoke
 tokens over the API ([../tenant-admin/](../tenant-admin/README.md)). Only hashes are stored. A token unused
 for 90 days lapses (`auth.unused_token`); expired and revoked tokens answer `auth.expired_token` and
-`auth.revoked_token`.
+`auth.revoked_token`. Tokens, devices and invitations are objects of their tenant carrying the hash
+of their secret, never the secret: a dump or a backup of the objects holds the hashes, and a tenant
+restored whole under its id lets its tokens in again (the server rebuilds its index of hashes at
+start; `i3cm-server repair token-hash` does so on demand).
 
 ## Backups
 

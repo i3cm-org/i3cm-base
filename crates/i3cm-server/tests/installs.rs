@@ -146,7 +146,7 @@ impl Env {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!waiting.is_finished(), "the request waits for the host's lock");
         let c = self.store.client().await.unwrap();
-        c.execute("UPDATE token SET revoked_at=now() WHERE account=$1 AND revoked_at IS NULL", &[&account]).await.unwrap();
+        c.execute("UPDATE t_base_token SET \"revokedAt\"=now() WHERE \"account\"::uuid=$1 AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&account]).await.unwrap();
         hold.commit().await.unwrap();
         waiting.await.unwrap()
     }

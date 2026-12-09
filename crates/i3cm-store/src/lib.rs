@@ -17,6 +17,7 @@ pub mod installs;
 pub mod invitations;
 pub mod leases;
 pub mod context;
+pub mod credentials;
 pub mod defaultview;
 pub mod drones;
 pub mod operator;
@@ -442,6 +443,11 @@ impl Store {
             self.check_config_indexes(&**c).await?;
             // assignments of an earlier version become objects (once)
             self.migrate_assignments(&**c).await?;
+            // tokens and invitations of an earlier version become objects
+            self.migrate_credentials(&**c).await?;
+            // the index of the hashes, derived from the tokens and invitations (after a restore it
+            // is rebuilt here)
+            self.rebuild_token_hash_on(&**c, None).await?;
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
@@ -486,17 +492,20 @@ fn inactive() -> BaseError {
 impl Store {
     /// Resolve a bearer token; expired, revoked and long unused tokens are rejected.
     pub async fn authenticate(&self, token: &str) -> Result<Auth> {
+        use credentials::TOKENS;
         let hash = tenant::hash_token(token);
         let c = self.client().await?;
         let unauth = |id: &str, d: &str| BaseError::new(i3cm_core::ErrorKind::Unauthenticated, id, d);
         let row = c
             .query_opt(
-                "SELECT tenant_id, account, id, expires_at, revoked_at IS NOT NULL, expires_at IS NOT NULL AND expires_at <= now(), \
-                 last_used IS NULL OR last_used < now() - interval '1 minute', \
-                 coalesce(last_used, created_at) < now() - interval '90 days', kind, from_session, \
-                 parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM token p WHERE p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
-                 provisional \
-                 FROM token WHERE hash=$1",
+                &format!(
+                    "SELECT token.tenant_id, token.account, token.id, token.expires_at, token.revoked_at IS NOT NULL, token.expires_at IS NOT NULL AND token.expires_at <= now(), \
+                     token.last_used IS NULL OR token.last_used < now() - interval '1 minute', \
+                     coalesce(token.last_used, token.created_at) < now() - interval '90 days', token.kind, token.from_session, \
+                     token.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
+                     token.provisional \
+                     FROM token_hash h JOIN {TOKENS} token ON token.tenant_id=h.tenant_id AND token.id=h.object_id AND token.hash=h.hash WHERE h.hash=$1 AND h.kind='token'"
+                ),
                 &[&hash],
             )
             .await
@@ -523,7 +532,7 @@ impl Store {
             return Err(inactive());
         }
         if row.get::<_, bool>(6) {
-            c.execute("UPDATE token SET last_used=now() WHERE id=$1", &[&id]).await.map_err(db)?;
+            credentials::note_use(&**c, tenant_id, id).await?;
         }
         // the first sign-in with a provisional token (of the bridge, or a controller's renewal)
         // acknowledges it: the other tokens end now (a failure leaves it provisional; the next sign-in tries again)
@@ -536,7 +545,7 @@ impl Store {
                 Err(e) => tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in"),
             }
             let c = self.client().await?;
-            let expires = c.query_one("SELECT expires_at FROM token WHERE id=$1", &[&id]).await.map_err(db)?.get(0);
+            let expires = c.query_one(&format!("SELECT expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2"), &[&tenant_id, &id]).await.map_err(db)?.get(0);
             return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
         }
         Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })

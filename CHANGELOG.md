@@ -92,6 +92,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   through the operator surface use a changed file without a restart (a file that cannot be read
   there answers 500 `operator.trust_unreadable`); a removed key stops nothing already loaded until
   the next start. Features `keys-by-prefix`, `keys-reload`.
+- **Tokens and invitations are objects:** every token (bearer token, device, operator session,
+  provisional token of the bridge or of a controller's renewal) is a `base:Token`, every invitation
+  (device invitation, agent invitation, claim) a `base:Invitation`, in the park room of `base`.
+  Issuing, revoking, redeeming and acknowledging write versions with a commit number; an order that
+  writes one answers `base.managed`; `base:admin` reads them through the object API. Each object
+  carries the hash of its secret (`hash`), never the secret; the kernel's index of hashes
+  (`token_hash`) is derived from the objects, rebuilt at every start and with
+  `i3cm-server repair token-hash`, so a tenant restored whole under its id lets its tokens in
+  again. The last use and the attempts after an agent invitation was used are not versions
+  (`token_use`, `invitation_attempt`). Routes and answers are unchanged, except that issuing,
+  revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
+  `409 order.retry`. Existing rows move at the first start; no rolling update across this change
+  ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
 
 ## 0.12.3 (2026-12-08)
 

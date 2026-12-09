@@ -357,16 +357,19 @@ impl Store {
     /// Issue a token without rights check; `from_session`: the request that asks for it was
     /// signed in through a browser session (or with a token made in one).
     pub async fn issue_token_from(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>, from_session: bool) -> Result<Issued> {
+        use crate::credentials::{self as cr, CredWrite};
         let token = new_token();
-        let c = self.client().await?;
-        let id: Uuid = c
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at, from_session) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
-                &[&hash_token(&token), &tenant, &account, &label, &expires_at, &from_session],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("kind", json!("bearer")),
+            ("label", json!(label)),
+            ("expiresAt", expires_at.map(cr::ts).unwrap_or(Value::Null)),
+            ("fromSession", json!(from_session)),
+        ]);
+        let id = CredWrite::new(tenant, Uuid::nil()).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
+        tx.commit().await.map_err(db)?;
         Ok(Issued { id, token, expires_at })
     }
 
@@ -434,7 +437,10 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM token WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                &format!(
+                    "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM {} t WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                    crate::credentials::TOKENS
+                ),
                 &[&ctx.tenant, &filter],
             )
             .await
@@ -1136,6 +1142,10 @@ impl Store {
         self.record_sync_on(&*lock, tenant, &held, complete && !rules_wait).await?;
         lock.commit().await.map_err(db)?;
         drop(lc);
+        // tokens and invitations of an earlier version waited for the park room of base
+        if let Err(e) = self.migrate_credentials_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "tokens and invitations of an earlier version were not moved into objects");
+        }
         self.note_open(tenant, !complete || rules_wait);
         if !rules_wait {
             return Ok(out);

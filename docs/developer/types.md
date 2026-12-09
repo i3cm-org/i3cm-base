@@ -323,6 +323,26 @@ the placement rules, assurances and rooms the tenant applied (written only when 
 completes; empty for a module without rules).
 The profile `base:admin` reads the three types in the park room of `base` through the object API.
 
+## Tokens and invitations
+
+Every token and every invitation of a tenant is an object in the park room of `base`, written only
+by the kernel ([api](api.md#tokens)). Any other write is `409 base.managed`; modules cannot derive
+types from them. Account and token ids are id-valued text attributes. `hash` is the SHA-256 of the
+secret, never the secret: a sign-in hashes the secret it is shown and never accepts a hash. The
+kernel derives its index of hashes from the objects, so a tenant restored whole under its id lets
+its tokens in again. When a token was last used, and how often a used agent invitation was tried
+again, are not versions.
+
+| Type | Attributes |
+|---|---|
+| `base:Token` | `hash` (`@unique`), `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
+| `base:Invitation` | `hash` (`@unique`), `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked) |
+
+Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
+both types in the park room of `base` through the object API, with accounts, labels, times and
+hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
+too.
+
 ## Aspects (views)
 
 An aspect describes how objects are traversed and shown (a view: objects are stored once,
