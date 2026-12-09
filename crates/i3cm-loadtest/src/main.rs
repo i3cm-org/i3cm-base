@@ -9,6 +9,12 @@
 //! without either are written, then the search is read (`--read-requests`), and with
 //! `--mixed-seconds` searches and writes run together (`--write-ratio`). Embedded, it uses the
 //! catalog with the kernel's test module `sample`.
+//!
+//! `--rooms catalog|build|measure|run` is the gauge of reading and writing in rooms (profile
+//! `rooms`, see `rooms.rs`): three tenant sizes, three readers, ten queries, parts, the pages of
+//! the user interface and the write cases; `run` does all three steps on an embedded database.
+
+mod rooms;
 
 use anyhow::{Context, Result};
 use i3cm_client::{Client, ListQuery, Order, SearchQuery};
@@ -72,6 +78,46 @@ struct Args {
     /// Parallel sessions in the mixed run
     #[arg(long, default_value_t = 50)]
     mixed_sessions: usize,
+    /// Profile `rooms`: `catalog`, `build`, `measure`, or `run` (all three, embedded database)
+    #[arg(long)]
+    rooms: Option<String>,
+    /// Profile `rooms`: tenant size (small, medium, large)
+    #[arg(long, default_value = "small")]
+    size: String,
+    /// Profile `rooms`: database of the state (built or copied from its dump)
+    #[arg(long, env = "I3CM_LOADTEST_DATABASE_URL")]
+    database_url: Option<String>,
+    /// Profile `rooms`: the gauge catalog (written by `catalog`, read by the others)
+    #[arg(long, default_value = "rooms-catalog.json")]
+    catalog: std::path::PathBuf,
+    /// Profile `rooms`: the state file (written by `build`, read by `measure`)
+    #[arg(long, default_value = "rooms-state.json")]
+    state: std::path::PathBuf,
+    /// Profile `rooms`: results, one JSON line appended per measurement
+    #[arg(long, default_value = "rooms.jsonl")]
+    out: std::path::PathBuf,
+    /// Profile `rooms`: requests per case, after `--warmup`
+    #[arg(long, default_value_t = 2000)]
+    requests: usize,
+    #[arg(long, default_value_t = 200)]
+    warmup: usize,
+    /// Profile `rooms`: only cases whose key (`size.reader.case`) contains one of these
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Profile `rooms`: `case=ms`, a `pg_sleep` of that length before each request of the case
+    #[arg(long, value_delimiter = ',')]
+    probe: Vec<String>,
+    /// Profile `rooms`: the parts cases in every size, not only the medium one
+    #[arg(long)]
+    parts_everywhere: bool,
+    /// Profile `rooms`: seconds after which a slow case stops early (at least --min-requests)
+    #[arg(long, default_value_t = 90)]
+    case_budget: u64,
+    #[arg(long, default_value_t = 30)]
+    min_requests: usize,
+    /// Profile `rooms`: a label stored with the result (the state, the session, the pass)
+    #[arg(long, default_value = "")]
+    label: String,
 }
 
 struct Stats {
@@ -96,6 +142,9 @@ async fn timed<T, F: std::future::Future<Output = std::result::Result<T, i3cm_cl
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(step) = args.rooms.clone() {
+        return rooms_main(&args, &step).await;
+    }
     let mut _keep = None;
     let mut _store: Option<i3cm_server::i3cm_store::Store> = None;
     let (base, token) = if args.embedded {
@@ -276,7 +325,10 @@ async fn main() -> Result<()> {
     println!("    {} lines shown", acc_lines.len());
     let q = ListQuery { attr: Some("documentNumber".into()), eq: Some("B-000042".into()), ..Default::default() };
     timed("find by document number", nav.list("fibu:JournalEntry", &q)).await?;
-    timed("versions of entry", nav.versions(e)).await?;
+    // the version list needs the right `history` from 0.12.4 on, which the accountants lack
+    if let Err(err) = timed("versions of entry", nav.versions(e)).await {
+        println!("  versions of entry: {err:#}");
+    }
     let mut creators = BTreeSet::new();
     for s in day.iter().take(50) {
         if let Some(c) = nav.get_object(s.id, None).await?.created_by {
@@ -293,6 +345,98 @@ async fn main() -> Result<()> {
         db.stop().await?;
     }
     Ok(())
+}
+
+/// The steps of the profile `rooms`.
+async fn rooms_main(args: &Args, step: &str) -> Result<()> {
+    let size = rooms::Size::by_name(&args.size)?;
+    let modules_dir = std::env::temp_dir().join(format!("i3cm-loadtest-rooms-{}", std::process::id()));
+    if step == "catalog" || step == "run" {
+        rooms::catalog(&args.catalog, &modules_dir)?;
+        let _ = std::fs::remove_dir_all(&modules_dir);
+        if step == "catalog" {
+            return Ok(());
+        }
+    }
+    let mut embedded = None;
+    let url = match (&args.database_url, step) {
+        (Some(u), _) => u.clone(),
+        (None, "run") => {
+            let db = i3cm_server::EmbeddedDb::start(None).await?;
+            let u = db.database("rooms").await?;
+            embedded = Some(db);
+            u
+        }
+        _ => anyhow::bail!("--database-url (or I3CM_LOADTEST_DATABASE_URL) is needed for {step}"),
+    };
+    let store = i3cm_server::connect(&url, &args.catalog, 48).await?;
+    if let Ok(db) = store.client().await {
+        // the database time of the write cases; needs `shared_preload_libraries = pg_stat_statements`
+        if let Err(e) = db.batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").await {
+            eprintln!("pg_stat_statements not available, database times are left at 0: {e}");
+        }
+    }
+    let state = if step == "build" || step == "run" {
+        let tenant = format!("bench-{}", size.name);
+        let init = store.init_tenant(&tenant, "admin").await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (addr, _task) = i3cm_server::serve(store.clone(), "127.0.0.1:0".parse()?).await?;
+        let admin = Client::new(&format!("http://{addr}"), &init.token);
+        ready(&admin).await?;
+        let st = rooms::build(&admin, &store, size, &tenant, args.seed).await?;
+        std::fs::write(&args.state, serde_json::to_vec_pretty(&st)?)?;
+        println!("state written to {} after {:.0} s", args.state.display(), st.build_seconds);
+        if step == "build" {
+            return Ok(());
+        }
+        st
+    } else if step == "measure" {
+        serde_json::from_slice(&std::fs::read(&args.state).with_context(|| args.state.display().to_string())?)?
+    } else {
+        anyhow::bail!("--rooms {step}: catalog, build, measure or run");
+    };
+    let (addr, _task) = i3cm_server::serve(store.clone(), "127.0.0.1:0".parse()?).await?;
+    let base = format!("http://{addr}");
+    ready(&Client::new(&base, &state.readers["admin"].token)).await?;
+    let probe = args
+        .probe
+        .iter()
+        .map(|p| {
+            let (k, v) = p.split_once('=').context("--probe case=ms")?;
+            Ok((k.to_string(), v.parse::<f64>()?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let opts = rooms::Opts { requests: args.requests, warmup: args.warmup, conc: args.read_concurrency, only: args.only.clone(), probe, parts_everywhere: args.parts_everywhere, budget: Duration::from_secs(args.case_budget), min_requests: args.min_requests };
+    let load_before = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let t0 = Instant::now();
+    let mut r = rooms::measure(&base, &store, &state, &opts).await?;
+    r["meta"] = json!({"kernel": env!("CARGO_PKG_VERSION"), "rev": std::env::var("I3CM_REV").unwrap_or_default(), "size": state.size, "label": args.label,
+        "at": chrono::Utc::now().to_rfc3339(), "seconds": t0.elapsed().as_secs_f64(), "requests": args.requests, "warmup": args.warmup, "clients": args.read_concurrency,
+        "load_before": load_before.trim(), "load_after": std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim(), "probe": args.probe});
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&args.out)?;
+    writeln!(f, "{}", serde_json::to_string(&r)?)?;
+    println!("result appended to {}", args.out.display());
+    if let Some(db) = embedded {
+        db.stop().await?;
+    }
+    Ok(())
+}
+
+/// Waits until the server answers (a tenant still syncing its modules answers 503).
+async fn ready(c: &Client) -> Result<()> {
+    let t = Instant::now();
+    loop {
+        match c.rooms().await {
+            Ok(_) => return Ok(()),
+            Err(e) if t.elapsed() < Duration::from_secs(300) => {
+                if t.elapsed().as_secs() % 30 == 0 {
+                    eprintln!("waiting for the server: {e}");
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(anyhow::anyhow!("server not ready: {e}")),
+        }
+    }
 }
 
 /// One read query of the benchmark, run against a client.
