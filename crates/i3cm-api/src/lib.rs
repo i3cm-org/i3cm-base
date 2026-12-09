@@ -304,12 +304,21 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .merge(mods)
         .merge(wopi_files)
         .merge(ops)
+        // An explicit fallback, under the layers below: axum's default one is replaced by the
+        // unlayered default of any router merged in later (the operator routes of the server),
+        // and an unknown path would then answer an empty 404 instead of `request.unknown_path`.
+        .fallback(unknown_path)
         .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
         .layer(axum::middleware::from_fn(session::require_request_header))
         .layer(axum::middleware::from_fn(session::solo_guard))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
         .layer(axum::middleware::from_fn(hidden_param))
+}
+
+/// A path no route takes: an empty 404 that `json_errors` turns into `request.unknown_path`.
+async fn unknown_path() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 /// Internal header that carries `hidden=true` of the query string to the context of the
