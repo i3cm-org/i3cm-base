@@ -954,6 +954,43 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
+A module depends on other code only through published crates and the kernel repository. Such a
+module may build on its author's machine and on no other build host, so `pack` warns with
+`pack.foreign_dependency` about every git source of its code that is not the kernel repository,
+pinned.
+
+What `pack` reads (as TOML, in every spelling TOML allows: tables, dotted keys, inline tables,
+quoted keys):
+
+| File | Read |
+|---|---|
+| every `Cargo.toml` under `ops/` | `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, the same under `[workspace]` and `[target.<cfg>]`, `[patch.<source>]`, `[replace]` |
+| `.cargo/config.toml` (or `.cargo/config`) in `ops/` and in each directory below it | the same tables, and `[source.<name>]` with `git` |
+| the repo's own `Cargo.toml`, if it declares `[workspace]` | as a `Cargo.toml` under `ops/` |
+| the repo's own `.cargo/config.toml` (or `.cargo/config`) | as one under `ops/` |
+
+Directories named `target` or `node_modules` and other hidden directories are skipped. A symbolic
+link (file or directory) is followed only if it leads to a place inside the repo.
+
+An entry with `git` passes if the URL is `https://github.com/i3cm-org/i3cm-base` (letter case, a
+trailing `/` and `.git` do not matter; `http://`, SSH spellings and user names in the URL count as
+another repository) and it is pinned: `rev` is a commit id (7 to 64 hex digits) or `tag` names any
+tag. Anything else is named: another repository, `branch`, no pin, a `rev` that is no commit id. A
+file that is no valid TOML gets one warning that it was not read. Each warning names the file and
+the line of the git URL, on stderr (in a GitHub workflow also as a `::warning` annotation) and in
+`warnings` of the result printed on stdout:
+
+```text
+pack: warning pack.foreign_dependency: ops/logic/Cargo.toml:5: dependency mdplain: git ssh://git@github.com/someone/private.git is not https://github.com/i3cm-org/i3cm-base (…)
+```
+
+It is a warning: the package is written all the same. The result on stdout always has `warnings`
+(empty when there are none); the registry entry file carries none.
+
+Not covered: `path` dependencies (also those that leave the repo), cargo configuration outside the
+repo (the build host's own), registries other than crates.io (`registry = …`), and git sources
+given on the command line or in the environment (`--config`, `CARGO_*`).
+
 A module without code packs without `--wasm`. The release workflow of
 `examples/example-module/.github/workflows/release.yml` packs and attaches the files to a GitHub
 release on every tag `v*`; it needs the secret `I3CM_SIGNING_KEY` (for modules of i3cm-org the
