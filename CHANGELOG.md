@@ -190,6 +190,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
   `409 order.retry`. Existing rows move at the first start; no rolling update across this change
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
+- **Build:** the workspace is formatted with rustfmt (`rustfmt.toml`: width 140) and clippy-clean;
+  CI checks both again (`cargo fmt --check`, `cargo clippy -- -D warnings`). No behaviour change.
 
 ## 0.12.3 (2026-12-08)
 
