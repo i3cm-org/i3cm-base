@@ -200,6 +200,11 @@ fn shared_files(data: &Path) -> usize {
     n
 }
 
+/// Whether the kept table `token_moved` is still there.
+async fn kept(c: &tokio_postgres::Client) -> bool {
+    c.query_one("SELECT to_regclass('token_moved') IS NOT NULL", &[]).await.unwrap().get(0)
+}
+
 /// Every table with its columns and its number of rows, and the files below the data directory:
 /// equal before and after a run means the run wrote nothing.
 async fn snapshot(url: &str, data: &Path) -> String {
@@ -470,10 +475,6 @@ async fn finish_stops_at_missing_or_damaged_blobs_and_completes_after_an_abort()
     let bytes = std::fs::read(&shared).unwrap();
     assert_eq!(bytes.len() as i64, size);
     let files_before = shared_files(&data);
-    let kept = |c: &tokio_postgres::Client| {
-        let c = c;
-        async move { c.query_one("SELECT to_regclass('token_moved') IS NOT NULL", &[]).await.unwrap().get::<_, bool>(0) }
-    };
     // missing
     std::fs::remove_file(&shared).unwrap();
     let (code, e) = upgrade(&url, &modules, &data, &["--finish", "--json"]);
