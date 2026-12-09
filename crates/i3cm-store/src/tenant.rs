@@ -150,6 +150,7 @@ impl Store {
                 hide_limit: None,
                 order: Default::default(),
                 requested: false,
+                delegated: None,
                 pane_op: None,
             };
             let mut ops = vec![];
@@ -358,6 +359,10 @@ impl Store {
     /// expires no later than the token of the request); for another account the right to grant
     /// rights is needed. `ttl_days`: default 90, at most 365.
     pub async fn create_token_with(&self, ctx: &Ctx, auth: &Auth, account: Option<Uuid>, label: Option<&str>, ttl_days: Option<i64>) -> Result<Issued> {
+        if ctx.delegated.is_some() {
+            // a second line behind the route guard: an agent a person invited makes no tokens or invitations
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
+        }
         let days = check_ttl(ttl_days)?;
         let mut expires = Utc::now() + Duration::days(days);
         let account = match account {
@@ -1102,6 +1107,9 @@ impl Store {
             todo = again;
         }
         out.failed = failed;
+        // agents a person invited that hold a profile they never act with (it gained `grant`,
+        // became a guardian profile): named, so that their sponsors can shorten the copy
+        out.warnings.extend(self.agents_with_excluded_profiles(&*lock, tenant).await?);
         // a warning may be noted again when a module is tried again
         let mut seen = std::collections::HashSet::new();
         out.warnings.retain(|w| seen.insert(w.clone()));
@@ -1158,6 +1166,7 @@ impl Store {
             hide_limit: None,
             order: Default::default(),
             requested: false,
+            delegated: None,
             pane_op: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;

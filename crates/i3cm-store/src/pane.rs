@@ -98,7 +98,11 @@ impl Store {
     }
 
     /// Whether the caller may write the pane object (to type into the pane).
+    /// An agent a person invited never types into a pane: what it types runs on someone's host.
     pub async fn pane_writable(&self, ctx: &Ctx, object: Uuid) -> Result<bool> {
+        if ctx.delegated.is_some() {
+            return Ok(false);
+        }
         let c = self.client().await?;
         self.may_on(&**c, ctx, object, Art::Write, None).await
     }

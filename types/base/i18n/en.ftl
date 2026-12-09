@@ -36,5 +36,6 @@ base--label-_type = By type
 
 ## Pages of the frame
 base-page-devices = Devices
+base-page-invite-agent = Invite an agent
 base-page-modules = Modules
 base-page-drones = Drones

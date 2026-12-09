@@ -22,11 +22,14 @@ enum FrameWho {
     Everyone,
     /// Tenant administrators (`grant` at the root, as `GET /v1/workers` asks).
     TenantAdmin,
+    /// People holding `base:agentInviter`.
+    AgentInviter,
 }
 
 /// The frame's own pages about the whole tenant: name, level, who sees it, English title.
-const FRAME_PAGES: [(&str, &str, FrameWho, &str); 3] = [
+const FRAME_PAGES: [(&str, &str, FrameWho, &str); 4] = [
     ("devices", "self", FrameWho::Everyone, "Devices"),
+    ("invite-agent", "self", FrameWho::AgentInviter, "Invite an agent"),
     ("modules", "tenantadmin", FrameWho::TenantAdmin, "Modules"),
     ("drones", "tenantadmin", FrameWho::TenantAdmin, "Drones"),
 ];
@@ -149,8 +152,9 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
     let mut out: Vec<(usize, bool, String, usize, Value)> = vec![];
     for (i, (name, level, who, en)) in FRAME_PAGES.into_iter().enumerate() {
         let ok = match who {
-            FrameWho::Everyone => !ctx.subject.drone,
+            FrameWho::Everyone => !ctx.subject.drone && ctx.delegated.is_none(),
             FrameWho::TenantAdmin => admin,
+            FrameWho::AgentInviter => ctx.delegated.is_none() && ctx.subject.profiles.contains(i3cm_store::agents::AGENT_INVITER),
         };
         if ok {
             let title = text(i18n, lang, &format!("base-page-{name}")).unwrap_or_else(|| en.to_string());

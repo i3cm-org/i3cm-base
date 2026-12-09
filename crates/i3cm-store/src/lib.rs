@@ -6,6 +6,7 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
+pub mod agents;
 pub mod blobs;
 pub mod aspect;
 pub mod files;
