@@ -307,6 +307,8 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         // An explicit fallback, under the layers below: axum's default one is replaced by the
         // unlayered default of any router merged in later (the operator routes of the server),
         // and an unknown path would then answer an empty 404 instead of `request.unknown_path`.
+        // A router merged in later must not bring its own custom fallback (axum panics); call
+        // `reset_fallback` on it first.
         .fallback(unknown_path)
         .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
         .layer(axum::middleware::from_fn(session::require_request_header))
