@@ -108,6 +108,29 @@ test("an empty result says so", async () => {
   assert.equal(text(one(r, "sr-status")), "No results for “nothing”.");
 });
 
+test("warnings of the answer show as a note above the hits, so an empty result does not read as nothing there", async () => {
+  const api = fakeApi({ "GET /v1/search?q=vertrag&limit=20": { body: { hits: [], total: 0, ranked: "full", complete: false, progress: 60, rebuilding: true,
+    warnings: [{ id: "search.no_default_view" }, { id: "search.no_default_view" }, { id: "config.fallback", config: "german_compound", used: "german" }, { id: "x.new" }] } } });
+  const r = results(api);
+  r.query = "vertrag";
+  await settle();
+  assert.ok(!api.calls[0].path.includes("all="), "the frame searches the types with a default view only");
+  const notes = one(r, "sr-notes").children;
+  assert.deepEqual(notes.map((n) => n.textContent), [
+    "The search index is still being built (60 %); results may be missing.",
+    "The search index is being rebuilt; some objects may be missing or out of date.",
+    "The types searched have no default view, so their objects are not found.",
+    "A language setting of the search is not available; another stands in, so some word forms may not be found.",
+    "Note from the search: x.new",
+  ]);
+  assert.ok(r.children.indexOf(one(r, "sr-notes")) < r.children.indexOf(one(r, "sr-list")), "above the hits");
+  assert.equal(text(one(r, "sr-status")), "No results for “vertrag”.");
+  const quiet = results(fakeApi({ "GET /v1/search?q=a&limit=20": { body: { hits: [], total: 0, complete: true } } }));
+  quiet.query = "a";
+  await settle();
+  assert.equal(one(quiet, "sr-notes").children.length, 0, "no warnings, no note");
+});
+
 test("an error is shown with its hint; 401 and 403 in plain words", async () => {
   const r = results(fakeApi({ "GET /v1/search?q=a&limit=20": { status: 400, body: { error_id: "search.too_many_terms", description: "too many words", hint: "use at most 32 words" } } }));
   r.query = "a";
@@ -146,7 +169,7 @@ test("more results follow the marker of I3cm-Next", async () => {
   r.query = "zucchini";
   await settle();
   assert.ok(text(one(r, "sr-status")).startsWith("More than 10000 results"));
-  assert.ok(text(one(r, "sr-status")).includes("40 %"), "a note while the index is built");
+  assert.ok(text(one(r, "sr-notes")).includes("40 %"), "a note while the index is built");
   one(r, "sr-more").dispatchEvent({ type: "click" });
   await settle();
   assert.equal(api.calls[1].path, "/v1/search?q=zucchini&limit=20&after=p2");

@@ -92,6 +92,11 @@ const UI_DE = {
   "Enter a word to search.": "Gib ein Wort ein, um zu suchen.", "Searching…": "Suche läuft…", "More results": "Weitere Ergebnisse",
   "No results for “{q}”.": "Keine Ergebnisse für „{q}“.", "1 result": "1 Ergebnis", "{n} results": "{n} Ergebnisse", "More than {n} results": "Mehr als {n} Ergebnisse",
   "The search index is still being built ({p} %); results may be missing.": "Der Suchindex wird noch aufgebaut ({p} %); Ergebnisse können fehlen.",
+  "The search index is being rebuilt; some objects may be missing or out of date.": "Der Suchindex wird neu aufgebaut; manche Objekte können fehlen oder veraltet sein.",
+  "The types searched have no default view, so their objects are not found.": "Die durchsuchten Typen haben keine Standardansicht, daher werden ihre Objekte nicht gefunden.",
+  "A language setting of the search is not available; another stands in, so some word forms may not be found.": "Eine Spracheinstellung der Suche ist nicht verfügbar; eine andere springt ein, daher werden manche Wortformen eventuell nicht gefunden.",
+  "A language setting of the search is not known to the database and was left out.": "Eine Spracheinstellung der Suche ist der Datenbank unbekannt und wurde weggelassen.",
+  "Note from the search: {id}": "Hinweis der Suche: {id}",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
 };
 /** A text of the frame in its language (English is the key). */

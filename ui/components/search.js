@@ -1,6 +1,6 @@
 import { el } from "../lib/dom.js";
 import { renderDescription } from "../lib/markdown.js";
-import { searchPath, nextMarker, hitView, snippetParts, searchMessage, SEARCH_PAGE } from "../lib/search.js";
+import { searchPath, nextMarker, hitView, snippetParts, searchMessage, searchNotes, SEARCH_PAGE } from "../lib/search.js";
 
 const T0 = (s) => s;
 /** A text of the frame with `{name}` filled in. */
@@ -70,9 +70,10 @@ export class BaseSearchResults extends HTMLElement {
     const T = this.t;
     this.#next = null; this.#count = 0;
     this.status = el("p", { class: "sr-status", role: "status", "aria-live": "polite" });
+    this.notes = el("ul", { class: "sr-notes" });
     this.list = el("ul", { class: "sr-list", "aria-label": T("Search results") });
     this.foot = el("div", { class: "lv-foot" });
-    this.replaceChildren(el("h2", {}, fill(T("Search results for “{q}”"), { q: this.#q })), this.status, this.list, this.foot);
+    this.replaceChildren(el("h2", {}, fill(T("Search results for “{q}”"), { q: this.#q })), this.notes, this.status, this.list, this.foot);
     await this.more();
   }
 
@@ -96,6 +97,9 @@ export class BaseSearchResults extends HTMLElement {
     this.#count += hits.length;
     this.#next = hits.length ? nextMarker(r.headers) : null;
     this.status.replaceChildren(...this.summary(body));
+    // what the answer warns about (types left out, the index being built), so that few or no hits
+    // do not read as "nothing there"
+    this.notes.replaceChildren(...searchNotes(body).map(([key, args]) => el("li", {}, fill(T(key), args))));
     this.foot.replaceChildren(this.#next ? el("fluent-button", { size: "small", class: "sr-more", onclick: () => this.more() }, T("More results")) : "");
   }
 
@@ -106,7 +110,6 @@ export class BaseSearchResults extends HTMLElement {
     else if (body?.totalAtLeast != null) out.push(fill(T("More than {n} results"), { n: body.totalAtLeast }));
     else if (body?.total === 1) out.push(T("1 result"));
     else out.push(fill(T("{n} results"), { n: body?.total ?? this.#count }));
-    if (body?.complete === false) out.push(" ", el("span", { class: "sr-note" }, fill(T("The search index is still being built ({p} %); results may be missing."), { p: body.progress ?? 0 })));
     return out;
   }
 

@@ -3,6 +3,7 @@
 //   hitView(hit)                     title, type, icon, description, fields, views, snippet of a hit
 //   snippetParts(snippet)            the snippet as [{ text, mark }] (matches between `**`)
 //   searchMessage(e)                 [text, hint] of an error answer, for people
+//   searchNotes(body)                [textKey, args] of what the answer warns about
 //   focusesSearch(ev, active)        whether a key press `/` should move the focus to the field
 import { objectHref } from "./i3cm-ui.js";
 
@@ -65,6 +66,31 @@ export function searchMessage(e, T = (s) => s) {
   if (e?.status === 403) return [T("You may not search here."), e.hint ?? null];
   if (e?.status === 400) return [e.description || e.message || T("The search failed."), e.hint ?? null];
   return [e?.message || T("The search failed."), e?.hint ?? null];
+}
+
+/** Texts of the warnings the search answer can carry (the frame's texts are keyed by English). */
+const WARNINGS = {
+  "search.no_default_view": "The types searched have no default view, so their objects are not found.",
+  "config.fallback": "A language setting of the search is not available; another stands in, so some word forms may not be found.",
+  "config.unknown": "A language setting of the search is not known to the database and was left out.",
+};
+/**
+ * What the answer warns about, as [text key, args] for a short note above the hits: an index still
+ * being built (`complete: false`), a rebuild running (`rebuilding`), and each entry of `warnings`
+ * (known ids in words, others by their id), each once.
+ */
+export function searchNotes(body) {
+  const out = [];
+  if (body?.complete === false) out.push(["The search index is still being built ({p} %); results may be missing.", { p: body.progress ?? 0 }]);
+  if (body?.rebuilding === true) out.push(["The search index is being rebuilt; some objects may be missing or out of date.", {}]);
+  const seen = new Set();
+  for (const w of Array.isArray(body?.warnings) ? body.warnings : []) {
+    const id = typeof w === "string" ? w : w?.id;
+    if (typeof id !== "string" || seen.has(id)) continue;
+    seen.add(id);
+    out.push(WARNINGS[id] ? [WARNINGS[id], {}] : ["Note from the search: {id}", { id }]);
+  }
+  return out;
 }
 
 /** `/` focuses the search field unless a field, an editor or a control has the focus already. */

@@ -10,7 +10,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `GET /v1/search` instead of tree and detail pane (address `#s=<words>`), each with the icon,
   name, type, description, fields and views of its default view and the snippet with the matches
   marked; "More results" pages with `I3cm-Next`, a click opens the object. `/` focuses the field,
-  Escape clears it. Empty answers and errors (refused query, no right, signed out) are shown in
+  Escape clears it. Warnings of the answer (`search.no_default_view`, an index still being built)
+  show as a short note above the hits. Empty answers and errors (refused query, no right, signed out) are shown in
   place, in English and German ([ui.md](docs/developer/ui.md#search)).
 
 ## 0.12.4 (2026-12-09)
