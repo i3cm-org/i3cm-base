@@ -325,7 +325,10 @@ async fn main() -> Result<()> {
     println!("    {} lines shown", acc_lines.len());
     let q = ListQuery { attr: Some("documentNumber".into()), eq: Some("B-000042".into()), ..Default::default() };
     timed("find by document number", nav.list("fibu:JournalEntry", &q)).await?;
-    timed("versions of entry", nav.versions(e)).await?;
+    // the version list needs the right `history` from 0.12.4 on, which the accountants lack
+    if let Err(err) = timed("versions of entry", nav.versions(e)).await {
+        println!("  versions of entry: {err:#}");
+    }
     let mut creators = BTreeSet::new();
     for s in day.iter().take(50) {
         if let Some(c) = nav.get_object(s.id, None).await?.created_by {
