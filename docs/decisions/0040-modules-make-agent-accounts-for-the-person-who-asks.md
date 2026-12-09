@@ -122,6 +122,7 @@ the same `Idempotency-Key`), and an account lives on after the person it works f
   reason `path`). A test now covers it.
 - **A placement rule on a type of a module it requires**, with its target a room of its own, is
   already allowed. The rule is an object of the declaring module, and the placements it writes are
-  guarded by `placement.owned`: only that module's carrier removes them, neither the administrator
-  nor the carrier of the type's module (`placement.owned`). No room end of another module is
+  guarded by `placement.owned`: only that module's carrier removes them; the administrator gets
+  `placement.owned`, the carrier of the type's module `rights.denied` (it may not remove from the
+  other module's room). No room end of another module is
   involved, so nothing new is needed. A test now covers it.

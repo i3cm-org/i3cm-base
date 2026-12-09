@@ -436,9 +436,9 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
         assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
         let (code, v) = e.order(json!([{"op": "remove", "id": n, "room": archive}])).await;
         refused(code, &v, "placement.owned");
-        // nor the carrier of the type's module
+        // nor the carrier of the type's module: it may not remove from that room at all
         let (code, v) = e.post("/v1/modules/example/ops/orderAsSystem", json!({"order": [{"op": "remove", "id": n, "room": archive}]})).await;
-        refused(code, &v, "placement.owned");
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
         assert!(e.rooms(n).await.contains(&(archive, "rule:rules:doneNotes".into())));
         let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "open"}}}])).await;
         assert_eq!(code, 200, "{v}");
