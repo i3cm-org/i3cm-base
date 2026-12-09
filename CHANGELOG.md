@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.3 (unreleased)
+## 0.12.3 (2026-12-08)
 
 - **Tokens and invitations are objects:** every token (bearer token, device, operator session,
   provisional token of the bridge or of a controller's renewal) is a `base:Token`, every invitation
