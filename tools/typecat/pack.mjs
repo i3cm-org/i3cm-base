@@ -31,6 +31,7 @@ import zlib from "node:zlib";
 import { buildCatalog, moduleRoot } from "./typecat.mjs";
 import { compileUi } from "./ui.mjs";
 import { readIcons } from "./icons.mjs";
+import { parse as parseToml } from "smol-toml";
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -77,113 +78,107 @@ export function modulePart(catalog, name) {
 // tag. Anything else may not build on someone else's build host (a private repository over SSH, a
 // moving branch), so `pack` warns with pack.foreign_dependency; it still packs.
 export const KERNEL_GIT = "https://github.com/i3cm-org/i3cm-base";
-const DEP_TABLE = /^(?:(?:workspace|target\.(?:"[^"]*"|'[^']*'|[^.]+))\.)?(?:dev-|build-)?dependencies$|^patch\.(?:"[^"]*"|'[^']*'|[^.]+)$/;
+const DEP_KINDS = ["dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"];
 
-// The line without its comment (a `#` outside strings).
-function stripComment(line) {
-  let q = null;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = null; }
-    else if (c === '"' || c === "'") q = c;
-    else if (c === "#") return line.slice(0, i);
-  }
-  return line;
-}
+const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-// Braces opened and not closed in the line, outside strings.
-function openBraces(line) {
-  let q = null, n = 0;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = null; }
-    else if (c === '"' || c === "'") q = c;
-    else if (c === "{") n++;
-    else if (c === "}") n--;
-  }
-  return n;
-}
-
-// key = "value" pairs of a (possibly dotted) key list or inline table: { git: ..., rev: ... }
-function stringKeys(text) {
-  const out = {};
-  for (const m of text.matchAll(/([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g)) out[m[1]] = m[2] ?? m[3];
+// [where, name, spec] for every dependency a manifest or cargo configuration declares: the
+// dependency tables at the top, under [workspace] and [target.<cfg>], [patch.<source>],
+// [replace], and the sources of a cargo configuration ([source.<name>] with `git`)
+function declared(doc) {
+  const out = [];
+  const table = (where, t) => { if (isTable(t)) for (const [name, spec] of Object.entries(t)) out.push([where, name, spec]); };
+  const level = (obj, prefix) => { if (isTable(obj)) for (const k of DEP_KINDS) table(prefix + k, obj[k]); };
+  level(doc, "");
+  level(doc.workspace, "workspace.");
+  if (isTable(doc.target)) for (const [cfg, t] of Object.entries(doc.target)) level(t, `target.${cfg}.`);
+  if (isTable(doc.patch)) for (const [src, t] of Object.entries(doc.patch)) table(`patch.${src}`, t);
+  table("replace", doc.replace);
+  if (isTable(doc.source)) for (const [name, spec] of Object.entries(doc.source)) out.push(["source", name, spec]);
   return out;
 }
 
-/** The pack.foreign_dependency warnings for one Cargo.toml (its text; `file` names it). */
+/**
+ * The pack.foreign_dependency warnings for one Cargo.toml or cargo configuration (its text; `file`
+ * names it). Read with a TOML parser; the line is where the git URL is written (null if not found).
+ */
 export function foreignDependencies(text, file = "ops/Cargo.toml") {
-  const deps = new Map(); // "<table> <name>" -> { name, line, keys }
-  const at = (table, name, line) => {
-    const k = `${table} ${name}`;
-    if (!deps.has(k)) deps.set(k, { name, line, keys: {} });
-    return deps.get(k).keys;
-  };
-  let table = null, dep = null; // [dependencies] or [dependencies.<name>]
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    let line = stripComment(lines[i]).trim();
-    const start = i;
-    // an inline table over several lines: read on until its braces close
-    // (only `key = {`; braces inside strings do not count)
-    if (/^[^=\[]*=\s*{/.test(line)) while (openBraces(line) > 0 && i + 1 < lines.length) line += " " + stripComment(lines[++i]).trim();
-    if (!line) continue;
-    const h = /^\[\s*([^\[\]]+?)\s*\]$/.exec(line);
-    if (h) {
-      const name = h[1].replace(/\s*\.\s*/g, ".");
-      if (DEP_TABLE.test(name)) { table = name; dep = null; continue; }
-      const sub = /^(.*)\.("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)$/.exec(name);
-      if (sub && DEP_TABLE.test(sub[1])) { table = sub[1]; dep = sub[2].replace(/^["']|["']$/g, ""); at(table, dep, start + 1); continue; }
-      table = null; dep = null;
-      continue;
-    }
-    if (/^\[\[.*\]\]$/.test(line)) { table = null; dep = null; continue; } // [[bin]] and other arrays of tables
-    if (!table) continue;
-    const kv = /^("[^"]*"|'[^']*'|[A-Za-z0-9_-]+)((?:\s*\.\s*[A-Za-z0-9_-]+)*)\s*=\s*(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1].replace(/^["']|["']$/g, "");
-    if (dep) { Object.assign(at(table, dep, start + 1), stringKeys(line)); continue; }
-    const rest = kv[2].replace(/\s/g, "").replace(/^\./, "");
-    if (rest) Object.assign(at(table, key, start + 1), stringKeys(`${rest.split(".").pop()} = ${kv[3]}`));
-    else if (kv[3].startsWith("{")) Object.assign(at(table, key, start + 1), stringKeys(kv[3]));
+  const warn = (line, description, params) => ({
+    severity: "warning", source: "pack", error_id: "pack.foreign_dependency", description: `${file}${line ? `:${line}` : ""}: ${description}`,
+    hint: `depend on other repositories only through published crates; from ${KERNEL_GIT} pin a commit (rev = "<commit id>") or a tag (tag = "<tag>")`,
+    file, line, params,
+  });
+  let doc;
+  try { doc = parseToml(text); } catch (e) {
+    return [warn(e.line ?? null, `not read as TOML, its dependencies are not checked: ${String(e.message ?? e).split("\n")[0]}`, {})];
   }
+  const lines = text.split(/\r?\n/);
+  const used = new Set();
+  const lineOf = (name, git) => {
+    const hits = lines.flatMap((l, i) => (l.includes(git) ? [i] : []));
+    const i = hits.find((i) => !used.has(i) && lines[i].includes(name)) ?? hits.find((i) => !used.has(i)) ?? hits[0];
+    if (i === undefined) return null;
+    used.add(i);
+    return i + 1;
+  };
   const norm = (u) => u.trim().replace(/\/+$/, "").replace(/\.git$/, "").toLowerCase();
   const warnings = [];
-  for (const { name, line, keys } of deps.values()) {
-    if (keys.git === undefined) continue;
-    const kernel = norm(keys.git) === KERNEL_GIT.toLowerCase();
-    const pinned = (keys.rev !== undefined && /^[0-9a-f]{7,64}$/i.test(keys.rev)) || (keys.tag !== undefined && keys.tag !== "");
+  for (const [where, name, spec] of declared(doc)) {
+    if (!isTable(spec) || typeof spec.git !== "string") continue;
+    const kernel = norm(spec.git) === KERNEL_GIT.toLowerCase();
+    const pinned = (typeof spec.rev === "string" && /^[0-9a-f]{7,64}$/i.test(spec.rev)) || (typeof spec.tag === "string" && spec.tag !== "");
     if (kernel && pinned) continue;
     const why = !kernel
-      ? `git ${keys.git} is not ${KERNEL_GIT}`
-      : keys.branch !== undefined ? `follows the branch ${keys.branch}, not a fixed rev or tag`
-      : keys.rev !== undefined ? `rev ${keys.rev} is no commit id`
+      ? `git ${spec.git} is not ${KERNEL_GIT}`
+      : typeof spec.branch === "string" ? `follows the branch ${spec.branch}, not a fixed rev or tag`
+      : typeof spec.rev === "string" ? `rev ${spec.rev} is no commit id`
       : "names no fixed rev or tag";
-    warnings.push({
-      severity: "warning", source: "pack", error_id: "pack.foreign_dependency",
-      description: `${file}:${line}: dependency ${name}: ${why}`,
-      hint: `depend on other repositories only through published crates; from ${KERNEL_GIT} pin a commit (rev = "<commit id>") or a tag (tag = "v<x.y.z>")`,
-      file, line, params: { dependency: name, git: keys.git },
-    });
+    const what = where === "source" ? `source ${name}` : `dependency ${name}`;
+    warnings.push(warn(lineOf(name, spec.git), `${what}: ${why}`, { dependency: name, table: where, git: spec.git }));
   }
   return warnings;
 }
 
-/** The pack.foreign_dependency warnings for every Cargo.toml under <repo>/ops (target/ and hidden directories skipped). */
+/**
+ * The pack.foreign_dependency warnings for a module repo: every Cargo.toml under <repo>/ops and the
+ * cargo configurations there (.cargo/config.toml, .cargo/config), directories named target or
+ * node_modules and other hidden directories skipped; the repo's own Cargo.toml if it declares a
+ * workspace, and <repo>/.cargo/config(.toml). Symbolic links are followed only within the repo.
+ */
 export function opsDependencyWarnings(repo) {
-  const root = path.resolve(repo);
+  const root = fs.realpathSync(path.resolve(repo));
   const ops = path.join(root, "ops");
-  if (!fs.existsSync(ops) || !fs.statSync(ops).isDirectory()) return [];
   const warnings = [];
+  const seen = new Set();
+  const inside = (p) => { try { const r = fs.realpathSync(p); return r === root || r.startsWith(root + path.sep) ? r : null; } catch { return null; } };
+  const scan = (p) => {
+    const r = inside(p);
+    if (!r || seen.has(r) || !fs.statSync(r).isFile()) return;
+    seen.add(r);
+    warnings.push(...foreignDependencies(fs.readFileSync(r, "utf8"), path.relative(root, p).split(path.sep).join("/")));
+  };
+  const configs = (dir) => { for (const f of ["config.toml", "config"]) if (fs.existsSync(path.join(dir, ".cargo", f))) scan(path.join(dir, ".cargo", f)); };
   const walk = (d) => {
+    const r = inside(d);
+    if (!r || seen.has(r)) return;
+    seen.add(r);
+    configs(d);
     for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (e.name.startsWith(".") || e.name === "target" || e.name === "node_modules") continue;
       const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.name === "Cargo.toml" && e.isFile()) warnings.push(...foreignDependencies(fs.readFileSync(p, "utf8"), path.relative(root, p).split(path.sep).join("/")));
+      const dir = e.isDirectory() || (e.isSymbolicLink() && inside(p) && fs.statSync(p).isDirectory());
+      if (dir) walk(p);
+      else if (e.name === "Cargo.toml") scan(p);
     }
   };
-  walk(ops);
+  if (fs.existsSync(ops) && fs.statSync(ops).isDirectory()) walk(ops);
+  const top = path.join(root, "Cargo.toml");
+  if (fs.existsSync(top)) {
+    let doc = null;
+    try { doc = parseToml(fs.readFileSync(top, "utf8")); } catch { /* not a workspace we can read */ }
+    if (doc && isTable(doc.workspace)) scan(top);
+  }
+  configs(root);
   return warnings;
 }
 
@@ -364,7 +359,11 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
     const known = new Set(["--wasm", "--version", "--out", "--module", "--key"]);
     for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack: unknown option ${a[i]}`); process.exit(2); }
     const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? undefined, out: opt("--out") ?? ".", modules, keyPem });
-    for (const w of e.warnings) console.error(`pack: warning ${w.error_id}: ${w.description} (${w.hint})`);
+    for (const w of e.warnings) {
+      console.error(`pack: warning ${w.error_id}: ${w.description} (${w.hint})`);
+      // in a GitHub workflow also as an annotation (on stderr: stdout stays the result)
+      if (process.env.GITHUB_ACTIONS === "true") console.error(`::warning file=${w.file}${w.line ? `,line=${w.line}` : ""}::${w.error_id}: ${w.description}`);
+    }
     console.log(JSON.stringify(e));
   }
 }

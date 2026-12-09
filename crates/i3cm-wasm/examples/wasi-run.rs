@@ -1,6 +1,8 @@
 //! Runs a `wasm32-wasip2` command component (a `wasi:cli/command`, such as a test binary) on the
-//! wasmtime engine this crate runs modules and workers on, with the same engine defaults (stack
-//! size, features). Used as the cargo runner for the tests of crates that must also work inside a
+//! wasmtime engine this crate runs modules and workers on, with the same defaults (wasm stack of
+//! 512 KiB, features) except epoch interruption, which the kernel uses only to stop long orders;
+//! a hanging test is stopped from outside (`timeout` in `make test-text-wasm`). A test tool: it
+//! runs whatever component it is given. Used as the cargo runner for the tests of crates that must also work inside a
 //! component (`make test-text-wasm`):
 //!
 //! ```text
@@ -8,8 +10,10 @@
 //!     cargo test -p i3cm-text --target wasm32-wasip2
 //! ```
 //!
-//! The component gets stdout, stderr, the environment and its arguments; no directories, no
-//! network. The exit code is the component's: 0, its `exit` status, 1 for an error result, 101
+//! The component gets stdout, stderr, its arguments and of the environment only what the test
+//! harness reads (`RUST_TEST_*`, `RUST_BACKTRACE`, `RUST_MIN_STACK`, `NO_COLOR`); no other
+//! variables (no tokens or keys of the build), no directories, no network. Tests that rely on the
+//! stack size (`on_small_stack` in `i3cm-text`) rely on these defaults: keep them. The exit code is the component's: 0, its `exit` status, 1 for an error result, 101
 //! for a trap (a panic in a test is a trap: the target aborts on panic).
 
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -29,13 +33,18 @@ impl WasiView for State {
 }
 
 fn run(args: &[String]) -> wasmtime::Result<i32> {
-    // the kernel's engine: default configuration (its epoch interruption only stops long orders)
+    // the kernel's engine configuration, without its epoch interruption (see above)
     let engine = Engine::new(&Config::new())?;
     let mut linker = Linker::<State>::new(&engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
     let component = Component::from_file(&engine, &args[0])?;
     let mut wasi = WasiCtx::builder();
-    wasi.inherit_stdout().inherit_stderr().inherit_env().args(args);
+    wasi.inherit_stdout().inherit_stderr().args(args);
+    for (k, v) in std::env::vars() {
+        if k.starts_with("RUST_TEST_") || ["RUST_BACKTRACE", "RUST_MIN_STACK", "NO_COLOR"].contains(&k.as_str()) {
+            wasi.env(&k, &v);
+        }
+    }
     let mut store = Store::new(&engine, State { wasi: wasi.build(), table: ResourceTable::new() });
     let command = Command::instantiate(&mut store, &component, &linker)?;
     match command.wasi_cli_run().call_run(&mut store) {

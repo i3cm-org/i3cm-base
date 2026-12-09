@@ -300,7 +300,11 @@ mod tests {
     // natively and as wasm32-wasip2 (`make test-text-wasm`).
 
     /// Runs `f` on a 512 KiB stack, the size a worker's thread may get. In a wasm32-wasip2 build
-    /// (no threads) it runs on the component's own stack, which is the stack that counts there.
+    /// (no threads) it runs on the component's own stack, which is the stack that counts there:
+    /// what limits depth is the engine's wasm stack, 512 KiB by default in wasmtime, and the
+    /// runner (`crates/i3cm-wasm/examples/wasi-run.rs`) keeps that default, as the kernel does. A
+    /// runner with a larger stack would weaken these tests without failing them. An overflow there
+    /// is a trap: the test binary stops (panics abort on that target) and the run fails.
     pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
         #[cfg(not(target_os = "wasi"))]
         return std::thread::Builder::new().stack_size(512 << 10).spawn(f).unwrap().join().unwrap();

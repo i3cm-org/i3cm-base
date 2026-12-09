@@ -1175,7 +1175,7 @@ test("pack.foreign_dependency: git dependencies other than the kernel repository
   assert.equal(why.severity, "warning");
   assert.match(why.description, /^ops\/logic\/Cargo\.toml:2: dependency branch: follows the branch main/);
   assert.ok(why.hint.includes(K));
-  // every table that takes dependencies, in every spelling
+  // every table that takes dependencies, in every spelling TOML allows
   const forms = ids([
     "[dev-dependencies]",
     `d1 = { git = "https://x.org/a" }`,
@@ -1184,30 +1184,38 @@ test("pack.foreign_dependency: git dependencies other than the kernel repository
     "[workspace.dependencies]",
     `d3 = { git = "https://x.org/c", rev = "abcdef1" }`,
     `[target.'cfg(target_os = "wasi")'.dependencies]`,
-    `d4 = { git = "https://x.org/d" }`,
+    `d4 = { "git" = "https://x.org/d" }`,
     "[target.wasm32-wasip2.dev-dependencies]",
     `d5.git = "https://x.org/e"`,
     "[dependencies.d6]",
-    `git = "https://x.org/f"  # a table of its own`,
     `rev = "abcdef1"`,
+    `git = "https://x.org/f"  # a table of its own`,
     `[patch."${K}"]`,
     `d7 = { git = "https://x.org/g" }`,
-    "[patch.crates-io]",
-    "d8 = {",
-    `  git = "https://x.org/h",`,
-    `  rev = "abcdef1",`,
-    "}",
+    `["replace"]`,
+    `"d8:1.0.0" = { git = "https://x.org/h" }`,
     "[[bin]]",
     `name = "x"`,
     `git = "https://x.org/not-a-dependency"`,
     "[package.metadata.x]",
     `y = { git = "https://x.org/not-a-dependency-either" }`,
+    `z = """`,
+    `[dependencies]`,
+    `w = { git = "https://x.org/in-a-string" }`,
+    `"""`,
   ].join("\n"));
-  assert.deepEqual(forms, ["d1:2", "d2:4", "d3:6", "d4:8", "d5:10", "d6:11", "d7:15", "d8:17"]);
-  // braces and brackets in strings or arrays do not hide what follows
-  assert.deepEqual(ids(`[package]\ndescription = "uses {"\n[package.metadata.m]\nx = [\n  ["a", "b"],\n]\n[dependencies]\nlist = { version = "1", features = [\n  "x",\n] }\nz = { git = "https://x.org/z" }\n`), ["z:11"]);
-  // a # inside a string is no comment; the dependency in a commented line does not count
-  assert.deepEqual(ids(`[dependencies]\n# old = { git = "https://x.org/old" }\nh = { git = "https://x.org/a#b", rev = "abcdef1" }\n`), ["h:3"]);
+  assert.deepEqual(forms.sort(), ["d1:2", "d2:4", "d3:6", "d4:8", "d5:10", "d6:13", "d7:15", "d8:1.0.0:17"]);
+  // dotted and inline forms at the top
+  assert.deepEqual(ids(`dependencies.a.git = "https://x.org/a"\npatch.crates-io.b.git = "https://x.org/b"\n[package]\nname = "p"\n`), ["a:1", "b:2"]);
+  assert.deepEqual(ids(`dependencies = { c = { git = "https://x.org/c" } }\n`), ["c:1"]);
+  // braces, brackets and # in strings and arrays do not hide what follows
+  assert.deepEqual(ids(`[package]\ndescription = "uses { and #"\n[package.metadata.m]\nx = [\n  ["a", "b"],\n]\n[dependencies]\n# old = { git = "https://x.org/old" }\nz = { git = "https://x.org/z#b" }\n`), ["z:9"]);
+  // a cargo configuration: patches and git sources
+  assert.deepEqual(ids(`[patch.crates-io]\nm = { git = "ssh://git@github.com/someone/private.git" }\n[source.mine]\ngit = "https://x.org/s"\n[source.vendored]\ndirectory = "vendor"\n`), ["m:2", "mine:4"]);
+  // a file that is no TOML says so
+  const broken = foreignDependencies(`[dependencies\na = 1\n`);
+  assert.equal(broken.length, 1);
+  assert.match(broken[0].description, /not read as TOML/);
 });
 
 test("pack warns about foreign git dependencies of ops/ and packs all the same", () => {
@@ -1226,8 +1234,22 @@ test("pack warns about foreign git dependencies of ops/ and packs all the same",
   assert.ok(fs.existsSync(path.join(out, e.file)), "packed all the same");
   assert.equal(JSON.parse(fs.readFileSync(path.join(out, "sample-0.1.1.json"), "utf8")).warnings, undefined, "not in the registry entry");
   // the command line: the warning on stderr, the result (with its warnings) on stdout, exit 0
-  const r = spawnSync(process.execPath, [path.resolve(here, "../pack.mjs"), typesDir, repo, "--version", "0.1.2", "--out", out], { encoding: "utf8", env: { ...process.env, I3CM_SIGNING_KEY: "" } });
+  const r = spawnSync(process.execPath, [path.resolve(here, "../pack.mjs"), typesDir, repo, "--version", "0.1.2", "--out", out], { encoding: "utf8", env: { ...process.env, I3CM_SIGNING_KEY: "", GITHUB_ACTIONS: "" } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /pack: warning pack\.foreign_dependency: ops\/logic\/Cargo\.toml:5: dependency mdplain: git ssh:\/\/git@github\.com\/someone\/private\.git is not https:\/\/github\.com\/i3cm-org\/i3cm-base/);
   assert.equal(JSON.parse(r.stdout).warnings.length, 1);
+  // also read: cargo configurations under ops/ and at the top, the repo's own workspace manifest,
+  // a Cargo.toml linked from within the repo; not a link that leaves it
+  fs.rmSync(path.join(repo, "ops/logic/Cargo.toml"));
+  put("ops/.cargo/config.toml", `[patch.crates-io]\np = { git = "https://x.org/p" }\n`);
+  put(".cargo/config.toml", `[source.s]\ngit = "https://x.org/s"\n`);
+  put("Cargo.toml", `[workspace]\nmembers = ["ops/component"]\n[workspace.dependencies]\nw = { git = "https://x.org/w" }\n`);
+  put("shared/Cargo.toml", `[dependencies]\nl = { git = "https://x.org/l" }\n`);
+  fs.mkdirSync(path.join(repo, "ops/linked"));
+  fs.symlinkSync(path.join(repo, "shared/Cargo.toml"), path.join(repo, "ops/linked/Cargo.toml"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-ops-outside-"));
+  fs.writeFileSync(path.join(outside, "Cargo.toml"), `[dependencies]\no = { git = "https://x.org/o" }\n`);
+  fs.symlinkSync(outside, path.join(repo, "ops/elsewhere"));
+  const all = pack({ typesDir, repo, version: "0.1.3", out }).warnings.map((w) => `${w.file}:${w.params.dependency}`).sort();
+  assert.deepEqual(all, [".cargo/config.toml:s", "Cargo.toml:w", "ops/.cargo/config.toml:p", "ops/linked/Cargo.toml:l"]);
 });

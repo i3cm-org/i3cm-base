@@ -91,4 +91,3 @@ fn headerless_tables_become_markdown_tables() {
     let nested = "<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>";
     assert_eq!(i3cm_text::promote_headers(nested), nested);
 }
-
