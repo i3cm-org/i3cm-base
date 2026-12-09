@@ -6,12 +6,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.5 (unreleased)
 
-- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
-  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
-  404; it now answers 404 `request.unknown_path` with a hint, as documented.
-
-## 0.12.4 (2026-12-09)
-
 - **Load test: the `rooms` gauge.** `i3cm-loadtest --rooms catalog|build|measure|run` measures
   reading and writing in rooms with a gauge module of its own and 19 filler modules (20 active
   modules): tenants of 20,000, 500,000 and 2,000,000 objects (50, 2,000 and 5,000 cases with four
@@ -23,6 +17,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `measure` starts from a copy and appends one JSON line per run. The same source builds against
   0.11, where the members' rights come from a room condition instead of assignments. `--probe
   case=ms` adds a `pg_sleep` to one case, to check the thresholds of a comparison.
+- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
+  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
+  404; it now answers 404 `request.unknown_path` with a hint, as documented.
+
+## 0.12.4 (2026-12-09)
+
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with
