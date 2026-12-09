@@ -171,6 +171,8 @@ fn test_cat() -> Catalog {
                 {"name": "t:read-special", "rights": [{"sign": "+", "art": ["read"], "types": ["t:SpecialLeave"], "room": "root"}]},
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
                 {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
+                {"name": "t:read-stamp-scan-tsub", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp"], "room": "root"}, {"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "tsub"}]},
+                {"name": "t:read-stamp-only", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp"], "room": "root"}]},
                 {"name": "t:scan-editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:Scan"], "room": "root"}]},
                 {"name": "t:scan-not-pages", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "root"}, {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
@@ -2533,6 +2535,135 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(bad.error_id, "path.bad_filter", "{bad:?}");
 }
 
+
+/// Rows visited over the plan nodes that read `table` (an `EXPLAIN (ANALYZE, FORMAT JSON)`
+/// plan): rows returned plus rows removed by the node's filter, times its loops.
+fn rows_read(plan: &Value, table: &str) -> f64 {
+    let mut n = 0.0;
+    if plan.get("Relation Name").and_then(Value::as_str) == Some(table) {
+        let f = |k: &str| plan[k].as_f64().unwrap_or(0.0);
+        n += (f("Actual Rows") + f("Rows Removed by Filter")) * plan["Actual Loops"].as_f64().unwrap_or(1.0);
+    }
+    for p in plan.get("Plans").and_then(Value::as_array).into_iter().flatten() {
+        n += rows_read(p, table);
+    }
+    n
+}
+
+/// `EXPLAIN (ANALYZE, BUFFERS)` of a statement as text, and from its JSON plan the root node's
+/// type and the rows read of each table in `tables`.
+async fn explain(c: &tokio_postgres::Client, sql: &str, params: &[i3cm_store::sql::Param], tables: &[&str]) -> (String, String, Vec<f64>) {
+    let p = i3cm_store::sql::refs(params);
+    let text: Vec<String> = c.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), &p).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let plan: Value = c.query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), &p).await.unwrap().get(0);
+    let root = &plan[0]["Plan"];
+    (text.join("\n"), root["Node Type"].as_str().unwrap_or_default().to_string(), tables.iter().map(|t| rows_read(root, t)).collect())
+}
+
+/// A free query with a limit whose condition reads an attribute of another type part of the
+/// same object stops at its limit: the other part's readability is tested per row, not built
+/// as the set of all its readable objects first. So does `find` (the guard as a top-level
+/// condition), also in a tenant with hidden objects. Results stay the same, an unreadable part
+/// still counts as absent.
+#[tokio::test]
+async fn query_on_another_type_part_stops_at_its_limit() {
+    let env = env().await;
+    let n: i64 = 4000;
+    let m = &env.store.model;
+    let stamp = i3cm_store::schema::type_table(m.require_type("t:Stamp").unwrap());
+    let scan = i3cm_store::schema::type_table(m.require_type("t:Scan").unwrap());
+    let c = env.store.client().await.unwrap();
+    let tenant = env.init.tenant;
+    let sub = env.rooms["tsub"];
+    let txn: i64 = c.query_one("SELECT max(id) FROM txn WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0);
+    // n objects in `tsub`, each a stamp and a scan; every other scan is labelled `hit`
+    let sql = format!(
+        "WITH objs AS (SELECT gen_random_uuid() id, g FROM generate_series(0, $3::bigint - 1) g),
+              o AS (INSERT INTO object (tenant_id, id, created_txn) SELECT $1, id, $4 FROM objs RETURNING id),
+              s AS (INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) SELECT $1, id, $2, $4 FROM objs RETURNING object_id),
+              p AS (INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) SELECT $1, id, $2, '', $4 FROM objs RETURNING object_id),
+              ty AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from)
+                     SELECT $1, id, 't:Stamp', false, $4 FROM objs UNION ALL SELECT $1, id, 't:Scan', false, $4 FROM objs RETURNING object_id),
+              st AS (INSERT INTO {stamp} (tenant_id, object_id, valid_from, ink) SELECT $1, id, $4, 'red' FROM objs RETURNING object_id),
+              sc AS (INSERT INTO {scan} (tenant_id, object_id, valid_from, label) SELECT $1, id, $4, CASE WHEN g % 2 = 0 THEN 'hit' ELSE 'miss' END FROM objs RETURNING object_id)
+         SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM sc)"
+    );
+    c.query_one(&sql, &[&tenant, &sub, &n, &txn]).await.unwrap();
+    c.batch_execute("ANALYZE").await.unwrap();
+    // the caller reads the stamps everywhere, the scans only in `tsub`: the scan part's rights
+    // are tested over the object's placements
+    let (u, _) = env.person("stamp-tsub", &[]).await;
+    env.admin.assign("t:read-stamp-scan-tsub", u).await.unwrap();
+    let ctx = env.store.ctx(tenant, u).await.unwrap();
+    let expr = "label = 'hit' and ink.exists()";
+    let eq: serde_json::Map<String, Value> = serde_json::from_value(json!({"label": "hit"})).unwrap();
+    // the expected hits in id order, read from the scans directly (all objects are current
+    // stamps and scans, none deleted)
+    let hits = |after: Option<Uuid>| {
+        let (c, scan) = (&c, &scan);
+        async move {
+            let r = c
+                .query_one(
+                    &format!("SELECT x.object_id FROM {scan} x WHERE x.tenant_id=$1 AND x.label='hit' AND x.valid_to IS NULL AND ($2::uuid IS NULL OR x.object_id > $2) ORDER BY x.object_id LIMIT 1"),
+                    &[&tenant, &after],
+                )
+                .await
+                .unwrap();
+            r.get::<_, Uuid>(0)
+        }
+    };
+    // the plans of `query` (guard inside the attribute's CASE) and `find` (guard as a top-level
+    // condition): a limit at the root, far fewer rows read of either table than there are objects
+    let check = |ctx: i3cm_store::Ctx, label: &'static str| {
+        let (c, store, stamp, scan, eq, hits) = (&c, &env.store, &stamp, &scan, &eq, &hits);
+        async move {
+            let first = hits(None).await;
+            let t0 = std::time::Instant::now();
+            let (items, next) = store.query_in(c, &ctx, "t:Stamp", expr, None, 1, "en").await.unwrap();
+            eprintln!("{label}: query with limit 1 took {:?}", t0.elapsed());
+            assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![first], "{label}");
+            assert_eq!(next, Some(first), "{label}");
+            let (items, _) = store.query_in(c, &ctx, "t:Stamp", expr, Some(first), 1, "en").await.unwrap();
+            assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![hits(Some(first)).await], "{label}: paging on");
+            assert_eq!(store.find_in(c, &ctx, "t:Stamp", eq, 1, "en").await.unwrap().iter().map(|v| v.id).collect::<Vec<_>>(), vec![first], "{label}: find");
+            let stmts = [("query", store.query_sql(&ctx, "t:Stamp", expr, None, 1).unwrap().unwrap()), ("find", store.find_sql(&ctx, "t:Stamp", eq, 1).unwrap().unwrap())];
+            for (what, (sql, params)) in stmts {
+                let (text, root, rows) = explain(c, &sql, &params, &[stamp, scan, "object_hidden"]).await;
+                eprintln!("{label}, {what}: EXPLAIN (ANALYZE, BUFFERS), {n} objects, limit 1:\n{text}\nrows read: {stamp} {}, {scan} {}, object_hidden {}", rows[0], rows[1], rows[2]);
+                assert_eq!(root, "Limit", "{label}, {what}:\n{text}");
+                // every other object is a hit: the walk ends after a few rows
+                assert!(rows[0] < 50.0, "{label}, {what}: the walk over the stamps stops at the limit: {} rows of {n}\n{text}", rows[0]);
+                assert!(rows[1] < 100.0, "{label}, {what}: the scans are looked up per row, not read as a set: {} rows of {n}\n{text}", rows[1]);
+                // the set of hidden objects is hashed once per use, not rebuilt for each row
+                assert!(rows[2] < 3000.0, "{label}, {what}: the hidden objects are read once: {} rows of 1000\n{text}", rows[2]);
+            }
+        }
+    };
+    assert!(!ctx.hides);
+    check(ctx.clone(), "no hidden objects").await;
+    // a tenant with hidden objects: a thousand of the misses
+    let admin = env.init.admin_account;
+    c.execute(
+        &format!("INSERT INTO object_hidden (tenant_id, object_id, by_account) SELECT $1, x.object_id, $2 FROM {scan} x WHERE x.tenant_id=$1 AND x.label='miss' ORDER BY x.object_id LIMIT 1000"),
+        &[&tenant, &admin],
+    )
+    .await
+    .unwrap();
+    c.batch_execute("ANALYZE object_hidden").await.unwrap();
+    let hctx = env.store.ctx(tenant, u).await.unwrap();
+    assert!(hctx.hides);
+    check(hctx, "hidden objects").await;
+    // semantics: a reader of the stamps only sees no labels (absent, not false)
+    let (o, _) = env.person("stamp-only-tsub", &[]).await;
+    env.admin.assign("t:read-stamp-only", o).await.unwrap();
+    let octx = env.store.ctx(tenant, o).await.unwrap();
+    assert!(env.store.query_in(&c, &octx, "t:Stamp", expr, None, 5, "en").await.unwrap().0.is_empty(), "no oracle on the unreadable scan part");
+    assert!(env.store.find_in(&c, &octx, "t:Stamp", &eq, 5, "en").await.unwrap().is_empty(), "no oracle in find either");
+    assert_eq!(env.store.query_in(&c, &octx, "t:Stamp", "label.empty()", None, 5, "en").await.unwrap().0.len(), 5, "an unreadable label is absent");
+    assert_eq!(env.store.query_in(&c, &octx, "t:Stamp", "not(label = 'miss')", None, 5, "en").await.unwrap().0.len(), 5);
+    assert_eq!(env.store.query_in(&c, &ctx, "t:Stamp", "label.empty()", None, 5, "en").await.unwrap().0.len(), 0, "a readable label exists");
+    assert_eq!(env.store.query_in(&c, &ctx, "t:Stamp", "label.exists() and not(label = 'hit')", None, 1, "en").await.unwrap().0.len(), 1);
+}
 
 /// Writers of different objects of one tenant do not wait for each other; writers of the same
 /// object queue behind the open order that holds it.
