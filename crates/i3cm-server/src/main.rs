@@ -174,7 +174,8 @@ enum Cmd {
         confirm: Option<String>,
     },
     /// Switch an existing tenant to development mode for good: it never goes back. Only if the
-    /// operator allows development tenants with I3CM_ALLOW_DEVELOPMENT=true; needs --confirm <tenant>
+    /// operator allows development tenants with I3CM_ALLOW_DEVELOPMENT=true; needs --confirm <tenant>.
+    /// Syncs the tenant's modules afterwards: run it with the server's catalog and modules directory
     SetDevelopment {
         tenant: String,
         /// The tenant's name again: the switch cannot be undone
@@ -812,7 +813,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::SetDevelopment { tenant, confirm, off } => {
             if off {
-                return Err(be(i3cm_store::development::one_way().with("name", tenant.as_str()).hint("development mode is one way; for an ordinary tenant create a new one and move the data you trust into it")));
+                return Err(be(i3cm_store::development::one_way().with("name", tenant.as_str())));
             }
             if !development_allowed()? {
                 return Err(be(i3cm_store::development::not_allowed().with("name", tenant.as_str())));

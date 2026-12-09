@@ -1834,7 +1834,7 @@ These routes take a person holding `base:operator`, and the operator secret wher
 | `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
 | `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
 | `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
-| `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` |
+| `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
@@ -1858,7 +1858,8 @@ These routes take a person holding `base:operator`, and the operator secret wher
   `tenant.development_operator`, an unknown id 404 `tenant.not_found`, a body without `development`
   400 `operator.bad_request`. `"development": false` and `DELETE` are always 409
   `tenant.development_one_way`. A development tenant answers `"unchanged": true` without a
-  confirmation. After the switch the modules mandatory in development tenants are synced into the
+  confirmation (and runs the module sync again), as long as the instance still allows development
+  tenants. After the switch the modules mandatory in development tenants are synced into the
   tenant; what failed is listed in `warnings` and repeated at the next start.
 * **Audit.** Opening and ending a session, creating a tenant, a new claim, switching a tenant to
   development mode (`tenant.development_on`, also when unchanged) and listing the tenants

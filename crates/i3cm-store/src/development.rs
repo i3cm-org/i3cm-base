@@ -5,14 +5,15 @@
 //!   (`tenant.development_operator`), and only with the tenant's name as confirmation
 //!   (`tenant.development_not_confirmed`).
 //! - It never goes back: a request to switch development mode off is `tenant.development_one_way`.
-//!   What was written under development mode (unsigned module code, sources checked in the
+//!   What was written under development mode (modules only for development tenants, sources checked in the
 //!   studio, schedules run on demand, office calls let through without a valid proof) cannot be
 //!   told apart afterwards from what was written before, so the tenant's data as a whole can no
 //!   longer be taken as production data.
 //! - The switch and its audit line are one transaction in the tenant (`tenant.development_on`,
 //!   function `cli` or `operator`); an operator person or the operator secret also leaves a line
 //!   in the operator tenant. A tenant that is a development tenant already stays as it is
-//!   (`unchanged`), audited as well; the module sync below runs again, so that repeating the
+//!   (`unchanged`, no confirmation needed), audited the same way with the line marked
+//!   `unchanged`; the module sync below runs again, so that repeating the
 //!   switch completes one cut short before its sync.
 //! - Afterwards the modules mandatory in development tenants are synced into the tenant at once
 //!   (rooms, profiles, carriers), as for a new development tenant; a sync that fails is repeated
@@ -129,20 +130,14 @@ impl Store {
         if !on {
             return Err(one_way().with("tenant", tenant.to_string()));
         }
-        let (name, development, operator, since, root): (
-            String,
-            bool,
-            bool,
-            Option<DateTime<Utc>>,
-            Uuid,
-        ) = {
+        let (name, development, operator): (String, bool, bool) = {
             let c = self.client().await?;
             let r = c
-                .query_opt("SELECT name, development, operator, development_since, root_room FROM tenant WHERE id=$1", &[&tenant])
+                .query_opt("SELECT name, development, operator FROM tenant WHERE id=$1", &[&tenant])
                 .await
                 .map_err(db)?
                 .ok_or_else(|| BaseError::not_found("tenant.not_found", "unknown tenant").with("tenant", tenant.to_string()))?;
-            (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))
+            (r.get(0), r.get(1), r.get(2))
         };
         if !self.development_allowed() {
             return Err(not_allowed().with("name", name.as_str()));
@@ -155,25 +150,13 @@ impl Store {
             .with("name", name.as_str()));
         }
         let target = format!("{tenant} {name}");
-        if development {
-            self.audit_switch(by, tenant, root, &format!("{target} unchanged"))
-                .await?;
-            // the sync again: a switch cut short before its sync is completed by repeating it
-            let warnings = self.sync_after_switch(tenant).await;
-            return Ok(DevelopmentSwitch {
-                id: tenant,
-                name,
-                development: true,
-                development_since: since,
-                unchanged: true,
-                warnings,
-            });
-        }
-        if confirm.map(str::trim) != Some(name.as_str()) {
+        // a development tenant already: no confirmation; the line says `unchanged`, and the sync
+        // runs again, so that repeating a switch cut short before its sync completes it
+        if !development && confirm.map(str::trim) != Some(name.as_str()) {
             return Err(BaseError::invalid("tenant.development_not_confirmed", "switching a tenant to development mode cannot be undone: confirm it with the tenant's name").with("name", name.as_str()));
         }
         // the switch and its line in the tenant: one transaction
-        let since: Option<DateTime<Utc>> = {
+        let (since, unchanged): (Option<DateTime<Utc>>, bool) = {
             let _turn = self.write_turn(tenant).await;
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
@@ -218,11 +201,12 @@ impl Store {
             .await?;
             crate::session::commit_seq(&*tx, tenant, txn).await?;
             tx.commit().await.map_err(db)?;
-            since
+            (since, now_dev)
         };
         // the line in the operator tenant (an operator person or the secret)
         if let SwitchBy::Operator(caller) = by {
-            self.operator_audit(caller, ACTION, &target, None).await?;
+            let line = if unchanged { format!("{target} unchanged") } else { target.clone() };
+            self.operator_audit(caller, ACTION, &line, None).await?;
         }
         // the modules mandatory in development tenants, at once
         let warnings = self.sync_after_switch(tenant).await;
@@ -231,7 +215,7 @@ impl Store {
             name,
             development: true,
             development_since: since,
-            unchanged: false,
+            unchanged,
             warnings,
         })
     }
@@ -262,26 +246,5 @@ impl Store {
             Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the modules mandatory in development tenants: {}", e.error_id, e.description)),
         }
         warnings
-    }
-
-    /// The audit of a switch that changed nothing: a line in the tenant, and for an operator
-    /// route one in the operator tenant.
-    async fn audit_switch(
-        &self,
-        by: SwitchBy<'_>,
-        tenant: Uuid,
-        root: Uuid,
-        target: &str,
-    ) -> Result<()> {
-        match by {
-            SwitchBy::Cli { user } => {
-                self.cli_audit(Some(tenant), user, ACTION, target).await?;
-            }
-            SwitchBy::Operator(caller) => {
-                self.operator_audit(caller, ACTION, target, Some((tenant, root)))
-                    .await?;
-            }
-        }
-        Ok(())
     }
 }

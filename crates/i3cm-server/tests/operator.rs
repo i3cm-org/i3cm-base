@@ -832,9 +832,11 @@ async fn the_operator_switches_a_tenant_to_development_for_good() {
     let switched: Vec<_> = lines.iter().filter(|(_, a, _, _)| a == "tenant.development_on").collect();
     assert_eq!(switched.len(), 2, "the switch and the unchanged repeat: {lines:?}");
     assert_eq!((switched[0].2.as_deref(), switched[0].3.as_deref()), (Some(target.as_str()), Some("operator:alice")), "{lines:?}");
+    assert_eq!((switched[1].2.clone(), switched[1].3.as_deref()), (Some(format!("{target} unchanged")), Some("operator:alice")), "{lines:?}");
     let alice = e.ops.admin_account;
     let ops = e.audit(e.ops.tenant).await;
     assert!(ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(target.as_str())), "{ops:?}");
+    assert!(ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(format!("{target} unchanged").as_str())), "{ops:?}");
 }
 
 /// `set-development` on the command line: the instance's switch, the confirmation, `--off`

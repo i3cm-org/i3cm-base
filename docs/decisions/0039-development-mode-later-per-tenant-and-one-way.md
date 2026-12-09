@@ -36,7 +36,7 @@ are not part of it: they are an instance-wide matter behind a second switch
 4. The switch and its audit line (`tenant.development_on`, target `<id> <name>`) are written in one
    transaction in the tenant, with `function` `cli` and the tool `cli:<user>`, or `operator` and
    `operator:<login>`; the operator route also writes a line in the operator tenant. A repeat that
-   changes nothing is audited too, marked `unchanged`.
+   changes nothing is audited the same way, marked `unchanged`.
 5. The tenant keeps `development_since`: the time of the switch, or its creation for a tenant
    created as a development tenant (filled in for existing ones on the first start). It shows in
    `GET /v1/operator/tenants` (`development`, `developmentSince`) and in `_tenant` of `GET /v1/me`.
@@ -44,9 +44,8 @@ are not part of it: they are an instance-wide matter behind a second switch
    mandatory in development tenants have their rooms, profiles and carriers at once. A failure is
    reported as a warning and repeated at the next start; repeating the switch runs the sync again,
    which also completes a switch whose process ended before its sync.
-7. Whether an instance allows development tenants is a property of the store, read from
-   `I3CM_ALLOW_DEVELOPMENT` when it connects and settable by the server and by tests, so that the
-   route needs no environment lookup of its own and tests need not change the process environment.
+7. Whether an instance allows development tenants is read once from `I3CM_ALLOW_DEVELOPMENT` when
+   the server connects to the database.
 
 ## Why it never goes back
 
