@@ -6,6 +6,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
+  `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`) replace attributes,
+  texts and the content of one object in every version, in place, and freeze it with its parts.
+  An account, group or room is frozen only with `--freeze-structure` (`"freezeStructure": true`),
+  and then for good. Tickets on the replaced content and the object's autosaves are dropped;
+  `deleteBlob` removes replaced files at once where nothing else names them (`blobShared`
+  otherwise). The redaction is a transaction of the tenant and an entry in `purge_log` with the
+  replacements, never the old values. New feature `redact` in `GET /v1/version`
+  ([api.md](docs/developer/api.md#redaction),
+  [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
+- **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in
+  `purge_log` names it (new column `txn`).
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with

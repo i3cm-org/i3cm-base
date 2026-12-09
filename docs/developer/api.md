@@ -1215,7 +1215,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * It needs read on the object (otherwise `object.not_found`) and `freeze` on all types (`*`) or on
   each explicit type of the object; for the parts the right on the whole suffices. A block on the
   object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
-  memberships, accounts) is refused with 409 `object.no_freeze`.
+  memberships, accounts) is refused with 409 `object.no_freeze`, also once a redaction has frozen
+  it ([Redaction](#redaction)).
 * An object created with a type marked `@autoFreeze` is frozen at the end of the order that
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.
@@ -1245,6 +1246,51 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
+
+
+### Redaction
+
+The operator replaces values of one object in every version, in place: the history keeps its
+versions and ids, but none of them holds the old values any more. Only the operator redacts, with
+`i3cm-server redact --tenant <name> --file <redaction.json> --who <name> [--freeze-structure]` or
+`POST /v1/operator/tenants/{id}/redact` (the body is the same object, with `"freezeStructure"`).
+
+```json
+{"object": "<id>", "reason": "court order of 2026-12-01",
+ "attributes": {"dms:Document.title": "[removed]", "dms:Document.note": null},
+ "texts": {"dms:md": "[removed]", "dms:ocr": null},
+ "content": {"ticket": "tk_…", "deleteBlob": true}}
+```
+
+* `attributes` names attributes as `<type>.<attribute>` (also one a supertype defines); the value
+  replaces the attribute in every version of the object, `null` removes it. `texts` replaces a text
+  in every version, `null` ends it in every version. `content` names a pickup ticket of the tenant
+  (an upload); every content version then names the replacement, with its media type and file
+  name. `reason` (1 to 2000 characters) is required, and at least one replacement.
+* References, types, placements, rooms, rights and ids stay. Parts are redacted one by one.
+* The object is frozen afterwards, with its parts, as by `freeze`: a version, `_version` rises.
+  An object frozen already gets a version as well. An object or part with a type marked
+  `@noFreeze` (an account, group, room) is frozen too, but only when the operator confirms it
+  (`--freeze-structure`, `"freezeStructure": true`); without it the redaction writes nothing and
+  answers 409 `redact.freeze_structure`. Such an object stays unchangeable for good: an account can
+  no longer be deactivated through its attributes, and what it points to through data ends can no
+  longer be deleted. The operation `freeze` still answers `object.no_freeze` for it.
+* Pickup tickets for a replaced content, and the object's office autosaves, are dropped. With
+  `deleteBlob` every replaced file that nothing else names any more (no content version of any
+  object, ticket, autosave or template) is removed at once, with the collector's check of the
+  rows; one still named stays, and the answer says `"blobShared": true`. Without it the files go
+  with the collector.
+* The redaction is a transaction of the tenant (`function` `redact`, an audit line
+  `object.redacted`) and an entry in `purge_log` with the transaction, the replacements, the reason
+  and who; never an old value. A backup reader receives it as the event `redacted`.
+* Refused, with nothing written: `redact.required` (`null` for a required attribute),
+  `redact.unknown_attribute` (an attribute, text or content the object never carried, or an
+  unknown name), `redact.invalid_value` (a replacement that does not fit), `value.not_unique` and
+  `integrity.not_unique` (a replacement another object holds at a unique attribute),
+  `ticket.invalid`, `redact.reason_required`, `redact.bad_request`, `object.not_found`.
+* The answer: `{"redacted": {"tenant", "object", "txn", "seq", "versions" (rows changed per
+  table), "frozen" (ids frozen now), "alreadyFrozen", "ticketsDropped", "autosavesDropped",
+  "blobsDeleted"?, "blobShared"?}}`, never a hash.
 
 ### Earlier versions
 
@@ -1926,6 +1972,7 @@ These routes take a person holding `base:operator`, and the operator secret wher
 | `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
 | `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
 | `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
+| `POST /v1/operator/tenants/{id}/redact` | `{"object", "reason", "attributes"?, "texts"?, "content"?, "freezeStructure"?}`: redact an object of the tenant ([Redaction](#redaction)); audited in the operator tenant (`operator.redacted`) and in the tenant |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token

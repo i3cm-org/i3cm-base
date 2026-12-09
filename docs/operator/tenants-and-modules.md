@@ -55,7 +55,7 @@ commands answer with one JSON object on stdout: `create-token` gives `id`, `expi
 the token (`token`) unless `--out` takes it (`tokenFile`); `invite` gives `id`, `expiresAt` and the
 link (`link`) unless `--out` takes it (`linkFile`); `upload-key` gives `key`; `health` gives
 `healthy` and `url`. `init-tenant`, `new-claim`, `module install`, `worker install`, `purge-tenant`,
-`purge-object`, `repair`, `reindex-search`, `gc-blobs` and `migrate-blobs` answer JSON with or
+`purge-object`, `redact`, `repair`, `reindex-search`, `gc-blobs` and `migrate-blobs` answer JSON with or
 without it. A failure of any command answers `{"error": {"exitCode", "errorId", "description"}}` on
 stdout (the message also goes to stderr), also a call the command line cannot parse (exit code 2,
 `errorId` `usage`; without `--json` only the message on stderr). Not covered: `serve` and `dev`
@@ -761,6 +761,7 @@ operator session. The routes for people, marked below, are also open to a person
 | `POST /v1/operator/tenants` | create a tenant with a claim (above) | yes |
 | `POST /v1/operator/tenants/{id}/claim` | a new claim for a tenant nobody claimed (above) | yes |
 | `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<name>"}`: switch the tenant to development mode for good; `DELETE` is always `tenant.development_one_way`, for an id that is no tenant `tenant.not_found` ([above](#development-tenants)) | yes |
+| `POST /v1/operator/tenants/{id}/redact` | redact an object of the tenant ([README.md](README.md#redacting-an-object)) | yes |
 | `GET`, `POST /v1/operator/hosts`, `GET`, `PATCH /v1/operator/hosts/{id}`, `POST /v1/operator/hosts/{id}/account` | hosts and their controller's account ([above](#hosts-and-deployments)) | yes |
 | `GET`, `POST /v1/operator/deployments`, `GET`, `PATCH /v1/operator/deployments/{id}` | deployments: approve, stop, host, outbound targets, `recoverAllowed` ([above](#hosts-and-deployments)) | yes |
 | `PATCH /v1/operator/registry/{source}/{name}/{version}` | offer an entry of the catalog, or take the offer back ([above](#installs-requested-by-tenants)) | yes |
