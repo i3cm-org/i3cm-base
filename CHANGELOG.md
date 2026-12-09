@@ -30,7 +30,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   start, files in use stay even above the bound. The cache files now take a stable name and a key
   of their own, so every module and worker compiles once more after the upgrade.
 
-## 0.12.3 (unreleased)
+## 0.12.3 (2026-12-08)
 
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
