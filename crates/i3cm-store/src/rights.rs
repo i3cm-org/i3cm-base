@@ -259,6 +259,12 @@ impl Store {
 
     /// Branch conditions for a paged `UNION`: one per part of the access, each a condition on
     /// `x` without `OR`. Pushes the parameters.
+    ///
+    /// TODO: each branch carries its own copy of the hidden-object condition, so the set of
+    /// hidden objects is built and hashed once per branch (and, in a search, per configuration).
+    /// Measured with 100,000 hidden objects: three branches 132 ms and about 90 MB at the peak, one
+    /// branch 39 ms and 31 MB. One set per statement (a CTE at the top, or an array passed as a
+    /// parameter) needs the callers that assemble the branches to share it.
     pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
         let mut out = Self::direct_branches(a, params);
         if !out.iter().any(|p| p == "true") {
@@ -406,17 +412,22 @@ impl Store {
 
     /// Condition: object `x` of tenant `$1` is hidden, itself or through a whole.
     ///
-    /// The set is built once per statement (an InitPlan into an array) and every row is probed in
-    /// a hash of it, whatever Postgres expects of the set's size and whatever `work_mem` is.
+    /// Each copy of the condition builds the set once (an InitPlan into an array) and probes every
+    /// row in a hash of it, whatever Postgres expects of the set's size and whatever `work_mem` is.
     /// Postgres hashes an uncorrelated `IN` only if it expects the set to fit in `work_mem`, and it
     /// guesses a recursive union at ten rounds of the first (a third of a million rows for ten
     /// thousand hidden objects): over the set itself it may then read the whole set again for
     /// every row (seconds instead of milliseconds). Over `unnest` of an array it always guesses 10
-    /// rows, which fit in the smallest `work_mem`; the hash then holds the real set in memory (a few
-    /// dozen bytes per hidden object). An anti join (`NOT EXISTS`) is no remedy: with the same guess
-    /// Postgres expects it to keep few rows and, below a `LIMIT`, runs it again for every row of
-    /// another table (measured: 10 s for a list of a thousand parts, 5 ms with this form). The ids
-    /// are never `NULL`, so `NOT (… IN …)` is a plain negation, as before.
+    /// rows, which fit in the smallest `work_mem`. The array and the hash hold the real set in
+    /// memory, not bounded by `work_mem`: measured at roughly 300 bytes per hidden object and copy
+    /// at the backend's peak (a query with several branches, such as a search, has a copy per
+    /// branch; see [`Store::rights_branches`]).
+    ///
+    /// An anti join (`NOT EXISTS`) is no remedy: with the same guess Postgres expects it to keep
+    /// few rows and, below a `LIMIT`, runs it again for every row of another table (measured: 10 s
+    /// for a list of a thousand parts, 5 ms with this form). The ids are never `NULL`, so
+    /// `NOT (… IN …)` is a plain negation, as before. Under `NOT` (or `OR`) the `IN` stays a
+    /// subplan; a positive use must not stand alone among `AND`s (see `Filter::Hidden`).
     pub(crate) fn is_hidden_sql(&self) -> String {
         format!("x.object_id IN (SELECT unnest(ARRAY({})))", self.hidden_set_sql())
     }
@@ -988,7 +999,11 @@ impl Store {
                     // nothing is hidden in the tenant
                     return Ok(if *yes { "false".to_string() } else { "true".to_string() });
                 }
-                format!("{}({})", if *yes { "" } else { "NOT " }, self.is_hidden_sql())
+                // the positive form under a double `NOT`: an `IN` among the `AND`s of a `WHERE` would
+                // become a semi join, which Postgres may run as a nested loop over the set (it
+                // expects 10 rows); under `NOT` it stays the hashed subplan (`NOT NOT` is folded
+                // only after that decision)
+                format!("{}({})", if *yes { "NOT NOT " } else { "NOT " }, self.is_hidden_sql())
             }
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();

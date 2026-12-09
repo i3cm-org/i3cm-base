@@ -550,7 +550,8 @@ async fn many_hidden_objects_stay_cheap() {
     // plans must not depend on whether they have been gathered yet (with statistics of the links
     // Postgres expects a far larger set of hidden objects than without)
     let tb = i3cm_store::schema::type_table(model().type_def("h:Mail").unwrap());
-    db.batch_execute(&format!("ANALYZE object_hidden; ANALYZE r_h_att_mail; ANALYZE {tb}")).await.unwrap();
+    let ta = i3cm_store::schema::type_table(model().type_def("h:Att").unwrap());
+    db.batch_execute(&format!("ANALYZE object_hidden; ANALYZE r_h_att_mail; ANALYZE object_state; ANALYZE {tb}; ANALYZE {ta}")).await.unwrap();
     let (_, r) = e.user("h:reader").await;
     let _ = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
     let t = std::time::Instant::now();
@@ -600,22 +601,28 @@ async fn many_hidden_objects_stay_cheap() {
         report.push_str(&format!("; {name}: {} ms", t.elapsed().as_millis()));
         assert_eq!(c as usize, visible_n, "{name}");
     }
-    // the plans with statistics and the smallest `work_mem`: the set is read once and probed as a
-    // hash (or joined by hash or merge), never read again per row. The form before is shown for
-    // comparison: whether Postgres hashes it depends on its guess of the set's size. Also the list of parts as the
-    // store asks it (ordered, below a `LIMIT`), where a plan may repeat its inner side per row
-    let ta = i3cm_store::schema::type_table(model().type_def("h:Att").unwrap());
+    // the plans with statistics and the smallest `work_mem`: the set is built once and probed as
+    // a hash, never read again per row. For the count, the list of parts as the store asks it
+    // (ordered, below a `LIMIT`, where a plan may repeat its inner side per row), and the positive
+    // form of `_hidden = true` (under `NOT NOT`, so that it does not become a semi join)
     let parts_list = |pred: &str| {
         format!(
             "SELECT x.object_id FROM {ta} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {pred} ORDER BY x.object_id LIMIT 1000"
         )
     };
+    let positive = format!("NOT NOT (x.object_id IN (SELECT unnest(ARRAY({all}))))");
     db.batch_execute("SET work_mem = '64kB'").await.unwrap();
     let plan_of = |rows: Vec<tokio_postgres::Row>| rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<String>>();
-    let old_plan = plan_of(db.query(&format!("EXPLAIN {}", count(&set_in)), &[&e.tenant]).await.unwrap());
-    let plan = plan_of(db.query(&format!("EXPLAIN {}", count(&in_use)), &[&e.tenant]).await.unwrap());
-    let parts_plan = plan_of(db.query(&format!("EXPLAIN {}", parts_list(&in_use)), &[&e.tenant]).await.unwrap());
+    let mut plans = vec![];
+    for (name, q) in [
+        ("count", count(&in_use)),
+        ("list of parts", parts_list(&in_use)),
+        ("count of hidden", count(&positive)),
+        ("list of hidden parts", parts_list(&positive)),
+    ] {
+        plans.push((name, plan_of(db.query(&format!("EXPLAIN {q}"), &[&e.tenant]).await.unwrap())));
+    }
     let t = std::time::Instant::now();
     let c: i64 = db.query_one(&count(&in_use), &[&e.tenant]).await.unwrap().get(0);
     report.push_str(&format!("; hashed unnest with 64 kB: {} ms", t.elapsed().as_millis()));
@@ -624,27 +631,85 @@ async fn many_hidden_objects_stay_cheap() {
     let n = db.query(&parts_list(&in_use), &[&e.tenant]).await.unwrap().len();
     report.push_str(&format!("; list of parts with 64 kB: {} ms", t.elapsed().as_millis()));
     assert_eq!(n, 0, "every part lies under a hidden mail");
+    let c: i64 = db.query_one(&count(&positive), &[&e.tenant]).await.unwrap().get(0);
+    assert_eq!(c as usize, hidden_n, "count of hidden");
+    let t = std::time::Instant::now();
+    let n = db.query(&parts_list(&positive), &[&e.tenant]).await.unwrap().len();
+    report.push_str(&format!("; list of hidden parts with 64 kB: {} ms", t.elapsed().as_millis()));
+    assert_eq!(n, parts_n, "every part is hidden");
     db.batch_execute("RESET work_mem").await.unwrap();
+    for (name, plan) in &plans {
+        assert!(single_pass(plan), "{name}: the set is probed as a hash: {}", plan.join("\n"));
+    }
+    // `_hidden = true` through the store
+    let t = std::time::Instant::now();
+    let n = listed(&v, "/types/h:Mail/objects", &[("where", "_hidden = true"), ("hidden", "true"), ("limit", "100")]).await.len();
+    report.push_str(&format!("; where _hidden = true: {} ms", t.elapsed().as_millis()));
+    assert_eq!(n, 100, "where _hidden = true");
+    // the cost of a copy of the set per branch (a search has one per branch and configuration):
+    // three branches, time and the backend's peak memory growth
+    let branches = |k: usize, pred: &str| {
+        let arms: Vec<String> = (0..k)
+            .map(|i| format!("SELECT x.object_id FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.object_id::text LIKE '{i:x}%' AND {pred}"))
+            .collect();
+        format!("SELECT count(*) FROM ({}) u", arms.join(" UNION "))
+    };
+    let peak = |kb: Option<i64>| kb.map(|k| format!("+{k} kB")).unwrap_or("unknown".into());
+    let (ms, kb) = measured(&branches(1, &set_in), &e.tenant).await;
+    report.push_str(&format!("; 1 branch before 0.12.5: {ms} ms, peak {}", peak(kb)));
+    for k in [1, 3] {
+        let (ms, kb) = measured(&branches(k, &in_use), &e.tenant).await;
+        report.push_str(&format!("; {k} branches: {ms} ms, peak {}", peak(kb)));
+    }
+    // a hundred thousand hidden objects (ids of no object: the set costs the same)
+    db.execute("INSERT INTO object_hidden (tenant_id, object_id, by_account) SELECT $1, gen_random_uuid(), $2 FROM generate_series(1, 90000)", &[&e.tenant, &admin]).await.unwrap();
+    db.batch_execute("ANALYZE object_hidden").await.unwrap();
+    let _ = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap();
+    let t = std::time::Instant::now();
+    let n = r.list("h:Mail", &ListQuery { limit: Some(100), ..Default::default() }).await.unwrap().len();
+    let big_ms = t.elapsed().as_millis();
+    assert_eq!(n, 100);
+    report.push_str(&format!("; with 100000 hidden: list of 100 {big_ms} ms"));
+    let (ms, kb) = measured(&branches(1, &set_in), &e.tenant).await;
+    report.push_str(&format!(", 1 branch before 0.12.5 {ms} ms, peak {}", peak(kb)));
+    for k in [1, 3] {
+        let (ms, kb) = measured(&branches(k, &in_use), &e.tenant).await;
+        report.push_str(&format!(", {k} branches {ms} ms, peak {}", peak(kb)));
+    }
     println!("{report}");
-    println!("set under in, 64 kB:\n{}", old_plan.join("\n"));
-    println!("hashed unnest, 64 kB:\n{}", plan.join("\n"));
-    println!("list of parts, 64 kB:\n{}", parts_plan.join("\n"));
     assert!(list_ms < 2000, "{report}");
     assert!(parts_ms < 2000, "{report}");
     assert!(shown_ms < 2000, "{report}");
-    assert!(single_pass(&plan), "the set is probed as a hash: {plan:?}");
-    assert!(single_pass(&parts_plan), "the set is probed as a hash in the list of parts: {parts_plan:?}");
+    assert!(big_ms < 5000, "{report}");
 }
 
-/// Whether a plan reads the set of hidden objects once: probed as a hash (`hashed SubPlan`) or
-/// joined by hash or merge, with no subplan in a condition that is not hashed (the set read
-/// again per row; the headings `SubPlan 1`, `SubPlan any_1` are not conditions) and no nested
-/// loop anti join (its inner side read again per row).
+/// Time of one run of `q` (after a first one) on a new connection, and how far the memory of its
+/// backend grew at the peak (from `/proc`; none where the database is not a local process).
+async fn measured(q: &str, tenant: &Uuid) -> (u128, Option<i64>) {
+    let c = sql().await;
+    let pid: i32 = c.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let _ = c.query(q, &[tenant]).await.unwrap();
+    let kb = |key: &str| -> Option<i64> {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+    };
+    // writing 5 to clear_refs resets the peak (VmHWM) to the current size
+    let reset = std::fs::write(format!("/proc/{pid}/clear_refs"), "5").is_ok();
+    let before = kb("VmRSS:");
+    let t = std::time::Instant::now();
+    let _ = c.query(q, &[tenant]).await.unwrap();
+    let ms = t.elapsed().as_millis();
+    let peak = if reset { kb("VmHWM:").zip(before).map(|(p, b)| p - b) } else { None };
+    (ms, peak)
+}
+
+/// Whether a plan probes the set of hidden objects as a hash (`hashed SubPlan`) and has no subplan
+/// in a condition that is not hashed (the set read again per row; the headings `SubPlan 1`,
+/// `SubPlan any_1` are not conditions).
 fn single_pass(plan: &[String]) -> bool {
-    let once = plan.iter().any(|l| ["hashed SubPlan", "Hash Anti Join", "Hash Right Anti Join", "Merge Anti Join", "Merge Right Anti Join"].iter().any(|k| l.contains(k)));
+    let hashed = plan.iter().any(|l| l.contains("hashed SubPlan"));
     let per_row = plan.iter().any(|l| {
         let t = l.trim_start().trim_start_matches("->").trim_start();
-        l.contains("Nested Loop Anti Join") || (!t.starts_with("SubPlan") && l.replace("hashed SubPlan", "").contains("SubPlan"))
+        !t.starts_with("SubPlan") && l.replace("hashed SubPlan", "").contains("SubPlan")
     });
-    once && !per_row
+    hashed && !per_row
 }
