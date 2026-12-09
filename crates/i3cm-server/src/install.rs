@@ -2,10 +2,10 @@
 //! the merged catalog, create the tables in one transaction, then place the files in the modules
 //! directory. The new catalog is in force after the next start of the main container.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use i3cm_core::catalog::{Catalog, ModuleCode, NotLoaded};
 use i3cm_core::Model;
+use i3cm_core::catalog::{Catalog, ModuleCode, NotLoaded};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -74,7 +74,10 @@ pub fn check_key_file(text: &str) -> std::result::Result<(), String> {
         let key_ok = f[0].len() == 64 && f[0].chars().all(|c| c.is_ascii_hexdigit());
         let prefix_ok = f.get(1).is_none_or(|p| p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)));
         if f.len() > 2 || !key_ok || !prefix_ok {
-            return Err(format!("line {}: write a key as 64 hex characters, optionally followed by one name prefix (letters, digits, - _ . :), and nothing else", n + 1));
+            return Err(format!(
+                "line {}: write a key as 64 hex characters, optionally followed by one name prefix (letters, digits, - _ . :), and nothing else",
+                n + 1
+            ));
         }
     }
     Ok(())
@@ -136,7 +139,11 @@ impl Trust {
     /// only on an instance that allows unsigned packages.
     pub fn for_workers(&self) -> i3cm_wasm::worker::WorkerTrust {
         let me = self.clone();
-        i3cm_wasm::worker::WorkerTrust { verify: std::sync::Arc::new(move |name, pkg, sig| signing_key(pkg, Some(sig), &me.keys_for(name))), allow_untrusted: self.allow_unsigned, cache_key: None }
+        i3cm_wasm::worker::WorkerTrust {
+            verify: std::sync::Arc::new(move |name, pkg, sig| signing_key(pkg, Some(sig), &me.keys_for(name))),
+            allow_untrusted: self.allow_unsigned,
+            cache_key: None,
+        }
     }
 
     /// The built-in keys of i3cm-org.
@@ -194,7 +201,9 @@ pub fn unsigned_packages_allowed() -> Result<bool> {
 /// [`unsigned_packages_allowed`] from the two switches.
 pub fn unsigned_switches(development: bool, unsigned: bool) -> Result<bool> {
     if unsigned && !development {
-        bail!("I3CM_ALLOW_UNSIGNED_PACKAGES=true needs I3CM_ALLOW_DEVELOPMENT=true: unsigned packages are accepted only on a development instance; set both, or remove I3CM_ALLOW_UNSIGNED_PACKAGES");
+        bail!(
+            "I3CM_ALLOW_UNSIGNED_PACKAGES=true needs I3CM_ALLOW_DEVELOPMENT=true: unsigned packages are accepted only on a development instance; set both, or remove I3CM_ALLOW_UNSIGNED_PACKAGES"
+        );
     }
     Ok(development && unsigned)
 }
@@ -260,12 +269,15 @@ pub struct Merged {
 /// with the other modules; the parts left out are returned (and logged) instead of failing the
 /// whole catalog.
 pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Merged> {
-    let mut cat: Catalog = serde_json::from_str(&std::fs::read_to_string(base).with_context(|| format!("cannot read {}", base.display()))?)?;
+    let mut cat: Catalog =
+        serde_json::from_str(&std::fs::read_to_string(base).with_context(|| format!("cannot read {}", base.display()))?)?;
     let mut out: Vec<NotLoaded> = vec![];
     let mut untrusted: Vec<(String, String)> = vec![];
     let mut code: BTreeMap<String, ModuleCode> = BTreeMap::new();
     if let Some(dir) = dir {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
+            .unwrap_or_default();
         paths.sort();
         let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let mut parts: Vec<(PathBuf, Vec<u8>, Catalog)> = vec![];
@@ -290,9 +302,13 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
         let mut keep = vec![true; parts.len()];
         for (i, (p, bytes, part)) in parts.iter().enumerate() {
             let name = stem(p);
-            let others: Vec<&Catalog> = std::iter::once(&cat).chain(parts.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| &x.2)).collect();
+            let others: Vec<&Catalog> =
+                std::iter::once(&cat).chain(parts.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| &x.2)).collect();
             let verdict = if part.modules.len() != 1 || part.modules[0].name != name {
-                Verdict::Drop("module.bad_part".into(), format!("the module part {name}.json must hold exactly the module {name}; install the module again"))
+                Verdict::Drop(
+                    "module.bad_part".into(),
+                    format!("the module part {name}.json must hold exactly the module {name}; install the module again"),
+                )
             } else if name == "base" {
                 Verdict::Drop("module.bad_part".into(), "the module base comes only with the kernel, not from the modules directory".into())
             } else if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(part, &others) {
@@ -302,15 +318,21 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                 Verdict::Drop(
                     why.into(),
                     match why {
-                        KERNEL_TOO_OLD => format!("the module needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel or install a version of the module for this kernel"),
-                        _ => format!("the module names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH; install the module again"),
+                        KERNEL_TOO_OLD => format!(
+                            "the module needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel or install a version of the module for this kernel"
+                        ),
+                        _ => format!(
+                            "the module names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH; install the module again"
+                        ),
                     },
                 )
             } else if let Some(profile) = conditional_profile(part) {
                 // a package built for an earlier kernel: left out, the start goes on (0.12)
                 Verdict::Drop(
                     "module.conditions_unsupported".into(),
-                    format!("the profile {profile} has a right with a condition (`when`) or a minus sign; install a version of the module without them"),
+                    format!(
+                        "the profile {profile} has a right with a condition (`when`) or a minus sign; install a version of the module without them"
+                    ),
                 )
             } else if let Some(e) = drones_refused(part) {
                 // a drones section that does not fit the schema leaves this module out, not the start
@@ -318,7 +340,11 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
             } else if let Some(e) = part_pages_refused(part, &others) {
                 // a page naming what the catalog lacks leaves this module out, not the start
                 let hint = e.hint.clone().or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string)).unwrap_or_default();
-                let params: Vec<String> = e.params.iter().map(|(k, v)| format!("{k} {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect();
+                let params: Vec<String> = e
+                    .params
+                    .iter()
+                    .map(|(k, v)| format!("{k} {}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+                    .collect();
                 Verdict::Drop(e.error_id.clone(), format!("{} ({}); {hint}", e.description, params.join(", ")))
             } else {
                 check(p, bytes, part)
@@ -352,7 +378,12 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                     keep[i] = false;
                     more = true;
                     let cause = out.iter().find(|n| &n.name == r).map(|n| n.error_id.clone()).unwrap_or_default();
-                    out.push(NotLoaded { name: stem(p), error_id: cause, hint: format!("requires the module {r}, which was not loaded"), fetch: false });
+                    out.push(NotLoaded {
+                        name: stem(p),
+                        error_id: cause,
+                        hint: format!("requires the module {r}, which was not loaded"),
+                        fetch: false,
+                    });
                 }
             }
             if !more {
@@ -403,7 +434,10 @@ fn drones_hint(e: &i3cm_core::BaseError) -> String {
 fn check_package_drones(part: &Catalog, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
     let section = part.modules.first().and_then(|m| m.drones.as_ref());
     let file = match files.get("drones.json") {
-        Some(b) => Some(serde_json::from_slice::<serde_json::Value>(b).map_err(|e| anyhow::anyhow!("module.drones_invalid: drones.json of the package is not JSON: {e}"))?),
+        Some(b) => Some(
+            serde_json::from_slice::<serde_json::Value>(b)
+                .map_err(|e| anyhow::anyhow!("module.drones_invalid: drones.json of the package is not JSON: {e}"))?,
+        ),
         None => None,
     };
     match (section, file) {
@@ -412,9 +446,15 @@ fn check_package_drones(part: &Catalog, files: &BTreeMap<String, Vec<u8>>) -> Re
             Ok(()) => Ok(()),
             Err(e) => bail!("module.drones_invalid: {}", drones_hint(&e)),
         },
-        (Some(_), Some(_)) => bail!("module.drones_invalid: the drones section of module.json differs from drones.json of the package; pack the module again"),
-        (Some(_), None) => bail!("module.drones_invalid: module.json names a drones section, but the package holds no drones.json; pack the module again"),
-        (None, Some(_)) => bail!("module.drones_invalid: the package holds drones.json, but module.json carries no drones section; pack the module again"),
+        (Some(_), Some(_)) => {
+            bail!("module.drones_invalid: the drones section of module.json differs from drones.json of the package; pack the module again")
+        }
+        (Some(_), None) => {
+            bail!("module.drones_invalid: module.json names a drones section, but the package holds no drones.json; pack the module again")
+        }
+        (None, Some(_)) => {
+            bail!("module.drones_invalid: the package holds drones.json, but module.json carries no drones section; pack the module again")
+        }
     }
 }
 
@@ -486,7 +526,8 @@ fn conditional_profile(part: &Catalog) -> Option<String> {
 /// parts left out are in [`Model::not_loaded`], the checked code in [`Model::code`].
 pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Model> {
     let merged = merged_catalog_checked(base, dir, check)?;
-    let mut m = Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    let mut m = Model::new(merged.catalog)
+        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
     m.not_loaded = merged.not_loaded;
     m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
     m.code = merged.code;
@@ -509,7 +550,9 @@ pub const FETCHING: &str = "no kept package; it is fetched from the registry (I3
 /// database without the tables). A database that cannot be read is an error: the start stops with
 /// the cause instead of leaving every packaged module out with a misleading reason.
 pub async fn installed_packages(db_url: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let (client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await.context("cannot connect to the database to read the installed packages")?;
+    let (client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls)
+        .await
+        .context("cannot connect to the database to read the installed packages")?;
     let task = tokio::spawn(conn);
     let r = client
         .query_one("SELECT to_regclass('module_install') IS NOT NULL, to_regclass('module_install_history') IS NOT NULL", &[])
@@ -572,9 +615,16 @@ pub fn from_bundle(dir: &Path, bundled: Option<&Path>, name: &str) -> bool {
 /// unsigned packages load them marked untrusted. The checksums of the checked code and browser files are
 /// returned ([`Verdict::Verified`]): code is compiled, and files are served, only while they are
 /// still these.
-pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trust, installed: &'a BTreeMap<String, BTreeSet<String>>) -> impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a {
+pub fn trust_check<'a>(
+    dir: &'a Path,
+    bundled: Option<&'a Path>,
+    trust: &'a Trust,
+    installed: &'a BTreeMap<String, BTreeSet<String>>,
+) -> impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a {
     move |_p: &Path, bytes: &[u8], part: &Catalog| {
-        let Some(name) = part.modules.first().map(|m| m.name.clone()) else { return Verdict::Drop("module.bad_part".into(), "module part without module".into()) };
+        let Some(name) = part.modules.first().map(|m| m.name.clone()) else {
+            return Verdict::Drop("module.bad_part".into(), "module part without module".into());
+        };
         if let Some(b) = bundled
             && std::fs::read(b.join(format!("{name}.json"))).is_ok_and(|image| image == bytes)
             && let (Ok(Some(mine)), Ok(Some(image))) = (module_hash(dir, &name), module_hash(b, &name))
@@ -584,17 +634,27 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
             return Verdict::Verified(ModuleCode { wasm, ui: ui_hashes(b, &name), package: None });
         }
         // a refusal names the switches that would admit the module unsigned
-        let refuse = |why: String| if trust.allow_unsigned { Verdict::LoadUntrusted(why) } else { Verdict::Drop("module.untrusted".into(), format!("{why}; {UNSIGNED_HINT}")) };
+        let refuse = |why: String| {
+            if trust.allow_unsigned {
+                Verdict::LoadUntrusted(why)
+            } else {
+                Verdict::Drop("module.untrusted".into(), format!("{why}; {UNSIGNED_HINT}"))
+            }
+        };
         let missing = |why: String| if trust.allow_unsigned { Verdict::LoadUntrusted(why) } else { Verdict::Fetch(why) };
         let (pkg_path, sig_path) = kept_package(dir, &name);
         let Ok(pkg) = std::fs::read(&pkg_path) else {
             return missing(FETCHING.into());
         };
         let Ok(sig) = std::fs::read_to_string(&sig_path) else {
-            return missing(format!("the kept package of {name} has no signature; it is fetched from the registry (I3CM_REGISTRY) and the module loads after the next start ({UNSIGNED_HINT})"));
+            return missing(format!(
+                "the kept package of {name} has no signature; it is fetched from the registry (I3CM_REGISTRY) and the module loads after the next start ({UNSIGNED_HINT})"
+            ));
         };
         if !signed_by(&pkg, &sig, &trust.keys_for(&name)) {
-            return refuse(format!("the kept package of {name} is not signed by a key the server trusts now for this name; install it again with a trusted signature"));
+            return refuse(format!(
+                "the kept package of {name} is not signed by a key the server trusts now for this name; install it again with a trusted signature"
+            ));
         }
         // any package once installed on this instance counts (an earlier version kept on its own
         // modules volume, a rollback); one never installed does not; the signature was checked
@@ -607,7 +667,9 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
             Ok((f, _)) => f,
             Err(e) => return refuse(format!("the kept package of {name} cannot be read: {e}")),
         };
-        let same_part = files.get("module.json").and_then(|b| serde_json::from_slice::<Catalog>(b).ok()).and_then(|c| serde_json::to_value(c).ok()) == serde_json::to_value(part).ok();
+        let same_part =
+            files.get("module.json").and_then(|b| serde_json::from_slice::<Catalog>(b).ok()).and_then(|c| serde_json::to_value(c).ok())
+                == serde_json::to_value(part).ok();
         let wasm = std::fs::read(dir.join(format!("{name}.wasm"))).ok();
         if !same_part || files.get("module.wasm") != wasm.as_ref() {
             return refuse(format!("the files of {name} differ from its kept package; install it again"));
@@ -621,7 +683,15 @@ pub fn trust_check<'a>(dir: &'a Path, bundled: Option<&'a Path>, trust: &'a Trus
 /// were kept): from the registry, matching name, version and checksum of `module_install`, the
 /// signature checked against `trust`. Runs after the start, at most `per` per package and `total`
 /// in all; a module fetched loads after the next start. Returns one line per module.
-pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Option<&str>, trust: &Trust, missing: &[String], per: std::time::Duration, total: std::time::Duration) -> Vec<String> {
+pub async fn fetch_missing_packages(
+    db_url: &str,
+    dir: &Path,
+    registry_src: Option<&str>,
+    trust: &Trust,
+    missing: &[String],
+    per: std::time::Duration,
+    total: std::time::Duration,
+) -> Vec<String> {
     let mut out = vec![];
     if missing.is_empty() {
         return out;
@@ -634,7 +704,11 @@ pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Opti
         let rows: Vec<(String, String, String)> = match tokio_postgres::connect(db_url, tokio_postgres::NoTls).await {
             Ok((client, conn)) => {
                 tokio::spawn(conn);
-                client.query("SELECT name, version, sha256 FROM module_install", &[]).await.map(|r| r.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect()).unwrap_or_default()
+                client
+                    .query("SELECT name, version, sha256 FROM module_install", &[])
+                    .await
+                    .map(|r| r.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+                    .unwrap_or_default()
             }
             Err(e) => return missing.iter().map(|m| format!("{m}: cannot read module_install: {e}")).collect(),
         };
@@ -652,7 +726,10 @@ pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Opti
                 lines.push(format!("{m}: the registry has no package {m}@{version} with the installed checksum; install it again"));
                 continue;
             };
-            let got = tokio::time::timeout(per, async { Ok::<_, anyhow::Error>((fetch_from(&e.package, src).await?, fetch_from(&e.signature, src).await?)) }).await;
+            let got = tokio::time::timeout(per, async {
+                Ok::<_, anyhow::Error>((fetch_from(&e.package, src).await?, fetch_from(&e.signature, src).await?))
+            })
+            .await;
             let (pkg, sig) = match got {
                 Ok(Ok(x)) => x,
                 Ok(Err(err)) => {
@@ -665,7 +742,9 @@ pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Opti
                 }
             };
             if &hex_sha(&pkg) != sha || !signed_by(&pkg, &String::from_utf8_lossy(&sig), &trust.keys_for(m)) {
-                lines.push(format!("{m}: the fetched package does not match the installed checksum or has no trusted signature; install it again"));
+                lines.push(format!(
+                    "{m}: the fetched package does not match the installed checksum or has no trusted signature; install it again"
+                ));
                 continue;
             }
             let (pp, sp) = kept_package(dir, m);
@@ -679,7 +758,9 @@ pub async fn fetch_missing_packages(db_url: &str, dir: &Path, registry_src: Opti
     };
     match tokio::time::timeout(total, work).await {
         Ok(l) => out.extend(l),
-        Err(_) => out.extend(missing.iter().map(|m| format!("{m}: fetching packages took longer than {}s; install it again or restart", total.as_secs()))),
+        Err(_) => out.extend(
+            missing.iter().map(|m| format!("{m}: fetching packages took longer than {}s; install it again or restart", total.as_secs())),
+        ),
     }
     out
 }
@@ -689,7 +770,11 @@ fn signed_by(pkg: &[u8], sig_hex: &str, keys: &[String]) -> bool {
     let digest = Sha256::digest(pkg);
     let Some(sig) = hex::decode(sig_hex.trim()).ok().and_then(|b| Signature::from_slice(&b).ok()) else { return false };
     keys.iter().any(|k| {
-        hex::decode(k.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).and_then(|b| VerifyingKey::from_bytes(&b).ok()).is_some_and(|vk| vk.verify(&digest, &sig).is_ok())
+        hex::decode(k.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+            .is_some_and(|vk| vk.verify(&digest, &sig).is_ok())
     })
 }
 
@@ -721,7 +806,10 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
         Ok(())
     };
     if key.is_none() {
-        untrusted(if sig_hex.is_none() { "package has no signature" } else { "package signature does not match any trusted key" }, &mut warnings)?;
+        untrusted(
+            if sig_hex.is_none() { "package has no signature" } else { "package signature does not match any trusted key" },
+            &mut warnings,
+        )?;
     }
     let mut files = BTreeMap::new();
     // unpacked, a package may not grow beyond this (a small archive can unpack to anything)
@@ -766,7 +854,10 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
         let name = package_name(&files).unwrap_or_default();
         if !trust.keys_for(&name).contains(k) {
             let prefixes: Vec<&str> = trust.bound.iter().filter(|(b, _)| b == k).map(|(_, p)| p.as_str()).collect();
-            untrusted(&format!("package {name:?} is signed by a key trusted only for names beginning with {}", prefixes.join(" or ")), &mut warnings)?;
+            untrusted(
+                &format!("package {name:?} is signed by a key trusted only for names beginning with {}", prefixes.join(" or ")),
+                &mut warnings,
+            )?;
         }
     }
     Ok((files, warnings))
@@ -814,7 +905,7 @@ pub struct InstalledWorker {
 /// verify signature and checksums, check manifest and component, then swap the directory in
 /// whole. In force after the next start.
 pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<InstalledWorker> {
-    use i3cm_wasm::worker::{check_component, InstallRecord, Manifest, MAX_PACKAGE_BYTES};
+    use i3cm_wasm::worker::{InstallRecord, MAX_PACKAGE_BYTES, Manifest, check_component};
     let meta = std::fs::metadata(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
     if meta.len() as usize > MAX_PACKAGE_BYTES {
         bail!("worker package is larger than {} MiB", MAX_PACKAGE_BYTES >> 20);
@@ -824,15 +915,25 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
     let sig = std::fs::read_to_string(&sig_path).ok();
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     if files.contains_key("module.json") {
-        return Err(Refused { id: "package.ambiguous", text: "the package holds both module.json and worker.json; a worker package holds worker.json only".into() }.into());
+        return Err(Refused {
+            id: "package.ambiguous",
+            text: "the package holds both module.json and worker.json; a worker package holds worker.json only".into(),
+        }
+        .into());
     }
-    let manifest = Manifest::parse(files.get("worker.json").context("package without worker.json")?).map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
+    let manifest = Manifest::parse(files.get("worker.json").context("package without worker.json")?)
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
     let key = signing_key(&pkg, sig.as_deref(), &trust.keys_for(&manifest.name));
     if key.is_none() && !trust.allow_unsigned {
-        return Err(Refused { id: "package.untrusted", text: format!("worker {:?} is not signed by a key trusted for its name; {UNSIGNED_HINT}", manifest.name) }.into());
+        return Err(Refused {
+            id: "package.untrusted",
+            text: format!("worker {:?} is not signed by a key trusted for its name; {UNSIGNED_HINT}", manifest.name),
+        }
+        .into());
     }
     let wasm = files.get("worker.wasm").context("package without worker.wasm")?;
-    check_component(wasm).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone())))?;
+    check_component(wasm)
+        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone())))?;
     let root = modules_dir.join("workers");
     // the same package installed already (package, signature and unpacked files alike): nothing to do
     let installed = root.join(&manifest.name);
@@ -842,9 +943,21 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
         && same("package.tar.gz.sig", sig_now.map(str::as_bytes))
         && same("worker.json", files.get("worker.json").map(Vec::as_slice))
         && same("worker.wasm", Some(wasm))
-        && std::fs::read(installed.join("installed.json")).ok().and_then(|b| serde_json::from_slice::<InstallRecord>(&b).ok()).is_some_and(|r| r.sha256 == hex_sha(&pkg))
+        && std::fs::read(installed.join("installed.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<InstallRecord>(&b).ok())
+            .is_some_and(|r| r.sha256 == hex_sha(&pkg))
     {
-        return Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: hex_sha(&pkg), signed: key.is_some(), signature_kept: sig_now.is_some(), tools: manifest.tools, warnings, unchanged: true });
+        return Ok(InstalledWorker {
+            worker: manifest.name,
+            version: manifest.version,
+            sha256: hex_sha(&pkg),
+            signed: key.is_some(),
+            signature_kept: sig_now.is_some(),
+            tools: manifest.tools,
+            warnings,
+            unchanged: true,
+        });
     }
     std::fs::create_dir_all(&root)?;
     let tmp = root.join(format!(".{}.install-{}", manifest.name, std::process::id()));
@@ -884,7 +997,16 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
         return Err(e.into());
     }
     let _ = std::fs::remove_dir_all(&old);
-    Ok(InstalledWorker { worker: manifest.name, version: manifest.version, sha256: record.sha256, signed: record.signed, signature_kept: sig.is_some(), tools: manifest.tools, warnings, unchanged: false })
+    Ok(InstalledWorker {
+        worker: manifest.name,
+        version: manifest.version,
+        sha256: record.sha256,
+        signed: record.signed,
+        signature_kept: sig.is_some(),
+        tools: manifest.tools,
+        warnings,
+        unchanged: false,
+    })
 }
 
 /// Install a worker as the command line does: checked with `trust` (the server's keys plus keys
@@ -895,7 +1017,8 @@ pub fn install_worker(modules_dir: &Path, pkg_path: &Path, trust: &Trust) -> Res
 pub fn install_worker_for(modules_dir: &Path, pkg_path: &Path, trust: &Trust, server: &Trust) -> Result<InstalledWorker> {
     let pkg = std::fs::read(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
     let sig = std::fs::read_to_string(format!("{}.sig", pkg_path.display())).ok();
-    let only_cli = signing_key(&pkg, sig.as_deref(), &trust.all_keys()).is_some() && signing_key(&pkg, sig.as_deref(), &server.all_keys()).is_none();
+    let only_cli =
+        signing_key(&pkg, sig.as_deref(), &trust.all_keys()).is_some() && signing_key(&pkg, sig.as_deref(), &server.all_keys()).is_none();
     let why = "the package is signed by a key given only with --trusted; the server checks workers at every start against its own trusted keys (built-in, I3CM_TRUSTED_KEYS, I3CM_TRUSTED_KEYS_FILE)";
     if only_cli && !server.allow_unsigned {
         bail!("{why} and would not load it on this instance; add the key there and install again ({UNSIGNED_HINT})");
@@ -935,7 +1058,9 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     // a package for a later kernel is refused before anything is written
     if let Some((min, why)) = kernel_refused(&part) {
         if why == KERNEL_TOO_OLD {
-            bail!("{KERNEL_TOO_OLD}: the module {module} needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel first");
+            bail!(
+                "{KERNEL_TOO_OLD}: the module {module} needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel first"
+            );
         }
         bail!("module.bad_part: the module {module} names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH");
     }
@@ -944,7 +1069,8 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
     }
     add_part(&mut cat, part.clone());
-    let model = Model::new(cat).map_err(|e| anyhow::anyhow!("catalog check failed: {}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    let model = Model::new(cat)
+        .map_err(|e| anyhow::anyhow!("catalog check failed: {}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
     // tables of the new catalog in one transaction (PostgreSQL DDL is transactional)
     let (mut client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await?;
     tokio::spawn(conn);
@@ -952,7 +1078,13 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
-    let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
+    let version = pkg_path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .and_then(|f| f.strip_prefix(&format!("{module}-")))
+        .and_then(|f| f.strip_suffix(".tar.gz"))
+        .unwrap_or("0.0.0")
+        .to_string();
     if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
         return Ok(Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true });
     }
@@ -1090,7 +1222,16 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
 /// Whether package `sha` of `module` is installed already with every file it would place, byte
 /// for byte (the kept package and its signature included): installing it again changes nothing.
 #[allow(clippy::too_many_arguments)]
-async fn same_install(tx: &tokio_postgres::Transaction<'_>, dir: &Path, module: &str, version: &str, sha: &str, part: &Catalog, files: &BTreeMap<String, Vec<u8>>, sig: Option<&str>) -> Result<bool> {
+async fn same_install(
+    tx: &tokio_postgres::Transaction<'_>,
+    dir: &Path,
+    module: &str,
+    version: &str,
+    sha: &str,
+    part: &Catalog,
+    files: &BTreeMap<String, Vec<u8>>,
+    sig: Option<&str>,
+) -> Result<bool> {
     // the same package under another version name is installed again: the history takes the name
     let row = tx.query_opt("SELECT sha256, version FROM module_install WHERE name=$1", &[&module]).await?;
     if row.map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))) != Some((sha.to_string(), version.to_string())) {
@@ -1192,7 +1333,8 @@ fn host_of(url: &str) -> Option<String> {
 fn token_allowed(url: &str, registry_src: &str) -> bool {
     let Some(h) = host_of(url) else { return false };
     let extra = std::env::var("I3CM_REGISTRY_TOKEN_HOSTS").unwrap_or_default();
-    host_of(registry_src).as_deref() == Some(h.as_str()) || extra.split(',').map(|x| x.trim().to_ascii_lowercase()).any(|x| !x.is_empty() && x == h)
+    host_of(registry_src).as_deref() == Some(h.as_str())
+        || extra.split(',').map(|x| x.trim().to_ascii_lowercase()).any(|x| !x.is_empty() && x == h)
 }
 
 async fn fetch(src: &str) -> Result<Vec<u8>> {
@@ -1223,18 +1365,34 @@ async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
 /// Read the registry (URL or file) and return its module entries.
 pub async fn registry(src: &str) -> Result<Vec<RegistryEntry>> {
     let v: serde_json::Value = serde_json::from_slice(&fetch(src).await?).context("registry is not JSON")?;
-    Ok(serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")?)
+    serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")
 }
 
 /// Install `name@version` from the registry: download package and signature, check the checksum
 /// listed in the registry, then verify the signature against the operator's trusted keys (the
 /// registry only locates packages; trust comes from the operator's configuration).
-pub async fn install_from_registry(db_url: &str, base: &Path, dir: &Path, registry_src: &str, name: &str, version: Option<&str>, keys: &[String]) -> Result<Installed> {
+pub async fn install_from_registry(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    registry_src: &str,
+    name: &str,
+    version: Option<&str>,
+    keys: &[String],
+) -> Result<Installed> {
     install_from_registry_with(db_url, base, dir, registry_src, name, version, &Trust::keys(keys)).await
 }
 
 /// As [`install_from_registry`], with the instance's trust.
-pub async fn install_from_registry_with(db_url: &str, base: &Path, dir: &Path, registry_src: &str, name: &str, version: Option<&str>, trust: &Trust) -> Result<Installed> {
+pub async fn install_from_registry_with(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    registry_src: &str,
+    name: &str,
+    version: Option<&str>,
+    trust: &Trust,
+) -> Result<Installed> {
     let entries = registry(registry_src).await?;
     let e = entries
         .iter()
@@ -1297,7 +1455,12 @@ pub fn sync_bundled(bundled: &Path, dir: &Path) -> Result<Vec<String>> {
     for e in std::fs::read_dir(bundled).with_context(|| format!("cannot read the bundled modules in {}", bundled.display()))? {
         let p = e.with_context(|| format!("cannot read the bundled modules in {}", bundled.display()))?.path();
         if p.extension().is_some_and(|x| x == "json") {
-            names.push(p.file_stem().and_then(|s| s.to_str()).map(str::to_string).with_context(|| format!("bad module file name {}", p.display()))?);
+            names.push(
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .with_context(|| format!("bad module file name {}", p.display()))?,
+            );
         }
     }
     names.sort();
@@ -1353,7 +1516,12 @@ pub const REPLACED: &str = "replaced version";
 pub fn lock_modules_dir(dir: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create the modules directory {}", dir.display()))?;
     let path = dir.join(".lock");
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
     f.lock().with_context(|| format!("cannot lock {}", path.display()))?;
     Ok(f)
 }
@@ -1411,7 +1579,9 @@ fn module_hash(dir: &Path, name: &str) -> Result<Option<String>> {
 fn copy_module(from: &Path, to: &Path, name: &str) -> Result<()> {
     // unique per run, not only per process (containers often all run as process 1)
     let tag = format!(".sync-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-    let stage = || -> Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
+    // (staged copy, target) pairs and the files removed
+    type Staged = (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>);
+    let stage = || -> Result<Staged> {
         let mut staged = vec![];
         let mut removed = vec![];
         for f in [format!("{name}.wasm"), format!("ui/{name}.html")] {
@@ -1572,14 +1742,21 @@ mod bundle_tests {
             std::fs::write(d.join("ui/studio/old.js"), "operator").unwrap();
             let lines = sync_bundled(&b, &d).unwrap();
             if replaced {
-                assert_eq!(lines, vec![format!("studio: replaced version {have} installed by the operator with the image's version {image}")]);
+                assert_eq!(
+                    lines,
+                    vec![format!("studio: replaced version {have} installed by the operator with the image's version {image}")]
+                );
                 assert_eq!(std::fs::read_to_string(d.join("ui/studio/studio.js")).unwrap(), "image", "{have} -> {image}");
                 assert!(!d.join("ui/studio/old.js").exists(), "files of the replaced version are gone");
                 assert!(from_bundle(&d, Some(&b), "studio"), "the copy is the image's, trusted through it");
                 // the marker is written: the next start changes nothing
                 assert!(sync_bundled(&b, &d).unwrap().is_empty());
             } else {
-                assert_eq!(lines, vec!["studio: kept the copy in the modules directory (not from this image)".to_string()], "{have} -> {image}");
+                assert_eq!(
+                    lines,
+                    vec!["studio: kept the copy in the modules directory (not from this image)".to_string()],
+                    "{have} -> {image}"
+                );
                 assert_eq!(std::fs::read_to_string(d.join("ui/studio/studio.js")).unwrap(), "operator", "{have} -> {image}");
             }
             let _ = std::fs::remove_dir_all(&b);
@@ -1594,7 +1771,10 @@ mod bundle_tests {
         std::fs::write(d.join("tasks.json"), part("tasks", "0.3.0")).unwrap();
         assert_eq!(sync_bundled(&b, &d).unwrap(), vec!["tasks: kept the version installed by the operator"]);
         std::fs::write(b.join("tasks.json"), part("tasks", "0.4.0")).unwrap();
-        assert_eq!(sync_bundled(&b, &d).unwrap(), vec!["tasks: replaced version 0.3.0 installed by the operator with the image's version 0.4.0"]);
+        assert_eq!(
+            sync_bundled(&b, &d).unwrap(),
+            vec!["tasks: replaced version 0.3.0 installed by the operator with the image's version 0.4.0"]
+        );
         assert!(sync_bundled(&b, &d).unwrap().is_empty());
         // without a version on either side the operator's module stays
         std::fs::write(d.join("tasks.json"), "{}").unwrap();
@@ -1622,14 +1802,18 @@ mod bundle_tests {
         assert_eq!(kernel_refused_by(&with(Some(">=0.12.1")), "0.12.1"), Some((">=0.12.1".into(), "module.bad_part")));
         assert_eq!(kernel_refused_by(&with(Some("0.12")), "0.12.1"), Some(("0.12".into(), "module.bad_part")));
         assert_eq!(kernel_refused_by(&with(Some("01.2.3")), "0.12.1"), Some(("01.2.3".into(), "module.bad_part")));
-        assert_eq!(kernel_refused_by(&with(Some("99999999999999999999.0.0")), "0.12.1"), Some(("99999999999999999999.0.0".into(), "module.bad_part")));
+        assert_eq!(
+            kernel_refused_by(&with(Some("99999999999999999999.0.0")), "0.12.1"),
+            Some(("99999999999999999999.0.0".into(), "module.bad_part"))
+        );
     }
 
     #[test]
     fn module_parts_this_kernel_cannot_read_or_needing_a_later_kernel_stay_out_and_the_start_goes_on() {
         let d = tmp("parts");
         let base = d.join("base.json");
-        std::fs::write(&base, serde_json::json!({"format": 1, "modules": [], "types": [], "references": [], "textTypes": []}).to_string()).unwrap();
+        std::fs::write(&base, serde_json::json!({"format": 1, "modules": [], "types": [], "references": [], "textTypes": []}).to_string())
+            .unwrap();
         let mods = d.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let mut later: serde_json::Value = serde_json::from_str(&part("later", "1.0.0")).unwrap();
@@ -1658,7 +1842,11 @@ mod bundle_tests {
         let out: Vec<(String, String)> = m.not_loaded.iter().map(|n| (n.name.clone(), n.error_id.clone())).collect();
         assert_eq!(
             out,
-            vec![("odd".into(), "module.bad_part".into()), ("later".into(), KERNEL_TOO_OLD.into()), ("needs".into(), KERNEL_TOO_OLD.into())]
+            vec![
+                ("odd".into(), "module.bad_part".into()),
+                ("later".into(), KERNEL_TOO_OLD.into()),
+                ("needs".into(), KERNEL_TOO_OLD.into())
+            ]
         );
         let loaded: Vec<&str> = m.catalog.modules.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(loaded, vec!["dev"]);

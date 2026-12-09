@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use i3cm_client::{Client, Order};
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
 use serde_json::json;
 use std::path::{Path, PathBuf};

@@ -5,10 +5,10 @@
 //! Writable are the content of an object, its texts and the attributes in the front matter of
 //! its index; a file copied into a folder with `dropType` creates a new object.
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::order::{Op, Order, OrderResult};
 use crate::read::types_of;
-use crate::Store;
 use i3cm_core::fhirpath::Item;
 use i3cm_core::{BaseError, Result};
 use serde_json::{Map, Value};
@@ -43,7 +43,10 @@ fn media_type_of(name: &str) -> &'static str {
 
 /// Split an index into front matter (`key: <json>` lines) and the rest.
 fn split_index(s: &str) -> Result<(BTreeMap<String, Value>, String)> {
-    let bad = |why: &str| BaseError::invalid("index.bad_front_matter", "the front matter has lines `key: <JSON value>` between two `---` lines").with("reason", why);
+    let bad = |why: &str| {
+        BaseError::invalid("index.bad_front_matter", "the front matter has lines `key: <JSON value>` between two `---` lines")
+            .with("reason", why)
+    };
     let rest = s.strip_prefix("---\n").ok_or_else(|| bad("no front matter"))?;
     let end = rest.find("\n---\n").ok_or_else(|| bad("front matter not closed"))?;
     let mut out = BTreeMap::new();
@@ -62,7 +65,11 @@ impl Store {
     /// The content or text behind a file of a view node.
     pub async fn file_item(&self, ctx: &Ctx, aspect: &str, node: &str, name: &str) -> Result<Item> {
         let files = self.files_of_node(ctx, aspect, node).await?;
-        files.into_iter().find(|(f, _)| f == name).map(|(_, it)| it).ok_or_else(|| BaseError::not_found("aspect.no_file", "no such file").with("name", name))
+        files
+            .into_iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, it)| it)
+            .ok_or_else(|| BaseError::not_found("aspect.no_file", "no such file").with("name", name))
     }
 
     /// Write files of views as one order.
@@ -100,7 +107,9 @@ impl Store {
                 Some(name) => match match self.file_write_item(ctx, &w.aspect, &w.node, name).await? {
                     Some(it) => it,
                     // files of module aspects are written to their first source only
-                    None if !crate::aspect::is_builtin(&w.aspect) => return Err(BaseError::not_found("aspect.no_file", "no such file").with("name", name.clone())),
+                    None if !crate::aspect::is_builtin(&w.aspect) => {
+                        return Err(BaseError::not_found("aspect.no_file", "no such file").with("name", name.clone()));
+                    }
                     None => self.file_item(ctx, &w.aspect, &w.node, name).await?,
                 } {
                     Item::Content(id) => {
@@ -111,10 +120,18 @@ impl Store {
                             Err(e) => return Err(e),
                         };
                         let (sha, staged) = self.put_blob(&w.data).await?;
-                        ops.push(Op::SetContent { id: id.to_string(), sha256: sha, media_type: media, size: w.data.len() as i64, filename, staged });
+                        ops.push(Op::SetContent {
+                            id: id.to_string(),
+                            sha256: sha,
+                            media_type: media,
+                            size: w.data.len() as i64,
+                            filename,
+                            staged,
+                        });
                     }
                     Item::Text(id, tt) => {
-                        let content = String::from_utf8(w.data.clone()).map_err(|_| BaseError::invalid("text.not_utf8", "texts are UTF-8").with("name", name.clone()))?;
+                        let content = String::from_utf8(w.data.clone())
+                            .map_err(|_| BaseError::invalid("text.not_utf8", "texts are UTF-8").with("name", name.clone()))?;
                         ops.push(Op::SetText { id: id.to_string(), text_type: tt, content });
                     }
                     _ => return Err(BaseError::invalid("aspect.not_writable", "this file is not writable").with("name", name.clone())),
@@ -143,7 +160,10 @@ impl Store {
         let (new_fm, new_body) = split_index(&new)?;
         let (cur_fm, cur_body) = split_index(&cur)?;
         if new_body.trim_end() != cur_body.trim_end() {
-            return Err(BaseError::invalid("index.body_readonly", "only the front matter of an index is writable; references are changed with orders"));
+            return Err(BaseError::invalid(
+                "index.body_readonly",
+                "only the front matter of an index is writable; references are changed with orders",
+            ));
         }
         for k in ["_id", "_type", "_room"] {
             if new_fm.get(k) != cur_fm.get(k) {
@@ -152,7 +172,13 @@ impl Store {
         }
         let expect = match new_fm.get("_version") {
             None => None,
-            Some(v) => Some((id, v.as_i64().ok_or_else(|| BaseError::invalid("index.reserved_field", "`_version` is the version that was read, a number").with("field", "_version"))?)),
+            Some(v) => Some((
+                id,
+                v.as_i64().ok_or_else(|| {
+                    BaseError::invalid("index.reserved_field", "`_version` is the version that was read, a number")
+                        .with("field", "_version")
+                })?,
+            )),
         };
         let c = self.client().await?;
         let set = types_of(&**c, ctx.tenant, id, None).await?;
@@ -168,7 +194,10 @@ impl Store {
             let owner = tables
                 .iter()
                 .find(|t| self.model.type_def(t).map(|d| d.attributes.iter().any(|x| &x.name == k)).unwrap_or(false))
-                .ok_or_else(|| BaseError::invalid("attribute.unknown", "no type part of the object defines this attribute").with("attribute", k.clone()))?;
+                .ok_or_else(|| {
+                    BaseError::invalid("attribute.unknown", "no type part of the object defines this attribute")
+                        .with("attribute", k.clone())
+                })?;
             by_type.entry(owner.clone()).or_default().insert(k.clone(), b.cloned().unwrap_or(Value::Null));
         }
         Ok((if by_type.is_empty() { vec![] } else { vec![Op::Update { id: id.to_string(), types: by_type }] }, expect))
@@ -198,9 +227,18 @@ impl Store {
             .map_err(db)?
             .map(|r| r.get(0));
         drop(c);
-        let (node_type, def) = self.model.aspect_node(a, &set.keys().cloned().collect()).ok_or_else(|| BaseError::invalid("aspect.not_droppable", "no node definition"))?;
-        let sn = def.sub_nodes.iter().find(|s| s.label == label && s.folder).ok_or_else(|| BaseError::invalid("aspect.not_droppable", "unknown folder"))?;
-        let dt = sn.drop_type.clone().ok_or_else(|| BaseError::invalid("aspect.not_droppable", "this folder does not take new files").with("folder", label.clone()))?;
+        let (node_type, def) = self
+            .model
+            .aspect_node(a, &set.keys().cloned().collect())
+            .ok_or_else(|| BaseError::invalid("aspect.not_droppable", "no node definition"))?;
+        let sn = def
+            .sub_nodes
+            .iter()
+            .find(|s| s.label == label && s.folder)
+            .ok_or_else(|| BaseError::invalid("aspect.not_droppable", "unknown folder"))?;
+        let dt = sn.drop_type.clone().ok_or_else(|| {
+            BaseError::invalid("aspect.not_droppable", "this folder does not take new files").with("folder", label.clone())
+        })?;
         let step = i3cm_core::paths::step(&self.model, &node_type, &sn.path)?;
         let local = format!("drop{i}");
         let (sha, staged) = self.put_blob(&w.data).await?;
@@ -209,7 +247,10 @@ impl Store {
         let mut values = Map::new();
         for d in self.model.ancestors(&dt) {
             for at in &d.attributes {
-                if at.required && matches!(at.name.as_str(), "filename" | "name" | "title") && matches!(at.vt, i3cm_core::catalog::ValueType::String) {
+                if at.required
+                    && matches!(at.name.as_str(), "filename" | "name" | "title")
+                    && matches!(at.vt, i3cm_core::catalog::ValueType::String)
+                {
                     values.insert(at.name.clone(), Value::String(name.clone()));
                 }
             }
@@ -219,7 +260,14 @@ impl Store {
         let (from, to) = if step.from_holder { (parent.to_string(), local.clone()) } else { (local.clone(), parent.to_string()) };
         Ok(vec![
             Op::Create { local: Some(local.clone()), room: room.map(|r| r.to_string()), types, same_rooms_as: None, same_whole_as: None },
-            Op::SetContent { id: local, sha256: sha, media_type: media_type_of(&name).into(), size: w.data.len() as i64, filename: Some(name), staged },
+            Op::SetContent {
+                id: local,
+                sha256: sha,
+                media_type: media_type_of(&name).into(),
+                size: w.data.len() as i64,
+                filename: Some(name),
+                staged,
+            },
             Op::Link { reference: step.reference, from, to, rank: None },
         ])
     }

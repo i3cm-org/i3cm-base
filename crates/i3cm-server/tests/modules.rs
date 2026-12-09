@@ -3,9 +3,9 @@
 //! and run inside the server: operations, call, impersonate, hooks, abort on error, timeout,
 //! activation per tenant and the scheduler.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -119,7 +119,11 @@ impl Env {
     async fn with_dir(model: &Path, url: &str, dir: &Path) -> Env {
         // a directory with workers was filled from the test packages: trust their key, whichever
         // test runs first
-        let keys = if dir.join("workers").is_dir() { vec![worker_packages().1.clone()] } else { WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default() };
+        let keys = if dir.join("workers").is_dir() {
+            vec![worker_packages().1.clone()]
+        } else {
+            WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default()
+        };
         Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true, bound: vec![] }).await
     }
 
@@ -226,15 +230,29 @@ fn hook_handlers_impersonate_the_carrier_their_operation_lists() {
         let e = Env::new().await;
         e.activate().await;
         let sys = e.store.account_by_login(e.tenant, "example:system").await.unwrap();
-        let stamped = |v: &Value| v.as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).count();
+        let stamped = |v: &Value| {
+            v.as_array()
+                .unwrap_or_else(|| panic!("{v}"))
+                .iter()
+                .filter(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook")))
+                .count()
+        };
         // an order through the API: the filter hook writes as the carrier
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Note": {"title": "stamp me"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Note": {"title": "stamp me"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let (_, list) = e.get("/v1/types/example:Note/objects?limit=100").await;
         assert_eq!(stamped(&list), 1, "{list}");
-        let n = list.as_array().unwrap().iter().find(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).unwrap();
+        let n =
+            list.as_array().unwrap().iter().find(|n| n["displayName"].as_str().is_some_and(|t| t.starts_with("stamped by hook"))).unwrap();
         let (_, obj) = e.get(&format!("/v1/objects/{}", n["id"].as_str().unwrap())).await;
-        let author = obj["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").map(|p| p["attributes"]["author"].clone()).unwrap_or_default();
+        let author = obj["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "example:Note")
+            .map(|p| p["attributes"]["author"].clone())
+            .unwrap_or_default();
         assert_eq!(author.as_str(), Some(sys.to_string().as_str()), "written as the carrier: {obj}");
         // inside an operation without impersonates: the hook still runs as its own operation
         let (code, v) = e.op("stampMe", json!({})).await;
@@ -380,7 +398,6 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
         assert_eq!(version().await.as_deref(), Some("2.0.0"), "the record stays");
     });
 }
-
 
 /// `_written` of an operation names only what the caller may read: objects and links the module
 /// wrote as its carrier count in `hidden` for a caller who cannot read them.
@@ -585,7 +602,13 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         // 230 open notes due in the past, 20 done, 10 open in the future
         let mut ops = vec![];
         for i in 0..260 {
-            let (status, due) = if i < 230 { ("open", "2020-01-01T00:00:00Z") } else if i < 250 { ("done", "2020-01-01T00:00:00Z") } else { ("open", "2999-01-01T00:00:00Z") };
+            let (status, due) = if i < 230 {
+                ("open", "2020-01-01T00:00:00Z")
+            } else if i < 250 {
+                ("done", "2020-01-01T00:00:00Z")
+            } else {
+                ("open", "2999-01-01T00:00:00Z")
+            };
             ops.push(json!({"op": "create", "types": {"example:Note": {"title": format!("q{i}"), "status": status, "due": due}}}));
         }
         let (code, v) = e.post("/v1/orders", json!({"ops": ops})).await;
@@ -595,13 +618,18 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         assert_eq!(v["count"], 230, "all matches, beyond 200");
         assert_eq!(v["pages"], 5);
         // references: a parent with two children, one of them in a room the reader cannot see
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent"}}},
-            {"op": "create", "ref": "c1", "types": {"example:Note": {"title": "child one"}}},
-            {"op": "create", "ref": "c2", "types": {"example:Note": {"title": "child two"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "c1", "to": "p"},
-            {"op": "link", "reference": "example:Note.parent", "from": "c2", "to": "p"}
-        ]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent"}}},
+                    {"op": "create", "ref": "c1", "types": {"example:Note": {"title": "child one"}}},
+                    {"op": "create", "ref": "c2", "types": {"example:Note": {"title": "child two"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c1", "to": "p"},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c2", "to": "p"}
+                ]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let p = v["created"]["p"].as_str().unwrap().to_string();
         let c1 = v["created"]["c1"].as_str().unwrap().to_string();
@@ -612,11 +640,16 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         // a reader who may read only the module room does not see the child in the root room
         let (_, rooms) = e.get("/v1/rooms").await;
         let room = rooms["example"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "move", "id": p, "room": room},
-            {"op": "move", "id": c1, "room": room},
-            {"op": "create", "ref": "bob", "types": {"base:Person": {"lastName": "Bob"}, "base:PersonAccount": {"login": "bob"}}}
-        ]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "move", "id": p, "room": room},
+                    {"op": "move", "id": c1, "room": room},
+                    {"op": "create", "ref": "bob", "types": {"base:Person": {"lastName": "Bob"}, "base:PersonAccount": {"login": "bob"}}}
+                ]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let bob = v["created"]["bob"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomReader", "carrier": bob})).await;
@@ -626,7 +659,14 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         assert!(code == 400 && v.to_string().contains("token.bad_label"), "{code} {v}");
         let (code, t) = e.post("/v1/tokens", json!({"account": bob, "label": "test", "ttl": 1})).await;
         assert_eq!(code, 200, "{t}");
-        let r = e.http.post(format!("{}/v1/modules/example/ops/refs", e.base)).bearer_auth(t["token"].as_str().unwrap()).json(&json!({"id": p})).send().await.unwrap();
+        let r = e
+            .http
+            .post(format!("{}/v1/modules/example/ops/refs", e.base))
+            .bearer_auth(t["token"].as_str().unwrap())
+            .json(&json!({"id": p}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{v}");
@@ -788,7 +828,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
 
 #[test]
 fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instances() {
-    use i3cm_server::install::{check_key_file, verify_with, Refused, Trust};
+    use i3cm_server::install::{Refused, Trust, check_key_file, verify_with};
     let (_, _) = example();
     let root = root();
     let work = std::env::temp_dir().join(format!("i3cm-trust-test-{}", std::process::id()));
@@ -871,7 +911,17 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     let e = verify_with(&own_pkg, Some(&own_sig), &bound_short).unwrap_err();
     assert!(e.downcast_ref::<Refused>().is_some(), "{e:#}");
     use i3cm_server::install::prefix_matches;
-    for (name, prefix, ok) in [("acme", "acme", true), ("acme-x", "acme", true), ("acme.x", "acme", true), ("acme:x", "acme", true), ("acmeevil", "acme", false), ("acme-x", "acme-", true), ("acme", "acme-", false), ("acmeevil", "acme-", false), ("x", "", false)] {
+    for (name, prefix, ok) in [
+        ("acme", "acme", true),
+        ("acme-x", "acme", true),
+        ("acme.x", "acme", true),
+        ("acme:x", "acme", true),
+        ("acmeevil", "acme", false),
+        ("acme-x", "acme-", true),
+        ("acme", "acme-", false),
+        ("acmeevil", "acme-", false),
+        ("x", "", false),
+    ] {
         assert_eq!(prefix_matches(name, prefix), ok, "{name} under {prefix}");
     }
     let bound_other = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), false);
@@ -988,7 +1038,14 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
     rt().block_on(async {
         // the kernel catalog plus deploy/modules (tasks, dms), as the image starts
         let kernel = root().join("target/kernel-catalog.json");
-        let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--out").arg(&kernel).stdout(std::process::Stdio::null()).status().unwrap();
+        let st = Command::new("node")
+            .arg(root().join("tools/typecat/typecat.mjs"))
+            .arg(root().join("types"))
+            .arg("--out")
+            .arg(&kernel)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
         assert!(st.success());
         let model = i3cm_server::install::load_model(&kernel, Some(&root().join("deploy/modules"))).unwrap();
         assert!(model.type_def("base:Mail").is_none() && model.type_def("base:Task").is_none(), "no business types in the kernel");
@@ -1002,8 +1059,14 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         // tenants besides (the image brings none yet)
         let dev = store.init_tenant_with(&format!("mand-dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
         let dctx = store.ctx(dev.tenant, dev.admin_account).await.unwrap();
-        let for_development: Vec<String> =
-            store.model.catalog.modules.iter().filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development).map(|m| m.name.clone()).collect();
+        let for_development: Vec<String> = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development)
+            .map(|m| m.name.clone())
+            .collect();
         assert!(for_development.iter().all(|m| ctx.inactive.contains(m) && !dctx.inactive.contains(m)), "{for_development:?}");
         let mut expected: Vec<String> = ctx.inactive.iter().filter(|m| !for_development.contains(m)).cloned().collect();
         expected.sort();
@@ -1031,16 +1094,31 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let task = match task {
             Some(t) => t,
             None => {
-                let v: Value = http.get(format!("http://{addr}/v1/types/tasks:Task/objects")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+                let v: Value = http
+                    .get(format!("http://{addr}/v1/types/tasks:Task/objects"))
+                    .bearer_auth(&init.token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 v[0]["id"].as_str().unwrap().to_string()
             }
         };
-        let r = http.post(format!("http://{addr}/v1/modules/tasks/ops/complete")).bearer_auth(&init.token).json(&json!({"id": task})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/modules/tasks/ops/complete"))
+            .bearer_auth(&init.token)
+            .json(&json!({"id": task}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["changed"], true, "{v}");
-        let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let mods: Value =
+            http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
         for m in ["tasks", "dms"] {
             let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
             assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
@@ -1073,7 +1151,10 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
         let old_plain = before.init_tenant(&name("oldplain"), "admin").await.unwrap();
         let store = Store::connect(&url, i3cm_server::load_catalog(&with).unwrap(), 4).await.unwrap();
         let m = store.model.catalog.modules.iter().find(|m| m.name == "devmand").unwrap();
-        assert_eq!((m.mandatory, m.development_only, m.min_kernel.as_deref()), (i3cm_core::catalog::Mandatory::Development, true, Some("0.12.0")));
+        assert_eq!(
+            (m.mandatory, m.development_only, m.min_kernel.as_deref()),
+            (i3cm_core::catalog::Mandatory::Development, true, Some("0.12.0"))
+        );
         let c = store.client().await.unwrap();
         let has_profile = |t: uuid::Uuid| {
             let c = &c;
@@ -1124,7 +1205,11 @@ fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() 
         for (token, active) in [(&dev.token, true), (&plain.token, false)] {
             let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
             let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "devmand").unwrap();
-            assert_eq!((e["mandatory"].as_str(), e["developmentOnly"].as_bool(), e["active"].as_bool()), (Some("development"), Some(true), Some(active)), "{e}");
+            assert_eq!(
+                (e["mandatory"].as_str(), e["developmentOnly"].as_bool(), e["active"].as_bool()),
+                (Some("development"), Some(true), Some(active)),
+                "{e}"
+            );
         }
     });
 }
@@ -1136,14 +1221,20 @@ fn a_tenant_switched_to_development_gets_the_modules_mandatory_there() {
     rt().block_on(async {
         let out = root().join("target/devmand-switch.json");
         let mut cmd = Command::new("node");
-        cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--module").arg(root().join("tests/modules/devmand"));
+        cmd.arg(root().join("tools/typecat/typecat.mjs"))
+            .arg(root().join("types"))
+            .arg("--module")
+            .arg(root().join("tests/modules/devmand"));
         assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
         let store = Store::connect(&db_named("devswitch_test"), i3cm_server::load_catalog(&out).unwrap(), 4).await.unwrap();
         store.set_development_allowed(true);
         let name = format!("switch-{}", uuid::Uuid::new_v4());
         let t = store.init_tenant(&name, "admin").await.unwrap();
         assert!(!store.module_active(t.tenant, "devmand").await.unwrap());
-        let s = store.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.tenant, true, Some(&name)).await.unwrap();
+        let s = store
+            .switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.tenant, true, Some(&name))
+            .await
+            .unwrap();
         assert!(!s.unchanged && s.development_since.is_some(), "{s:?}");
         assert!(!s.warnings.iter().any(|w| w.contains("module sync failed")), "{s:?}");
         assert!(store.module_active(t.tenant, "devmand").await.unwrap());
@@ -1167,14 +1258,26 @@ fn aspects_of_inactive_modules_are_hidden() {
     }
     rt().block_on(async {
         let cat = std::env::temp_dir().join(format!("i3cm-mail-test-{}.json", std::process::id()));
-        let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).args(["--module"]).arg(&dms).args(["--module"]).arg(&mail).arg("--out").arg(&cat).stdout(std::process::Stdio::null()).status().unwrap();
+        let st = Command::new("node")
+            .arg(root().join("tools/typecat/typecat.mjs"))
+            .arg(root().join("types"))
+            .args(["--module"])
+            .arg(&dms)
+            .args(["--module"])
+            .arg(&mail)
+            .arg("--out")
+            .arg(&cat)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
         assert!(st.success());
         let store = Store::connect(&db_named("mail_test"), i3cm_server::load_catalog(&cat).unwrap(), 8).await.unwrap();
         let init = store.init_tenant(&format!("mail-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let http = reqwest::Client::new();
         let names = || async {
-            let v: Value = http.get(format!("http://{addr}/v1/aspects")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+            let v: Value =
+                http.get(format!("http://{addr}/v1/aspects")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
             v.as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
         };
         assert!(!names().await.iter().any(|n| n.starts_with("mail:")), "mail is not active yet");
@@ -1422,7 +1525,14 @@ fn hooks_run_on_every_write_path_not_only_orders() {
         let (code, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": "patched", "status": "open"}}})).await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["new"].as_str().unwrap().to_string();
-        let r = e.http.patch(format!("{}/v1/objects/{id}", e.base)).bearer_auth(&e.token).json(&json!({"types": {"example:Note": {"status": "done"}}})).send().await.unwrap();
+        let r = e
+            .http
+            .patch(format!("{}/v1/objects/{id}", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"types": {"example:Note": {"status": "done"}}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
         let (_, note) = e.get(&format!("/v1/objects/{id}")).await;
         assert!(note["parts"][0]["attributes"]["doneAt"].is_string(), "{note}");
@@ -1430,7 +1540,14 @@ fn hooks_run_on_every_write_path_not_only_orders() {
         // a failing after hook rolls the shortcut back as well
         let (_, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": "will fail", "status": "open"}}})).await;
         let fid = v["created"]["new"].as_str().unwrap().to_string();
-        let r = e.http.patch(format!("{}/v1/objects/{fid}", e.base)).bearer_auth(&e.token).json(&json!({"types": {"example:Note": {"status": "done"}}})).send().await.unwrap();
+        let r = e
+            .http
+            .patch(format!("{}/v1/objects/{fid}", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"types": {"example:Note": {"status": "done"}}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 400);
         let (_, note) = e.get(&format!("/v1/objects/{fid}")).await;
         assert_eq!(note["parts"][0]["attributes"]["status"], "open", "rolled back");
@@ -1541,10 +1658,15 @@ fn hooks_of_inactive_modules_stay_silent_and_parts_deleted_with_their_whole_leav
         let notes = e.notes().await;
         assert!(notes.contains(&format!("enter {pid}")), "active: the hook runs {notes:?}");
         // a part inside the filter, deleted with its whole: leave
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole", "status": "open"}}},
             {"op": "create", "ref": "c", "types": {"example:Note": {"title": "part", "status": "done"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"}]})).await;
+            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (w, c) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
         assert!(e.notes().await.contains(&format!("enter {c}")));
@@ -1571,7 +1693,10 @@ fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     assert!(i3cm_server::load_catalog(&p).is_ok());
     // a hook on a text its type cannot carry, a filter of a module not required
     let p = example_catalog_variant("hook-wrong-text", |ex| {
-        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "text", "phase": "after", "textType": "example:summary", "op": "onSummary"}));
+        ex["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "example:Note", "on": "text", "phase": "after", "textType": "example:summary", "op": "onSummary"}));
     });
     let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("text.wrong_type"), "{e}");
@@ -1591,7 +1716,6 @@ fn hooks_refuse_filters_with_me_time_or_paths_at_load() {
     assert!(e.contains("filter.not_required"), "{e}");
 }
 
-
 /// Module code reads content, texts and uploads by handle, hands bytes over as a new upload that
 /// the same order assigns, and names a room of its module by name; more than 16 MiB is refused.
 #[test]
@@ -1599,10 +1723,15 @@ fn module_code_reads_and_writes_bytes_and_names_its_rooms() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "src"}}},
             {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YWJj"},
-            {"op": "text", "id": "d", "textType": "example:summary", "content": "short"}]})).await;
+            {"op": "text", "id": "d", "textType": "example:summary", "content": "short"}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let doc = v["created"]["d"].as_str().unwrap().to_string();
         let (code, v) = e.op("files", json!({"doc": doc})).await;
@@ -1702,7 +1831,8 @@ fn drone_accounts_hold_locks_but_never_grant() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "w", "status": "open"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "w", "status": "open"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let (code, d) = e.post("/v1/drones", json!({"name": "ocr-1", "profiles": ["example:writer"]})).await;
         assert_eq!(code, 200, "{d}");
@@ -1719,7 +1849,14 @@ fn drone_accounts_hold_locks_but_never_grant() {
         let (code, d2) = e.post("/v1/drones", json!({"name": "boss", "profiles": ["base:admin"]})).await;
         assert_eq!(code, 200, "{d2}");
         let boss = d2["token"]["token"].as_str().unwrap().to_string();
-        let r = e.http.post(format!("{}/v1/assignments", e.base)).bearer_auth(&boss).json(&json!({"profile": "example:writer", "carrier": did})).send().await.unwrap();
+        let r = e
+            .http
+            .post(format!("{}/v1/assignments", e.base))
+            .bearer_auth(&boss)
+            .json(&json!({"profile": "example:writer", "carrier": did}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 404, "a drone with the admin profile cannot grant");
         let r = e.http.post(format!("{}/v1/tokens", e.base)).bearer_auth(&boss).json(&json!({"account": did})).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404, "nor issue tokens for others");
@@ -1734,7 +1871,8 @@ fn drone_accounts_hold_locks_but_never_grant() {
         let r = e.http.get(format!("{}/v1/drones", e.base)).bearer_auth(&dtoken).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 404, "a drone does not see the control panel");
         // deactivating the drone frees its locks; its token stops working
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "types": {"base:Account": {"deactivated": true}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "types": {"base:Account": {"deactivated": true}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let (_, list) = e.get("/v1/drones").await;
         let me = list.as_array().unwrap().iter().find(|x| x["id"] == did.as_str()).unwrap().clone();
@@ -1743,7 +1881,6 @@ fn drone_accounts_hold_locks_but_never_grant() {
         assert_eq!(r.status().as_u16(), 401);
     });
 }
-
 
 /// Control panel: configuration with named filters and no credentials, queue counted per filter
 /// as the drone sees it, state, switching off ends event streams, rotating the token revokes the
@@ -1889,7 +2026,9 @@ fn module_operation_answer_is_recorded_with_its_data() {
         assert_eq!(row.get::<_, String>(0), "done");
         assert_eq!(row.get::<_, Value>(1), first);
         // a repeat long after (a crashed server, a drone that comes back) writes nothing again
-        c.execute("UPDATE idempotency SET created_at = now() - interval '20 minutes' WHERE tenant_id=$1 AND key='render-1'", &[&e.tenant]).await.unwrap();
+        c.execute("UPDATE idempotency SET created_at = now() - interval '20 minutes' WHERE tenant_id=$1 AND key='render-1'", &[&e.tenant])
+            .await
+            .unwrap();
         let r = call().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let again: Value = r.json().await.unwrap();
@@ -1923,7 +2062,8 @@ fn uploads_carry_media_type_name_and_checksum() {
         let r = up(format!("?single=1&sha256={sha}&mediaType=application/pdf"), Some("scan.pdf")).await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let up1: Value = r.json().await.unwrap();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "scan"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "scan"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["s"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "content", "id": id, "ticket": up1["ticket"]}]})).await;
@@ -1935,9 +2075,23 @@ fn uploads_carry_media_type_name_and_checksum() {
         let r = e.http.post(format!("{url}/sessions")).header("authorization", format!("Upload {tok}")).send().await.unwrap();
         let open: Value = r.json().await.unwrap();
         let sid = open["id"].as_str().unwrap();
-        let r = e.http.put(format!("{url}/sessions/{sid}/parts/1")).header("authorization", format!("Upload {tok}")).body(bytes.clone()).send().await.unwrap();
+        let r = e
+            .http
+            .put(format!("{url}/sessions/{sid}/parts/1"))
+            .header("authorization", format!("Upload {tok}"))
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        let r = e.http.post(format!("{url}/sessions/{sid}/complete")).header("authorization", format!("Upload {tok}")).json(&json!({"sha256": wrong})).send().await.unwrap();
+        let r = e
+            .http
+            .post(format!("{url}/sessions/{sid}/complete"))
+            .header("authorization", format!("Upload {tok}"))
+            .json(&json!({"sha256": wrong}))
+            .send()
+            .await
+            .unwrap();
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error_id"].as_str(), Some("upload.checksum_mismatch"), "{v}");
         let v: Value = up("?single=1&mediaType=no-slash".to_string(), None).await.unwrap().json().await.unwrap();
@@ -2034,7 +2188,8 @@ fn pruned_events_are_reported_gone_per_filter() {
         let (_, v) = e.get("/v1/filters/example:open/events").await;
         let head = v["next"].as_i64().unwrap();
         for t in ["p1", "p2"] {
-            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
+            let (code, v) =
+                e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": "open"}}}]})).await;
             assert_eq!(code, 200, "{v}");
         }
         let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}")).await;
@@ -2063,7 +2218,12 @@ fn pruned_events_are_reported_gone_per_filter() {
         assert_eq!(code, 200, "{v}");
         let state: Vec<String> = v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect();
         assert!(state.contains(&"p1".to_string()) && state.contains(&"p2".to_string()), "{state:?}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "p3", "status": "open"}}}]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "p3", "status": "open"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let p3 = v["created"]["n"].as_str().unwrap().to_string();
         let (code, v) = e.get(&format!("/v1/filters/example:open/events?after={head}")).await;
@@ -2079,10 +2239,12 @@ fn type_listing_honours_where() {
         let e = Env::new().await;
         e.activate().await;
         for (t, st) in [("w-open", "open"), ("w-done", "done")] {
-            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": st}}}]})).await;
+            let (code, v) =
+                e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": t, "status": st}}}]})).await;
             assert_eq!(code, 200, "{v}");
         }
-        let names = |v: &Value| v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let names =
+            |v: &Value| v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
         let (code, v) = e.get("/v1/types/example:Note/objects?where=status%20%3D%20%27done%27").await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(names(&v), vec!["w-done".to_string()], "{v}");
@@ -2118,7 +2280,13 @@ fn a_filter_over_a_list_end_finds_objects_without_links() {
         let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
         let (parent, child, lone) = (id("p"), id("c"), id("l"));
         let names = |v: &Value| {
-            let mut n: Vec<String> = v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).filter(|n| n.starts_with("k-")).collect();
+            let mut n: Vec<String> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["displayName"].as_str().unwrap_or_default().to_string())
+                .filter(|n| n.starts_with("k-"))
+                .collect();
             n.sort();
             n
         };
@@ -2132,7 +2300,14 @@ fn a_filter_over_a_list_end_finds_objects_without_links() {
         let (code, d) = e.post("/v1/drones", json!({"name": "archiver", "profiles": ["example:writer"]})).await;
         assert_eq!(code, 200, "{d}");
         let dtoken = d["token"]["token"].as_str().unwrap().to_string();
-        let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:childless", "limit": 10, "ttl": 60})).send().await.unwrap();
+        let r = e
+            .http
+            .post(format!("{}/v1/locks", e.base))
+            .bearer_auth(&dtoken)
+            .json(&json!({"filter": "@example:childless", "limit": 10, "ttl": 60}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let lock: Value = r.json().await.unwrap();
         let mut locked: Vec<String> = lock["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
@@ -2160,10 +2335,16 @@ fn purge_removes_objects_and_tenants_for_good() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "secret", "status": "open"}}}]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "secret", "status": "open"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["n"].as_str().unwrap().to_string();
-        let (code, _) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "secret2"}}}]})).await;
+        let (code, _) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "secret2"}}}]})).await;
         assert_eq!(code, 200);
         let tname: String = {
             let c = e.store.client().await.unwrap();
@@ -2176,9 +2357,14 @@ fn purge_removes_objects_and_tenants_for_good() {
         let r = e.store.purge_object(&tname, uid, Some(&tname), "test").await.unwrap();
         assert!(r["purged"]["ids"].as_array().unwrap().iter().any(|x| x.as_str() == Some(id.as_str())), "{r}");
         let c = e.store.client().await.unwrap();
-        let left: i64 = c.query_one("SELECT count(*) FROM t_example_note WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &uid]).await.unwrap().get(0);
+        let left: i64 = c
+            .query_one("SELECT count(*) FROM t_example_note WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &uid])
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(left, 0, "history gone too");
-        let log: Value = c.query_one("SELECT summary FROM purge_log WHERE tenant_id=$1 AND kind='object'", &[&e.tenant]).await.unwrap().get(0);
+        let log: Value =
+            c.query_one("SELECT summary FROM purge_log WHERE tenant_id=$1 AND kind='object'", &[&e.tenant]).await.unwrap().get(0);
         assert!(!log.to_string().contains("secret"), "the log holds no content: {log}");
         // a tenant that is not a development tenant needs confirmation
         let err = e.store.purge_tenant(&tname, None, "test").await.unwrap_err();
@@ -2200,9 +2386,14 @@ fn rand_u128() -> u128 {
 
 /// A person with the given profiles and a token (tests of generators).
 async fn person(e: &Env, login: &str, profiles: &[&str]) -> (String, String) {
-    let (code, v) = e.post("/v1/orders", json!({"ops": [
-        {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
-    ]})).await;
+    let (code, v) = e
+        .post(
+            "/v1/orders",
+            json!({"ops": [
+                {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
+            ]}),
+        )
+        .await;
     assert_eq!(code, 200, "{v}");
     let id = v["created"]["p"].as_str().unwrap().to_string();
     for p in profiles {
@@ -2460,24 +2651,45 @@ fn generator_templates_schedules_and_runs_keep_their_rules() {
         let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=DAILY", "target": {"clone": true, "room": room}})).await;
         assert_eq!(code, 200, "{g}");
         let gid = g["id"].as_str().unwrap().to_string();
-        let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"base:Person": {"lastName": "x"}, "base:PersonAccount": {"login": "{run}", "deactivated": false}}})).await;
+        let (code, v) = e
+            .post(
+                &format!("/v1/generators/{gid}/templates"),
+                json!({"types": {"base:Person": {"lastName": "x"}, "base:PersonAccount": {"login": "{run}", "deactivated": false}}}),
+            )
+            .await;
         assert_eq!(code, 200, "inherited attributes belong to the type: {v}");
         let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"base:Account": {"login": "x"}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("type.abstract")), "{v}");
-        let (code, v) = e.post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"example:Note": {}}, "texts": {"example:nothing": "x"}})).await;
+        let (code, v) = e
+            .post(&format!("/v1/generators/{gid}/templates"), json!({"types": {"example:Note": {}}, "texts": {"example:nothing": "x"}}))
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("text.unknown_type")), "{v}");
         // a generator that stops cloning keeps no templates
-        let r = e.http.patch(format!("{}/v1/generators/{gid}", e.base)).bearer_auth(&e.token).json(&json!({"target": {"op": "example:tick"}})).send().await.unwrap();
+        let r = e
+            .http
+            .patch(format!("{}/v1/generators/{gid}", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"target": {"op": "example:tick"}}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(gen_count(&e, "SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND generator_id=$2", &gid).await, 0);
 
         // occurrences from before a resume are not replayed
-        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "replayed"}}})).await;
+        let (code, g) = e
+            .post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "replayed"}}}))
+            .await;
         assert_eq!(code, 200, "{g}");
         let rid = g["id"].as_str().unwrap().to_string();
         {
             let c = e.store.client().await.unwrap();
-            c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '2 hours')", &[&e.tenant, &uuid::Uuid::parse_str(&rid).unwrap()]).await.unwrap();
+            c.execute(
+                "INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '2 hours')",
+                &[&e.tenant, &uuid::Uuid::parse_str(&rid).unwrap()],
+            )
+            .await
+            .unwrap();
         }
         e.rt.tick("one").await.unwrap();
         assert!(!e.notes().await.iter().any(|n| n == "replayed"), "a run due before since must not run");
@@ -2493,21 +2705,32 @@ fn generator_templates_schedules_and_runs_keep_their_rules() {
         assert_ne!(code, 200, "{v}");
         {
             let c = e.store.client().await.unwrap();
-            c.execute("UPDATE generator SET target='{\"op\": \"example:addNote\", \"params\": {}}'::jsonb WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&sid).unwrap()]).await.unwrap();
+            c.execute(
+                "UPDATE generator SET target='{\"op\": \"example:addNote\", \"params\": {}}'::jsonb WHERE tenant_id=$1 AND id=$2",
+                &[&e.tenant, &uuid::Uuid::parse_str(&sid).unwrap()],
+            )
+            .await
+            .unwrap();
         }
         e.rt.tick("one").await.unwrap();
         let (_, sg) = e.get(&format!("/v1/generators/{sid}")).await;
         assert_eq!(sg["target"]["op"], "example:tick", "{sg}");
 
         // module code activating its generator clears failures and the notice
-        let (code, v) = e.op("gen", json!({"action": "create", "name": "s2", "rrule": "FREQ=DAILY", "target": {"op": "example:tick"}})).await;
+        let (code, v) =
+            e.op("gen", json!({"action": "create", "name": "s2", "rrule": "FREQ=DAILY", "target": {"op": "example:tick"}})).await;
         assert_eq!(code, 200, "{v}");
         let mid = v["id"].as_str().unwrap().to_string();
         {
             let c = e.store.client().await.unwrap();
             let id = uuid::Uuid::parse_str(&mid).unwrap();
             c.execute("UPDATE generator SET state='resting', failures=3 WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &id]).await.unwrap();
-            c.execute("INSERT INTO generator_notice (tenant_id, generator_id, error, count, updated_at) VALUES ($1,$2,'{}'::jsonb,3,now())", &[&e.tenant, &id]).await.unwrap();
+            c.execute(
+                "INSERT INTO generator_notice (tenant_id, generator_id, error, count, updated_at) VALUES ($1,$2,'{}'::jsonb,3,now())",
+                &[&e.tenant, &id],
+            )
+            .await
+            .unwrap();
         }
         let (code, v) = e.op("gen", json!({"action": "update", "id": mid, "state": "active"})).await;
         assert_eq!(code, 200, "{v}");
@@ -2590,8 +2813,7 @@ fn g_catalog() -> PathBuf {
             }
         }
         let mods = cat["modules"].as_array_mut().unwrap();
-        let ex = mods.iter_mut().find(|m| m["name"] == "example").unwrap();
-        let profiles = ex["profiles"].as_array_mut().unwrap();
+        assert!(mods.iter().any(|m| m["name"] == "example"));
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
             "profiles": [{"name": "second:reader", "includes": [], "guardian": false, "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}]}));
@@ -2604,9 +2826,13 @@ fn g_db() -> String {
 }
 
 fn title_of(v: &Value) -> String {
-    v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or_default().to_string()
+    v["parts"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note"))
+        .and_then(|p| p["attributes"]["title"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
-
 
 #[test]
 fn a_room_of_a_module_not_required_is_refused_at_load() {
@@ -2619,7 +2845,6 @@ fn a_room_of_a_module_not_required_is_refused_at_load() {
     let e = i3cm_core::Model::from_json(&std::fs::read_to_string(p).unwrap()).unwrap_err();
     assert_eq!(e.error_id, "profile.foreign_room", "{e:?}");
 }
-
 
 #[test]
 fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_and_may() {
@@ -2741,10 +2966,15 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "a", "types": {"example:Note": {"title": "linkhook a"}}},
             {"op": "create", "ref": "b", "types": {"example:Note": {"title": "linkhook b"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "b"}]})).await;
+            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "b"}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
         let notes = e.notes().await;
@@ -2756,13 +2986,20 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
         assert!(notes.contains(&format!("unlink children {b} {a}")), "the unlink hook at `children` ran: {notes:?}");
 
         // phase commit: sees the end state (the link made later in the order) and may refuse
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "needsparent alone"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "needsparent alone"}}}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.no_parent")), "{v}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "n", "types": {"example:Note": {"title": "needsparent with"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "n", "to": b}]})).await;
+            {"op": "link", "reference": "example:Note.parent", "from": "n", "to": b}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": a, "types": {"example:Note": {"title": "veto now"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": a, "types": {"example:Note": {"title": "veto now"}}}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "{v}");
         let (_, v) = e.get(&format!("/v1/objects/{a}")).await;
         assert_eq!(title_of(&v), "linkhook a", "the refused order left nothing");
@@ -2770,7 +3007,12 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "a commit hook only reads: {v}");
 
         // a leave caused by a delete carries the old state
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Note": {"title": "gone soon", "status": "done"}}}]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Note": {"title": "gone soon", "status": "done"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let d = v["created"]["d"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": d}]})).await;
@@ -2782,7 +3024,7 @@ fn hooks_on_links_and_at_the_end_of_the_order() {
 
 #[test]
 fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
-    use i3cm_server::install::{install_with, Trust};
+    use i3cm_server::install::{Trust, install_with};
     rt().block_on(async {
         let db = db_named("ui_upgrade_test");
         let root = root();
@@ -2972,32 +3214,6 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
     });
 }
 
-/// Catalog of the 0.10.a checks: notes below a note are its parts and take its rights
-/// (`inheritRights`); a profile reads open notes, never sealed ones (a block with a condition), and
-/// may read rooms; a second profile writes notes but not final ones; an aspect over all notes; a
-/// reference of the example module to carriers (for the type info while it is inactive).
-fn k_catalog() -> PathBuf {
-    catalog_variant("k", |cat| {
-        for r in cat["references"].as_array_mut().unwrap() {
-            if r["name"] == "example:Note.parent" {
-                r["partOf"] = json!(true);
-                r["inheritRights"] = json!(true);
-            }
-        }
-        cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.assignee",
-            "holder": {"type": "example:Note", "end": "assignee", "min": 0, "max": 1},
-            "target": {"type": "base:Carrier", "end": "assignedNotes", "min": 0, "max": null}, "partOf": false, "ordered": false}));
-        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-        ex["aspects"] = json!([{"name": "example:allNotes", "entry": {"type": "example:Note", "groupBy": []},
-            "nodes": {"example:Note": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}]);
-    })
-}
-
-fn k_db() -> String {
-    static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| db_named("k_test")).clone()
-}
-
 /// Catalog with a profile that writes rooms below the example room (for the module's carrier).
 fn r_catalog() -> PathBuf {
     catalog_variant("r", |cat| {
@@ -3025,25 +3241,41 @@ fn module_code_moves_rooms_as_its_carrier() {
         assert_eq!(code, 200, "{v}");
         let (_, rooms) = e.get("/v1/rooms").await;
         let home = rooms["example"].as_str().unwrap().to_string();
-        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let root: uuid::Uuid =
+            e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "a", "room": home, "types": {"base:Room": {"name": "ra"}}},
             {"op": "link", "reference": "base:Room.parent", "from": "a", "to": home},
             {"op": "create", "ref": "b", "room": home, "types": {"base:Room": {"name": "rb"}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "b", "to": home}]})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": "b", "to": home}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
         // a under b, and a new room under a, in one order of the carrier
-        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+        let (code, v) = e
+            .op(
+                "orderAsSystem",
+                json!({"order": {"ops": [
             {"op": "unlink", "id": a, "end": "parent"},
             {"op": "link", "reference": "base:Room.parent", "from": a, "to": b},
             {"op": "create", "ref": "n", "room": home, "types": {"base:Room": {"name": "rn"}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "n", "to": a}]}})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": "n", "to": a}]}}),
+            )
+            .await;
         assert_eq!(code, 200, "the carrier moves rooms below its room: {v}");
         // above its room it has no rights: the whole order goes back
-        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [
+        let (code, v) = e
+            .op(
+                "orderAsSystem",
+                json!({"order": {"ops": [
             {"op": "unlink", "id": b, "end": "parent"},
-            {"op": "link", "reference": "base:Room.parent", "from": b, "to": root.to_string()}]}})).await;
+            {"op": "link", "reference": "base:Room.parent", "from": b, "to": root.to_string()}]}}),
+            )
+            .await;
         assert_ne!(code, 200, "{v}");
         assert!(v.to_string().contains("rights.denied"), "{v}");
         let (_, path) = e.get(&format!("/v1/rooms/{b}/path")).await;
@@ -3059,7 +3291,9 @@ fn user_functions_run_at_their_node_and_locate_finds_nodes() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "with functions"}}}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "with functions"}}}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["n"].as_str().unwrap().to_string();
         let node = format!("o:{id}");
@@ -3068,10 +3302,16 @@ fn user_functions_run_at_their_node_and_locate_finds_nodes() {
         let fs = v["functions"].as_array().unwrap();
         assert!(fs.iter().any(|f| f["name"] == "echo" && f["op"] == "example:echo" && f.get("url").is_none()), "{v}");
         assert!(fs.iter().any(|f| f["name"] == "help" && f["url"] == "/modules/example/help"), "{v}");
-        let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=echo"), json!({"x": 1, "_context": {"object": "forged"}})).await;
+        let (code, v) = e
+            .post(&format!("/v1/aspects/example:notes/function?node={node}&name=echo"), json!({"x": 1, "_context": {"object": "forged"}}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let ctx = &v["params"]["_context"];
-        assert_eq!((ctx["aspect"].as_str(), ctx["node"].as_str(), ctx["object"].as_str(), ctx["type"].as_str()), (Some("example:notes"), Some(node.as_str()), Some(id.as_str()), Some("example:Note")), "the kernel's context: {v}");
+        assert_eq!(
+            (ctx["aspect"].as_str(), ctx["node"].as_str(), ctx["object"].as_str(), ctx["type"].as_str()),
+            (Some("example:notes"), Some(node.as_str()), Some(id.as_str()), Some("example:Note")),
+            "the kernel's context: {v}"
+        );
         assert_eq!(v["params"]["x"], 1, "{v}");
         let (code, v) = e.post(&format!("/v1/aspects/example:notes/function?node={node}&name=help"), json!({})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("aspect.unknown_function")), "{v}");
@@ -3088,7 +3328,9 @@ fn user_functions_run_at_their_node_and_locate_finds_nodes() {
         assert_eq!((code, v["error_id"].as_str()), (400, Some("aspect.too_many_ids")), "{v}");
         // a person who cannot read the note cannot run its functions
         let (_, tok) = person(&e, "nofunctions", &[]).await;
-        let (code, _) = call(&e, reqwest::Method::POST, &tok, &format!("/v1/aspects/example:notes/function?node={node}&name=echo"), Some(json!({}))).await;
+        let (code, _) =
+            call(&e, reqwest::Method::POST, &tok, &format!("/v1/aspects/example:notes/function?node={node}&name=echo"), Some(json!({})))
+                .await;
         assert_eq!(code, 404);
         // locate: the chain above the note; unknown or unreadable objects are null
         let other = uuid::Uuid::new_v4().to_string();
@@ -3108,23 +3350,22 @@ fn hook_only_operations_run_only_as_hooks() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.op("onUpdate", json!({"phase": "after", "on": "update", "type": "example:Note", "id": uuid::Uuid::new_v4()})).await;
+        let (code, v) =
+            e.op("onUpdate", json!({"phase": "after", "on": "update", "type": "example:Note", "id": uuid::Uuid::new_v4()})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.hook_only")), "{v}");
         let (code, v) = e.op("callAny", json!({"op": "example:onUpdate", "params": {"phase": "after"}})).await;
         assert_ne!(code, 200, "{v}");
         assert!(v.to_string().contains("module.hook_only"), "{v}");
         // as a hook it runs: an update whose title asks the hook to fail is refused by it
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "fine"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "fine"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let id = v["created"]["n"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "please fail"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "please fail"}}}]})).await;
         assert!(v.to_string().contains("example.after_failed"), "the hook ran: {code} {v}");
     });
 }
-
-
-
-
 
 #[test]
 fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
@@ -3132,26 +3373,41 @@ fn commit_hooks_list_their_triggers_and_leave_hooks_get_the_old_references() {
         let e = Env::new().await;
         e.activate().await;
         // one commit hook per object, every trigger listed
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "n", "types": {"example:Note": {"title": "whytriggered"}}},
-            {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}}]})).await;
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}}]}),
+            )
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.triggers")), "{v}");
         let mut ons: Vec<String> = v["params"]["on"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
         ons.sort();
         assert_eq!(ons, vec!["create".to_string(), "update".to_string()], "{v}");
         // every event counts, also the same event twice: the triggers are the order's sequence
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "n", "types": {"example:Note": {"title": "whytriggered"}}},
             {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}},
-            {"op": "update", "id": "n", "types": {"example:Note": {"author": "y"}}}]})).await;
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "y"}}}]}),
+            )
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.triggers")), "{v}");
         let ons: Vec<&str> = v["params"]["on"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
         assert_eq!(ons, vec!["create", "update", "update"], "{v}");
         // a leave caused by a delete carries the references the object had
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "p", "types": {"example:Note": {"title": "the parent"}}},
             {"op": "create", "ref": "d", "types": {"example:Note": {"title": "child gone", "status": "done"}}},
-            {"op": "link", "reference": "example:Note.parent", "from": "d", "to": "p"}]})).await;
+            {"op": "link", "reference": "example:Note.parent", "from": "d", "to": "p"}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let d = v["created"]["d"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": d}]})).await;
@@ -3195,11 +3451,25 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let xml = format!(r#"<wopi-discovery><proof-key value="" modulus="{}" exponent="{}"/></wopi-discovery>"#, b64(&n), b64(&x));
         let (current, old) = i3cm_api::wopi::parse_discovery(&xml).unwrap();
         let public = "https://erp.example.test";
-        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig { public_url: public.into(), mode: i3cm_api::wopi::ProofMode::Enforce, current, old,
-            actions: vec![i3cm_api::wopi::Action { ext: "txt".into(), name: "edit".into(), urlsrc: "https://office.example.test/edit?".into() }] });
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        i3cm_api::wopi::configure(i3cm_api::wopi::WopiConfig {
+            public_url: public.into(),
+            mode: i3cm_api::wopi::ProofMode::Enforce,
+            current,
+            old,
+            actions: vec![i3cm_api::wopi::Action {
+                ext: "txt".into(),
+                name: "edit".into(),
+                urlsrc: "https://office.example.test/edit?".into(),
+            }],
+        });
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "doc"}}},
-            {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YQ=="}]})).await;
+            {"op": "content", "id": "d", "mediaType": "text/plain", "filename": "a.txt", "base64": "YQ=="}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let doc = v["created"]["d"].as_str().unwrap().to_string();
         let count = |notes: &[String]| notes.iter().filter(|n| *n == &format!("content {doc}")).count();
@@ -3210,7 +3480,8 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let call = |ov: &str, body: &[u8], autosave: bool| {
             let suffix = if ov == "PUT" { "/contents" } else { "" };
             let url = format!("{}/wopi/files/{doc}{suffix}?access_token={t}", e.base);
-            let ticks = 621_355_968_000_000_000i64 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 * 10_000_000;
+            let ticks = 621_355_968_000_000_000i64
+                + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 * 10_000_000;
             let msg = i3cm_api::wopi::proof_input(&t, &format!("{public}/wopi/files/{doc}{suffix}?access_token={t}"), ticks);
             let mut sig = vec![0u8; key.public().modulus_len()];
             key.sign(&ring::signature::RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), &msg, &mut sig).unwrap();
@@ -3240,7 +3511,11 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
     WORKER_PACKAGES.get_or_init(|| {
         let root = root();
         let wdir = root.join("examples/worker-mdplain");
-        let st = Command::new("cargo").args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"]).arg(wdir.join("Cargo.toml")).status().expect("cargo");
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--manifest-path"])
+            .arg(wdir.join("Cargo.toml"))
+            .status()
+            .expect("cargo");
         assert!(st.success(), "building the example worker failed");
         let wasm = wdir.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm");
         let work = std::env::temp_dir().join(format!("i3cm-worker-test-{}", std::process::id()));
@@ -3266,6 +3541,7 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
 }
 
 #[path = "../../../examples/worker-mdplain/src/plain.rs"]
+#[allow(dead_code)] // the worker reads all of the verdict, the tests only part of it
 mod plain;
 
 /// Workers (0.11.b): installed only signed (unsigned only on development instances), previewed
@@ -3286,9 +3562,14 @@ fn may_create_attaches_a_type_that_requires_the_object() {
         });
         let e = Env::with_catalog(&cat, &db_named("mc_test")).await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a"}}},
-            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b"}, "example:Doc": {"name": "d"}}}]})).await;
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b"}, "example:Doc": {"name": "d"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (a, b) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
         let (code, v) = e.op("may", json!({"id": a, "art": "create@example:Doc"})).await;
@@ -3296,11 +3577,13 @@ fn may_create_attaches_a_type_that_requires_the_object() {
         let (code, v) = e.op("may", json!({"id": b, "art": "create@example:Doc"})).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "the note carries it already: {v}");
         let (_, ut) = person(&e, &format!("mc{}", rand_u128() % 100000), &[]).await;
-        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &ut, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Doc"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "{v}");
         // who may create notes but not read this one learns nothing about it
         let (_, ct) = person(&e, &format!("mk{}", rand_u128() % 100000), &["example:creator"]).await;
-        let (code, v) = call(&e, Method::POST, &ct, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Note"}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &ct, "/v1/modules/example/ops/may", Some(json!({"id": a, "art": "create@example:Note"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "an unreadable object answers false: {v}");
     });
 }
@@ -3348,9 +3631,14 @@ fn may_create_answers_as_the_order_checks() {
         e.activate().await;
         let (_, rooms) = e.get("/v1/rooms").await;
         let root = rooms["root"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "a", "types": {"example:Note": {"title": "a"}}},
-            {"op": "create", "ref": "o", "types": {"example:Note": {"title": "o"}, "base:Person": {"lastName": "O"}}}]})).await;
+            {"op": "create", "ref": "o", "types": {"example:Note": {"title": "o"}, "base:Person": {"lastName": "O"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (a, o) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["o"].as_str().unwrap().to_string());
         // @requiresAll: a note alone is no host for the tag, a note that is a person is
@@ -3365,19 +3653,24 @@ fn may_create_answers_as_the_order_checks() {
         let (code, v) = e.op("may", json!({"id": root, "art": "create@example:Memo"})).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         let (_, mt) = person(&e, &format!("mo{}", rand_u128() % 100000), &["example:memoOnly"]).await;
-        let (code, v) = call(&e, Method::POST, &mt, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Memo"}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &mt, "/v1/modules/example/ops/may", Some(json!({"id": root, "art": "create@example:Memo"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "no create on the note part: {v}");
-        let (code, v) = call(&e, Method::POST, &mt, "/v1/orders", Some(json!({"ops": [{"op": "create", "types": {"example:Memo": {"title": "m"}}}]}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &mt, "/v1/orders", Some(json!({"ops": [{"op": "create", "types": {"example:Memo": {"title": "m"}}}]})))
+                .await;
         assert_eq!((code, v["params"]["type"].as_str()), (404, Some("example:Note")), "the order agrees: {v}");
         // a type asked for by name covers the part a subtype carries: a memo is a note
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "types": {"example:Memo": {"title": "m1"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "m", "types": {"example:Memo": {"title": "m1"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let m = v["created"]["m"].as_str().unwrap().to_string();
         let (code, v) = e.op("may", json!({"id": m, "art": "write@example:Note"})).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "the note part of a memo: {v}");
         // a host type the identity cannot read does not count
         let (_, pt) = person(&e, &format!("mp{}", rand_u128() % 100000), &["example:personDoc"]).await;
-        let (code, v) = call(&e, Method::POST, &pt, "/v1/modules/example/ops/may", Some(json!({"id": o, "art": "create@example:Doc"}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &pt, "/v1/modules/example/ops/may", Some(json!({"id": o, "art": "create@example:Doc"}))).await;
         assert_eq!((code, v["may"].as_bool()), (200, Some(false)), "the note part is unreadable: {v}");
         // a supertype part is read and written through the subtype, but not deleted on its own
         let (code, v) = e.op("may", json!({"id": m, "art": "delete@example:Note"})).await;
@@ -3386,9 +3679,14 @@ fn may_create_answers_as_the_order_checks() {
         assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "{v}");
         // an unreadable type already attached tells nothing: the answer is the same with or
         // without it
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "p", "types": {"example:Note": {"title": "plain"}}},
-            {"op": "create", "ref": "q", "types": {"example:Note": {"title": "with"}, "example:Doc": {"name": "hidden"}}}]})).await;
+            {"op": "create", "ref": "q", "types": {"example:Note": {"title": "with"}, "example:Doc": {"name": "hidden"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (p, q) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["q"].as_str().unwrap().to_string());
         let (_, bt) = person(&e, &format!("mb{}", rand_u128() % 100000), &["example:blindDoc"]).await;
@@ -3407,9 +3705,12 @@ fn a_caught_order_failure_still_aborts_the_order() {
         e.activate().await;
         let title = format!("half-{}", rand_u128() % 1_000_000);
         let (code, v) = e
-            .op("orderIgnore", json!({"order": [
+            .op(
+                "orderIgnore",
+                json!({"order": [
                 {"op": "create", "types": {"example:Note": {"title": title}}},
-                {"op": "update", "id": uuid::Uuid::new_v4().to_string(), "types": {"example:Note": {"title": "x"}}}]}))
+                {"op": "update", "id": uuid::Uuid::new_v4().to_string(), "types": {"example:Note": {"title": "x"}}}]}),
+            )
             .await;
         assert_ne!(code, 200, "the module went on, the kernel still aborts: {v}");
         assert_eq!(v["params"]["op_index"].as_u64(), Some(1), "the first failure is reported: {v}");
@@ -3417,7 +3718,10 @@ fn a_caught_order_failure_still_aborts_the_order() {
         // a write that succeeded, then an order refused before it runs (malformed): still aborted
         let title2 = format!("before-{}", rand_u128() % 1_000_000);
         let (code, v) = e
-            .op("orderIgnore", json!({"first": [{"op": "create", "types": {"example:Note": {"title": title2}}}], "order": {"ops": "not a list"}}))
+            .op(
+                "orderIgnore",
+                json!({"first": [{"op": "create", "types": {"example:Note": {"title": title2}}}], "order": {"ops": "not a list"}}),
+            )
             .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_ops")), "{v}");
         assert!(!e.notes().await.contains(&title2), "the earlier write of the operation is not committed");
@@ -3463,14 +3767,21 @@ fn unique_in_room_for_the_carriers_of_a_subtype() {
         let (code, v) = e.post("/v1/orders", make("example:Memo", "y")).await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.post("/v1/orders", make("example:Memo", "y")).await;
-        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (409, Some("integrity.not_unique"), Some("example:Memo")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str(), v["params"]["type"].as_str()),
+            (409, Some("integrity.not_unique"), Some("example:Memo")),
+            "{v}"
+        );
         // the catalog check names an attribute the type does not have
         let bad = catalog_variant("u-bad", |cat| {
             let t = cat["types"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "example:Note").unwrap();
             t["uniqueInRoom"] = json!(["nosuch"]);
         });
         let m = i3cm_server::load_catalog(&bad);
-        assert!(m.is_err_and(|e| format!("{e:#}").contains("type.unknown_unique_attribute")), "the catalog check refuses an unknown attribute");
+        assert!(
+            m.is_err_and(|e| format!("{e:#}").contains("type.unknown_unique_attribute")),
+            "the catalog check refuses an unknown attribute"
+        );
     });
 }
 
@@ -3478,7 +3789,7 @@ fn unique_in_room_for_the_carriers_of_a_subtype() {
 /// a readable object neither answers differently (no oracle) nor takes the name.
 #[test]
 fn text_by_name_searches_only_readable_types() {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     rt().block_on(async {
         let (work, key, signed, _) = worker_packages().clone();
         let cat = catalog_variant("t", |cat| {
@@ -3497,10 +3808,15 @@ fn text_by_name_searches_only_readable_types() {
         let e = Env::with_dir(&cat, &db_named("t_test"), &mods).await;
         e.activate().await;
         // a note with a doc (and its text md) attached, and a note alone
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "both", "types": {"example:Note": {"title": "both"}, "example:Doc": {"name": "d"}}},
             {"op": "text", "id": "both", "textType": "example:md", "content": "# secret"},
-            {"op": "create", "ref": "alone", "types": {"example:Note": {"title": "alone"}}}]})).await;
+            {"op": "create", "ref": "alone", "types": {"example:Note": {"title": "alone"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (both, alone) = (v["created"]["both"].as_str().unwrap().to_string(), v["created"]["alone"].as_str().unwrap().to_string());
         let (_, tok) = person(&e, &format!("t{}", rand_u128() % 100000), &["example:docBlind"]).await;
@@ -3521,7 +3837,7 @@ fn text_by_name_searches_only_readable_types() {
 
 #[test]
 fn workers_install_signed_and_preview_without_tools() {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     rt().block_on(async {
         let (work, key, signed, unsigned) = worker_packages().clone();
         // a fresh modules directory: the example module plus workers
@@ -3786,7 +4102,7 @@ fn filter_events_long_run_with_gone_loses_nothing() {
             if let Some(s) = self.segments.last_mut() {
                 s.1 = Some((id.clone(), kind.to_string()));
             }
-            if drop && self.received % 97 == 0 {
+            if drop && self.received.is_multiple_of(97) {
                 return;
             }
             match kind {
@@ -4061,36 +4377,60 @@ fn attach_runs_create_hooks_and_detach_the_delete_hooks_of_its_type() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Doc": {"name": "host"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "d", "types": {"example:Doc": {"name": "host"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let d = v["created"]["d"].as_str().unwrap().to_string();
         // the before hook that refuses a forbidden title on create refuses the same value on attach
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "forbidden attach"}}]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "forbidden attach"}}]}),
+            )
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "attach ran the create hook: {v}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden create"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden create"}}}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "{v}");
         // the after hook sees the id and op.op = "attach"
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "h", "types": {"example:Note": {"title": "host note"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "h", "types": {"example:Note": {"title": "host note"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let h = v["created"]["h"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": h, "type": "example:Doc", "values": {"name": "attachlog ok"}}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "attach", "id": h, "type": "example:Doc", "values": {"name": "attachlog ok"}}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let notes = e.notes().await;
         assert!(notes.contains(&format!("attached {h} {h}")), "the after hook saw the attach: {notes:?}");
         // detaching the note runs the note's delete hook (type example:Note), not the document's
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "plain attach"}}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "plain attach"}}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
         assert_eq!(code, 200, "the document's delete hook stayed silent: {v}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "nodetach"}}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "attach", "id": d, "type": "example:Note", "values": {"title": "nodetach"}}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": d, "type": "example:Note"}]})).await;
-        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (400, Some("example.no_detach"), Some("example:Note")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str(), v["params"]["type"].as_str()),
+            (400, Some("example.no_detach"), Some("example:Note")),
+            "{v}"
+        );
         // attaching a type without hooks goes through unchanged
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let n = v["created"]["n"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "no hook objects here"}}]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "no hook objects here"}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
     });
 }
@@ -4138,11 +4478,6 @@ fn module_query_without_where_pages_and_equals_compares() {
         let (code, v) = q(json!({"title": "eq9"})).await;
         assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
     });
-}
-
-
-fn urlencode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A signed package of the example module in `work/dist` (key in `work`); returns the package
@@ -4194,7 +4529,7 @@ fn example_package_from(work: &Path, version: &str, repo: &Path) -> (PathBuf, St
 /// safeguard.
 #[test]
 fn guardian_profiles_only_from_base() {
-    use i3cm_server::install::{install_with, load_model, Trust};
+    use i3cm_server::install::{Trust, install_with, load_model};
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("guard_test");
@@ -4249,12 +4584,10 @@ fn guardian_profiles_only_from_base() {
 /// module goes with that module when it is left out.
 #[test]
 fn page_checks_leave_one_module_out_not_the_start() {
-    use i3cm_server::install::{load_model_checked, Verdict};
+    use i3cm_server::install::{Verdict, load_model_checked};
     let mods = std::env::temp_dir().join(format!("i3cm-page-parts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&mods).unwrap();
-    let module = |name: &str, requires: &[&str], profiles: Value, pages: Value| {
-        json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": profiles, "i18n": {}, "pages": pages}], "types": [], "references": [], "textTypes": []})
-    };
+    let module = |name: &str, requires: &[&str], profiles: Value, pages: Value| json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": profiles, "i18n": {}, "pages": pages}], "types": [], "references": [], "textTypes": []});
     let w = |file: &str, v: Value| std::fs::write(mods.join(file), v.to_string()).unwrap();
     let needs_clerk = json!([{"name": "main", "level": "work", "title": "Main", "requires": {"profiles": ["pb:clerk"]}}]);
     w("pb.json", module("pb", &["base"], json!([{"name": "pb:clerk", "rights": []}]), json!([])));
@@ -4266,17 +4599,16 @@ fn page_checks_leave_one_module_out_not_the_start() {
     // pb loads: pa with it; pc and pd stay out on their own pages
     let model = load_model_checked(&base, Some(&mods), &|_, _, _| Verdict::Load).unwrap();
     let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
-    assert!(names.contains(&"pa") && names.contains(&"pb") && names.contains(&"pe") && !names.contains(&"pc") && !names.contains(&"pd"), "{names:?}");
+    assert!(
+        names.contains(&"pa") && names.contains(&"pb") && names.contains(&"pe") && !names.contains(&"pc") && !names.contains(&"pd"),
+        "{names:?}"
+    );
     let gone: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
     assert!(gone.contains(&("pc", "page.not_required")) && gone.contains(&("pd", "page.name")), "{gone:?}");
     assert!(model.not_loaded.iter().find(|n| n.name == "pc").unwrap().hint.contains("pb:clerk"), "{:?}", model.not_loaded);
     // pb left out later (another check refuses it): pa goes with it, the server still starts
     let check = |p: &Path, _: &[u8], _: &i3cm_core::catalog::Catalog| {
-        if p.file_stem().is_some_and(|s| s == "pb") {
-            Verdict::Drop("module.untrusted".into(), "refused".into())
-        } else {
-            Verdict::Load
-        }
+        if p.file_stem().is_some_and(|s| s == "pb") { Verdict::Drop("module.untrusted".into(), "refused".into()) } else { Verdict::Load }
     };
     let model = load_model_checked(&base, Some(&mods), &check).unwrap();
     let names: Vec<&str> = model.catalog.modules.iter().map(|m| m.name.as_str()).collect();
@@ -4376,7 +4708,7 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
 /// never installed, or one whose key is no longer trusted, stays out.
 #[test]
 fn a_container_keeps_an_earlier_installed_package() {
-    use i3cm_server::install::{install_with, installed_packages, load_model_checked, trust_check, Trust, Verdict};
+    use i3cm_server::install::{Trust, Verdict, install_with, installed_packages, load_model_checked, trust_check};
     use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
@@ -4422,7 +4754,15 @@ fn a_container_keeps_an_earlier_installed_package() {
                 let store = Store::connect(&db, model, 2).await.unwrap();
                 let init = store.init_tenant(&format!("mh-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
                 let (addr, t) = serve_with(store, None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-                let v: Value = reqwest::Client::new().get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+                let v: Value = reqwest::Client::new()
+                    .get(format!("http://{addr}/v1/modules"))
+                    .bearer_auth(&init.token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 drop(t);
                 v.as_array().unwrap().iter().find(|m| m["name"] == "example").cloned().unwrap()
             }
@@ -4431,7 +4771,11 @@ fn a_container_keeps_an_earlier_installed_package() {
         assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("0.9.0"), Some(sha(&v1).as_str())), "A reports v1: {a}");
         assert_eq!(a["latest"], json!({"version": "1.0.1", "sha256": sha(&v2)}), "{a}");
         let b = served(mods_b.clone()).await;
-        assert_eq!((b["version"].as_str(), b["sha256"].as_str(), &b["latest"]), (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null), "{b}");
+        assert_eq!(
+            (b["version"].as_str(), b["sha256"].as_str(), &b["latest"]),
+            (Some("1.0.1"), Some(sha(&v2).as_str()), &Value::Null),
+            "{b}"
+        );
         // the history row of A's package deleted by hand (A started before): the version the
         // loaded module declares, never an empty one
         c.execute("DELETE FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha(&v1)]).await.unwrap();
@@ -4443,7 +4787,7 @@ fn a_container_keeps_an_earlier_installed_package() {
 /// The same package installed again under another version name: the history takes the new name.
 #[test]
 fn a_reinstall_under_another_version_updates_the_history() {
-    use i3cm_server::install::{install_with, Trust};
+    use i3cm_server::install::{Trust, install_with};
     use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
@@ -4462,7 +4806,8 @@ fn a_reinstall_under_another_version_updates_the_history() {
         let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
         let sha = hex::encode(sha2::Sha256::digest(std::fs::read(&v1).unwrap()));
-        let hv: String = c.query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha]).await.unwrap().get(0);
+        let hv: String =
+            c.query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha]).await.unwrap().get(0);
         assert_eq!(hv, "0.9.0-r", "a reinstall under another version updates the history");
     });
 }
@@ -4473,7 +4818,9 @@ fn a_reinstall_under_another_version_updates_the_history() {
 /// key; packages missing after an update are fetched from the registry, the start not waiting.
 #[test]
 fn module_packages_are_checked_at_every_start() {
-    use i3cm_server::install::{fetch_missing_packages, install_with, installed_packages, kept_package, load_model_checked, trust_check, Trust, Verdict, FETCHING};
+    use i3cm_server::install::{
+        FETCHING, Trust, Verdict, fetch_missing_packages, install_with, installed_packages, kept_package, load_model_checked, trust_check,
+    };
     rt().block_on(async {
         let (_, _) = example();
         let db = db_named("mtrust_test");
@@ -4597,7 +4944,8 @@ fn unique_in_room_conflicts_are_reported_by_order_and_decided_at_the_end() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let tag = |local: &str, code: &str| json!({"op": "create", "ref": local, "room": "example", "types": {"example:Label": {"code": code}}});
+        let tag =
+            |local: &str, code: &str| json!({"op": "create", "ref": local, "room": "example", "types": {"example:Label": {"code": code}}});
         // A with w; an order without a conflict answers an empty list
         let (code, v) = e.op("uniqueProbe", json!({"first": [tag("a", "w")]})).await;
         assert_eq!(code, 200, "{v}");
@@ -4606,16 +4954,33 @@ fn unique_in_room_conflicts_are_reported_by_order_and_decided_at_the_end() {
         let count = |e: &Env| {
             let (base, token) = (e.base.clone(), e.token.clone());
             async move {
-                let v: Value = reqwest::Client::new().get(format!("{base}/v1/types/example:Label/objects?limit=50")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+                let v: Value = reqwest::Client::new()
+                    .get(format!("{base}/v1/types/example:Label/objects?limit=50"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
                 v.as_array().unwrap().len()
             }
         };
         assert_eq!(count(&e).await, 1);
         // B with w, then A changed in a second call: the first call names A, the order passes
-        let (code, v) = e.op("uniqueProbe", json!({"first": [tag("b", "w")], "second": [{"op": "update", "id": a, "types": {"example:Label": {"code": "w2"}}}]})).await;
+        let (code, v) = e
+            .op(
+                "uniqueProbe",
+                json!({"first": [tag("b", "w")], "second": [{"op": "update", "id": a, "types": {"example:Label": {"code": "w2"}}}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let c = &v["first"]["conflicts"][0];
-        assert_eq!((c["error_id"].as_str(), c["id"].as_str(), c["type"].as_str(), c["attribute"].as_str()), (Some("integrity.not_unique"), Some(a.as_str()), Some("example:Label"), Some("code")), "{v}");
+        assert_eq!(
+            (c["error_id"].as_str(), c["id"].as_str(), c["type"].as_str(), c["attribute"].as_str()),
+            (Some("integrity.not_unique"), Some(a.as_str()), Some("example:Label"), Some("code")),
+            "{v}"
+        );
         assert!(c["room"].is_string(), "{v}");
         assert_eq!(count(&e).await, 2, "both objects stand");
         // C with w (taken by B now): the module refuses with its own error, nothing written
@@ -4639,11 +5004,19 @@ fn a_data_source_only_reads_and_what_it_calls_inherits_that() {
         let (code, v) = e.op("noteData", json!({})).await;
         assert_eq!((code, v["read"].as_bool()), (200, Some(true)), "reading works: {v}");
         let (code, v) = e.op("noteData", json!({"write": true})).await;
-        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("module.read_only"), Some("data source")), "{v}");
+        assert_eq!(
+            (code, v["error_id"].as_str(), v["params"]["reason"].as_str()),
+            (400, Some("module.read_only"), Some("data source")),
+            "{v}"
+        );
         let (code, v) = e.op("sourceCallsWriter", json!({})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "the callee inherits the read-only handle: {v}");
         let (code, v) = e.op("callNoteData", json!({})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "called from a writing operation, it still only reads: {v}");
+        assert_eq!(
+            (code, v["error_id"].as_str()),
+            (400, Some("module.read_only")),
+            "called from a writing operation, it still only reads: {v}"
+        );
         assert!(!e.notes().await.iter().any(|n| n.contains("data source")), "nothing written");
         // an ordinary operation still writes
         let (code, v) = e.op("addNote", json!({"title": "plain"})).await;
@@ -4678,27 +5051,61 @@ fn a_schedule_runs_on_demand_in_development_tenants_only() {
         assert_eq!(code, 200, "{v}");
         let carrier = v["identity"].as_str().unwrap().to_string();
         let c = e.store.client().await.unwrap();
-        let row = c.query_one("SELECT account, tool FROM txn WHERE tenant_id=$1 AND tool LIKE 'schedule run by %' ORDER BY id DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
+        let row = c
+            .query_one(
+                "SELECT account, tool FROM txn WHERE tenant_id=$1 AND tool LIKE 'schedule run by %' ORDER BY id DESC LIMIT 1",
+                &[&dev.tenant],
+            )
+            .await
+            .unwrap();
         let (account, tool): (uuid::Uuid, String) = (row.get(0), row.get(1));
         assert_eq!(account.to_string(), carrier, "it runs as the module's carrier");
         assert_eq!(tool, format!("schedule run by {}", dev.admin_account), "the audit names who asked");
         assert!(v["result"]["id"].is_string(), "the operation ran and wrote its note: {v}");
-        let row = c.query_one("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action='schedule_run' ORDER BY txn DESC LIMIT 1", &[&dev.tenant]).await.unwrap();
-        assert_eq!((row.get::<_, uuid::Uuid>(0), row.get::<_, Option<String>>(1)), (dev.admin_account, Some(carrier.clone())), "the caller as an account in the audit trail");
+        let row = c
+            .query_one(
+                "SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action='schedule_run' ORDER BY txn DESC LIMIT 1",
+                &[&dev.tenant],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (row.get::<_, uuid::Uuid>(0), row.get::<_, Option<String>>(1)),
+            (dev.admin_account, Some(carrier.clone())),
+            "the caller as an account in the audit trail"
+        );
         assert!(v["result"].get("_written").is_none(), "the module's answer, without the kernel's report: {v}");
         // a run of the same schedule in progress (its generator row held): refused, not run twice
         e.store.reconcile_module_generators(dev.tenant).await.unwrap();
         let mut hold = e.store.client().await.unwrap();
         let tx = hold.transaction().await.unwrap();
-        tx.query_one("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module='example' AND name='schedule:tick' FOR UPDATE", &[&dev.tenant]).await.unwrap();
+        tx.query_one(
+            "SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module='example' AND name='schedule:tick' FOR UPDATE",
+            &[&dev.tenant],
+        )
+        .await
+        .unwrap();
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("module.schedule_running")), "{v}");
         tx.rollback().await.unwrap();
         // a deactivated carrier does not run
-        c.execute("UPDATE t_base_account SET deactivated=true WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
+        c.execute(
+            "UPDATE t_base_account SET deactivated=true WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+            &[&dev.tenant, &account],
+        )
+        .await
+        .unwrap();
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), dev.token.clone()).await;
-        assert!(code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")), "{code} {v}");
-        c.execute("UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
+        assert!(
+            code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")),
+            "{code} {v}"
+        );
+        c.execute(
+            "UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+            &[&dev.tenant, &account],
+        )
+        .await
+        .unwrap();
         // an account that does not administer the tenant may not (the carrier itself here)
         let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
@@ -4761,9 +5168,21 @@ fn a_tenant_not_yet_synced_answers_503_and_is_synced_first() {
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error_id"], "tenant.syncing", "{v}");
         // writes and module operations wait as well
-        let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/modules/example/ops/greet"))
+            .bearer_auth(&e.token)
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 503);
-        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&e.token).json(&json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]})).send().await.unwrap();
+        let r = http
+            .post(format!("http://{addr}/v1/orders"))
+            .bearer_auth(&e.token)
+            .json(&json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "t"}}}]}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status().as_u16(), 503);
         // the self-description answers meanwhile
         for path in ["/v1/catalog", "/v1/types", "/v1/modules", "/v1/me"] {
@@ -4800,11 +5219,15 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "held-run"}}})).await;
+        let (code, g) = e
+            .post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "held-run"}}}))
+            .await;
         assert_eq!(code, 200, "{g}");
         let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid])
+            .await
+            .unwrap();
         // the module's upgrade did not run in this tenant
         c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
         for _ in 0..4 {
@@ -4829,33 +5252,61 @@ fn scheduler_skips_an_inactive_module_without_failing() {
     rt().block_on(async {
         let e = Env::new().await;
         e.activate().await;
-        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}})).await;
+        let (code, g) = e
+            .post(
+                "/v1/generators",
+                json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}}),
+            )
+            .await;
         assert_eq!(code, 200, "{g}");
         let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
         // one pass while active: the module's schedules become generators
         e.rt.tick("one").await.unwrap();
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid])
+            .await
+            .unwrap();
         let active = c.query("DELETE FROM module_active WHERE tenant_id=$1 AND name='example' RETURNING *", &[&e.tenant]).await.unwrap();
         assert_eq!(active.len(), 1);
         for _ in 0..4 {
             e.rt.tick("one").await.unwrap();
         }
-        let state: (String, i32) = c.query_one("SELECT state, failures FROM generator WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.map(|r| (r.get(0), r.get(1))).unwrap();
+        let state: (String, i32) = c
+            .query_one("SELECT state, failures FROM generator WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid])
+            .await
+            .map(|r| (r.get(0), r.get(1)))
+            .unwrap();
         assert_eq!(state, ("active".to_string(), 0));
         // the module's schedules are kept while it is inactive
-        let kept: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND module='example' AND name LIKE 'schedule:%'", &[&e.tenant]).await.unwrap().get(0);
+        let kept: i64 = c
+            .query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND module='example' AND name LIKE 'schedule:%'", &[&e.tenant])
+            .await
+            .unwrap()
+            .get(0);
         let declared = e.store.model.catalog.modules.iter().find(|m| m.name == "example").unwrap().schedules.len() as i64;
         assert_eq!(kept, declared);
         assert!(!e.notes().await.iter().any(|n| n == "inactive-run"));
         // the skipped occurrences are closed as such: none stays open to pile up
-        let open: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NULL", &[&e.tenant, &gid]).await.unwrap().get(0);
+        let open: i64 = c
+            .query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NULL", &[&e.tenant, &gid])
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(open, 0);
-        let skipped: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND result='skipped'", &[&e.tenant, &gid]).await.unwrap().get(0);
+        let skipped: i64 = c
+            .query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND result='skipped'", &[&e.tenant, &gid])
+            .await
+            .unwrap()
+            .get(0);
         assert!(skipped >= 1, "{skipped}");
         // active again: the next occurrence runs
         c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'example')", &[&e.tenant]).await.unwrap();
-        c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &gid]).await.unwrap();
+        c.execute(
+            "INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING",
+            &[&e.tenant, &gid],
+        )
+        .await
+        .unwrap();
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.iter().filter(|n| *n == "inactive-run").count(), 1);
     });
@@ -4920,11 +5371,16 @@ fn a_lifecycle_module_reaching_another_pending_one_is_synced_after_it() {
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": guide["id"]}]})).await;
         assert_eq!(code, 200, "{v}");
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name IN ('example', 'twin')", &[&e.tenant]).await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name IN ('example', 'twin')", &[&e.tenant])
+            .await
+            .unwrap();
         let s = e.store.sync_modules(e.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
         let versions: Vec<(String, Option<String>)> = c
-            .query("SELECT name, version FROM module_version WHERE tenant_id=$1 AND name IN ('example', 'twin') ORDER BY name", &[&e.tenant])
+            .query(
+                "SELECT name, version FROM module_version WHERE tenant_id=$1 AND name IN ('example', 'twin') ORDER BY name",
+                &[&e.tenant],
+            )
             .await
             .unwrap()
             .iter()
@@ -4959,12 +5415,19 @@ fn a_module_whose_sync_failed_is_held_also_without_a_lifecycle_failure() {
         let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
         assert_eq!(err.error_id, "profile.foreign_room", "{err:?}");
         let (addr, _t) = serve_with(store.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&e.token).json(&json!({"name": "x"})).send().await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/modules/example/ops/greet"))
+            .bearer_auth(&e.token)
+            .json(&json!({"name": "x"}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let v: Value = r.json().await.unwrap();
         assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
         // the tenant itself is open
-        let r = reqwest::Client::new().get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&e.token).send().await.unwrap();
+        let r =
+            reqwest::Client::new().get(format!("http://{addr}/v1/types/example:Note/objects")).bearer_auth(&e.token).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
     });
 }
@@ -5092,7 +5555,12 @@ fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
         c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap();
         // held after an earlier failed sync of this catalog
         let catalog: String = c.query_one("SELECT catalog FROM tenant_sync WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
-        c.execute("INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,'twin','example.setup_refused')", &[&e.tenant, &catalog]).await.unwrap();
+        c.execute(
+            "INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,'twin','example.setup_refused')",
+            &[&e.tenant, &catalog],
+        )
+        .await
+        .unwrap();
         let (code, v) = e.post("/v1/modules/twin/ops/greet", json!({"name": "x"})).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("module.upgrade_pending")), "{v}");
         let s = e.store.sync_modules(e.tenant).await.unwrap();
@@ -5100,7 +5568,8 @@ fn a_held_module_whose_upgrade_reaches_its_own_hooks_recovers() {
         assert!(s.changes.iter().any(|c| c == "twin: released after an earlier failed sync"), "{s:?}");
         let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(held, 0);
-        let version: Option<String> = c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
+        let version: Option<String> =
+            c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='twin'", &[&e.tenant]).await.unwrap().get(0);
         assert_eq!(version.as_deref(), Some("1.1.0"));
         let (code, v) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=guide").await;
         assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
@@ -5147,7 +5616,8 @@ fn a_requested_tenant_is_synced_ahead_of_the_background_pass() {
         assert_eq!(all.len(), order.len(), "the pass waited for its own tenants: {all:?}");
         // the order of the syncs (each records the start of its locked transaction): the first
         // tenant of the pass, held at the lock, then the requested one
-        let synced: Vec<uuid::Uuid> = c.query("SELECT tenant_id FROM tenant_sync ORDER BY synced_at", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let synced: Vec<uuid::Uuid> =
+            c.query("SELECT tenant_id FROM tenant_sync ORDER BY synced_at", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
         assert_eq!(synced.len(), order.len());
         let at = synced.iter().position(|t| *t == last).unwrap();
         assert_eq!((synced[0], at), (order[0], 1), "the requested tenant came right after the one under way");
@@ -5189,7 +5659,8 @@ fn a_statement_error_holds_the_module_and_a_database_fault_keeps_the_tenant_clos
         let err = s.failed.iter().find(|e| e.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
         assert_eq!(err.params.get("sqlstate"), Some(&json!("23514")), "{err:?}");
         assert!(y.tenant_synced(t).await.unwrap(), "the tenant opens");
-        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
+        let held: i64 =
+            c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
         assert_eq!(held, 1);
         // a fault of the database: the sync fails as a whole
         c.execute("UPDATE test_refuse SET code='53300'", &[]).await.unwrap();
@@ -5449,7 +5920,8 @@ fn a_failing_take_back_is_counted_as_reclaiming() {
         let mut seen = false;
         for _ in 0..200 {
             let st = x.sync_status();
-            let flagged = st["failing"].as_array().is_some_and(|f| f.iter().any(|e| e["tenant"] == json!(t) && e["reclaiming"] == json!(true)));
+            let flagged =
+                st["failing"].as_array().is_some_and(|f| f.iter().any(|e| e["tenant"] == json!(t) && e["reclaiming"] == json!(true)));
             if st["reclaiming"] == json!(1) && flagged {
                 seen = true;
                 break;
@@ -5512,7 +5984,14 @@ fn instances_register_with_distinct_generations_after_a_restored_sequence() {
 async fn upload_as(e: &Env, token: &str, bytes: &[u8]) -> String {
     let r = e.http.post(format!("{}/v1/upload-tokens", e.base)).bearer_auth(token).send().await.unwrap();
     let t: Value = r.json().await.unwrap();
-    let r = e.http.post(format!("{}?single=1", t["url"].as_str().unwrap())).header("authorization", format!("Upload {}", t["token"].as_str().unwrap())).body(bytes.to_vec()).send().await.unwrap();
+    let r = e
+        .http
+        .post(format!("{}?single=1", t["url"].as_str().unwrap()))
+        .header("authorization", format!("Upload {}", t["token"].as_str().unwrap()))
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
     v["ticket"].as_str().unwrap().to_string()
@@ -5559,7 +6038,7 @@ fn a_carrier_attaches_a_ticket_its_caller_passed_in() {
 /// A modules directory with the example module's code and the signed worker `mdplain`, plus an
 /// unsigned worker that runs tools (`ocr-probe`, development trust).
 fn modules_with_workers(tag: &str) -> PathBuf {
-    use i3cm_server::install::{install_worker, Trust};
+    use i3cm_server::install::{Trust, install_worker};
     let (work, key, signed, _) = worker_packages().clone();
     let (_, ex) = example().clone();
     let mods = work.join(format!("modules-{tag}-{}", uuid::Uuid::new_v4()));
@@ -5570,7 +6049,11 @@ fn modules_with_workers(tag: &str) -> PathBuf {
     install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
     let tooldir = work.join(format!("ocr-probe-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tooldir).unwrap();
-    std::fs::write(tooldir.join("worker.json"), r#"{"name": "ocr-probe", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": ["ocrmypdf"]}"#).unwrap();
+    std::fs::write(
+        tooldir.join("worker.json"),
+        r#"{"name": "ocr-probe", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": ["ocrmypdf"]}"#,
+    )
+    .unwrap();
     let o = Command::new("node")
         .arg(root().join("tools/typecat/pack.mjs"))
         .arg("worker")
@@ -5583,7 +6066,8 @@ fn modules_with_workers(tag: &str) -> PathBuf {
         .output()
         .unwrap();
     assert!(o.status.success());
-    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true }).unwrap();
+    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true })
+        .unwrap();
     mods
 }
 
@@ -5688,9 +6172,14 @@ fn module_code_runs_a_worker_in_the_order() {
         let e = Env::with_dir(&example().0, &db_url(), &mods).await;
         e.activate().await;
         let md = "# Title\n\nSome text for the document, long enough to count.\n";
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
             {"op": "create", "ref": "s", "types": {"example:Doc": {"name": "src"}}},
-            {"op": "text", "id": "s", "textType": "example:md", "content": md}]})).await;
+            {"op": "text", "id": "s", "textType": "example:md", "content": md}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let src = v["created"]["s"].as_str().unwrap().to_string();
         let input = json!([{"name": "md", "object": src}]);
@@ -5708,7 +6197,10 @@ fn module_code_runs_a_worker_in_the_order() {
         // limits
         let started = std::time::Instant::now();
         let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"spin": true}}})).await;
-        assert!(code >= 400 && (v["error_id"] == "worker.timeout" || v["error_id"] == "module.timeout" || v["error_id"] == "module.trap"), "{code} {v}");
+        assert!(
+            code >= 400 && (v["error_id"] == "worker.timeout" || v["error_id"] == "module.timeout" || v["error_id"] == "module.trap"),
+            "{code} {v}"
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped by the deadline");
         let (code, v) = e.op("makeDoc", json!({"inputs": input, "task": {"probe": {"allocMiB": 300}}})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("worker.out_of_memory")), "{v}");
@@ -5729,15 +6221,19 @@ fn module_code_runs_a_worker_in_the_order() {
         // an input the caller cannot read: another tenant's object
         let other = Env::with_dir(&example().0, &db_url(), &mods).await;
         other.activate().await;
-        let (code, v) = other.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "x"}}},
-            {"op": "text", "id": "s", "textType": "example:md", "content": "# secret"}]})).await;
+        let (code, v) = other
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Doc": {"name": "x"}}},
+            {"op": "text", "id": "s", "textType": "example:md", "content": "# secret"}]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let foreign = v["created"]["s"].as_str().unwrap().to_string();
         let (code, v) = e.op("makeDoc", json!({"inputs": [{"name": "md", "object": foreign}], "task": {}})).await;
         assert_eq!(code, 404, "{v}");
     });
 }
-
 
 /// Precompiled workers: compiled once per package and wasmtime, kept on the modules volume with
 /// the instance's HMAC and taken from there at the next start; gone when the trust is withdrawn.
@@ -5757,7 +6253,8 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     let load = |t: &i3cm_wasm::worker::WorkerTrust| i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap();
     let cache = mods.join("workers/.cache");
     let files = |d: &Path| {
-        let mut v: Vec<String> = std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        let mut v: Vec<String> =
+            std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
         v.sort();
         v
     };
@@ -5831,7 +6328,10 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     drop(load(&with_key(&trusted)));
     assert!(!files(&cache).contains(&unused), "unused for an hour: removed: {:?}", files(&cache));
     let engine = cwasm()[0].split_once('-').unwrap().1.to_string();
-    let md_sha = serde_json::from_slice::<Value>(&std::fs::read(mods.join("workers/mdplain/installed.json")).unwrap()).unwrap()["sha256"].as_str().unwrap().to_string();
+    let md_sha = serde_json::from_slice::<Value>(&std::fs::read(mods.join("workers/mdplain/installed.json")).unwrap()).unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let md_file = format!("{md_sha}-{engine}");
     // a hit marks the file as used: a file another live process loaded survives this process's
     // prune although this process does not use it (here: mdplain set aside for the second load)
@@ -5993,7 +6493,11 @@ fn settings_are_the_persons_own_objects() {
         let (code, all) = call(&e, Method::GET, &t1, "/v1/settings", None).await;
         assert_eq!(code, 200, "{all}");
         let entry = all.as_array().unwrap().iter().find(|x| x["module"] == "example").cloned().unwrap();
-        assert_eq!((entry["type"].as_str(), entry["version"].as_i64(), entry["id"].is_null()), (Some("example:Settings"), Some(0), true), "{entry}");
+        assert_eq!(
+            (entry["type"].as_str(), entry["version"].as_i64(), entry["id"].is_null()),
+            (Some("example:Settings"), Some(0), true),
+            "{entry}"
+        );
         assert_eq!(entry["values"], json!({}));
         let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/nothing", None).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("settings.no_type")), "{v}");
@@ -6007,44 +6511,86 @@ fn settings_are_the_persons_own_objects() {
         let first = v["version"].as_i64().unwrap();
         assert!(first > 0, "{v}");
         assert_eq!(v["values"]["notify"], true, "{v}");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"signature": "Kind regards"}, "expectVersion": first}))).await;
+        let (code, v) = call(
+            &e,
+            Method::PUT,
+            &t1,
+            "/v1/settings/example",
+            Some(json!({"values": {"signature": "Kind regards"}, "expectVersion": first})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["id"].as_str(), Some(id.as_str()), "the same object: {v}");
         assert!(v["version"].as_i64().unwrap() > first, "{v}");
-        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("Kind regards")), "{v}");
+        assert_eq!(
+            (v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()),
+            (Some(true), Some("Kind regards")),
+            "{v}"
+        );
         let (code, h) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}/versions"), None).await;
         assert_eq!(code, 200, "the person reads the history: {h}");
         // a value that does not fit the type, an old version
         let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
         assert!((400..500).contains(&code), "{code} {v}");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}, "expectVersion": first}))).await;
+        let (code, v) =
+            call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}, "expectVersion": first}))).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
         // the same object through the object API, an order, the list of its type and the mount
         let (code, v) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}"), None).await;
         assert_eq!(code, 200, "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": false}}}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": false}}}]})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
         assert_eq!((code, v["values"]["notify"].as_bool()), (200, Some(false)), "{v}");
         let (code, v) = call(&e, Method::GET, &t1, "/v1/types/example:Settings/objects", None).await;
         assert_eq!(code, 200, "{v}");
         assert!(v.to_string().contains(&id), "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+        let (code, v) =
+            call(&e, Method::POST, &t1, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
         assert_eq!((code, v["status"].as_i64()), (200, Some(0)), "{v}");
         // one object per module, only settings in the room
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Settings": {}}}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Settings": {}}}]})),
+        )
+        .await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.exists")), "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Note": {"title": "mine"}}}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Note": {"title": "mine"}}}]})),
+        )
+        .await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("personal.type_not_allowed")), "{v}");
         // nobody else: another person, the tenant administrator (a guardian)
         for (who, token) in [("another person", t2.as_str()), ("the administrator", e.token.as_str())] {
             let (code, v) = call(&e, Method::GET, token, &format!("/v1/objects/{id}"), None).await;
             assert_eq!(code, 404, "{who}: {v}");
-            let (code, v) = call(&e, Method::POST, token, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": true}}}]}))).await;
+            let (code, v) = call(
+                &e,
+                Method::POST,
+                token,
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": true}}}]})),
+            )
+            .await;
             assert!((400..500).contains(&code), "{who}: {code} {v}");
             let (code, v) = call(&e, Method::GET, token, "/v1/types/example:Settings/objects", None).await;
             assert!(code != 200 || !v.to_string().contains(&id), "{who}: {v}");
-            let (code, v) = call(&e, Method::POST, token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+            let (code, v) =
+                call(&e, Method::POST, token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
             assert!(code != 200 || v["status"] != 0, "{who}: {v}");
             let (code, v) = call(&e, Method::GET, token, "/v1/settings/example", None).await;
             assert_eq!(code, 200, "{v}");
@@ -6056,7 +6602,9 @@ fn settings_are_the_persons_own_objects() {
         // lists of the type, with a filter and in the mount
         let ls = |token: String| {
             let e = &e;
-            async move { call(e, Method::POST, &token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", "/_type/example:Settings"]}))).await }
+            async move {
+                call(e, Method::POST, &token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", "/_type/example:Settings"]}))).await
+            }
         };
         let (code, v) = ls(e.token.clone()).await;
         assert_eq!(code, 200, "{v}");
@@ -6078,7 +6626,8 @@ fn settings_are_the_persons_own_objects() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "someone else learns nothing of the room: {v}");
         let (code, v) = e.post("/v1/assignments", json!({"profile": "base:self", "carrier": p1})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "outside"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "outside"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let note = v["created"]["n"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "place", "id": note, "room": room}]})).await;
@@ -6089,7 +6638,10 @@ fn settings_are_the_persons_own_objects() {
         assert!(code >= 400, "{v}");
         let c = e.store.client().await.unwrap();
         let placed: i64 = c
-            .query_one("SELECT count(*) FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(&id).unwrap()])
+            .query_one(
+                "SELECT count(*) FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &uuid::Uuid::parse_str(&id).unwrap()],
+            )
             .await
             .unwrap()
             .get(0);
@@ -6105,17 +6657,34 @@ fn settings_are_the_persons_own_objects() {
         // the room and the settings end with the account
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p1}]})).await;
         assert_eq!(code, 200, "{v}");
-        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        let rooms: i64 = c
+            .query_one(
+                "SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2",
+                &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(rooms, 1, "kept until the account is purged");
         for gone in [&id, &room] {
             let live: i64 = c
-                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .query_one(
+                    "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                    &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()],
+                )
                 .await
                 .unwrap()
                 .get(0);
             assert_eq!(live, 0, "{gone} ended with the account");
         }
-        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        let grants: i64 = c
+            .query_one(
+                "SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2",
+                &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(grants, 0, "the assignment of base:self ended too");
         assert!(e.store.room_grant_mismatches(e.tenant).await.unwrap().is_empty());
         // purging the account takes the room and everything that lay there along
@@ -6124,10 +6693,21 @@ fn settings_are_the_persons_own_objects() {
         let ids = r["purged"]["ids"].to_string();
         assert!(ids.contains(&id) && ids.contains(&room), "{r}");
         for gone in [&p1, &id, &room] {
-            let n: i64 = c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()]).await.unwrap().get(0);
+            let n: i64 = c
+                .query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
             assert_eq!(n, 0, "{gone} purged");
         }
-        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        let rooms: i64 = c
+            .query_one(
+                "SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2",
+                &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(rooms, 0);
     });
 }
@@ -6150,7 +6730,8 @@ fn writing_settings_is_one_transaction_and_takes_turns() {
         let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
         assert!((400..500).contains(&code), "{code} {v}");
         assert!(room(t1.clone()).await.is_null(), "a refused first write leaves no room");
-        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
+        let (code, v) =
+            call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
         assert!(room(t1.clone()).await.is_null());
         // two first writes at once
@@ -6158,17 +6739,25 @@ fn writing_settings_is_one_transaction_and_takes_turns() {
             let e = &e;
             async move { call(e, Method::PUT, &token, "/v1/settings/example", Some(body)).await }
         };
-        let (a, b) = tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
+        let (a, b) =
+            tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
         assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
         assert_eq!(a.1["id"], b.1["id"], "one object");
         let (_, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
-        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("s")), "both writes kept: {v}");
+        assert_eq!(
+            (v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()),
+            (Some(true), Some("s")),
+            "both writes kept: {v}"
+        );
         // null clears a value, the others stay
         let (code, v) = put(t1.clone(), json!({"values": {"signature": null}})).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((v["values"]["notify"].as_bool(), v["values"].get("signature").is_none_or(Value::is_null)), (Some(true), true), "{v}");
         let (_, t2) = person(&e, &format!("put-b-{n}"), &[]).await;
-        let (a, b) = tokio::join!(put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})), put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0})));
+        let (a, b) = tokio::join!(
+            put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})),
+            put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0}))
+        );
         let mut codes = [(a.0, a.1["error_id"].as_str().map(str::to_string)), (b.0, b.1["error_id"].as_str().map(str::to_string))];
         codes.sort();
         assert_eq!(codes, [(200, None), (409, Some("version.changed".to_string()))], "{a:?} {b:?}");
@@ -6183,15 +6772,23 @@ fn settings_catalog() -> PathBuf {
         cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
             "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
-        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
+        cat["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
             "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false}));
         let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
         ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}));
         ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}));
-        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        ex["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
         let refs = cat["references"].as_array_mut().unwrap();
-        refs.push(json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
-            "target": {"type": "example:Label", "end": "unitMembers", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(
+            json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
+            "target": {"type": "example:Label", "end": "unitMembers", "min": 0, "max": null}, "partOf": true, "ordered": false}),
+        );
         refs.push(json!({"name": "example:Settings.whole", "holder": {"type": "example:Settings", "end": "whole", "min": 0, "max": 1},
             "target": {"type": "example:Note", "end": "settingsParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
         refs.push(json!({"name": "example:Note.ofSettings", "holder": {"type": "example:Note", "end": "ofSettings", "min": 0, "max": 1},
@@ -6234,22 +6831,54 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
         let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": second}))).await;
         assert!((400..500).contains(&code), "another module's settings: {code} {v}");
         // parts cross no boundary: settings into the tree, a note into the person's room
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "a whole"}}}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "a whole"}}}]})),
+        )
+        .await;
         assert_eq!(code, 200, "{v}");
         let note = v["created"]["n"].as_str().unwrap().to_string();
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Settings.whole", "from": own, "to": note}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "link", "reference": "example:Settings.whole", "from": own, "to": note}]})),
+        )
+        .await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Note.ofSettings", "from": note, "to": own}]}))).await;
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [{"op": "link", "reference": "example:Note.ofSettings", "from": note, "to": own}]})),
+        )
+        .await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
-        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [
+        let (code, v) = call(
+            &e,
+            Method::POST,
+            &t1,
+            "/v1/orders",
+            Some(json!({"ops": [
             {"op": "create", "ref": "m", "types": {"example:Note": {"title": "new part"}}},
-            {"op": "link", "reference": "example:Note.ofSettings", "from": "m", "to": own}]}))).await;
+            {"op": "link", "reference": "example:Note.ofSettings", "from": "m", "to": own}]})),
+        )
+        .await;
         assert!((400..500).contains(&code), "{code} {v}");
         // an account that is a part of a label ends with it, its room and settings too
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("unit-{n}")}}}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("unit-{n}")}}}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let label = v["created"]["l"].as_str().unwrap().to_string();
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:PersonAccount.unit", "from": p1, "to": label}]})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:PersonAccount.unit", "from": p1, "to": label}]}))
+            .await;
         assert_eq!(code, 200, "{v}");
         let room = call(&e, Method::GET, &t1, "/v1/settings/example", None).await.1["room"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
@@ -6257,13 +6886,23 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
         let c = e.store.client().await.unwrap();
         for gone in [&p1, &own, &second, &room] {
             let live: i64 = c
-                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .query_one(
+                    "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                    &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()],
+                )
                 .await
                 .unwrap()
                 .get(0);
             assert_eq!(live, 0, "{gone} ended with the label");
         }
-        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        let grants: i64 = c
+            .query_one(
+                "SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2",
+                &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(grants, 0);
     });
 }
@@ -6301,10 +6940,15 @@ fn the_module_configuration_is_one_object_per_tenant() {
         let (code, v) = e.get("/v1/modules/nothing/config").await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("config.no_type")), "{v}");
         // the color scheme: a label will do, a note is refused by the module's hook
-        let (code, v) = e.post("/v1/orders", json!({"ops": [
-            {"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("scheme-{n}")}}},
-            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "not a scheme"}}}
-        ]})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("scheme-{n}")}}},
+                    {"op": "create", "ref": "n", "types": {"example:Note": {"title": "not a scheme"}}}
+                ]}),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let (label, note) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
         let link = |to: &str| json!({"ops": [{"op": "link", "reference": "base:ModuleConfig.colorScheme", "from": cid, "to": to}]});
@@ -6402,7 +7046,11 @@ fn module_code_reads_the_settings_of_the_person_who_asks() {
         let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
         let s = &v["settings"];
-        assert_eq!((s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()), (Some("example"), Some("example:Settings"), Some(0), true), "{v}");
+        assert_eq!(
+            (s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()),
+            (Some("example"), Some("example:Settings"), Some(0), true),
+            "{v}"
+        );
         assert_eq!(s["values"], json!({}), "{v}");
         assert!(s.get("room").is_none(), "{v}");
         assert_eq!(v["asSystem"], "settings.not_person", "the module's carrier: {v}");
@@ -6411,10 +7059,15 @@ fn module_code_reads_the_settings_of_the_person_who_asks() {
         let (id, version) = (v["id"].clone(), v["version"].clone());
         let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!((&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]), (&id, &version, &json!(true)), "{v}");
+        assert_eq!(
+            (&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]),
+            (&id, &version, &json!(true)),
+            "{v}"
+        );
         let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
         assert_eq!(code, 200, "{d}");
-        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        let (code, v) =
+            call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
     });
@@ -6465,7 +7118,10 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
         // the server runs first: the catalog with its checked module code, a serving instance
         let mut model = i3cm_server::load_catalog(&v).unwrap();
         let wasm = std::fs::read(dir.join("example.wasm")).unwrap();
-        model.code.insert("example".into(), i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default(), package: None });
+        model.code.insert(
+            "example".into(),
+            i3cm_core::catalog::ModuleCode { wasm: Some(hex::encode(sha2::Sha256::digest(&wasm))), ui: Default::default(), package: None },
+        );
         let server = Store::connect(&url, model, 8).await.unwrap();
         server.register_instance().await.unwrap();
         let rt = i3cm_server::runtime(&server, dir).unwrap();
@@ -6475,7 +7131,13 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
         let init = cli.init_tenant(&format!("cli-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
         assert!(!server.tenant_synced(init.tenant).await.unwrap(), "the server does not take the command line's record as its own");
-        let stamp = || reqwest::Client::new().post(format!("http://{addr}/v1/modules/example/ops/stamp")).bearer_auth(&init.token).json(&json!({"title": "x"})).send();
+        let stamp = || {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/v1/modules/example/ops/stamp"))
+                .bearer_auth(&init.token)
+                .json(&json!({"title": "x"}))
+                .send()
+        };
         let mut code = 0;
         for _ in 0..300 {
             code = stamp().await.unwrap().status().as_u16();
@@ -6487,7 +7149,11 @@ fn a_tenant_created_on_the_command_line_is_synced_by_the_running_server() {
         }
         assert_eq!(code, 200, "the server synced the tenant and ran the lifecycle hooks");
         let c = server.client().await.unwrap();
-        let version: Option<String> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&init.tenant]).await.unwrap().map(|r| r.get(0));
+        let version: Option<String> = c
+            .query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name='example'", &[&init.tenant])
+            .await
+            .unwrap()
+            .map(|r| r.get(0));
         assert!(version.is_some(), "the activate hooks ran for the installed version");
     });
 }
@@ -6500,7 +7166,13 @@ fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
         let url = db_named("locktimeout_test");
         let x = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-x", |_| {})).unwrap(), 8).await.unwrap();
         let t = x.init_tenant(&format!("lt-{}", uuid::Uuid::new_v4()), "admin").await.unwrap().tenant;
-        let y = Store::connect(&url, i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.2.0"))).unwrap(), 8).await.unwrap();
+        let y = Store::connect(
+            &url,
+            i3cm_server::load_catalog(&example_catalog_variant("lt-y", |ex| ex["version"] = json!("1.2.0"))).unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
         y.set_sync_lock_timeout(1);
         // another container's sync, hanging with the tenant's lock
         let mut hc = x.client().await.unwrap();
@@ -6513,7 +7185,11 @@ fn a_sync_that_cannot_get_the_tenant_lock_in_time_fails_as_a_whole() {
         assert!(!y.tenant_synced(t).await.unwrap(), "the tenant stays closed");
         // waiting for another instance's sync is counted apart: no failure, no strike
         let st = y.sync_status();
-        assert_eq!((st["failing"][0]["failures"].clone(), st["failing"][0]["waits"].clone(), st["failing"][0]["module"].clone()), (json!(0), json!(1), Value::Null), "{st}");
+        assert_eq!(
+            (st["failing"][0]["failures"].clone(), st["failing"][0]["waits"].clone(), st["failing"][0]["module"].clone()),
+            (json!(0), json!(1), Value::Null),
+            "{st}"
+        );
         hold.rollback().await.unwrap();
         y.sync_modules(t).await.unwrap();
         assert!(y.tenant_synced(t).await.unwrap());
@@ -6573,7 +7249,8 @@ fn a_module_that_keeps_failing_the_sync_as_a_whole_is_held_after_three_strikes()
         let s = y.sync_modules(t).await.unwrap();
         assert!(s.failed.iter().any(|e| e.params.get("module") == Some(&json!("example"))), "{s:?}");
         assert!(y.tenant_synced(t).await.unwrap(), "the tenant opens with the module held");
-        let held: i64 = c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
+        let held: i64 =
+            c.query_one("SELECT count(*) FROM module_held WHERE tenant_id=$1 AND module='example'", &[&t]).await.unwrap().get(0);
         assert_eq!(held, 1);
         // a cancelled statement is the module's own at once
         c.execute("UPDATE test_refuse SET code='57014'", &[]).await.unwrap();
@@ -6670,7 +7347,7 @@ fn syncs_of_two_catalogs_do_not_interleave_in_a_tenant() {
 /// start: it is left out with `module.conditions_unsupported`, the other modules load.
 #[test]
 fn a_package_with_conditions_is_left_out_at_start() {
-    use i3cm_server::install::{load_model_checked, Verdict};
+    use i3cm_server::install::{Verdict, load_model_checked};
     let dir = std::env::temp_dir().join(format!("i3cm-cond-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut part: Value = serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap()).unwrap();
@@ -6792,7 +7469,11 @@ fn built_in_key_is_the_key_of_i3cm_org() {
     // operator keys (command line, list, file) add to it, never replace it
     let shipped = std::fs::read_to_string(root().join("deploy/keys/i3cm-org.pub")).unwrap();
     let own = "11".repeat(32);
-    for t in [Trust::build(&shipped, std::slice::from_ref(&own), "", None, false), Trust::build(&shipped, &[], &own, None, false), Trust::build(&shipped, &[], "", Some(&format!("{own}\n")), false)] {
+    for t in [
+        Trust::build(&shipped, std::slice::from_ref(&own), "", None, false),
+        Trust::build(&shipped, &[], &own, None, false),
+        Trust::build(&shipped, &[], "", Some(&format!("{own}\n")), false),
+    ] {
         assert_eq!(t.keys.len(), 2, "{:?}", t.keys);
         assert!(t.keys.contains(&I3CM_ORG_KEY.to_string()) && t.keys.contains(&own));
     }
@@ -6856,7 +7537,10 @@ fn unsigned_packages_need_both_switches() {
     let o = run(&both, &["worker", "install", &unsigned]);
     assert!(o.status.success(), "{}", stderr(&o));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert!(v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES"))), "{v}");
+    assert!(
+        v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES"))),
+        "{v}"
+    );
     assert!(mods.join("workers/mdplain").is_dir());
 }
 
@@ -6873,7 +7557,9 @@ fn module_code_is_precompiled_once() {
         let trust = i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() };
         let cache = dir.join(".cache");
         let cwasm = || {
-            let mut v: Vec<String> = std::fs::read_dir(&cache).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect()).unwrap_or_default();
+            let mut v: Vec<String> = std::fs::read_dir(&cache)
+                .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect())
+                .unwrap_or_default();
             v.sort();
             v
         };
@@ -6912,7 +7598,7 @@ fn module_code_is_precompiled_once() {
 #[test]
 fn operator_route_and_module_install_follow_both_switches() {
     rt().block_on(async {
-        use i3cm_server::install::{install_with, unsigned_switches, Trust};
+        use i3cm_server::install::{Trust, install_with, unsigned_switches};
         let (_, _) = example();
         let db = db_named("pkg_switches");
         let root = root();
@@ -6925,7 +7611,14 @@ fn operator_route_and_module_install_follow_both_switches() {
         let wasm = root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm");
         let build = |out: &str, signed: bool| {
             let mut c = Command::new("node");
-            c.arg(&pack).arg(root.join("types")).arg(root.join("examples/example-module")).arg("--wasm").arg(&wasm).args(["--version", "0.6.0", "--out"]).arg(work.join(out)).env_remove("I3CM_SIGNING_KEY");
+            c.arg(&pack)
+                .arg(root.join("types"))
+                .arg(root.join("examples/example-module"))
+                .arg("--wasm")
+                .arg(&wasm)
+                .args(["--version", "0.6.0", "--out"])
+                .arg(work.join(out))
+                .env_remove("I3CM_SIGNING_KEY");
             if signed {
                 c.arg("--key").arg(work.join("signing.pem"));
             }
@@ -6943,16 +7636,35 @@ fn operator_route_and_module_install_follow_both_switches() {
         assert!(!dev_only.allow_unsigned);
         let entry: Value = serde_json::from_slice(&std::fs::read(work.join("foreign/example-0.6.0.json")).unwrap()).unwrap();
         let reg = work.join("registry.json");
-        std::fs::write(&reg, json!({"format": 1, "modules": [{
-            "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
-            "package": foreign.display().to_string(), "signature": format!("{}.sig", foreign.display())
-        }]}).to_string()).unwrap();
+        std::fs::write(
+            &reg,
+            json!({"format": 1, "modules": [{
+                "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+                "package": foreign.display().to_string(), "signature": format!("{}.sig", foreign.display())
+            }]})
+            .to_string(),
+        )
+        .unwrap();
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let store = Store::connect(&db, i3cm_server::load_catalog(&base).unwrap(), 4).await.unwrap();
-        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone(), reload_trust: false };
+        let op = i3cm_server::Operator {
+            token: "x".repeat(40),
+            db_url: db.clone(),
+            catalog: base.clone(),
+            modules_dir: mods.clone(),
+            registry: Some(reg.display().to_string()),
+            trust: dev_only.clone(),
+            reload_trust: false,
+        };
         let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let r = reqwest::Client::new().post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/operator/modules/install"))
+            .bearer_auth("x".repeat(40))
+            .json(&json!({"name": "example", "version": "0.6.0"}))
+            .send()
+            .await
+            .unwrap();
         let code = r.status().as_u16();
         let body = r.text().await.unwrap();
         assert_ne!(code, 200, "{body}");

@@ -2,9 +2,9 @@
 //! plain orders and by module code (one transaction per order, writes go straight in,
 //! any error aborts the whole order).
 
-use crate::context::{db, Ctx};
-use crate::order::{Exec, Op, OrderResult};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::order::{Exec, Op, OrderResult};
 use i3cm_core::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
@@ -84,7 +84,15 @@ pub struct PendingEvent {
 /// The object an operation writes (its id or local name), for counting a skipped one.
 fn op_object(op: &Op) -> Option<String> {
     match op {
-        Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Delete { id } | Op::Freeze { id } | Op::Content { id, .. } | Op::SetContent { id, .. } | Op::Text { id, .. } | Op::SetText { id, .. } => Some(id.clone()),
+        Op::Update { id, .. }
+        | Op::Attach { id, .. }
+        | Op::Detach { id, .. }
+        | Op::Delete { id }
+        | Op::Freeze { id }
+        | Op::Content { id, .. }
+        | Op::SetContent { id, .. }
+        | Op::Text { id, .. }
+        | Op::SetText { id, .. } => Some(id.clone()),
         Op::Link { from, .. } => Some(from.clone()),
         Op::Unlink { id, .. } => Some(id.clone()),
         _ => None,
@@ -132,7 +140,17 @@ impl FrozenGuard {
 /// One line of the audit trail of order `txn`, numbered after the lines it has (operations of
 /// the order write lines too, such as `hide`, beside those of module code).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, txn: i64, depth: i32, module: Option<&str>, function: Option<&str>, identity: Uuid, action: &str, target: Option<&str>) -> Result<()> {
+pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    txn: i64,
+    depth: i32,
+    module: Option<&str>,
+    function: Option<&str>,
+    identity: Uuid,
+    action: &str,
+    target: Option<&str>,
+) -> Result<()> {
     c.execute(
         "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target, on_behalf_of) \
          SELECT $1, $2, coalesce(max(seq), 0) + 1, $3, $4, $5, $6, $7, $8, (SELECT t.on_behalf_of FROM txn t WHERE t.tenant_id=$1 AND t.id=$2) FROM txn_audit WHERE tenant_id=$1 AND txn=$2",
@@ -157,9 +175,7 @@ fn token_settings_sql() -> String {
 /// (the column defaults read these transaction-local settings).
 pub(crate) async fn set_token<C: tokio_postgres::GenericClient>(c: &C, token: Option<Uuid>) -> Result<()> {
     if let Some(t) = token {
-        c.execute(format!("SELECT {}", token_settings_sql()).as_str(), &[&t])
-            .await
-            .map_err(db)?;
+        c.execute(format!("SELECT {}", token_settings_sql()).as_str(), &[&t]).await.map_err(db)?;
     }
     Ok(())
 }
@@ -228,19 +244,24 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false, kernel_off: Default::default(), skip_frozen: false, frozen_skipped: BTreeMap::new(), guards: 0 };
+        let mut s = Session {
+            client: Some(client),
+            txn: 0,
+            state: State::default(),
+            inline_limit,
+            lifecycle: false,
+            kernel_off: Default::default(),
+            skip_frozen: false,
+            frozen_skipped: BTreeMap::new(),
+            guards: 0,
+        };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
         // label (the column defaults read these settings; they end with the transaction)
         let txn: i64 = match ctx.token {
-            Some(t) => c
-                .query_one(
-                    format!("SELECT nextval('txn_seq'), {}", token_settings_sql()).as_str(),
-                    &[&t],
-                )
-                .await
-                .map_err(db)?
-                .get(0),
+            Some(t) => {
+                c.query_one(format!("SELECT nextval('txn_seq'), {}", token_settings_sql()).as_str(), &[&t]).await.map_err(db)?.get(0)
+            }
             None => c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0),
         };
         c.execute(
@@ -301,7 +322,10 @@ impl Session {
 
     pub async fn serialize_tenant(&self, tenant: Uuid) -> Result<()> {
         self.client()
-            .execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq", &[&tenant])
+            .execute(
+                "INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT (tenant_id) DO UPDATE SET seq = tenant_clock.seq",
+                &[&tenant],
+            )
             .await
             .map_err(db)?;
         Ok(())
@@ -317,7 +341,11 @@ impl Session {
             if !self.state.locked.contains(id) {
                 continue;
             }
-            let row = self.client().query_opt("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, id]).await.map_err(db)?;
+            let row = self
+                .client()
+                .query_opt("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, id])
+                .await
+                .map_err(db)?;
             let current: i64 = row.map(|r| r.get(0)).unwrap_or(-1);
             if current != *expected {
                 changed.push((*id, *expected, current));
@@ -368,15 +396,26 @@ impl Session {
             return Ok(FrozenGuard { saved: None });
         }
         let single = match op {
-            Op::Update { id, .. } | Op::Attach { id, .. } | Op::Detach { id, .. } | Op::Content { id, .. } | Op::SetContent { id, .. } | Op::Text { id, .. } | Op::SetText { id, .. } => Some(id.as_str()),
-            Op::Create { same_whole_as: None, .. } | Op::Place { .. } | Op::Remove { .. } | Op::Hide { .. } | Op::Unhide { .. } => return Ok(FrozenGuard { saved: None }),
+            Op::Update { id, .. }
+            | Op::Attach { id, .. }
+            | Op::Detach { id, .. }
+            | Op::Content { id, .. }
+            | Op::SetContent { id, .. }
+            | Op::Text { id, .. }
+            | Op::SetText { id, .. } => Some(id.as_str()),
+            Op::Create { same_whole_as: None, .. } | Op::Place { .. } | Op::Remove { .. } | Op::Hide { .. } | Op::Unhide { .. } => {
+                return Ok(FrozenGuard { saved: None });
+            }
             _ => None,
         };
         if let Some(id) = single {
             let frozen = match self.resolve_id(id) {
                 Some(u) if !self.state.new_objects.contains(&u) => self
                     .client()
-                    .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND frozen", &[&ctx.tenant, &u])
+                    .query_opt(
+                        "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND frozen",
+                        &[&ctx.tenant, &u],
+                    )
                     .await
                     .map_err(db)?
                     .is_some(),
@@ -402,9 +441,18 @@ impl Session {
                 self.client().batch_execute("ROLLBACK TO SAVEPOINT frozen_skip; RELEASE SAVEPOINT frozen_skip").await.map_err(db)?;
                 self.state = *state;
                 self.txn = txn;
-                let id = e.params.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).or_else(|| op_object(op).and_then(|x| self.resolve_id(&x)));
+                let id = e
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                    .or_else(|| op_object(op).and_then(|x| self.resolve_id(&x)));
                 let key = match id {
-                    Some(id) => crate::read::types_of(self.client(), ctx.tenant, id, None).await?.into_iter().find(|(_, implied)| !implied).map(|(t, _)| t),
+                    Some(id) => crate::read::types_of(self.client(), ctx.tenant, id, None)
+                        .await?
+                        .into_iter()
+                        .find(|(_, implied)| !implied)
+                        .map(|(t, _)| t),
                     None => None,
                 };
                 *self.frozen_skipped.entry(key.unwrap_or_else(|| "*".into())).or_default() += 1;
@@ -474,7 +522,31 @@ impl Session {
         self.txn = ex.txn;
         let created = ex.new_objects.difference(&before).next().copied();
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
-        self.state = State { marked, staged, freed: freed_before, events, answer, local: ex.local, new_objects: ex.new_objects, touched: ex.touched, ends: ex.ends, detached: ex.detached, links: ex.links, unlinked: ex.unlinked, admin_before, warnings: ex.warnings, promote: ex.promote, locked: ex.locked, bumped: ex.bumped, to_freeze: ex.to_freeze, searched: ex.searched, limits_checked: ex.limits_checked, unnamed: ex.unnamed, rules_dirty: true, movements };
+        self.state = State {
+            marked,
+            staged,
+            freed: freed_before,
+            events,
+            answer,
+            local: ex.local,
+            new_objects: ex.new_objects,
+            touched: ex.touched,
+            ends: ex.ends,
+            detached: ex.detached,
+            links: ex.links,
+            unlinked: ex.unlinked,
+            admin_before,
+            warnings: ex.warnings,
+            promote: ex.promote,
+            locked: ex.locked,
+            bumped: ex.bumped,
+            to_freeze: ex.to_freeze,
+            searched: ex.searched,
+            limits_checked: ex.limits_checked,
+            unnamed: ex.unnamed,
+            rules_dirty: true,
+            movements,
+        };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
         // order gets a commit number like any write (caches keyed on it start afresh)
@@ -483,7 +555,9 @@ impl Session {
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
-            Op::Update { id, types } if types.values().any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) => Uuid::parse_str(id).ok(),
+            Op::Update { id, types } if types.values().any(|m| m.get("deactivated") == Some(&serde_json::Value::Bool(true))) => {
+                Uuid::parse_str(id).ok()
+            }
             Op::Delete { id } => Uuid::parse_str(id).ok(),
             _ => None,
         };
@@ -495,7 +569,15 @@ impl Session {
     }
 
     /// One line of the audit trail of this order (module code: who did what at which depth).
-    pub async fn audit(&mut self, ctx: &Ctx, depth: i32, module: Option<&str>, function: Option<&str>, action: &str, target: Option<&str>) -> Result<()> {
+    pub async fn audit(
+        &mut self,
+        ctx: &Ctx,
+        depth: i32,
+        module: Option<&str>,
+        function: Option<&str>,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<()> {
         audit_line(self.client(), ctx.tenant, self.txn, depth, module, function, ctx.me(), action, target).await
     }
 
@@ -507,7 +589,9 @@ impl Session {
         let id = match op {
             Op::Link { reference, .. } => return Ok(reference.starts_with("base:GroupMembership.")),
             // by end, the reference is found from the object: a membership is possible
-            Op::Unlink { reference, end, .. } => return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership."))),
+            Op::Unlink { reference, end, .. } => {
+                return Ok(end.is_some() || reference.as_deref().is_some_and(|r| r.starts_with("base:GroupMembership.")));
+            }
             Op::Delete { id } => return Ok(Uuid::parse_str(id).is_ok()),
             // an assignment of a profile with a block can take the right to grant away
             Op::Create { types, .. } => return Ok(types.contains_key(crate::order::ASSIGNMENT)),
@@ -529,8 +613,7 @@ impl Session {
             return Ok(());
         }
         let lifecycle = self.lifecycle;
-        self.run_exec(store, ctx, ExecTask::Settle(lifecycle))
-            .await?;
+        self.run_exec(store, ctx, ExecTask::Settle(lifecycle)).await?;
         self.state.rules_dirty = false;
         Ok(())
     }
@@ -544,22 +627,14 @@ impl Session {
         ids: &[Uuid],
         mode: crate::order::RulesMode,
     ) -> Result<()> {
-        self.run_exec(store, ctx, ExecTask::Batch(module, ids, mode))
-            .await?;
+        self.run_exec(store, ctx, ExecTask::Batch(module, ids, mode)).await?;
         self.state.rules_dirty = false;
         Ok(())
     }
 
     /// Check the assurances of `module` for the objects `ids` (a rules run).
-    pub(crate) async fn assure_batch(
-        &mut self,
-        store: &Store,
-        ctx: &mut Ctx,
-        module: &str,
-        ids: &[Uuid],
-    ) -> Result<()> {
-        self.run_exec(store, ctx, ExecTask::Assure(module, ids))
-            .await?;
+    pub(crate) async fn assure_batch(&mut self, store: &Store, ctx: &mut Ctx, module: &str, ids: &[Uuid]) -> Result<()> {
+        self.run_exec(store, ctx, ExecTask::Assure(module, ids)).await?;
         self.state.rules_dirty = false;
         Ok(())
     }
@@ -568,15 +643,8 @@ impl Session {
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
-        let (marked, staged, freed, events, answer, admin_before, movements) = (
-            st.marked,
-            st.staged,
-            st.freed,
-            st.events,
-            st.answer,
-            st.admin_before,
-            st.movements,
-        );
+        let (marked, staged, freed, events, answer, admin_before, movements) =
+            (st.marked, st.staged, st.freed, st.events, st.answer, st.admin_before, st.movements);
         let mut ex = Exec {
             store,
             tx: client,
@@ -647,12 +715,12 @@ impl Session {
                 return Err(e);
             }
         }
-        if self.state.rules_dirty {
-            if let Err(e) = self.settle_rules(store, ctx).await {
-                self.discard_staged(store);
-                self.abort().await;
-                return Err(e);
-            }
+        if self.state.rules_dirty
+            && let Err(e) = self.settle_rules(store, ctx).await
+        {
+            self.discard_staged(store);
+            self.abort().await;
+            return Err(e);
         }
         let movements = self.state.movements;
         let st = std::mem::take(&mut self.state);
@@ -688,7 +756,7 @@ impl Session {
                 ends: st.ends,
                 detached: st.detached,
                 links: st.links,
-            unlinked: st.unlinked,
+                unlinked: st.unlinked,
                 inline_limit: self.inline_limit,
                 warnings: vec![],
                 promote: vec![],
@@ -719,7 +787,9 @@ impl Session {
             };
             // the operator tenant keeps a person with `base:operator` (`operator.last`)
             let admin = match admin {
-                Ok(()) if ex.ctx.operator && !ex.ctx.me().is_nil() && wrote => crate::operator::check_last(&**client, &store.model, ex.ctx.tenant).await,
+                Ok(()) if ex.ctx.operator && !ex.ctx.me().is_nil() && wrote => {
+                    crate::operator::check_last(&**client, &store.model, ex.ctx.tenant).await
+                }
                 other => other,
             };
             let res = match admin {
@@ -746,7 +816,10 @@ impl Session {
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
                 let indexed = store.index_written(&**client, ctx, &searched, &pruned, self.txn).await;
-                if let Err(e) = match indexed { Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await, Err(e) => Err(e) } {
+                if let Err(e) = match indexed {
+                    Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await,
+                    Err(e) => Err(e),
+                } {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);
@@ -825,7 +898,9 @@ impl Session {
             let seq = commit_seq(c, ctx.tenant, self.txn).await?;
             // under the tenant's clock row: event numbers follow commit order within the tenant
             if events.len() as i64 >= EVENTS_PER_ORDER {
-                return Err(i3cm_core::BaseError::invalid("order.too_many_events", "the order causes too many filter events").with("limit", EVENTS_PER_ORDER.to_string()).hint("split the order"));
+                return Err(i3cm_core::BaseError::invalid("order.too_many_events", "the order causes too many filter events")
+                    .with("limit", EVENTS_PER_ORDER.to_string())
+                    .hint("split the order"));
             }
             for (i, e) in events.iter().enumerate() {
                 c.execute(

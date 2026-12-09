@@ -137,13 +137,16 @@ impl CredWrite {
             return Ok(());
         }
         let rows = c
-            .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&self.tenant, &want])
+            .query(
+                "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+                &[&self.tenant, &want],
+            )
             .await
             .map_err(db)?;
-        if let Some(txn) = self.txn {
-            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > txn) {
-                return Err(retry(r.get(0)));
-            }
+        if let Some(txn) = self.txn
+            && let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > txn)
+        {
+            return Err(retry(r.get(0)));
         }
         Ok(())
     }
@@ -158,7 +161,12 @@ impl CredWrite {
         let before: String = c.query_one("SELECT current_setting('lock_timeout')", &[]).await.map_err(db)?.get(0);
         let (txn, seq) = clock(c, self.tenant).await?;
         c.execute("SELECT set_config('lock_timeout', $1, true)", &[&before]).await.map_err(db)?;
-        c.execute("INSERT INTO txn (tenant_id, id, account, function, seq) VALUES ($1,$2,$3,$4,$5)", &[&self.tenant, &txn, &self.by, &self.function, &seq]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO txn (tenant_id, id, account, function, seq) VALUES ($1,$2,$3,$4,$5)",
+            &[&self.tenant, &txn, &self.by, &self.function, &seq],
+        )
+        .await
+        .map_err(db)?;
         self.txn = Some(txn);
         Ok(txn)
     }
@@ -179,31 +187,72 @@ impl CredWrite {
 
     /// Create a token or invitation (`t`) with `values` and the hash of its secret (in the object
     /// and in `token_hash`).
-    pub(crate) async fn create<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, hash: &str, values: Map<String, Value>) -> Result<Uuid> {
+    pub(crate) async fn create<C: GenericClient>(
+        &mut self,
+        c: &C,
+        m: &Model,
+        t: &str,
+        hash: &str,
+        values: Map<String, Value>,
+    ) -> Result<Uuid> {
         let id = Uuid::new_v4();
         self.create_with(c, m, t, id, hash, values).await?;
         Ok(id)
     }
 
-    async fn create_with<C: GenericClient>(&mut self, c: &C, m: &Model, t: &str, id: Uuid, hash: &str, mut values: Map<String, Value>) -> Result<()> {
+    async fn create_with<C: GenericClient>(
+        &mut self,
+        c: &C,
+        m: &Model,
+        t: &str,
+        id: Uuid,
+        hash: &str,
+        mut values: Map<String, Value>,
+    ) -> Result<()> {
         values.insert("hash".into(), Value::String(hash.to_string()));
-        let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
+        let account: Uuid = values
+            .get("account")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
         let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
         let park = self.park(c).await?;
         let txn = self.number(c).await?;
         let tenant = self.tenant;
-        c.execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.by, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)", &[&tenant, &id, &park, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object (tenant_id, id, created_by, created_txn) VALUES ($1,$2,$3,$4)", &[&tenant, &id, &self.by, &txn])
+            .await
+            .map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
+        c.execute(
+            "INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) VALUES ($1,$2,$3,'',$4)",
+            &[&tenant, &id, &park, &txn],
+        )
+        .await
+        .map_err(db)?;
         let explicit: BTreeSet<String> = [t.to_string()].into();
         for ty in m.implied_closure_in(&explicit, &Default::default()) {
-            c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &id, &ty, &(ty != t), &txn])
-                .await
-                .map_err(db)?;
+            c.execute(
+                "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,$4,$5)",
+                &[&tenant, &id, &ty, &(ty != t), &txn],
+            )
+            .await
+            .map_err(db)?;
         }
         insert_row(c, m, t, tenant, id, txn, &Value::Object(values)).await?;
-        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)", &[&hash, &tenant, &kind, &id, &account]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)",
+            &[&hash, &tenant, &kind, &id, &account],
+        )
+        .await
+        .map_err(db)?;
         Ok(())
     }
 
@@ -213,7 +262,10 @@ impl CredWrite {
         let tb = type_table(m.require_type(t)?);
         let tenant = self.tenant;
         let Some(cur) = c
-            .query_opt(&format!("SELECT valid_from, to_jsonb(x) FROM {tb} x WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &id])
+            .query_opt(
+                &format!("SELECT valid_from, to_jsonb(x) FROM {tb} x WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                &[&tenant, &id],
+            )
             .await
             .map_err(db)?
         else {
@@ -225,13 +277,25 @@ impl CredWrite {
             o.extend(changes);
         }
         if from == txn {
-            c.execute(&format!("DELETE FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"), &[&tenant, &id, &txn]).await.map_err(db)?;
+            c.execute(&format!("DELETE FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3"), &[&tenant, &id, &txn])
+                .await
+                .map_err(db)?;
         } else {
-            c.execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"), &[&tenant, &id, &txn]).await.map_err(db)?;
+            c.execute(
+                &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                &[&tenant, &id, &txn],
+            )
+            .await
+            .map_err(db)?;
         }
         insert_row(c, m, t, tenant, id, txn, &row).await?;
         c.execute("UPDATE object SET last_txn=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
         Ok(())
     }
 
@@ -268,7 +332,13 @@ impl CredWrite {
 
     /// Revoke the tokens of `tenant` that meet `cond` (on [`TOKENS`] as `t`, parameters from `$2`)
     /// and are not revoked yet; returns how many.
-    pub(crate) async fn revoke_tokens_where<C: GenericClient>(&mut self, c: &C, m: &Model, cond: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> Result<u64> {
+    pub(crate) async fn revoke_tokens_where<C: GenericClient>(
+        &mut self,
+        c: &C,
+        m: &Model,
+        cond: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<u64> {
         let sql = format!("SELECT t.id FROM {TOKENS} t WHERE t.tenant_id=$1 AND t.revoked_at IS NULL AND ({cond})");
         let mut p: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&self.tenant];
         p.extend_from_slice(params);
@@ -306,7 +376,10 @@ pub(crate) async fn note_use<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) ->
 
 /// Where the hash `hash` belongs: tenant, kind (`token` or `invitation`) and object.
 pub(crate) async fn by_hash<C: GenericClient>(c: &C, hash: &str) -> Result<Option<(Uuid, String, Uuid)>> {
-    Ok(c.query_opt("SELECT tenant_id, kind, object_id FROM token_hash WHERE hash=$1", &[&hash]).await.map_err(db)?.map(|r| (r.get(0), r.get(1), r.get(2))))
+    Ok(c.query_opt("SELECT tenant_id, kind, object_id FROM token_hash WHERE hash=$1", &[&hash])
+        .await
+        .map_err(db)?
+        .map(|r| (r.get(0), r.get(1), r.get(2))))
 }
 
 // ---------------------------------------------------------------------- migration
@@ -314,7 +387,9 @@ pub(crate) async fn by_hash<C: GenericClient>(c: &C, hash: &str) -> Result<Optio
 /// A row of the former tables that cannot become an object: kept in `credentials_unmoved` (as it
 /// was, with its hash, never a secret) and logged; it lets nobody in.
 async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &Value, why: &str) -> Result<()> {
-    c.execute("INSERT INTO credentials_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row]).await.map_err(db)?;
+    c.execute("INSERT INTO credentials_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row])
+        .await
+        .map_err(db)?;
     tracing::warn!(tenant = %tenant, kind, id = ?row.get("id"), reason = why, "a row of the former tables could not become an object; kept in credentials_unmoved");
     Ok(())
 }
@@ -441,7 +516,11 @@ impl crate::Store {
     }
 
     pub(crate) async fn rebuild_token_hash_on<C: GenericClient>(&self, c: &C, tenant: Option<Uuid>) -> Result<(u64, u64, u64)> {
-        let have: bool = c.query_one("SELECT to_regclass('t_base_token') IS NOT NULL AND to_regclass('t_base_invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        let have: bool = c
+            .query_one("SELECT to_regclass('t_base_token') IS NOT NULL AND to_regclass('t_base_invitation') IS NOT NULL", &[])
+            .await
+            .map_err(db)?
+            .get(0);
         if !have {
             return Ok((0, 0, 0));
         }
@@ -489,16 +568,28 @@ impl crate::Store {
     async fn migrate_credentials_of<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<usize> {
         // one mover at a time (a start and module syncs in several containers)
         c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))", &[]).await.map_err(db)?;
-        let still: bool = c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        let still: bool =
+            c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
         if !still {
             return Ok(0);
         }
         let m = &self.model;
         let mut w = CredWrite::upgrade(tenant);
         let mut n = 0;
-        let tokens: Vec<(String, Value)> = c.query("SELECT x.hash, to_jsonb(x) FROM token x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-        let invitations: Vec<(String, Value)> =
-            c.query("SELECT x.hash, to_jsonb(x) FROM invitation x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let tokens: Vec<(String, Value)> = c
+            .query("SELECT x.hash, to_jsonb(x) FROM token x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let invitations: Vec<(String, Value)> = c
+            .query("SELECT x.hash, to_jsonb(x) FROM invitation x WHERE x.tenant_id=$1 ORDER BY x.created_at", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         for (hash, v) in &tokens {
             // tables of early versions had no id column
             let id = uuid_of(v, "id").unwrap_or_else(Uuid::new_v4);
@@ -521,7 +612,12 @@ impl crate::Store {
                 ("provisional", Value::Bool(flag(v, "provisional"))),
             ]);
             w.create_with(c, m, TOKEN, id, hash, vals).await?;
-            c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
+            c.execute(
+                "UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2",
+                &[&tenant, &id, v],
+            )
+            .await
+            .map_err(db)?;
             if v.get("last_used").is_some_and(|x| !x.is_null()) {
                 c.execute("INSERT INTO token_use (tenant_id, object_id, last_used) VALUES ($1,$2,(($3::jsonb)->>'last_used')::timestamptz) ON CONFLICT DO NOTHING", &[&tenant, &id, v])
                     .await
@@ -559,7 +655,12 @@ impl crate::Store {
                     .await
                     .map_err(db)?;
             }
-            c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
+            c.execute(
+                "UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2",
+                &[&tenant, &id, v],
+            )
+            .await
+            .map_err(db)?;
             n += 1;
         }
         c.execute("DELETE FROM token WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;

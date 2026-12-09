@@ -1,7 +1,7 @@
 //! Pages of a module in the catalog: what the checker accepts and refuses.
 
 use i3cm_core::Model;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn catalog(pages: Value) -> Value {
     catalog_requiring(pages, &[])
@@ -70,7 +70,11 @@ fn malformed_pages_are_refused() {
     for name in ["Main", "1st", "-x", "a_b", "", "devices", "invite-agent", "admin"] {
         assert_eq!(check(page(json!({"name": name}))).unwrap_err(), "page.name", "{name}");
     }
-    assert_eq!(check(json!([{"name": "p", "level": "work", "title": "A"}, {"name": "p", "level": "self", "title": "B"}])).unwrap_err(), "page.name", "duplicate");
+    assert_eq!(
+        check(json!([{"name": "p", "level": "work", "title": "A"}, {"name": "p", "level": "self", "title": "B"}])).unwrap_err(),
+        "page.name",
+        "duplicate"
+    );
     assert_eq!(check(page(json!({"level": "admin"}))).unwrap_err(), "page.unknown_level");
     assert_eq!(check(page(json!({"title": " "}))).unwrap_err(), "page.title_missing");
     assert_eq!(check(json!([{"name": "p", "level": "work"}])).unwrap_err(), "page.title_missing", "no title at all");
@@ -80,15 +84,27 @@ fn malformed_pages_are_refused() {
     }
     assert_eq!(check(page(json!({"level": "operator", "requires": {"tenantAdmin": true}}))).unwrap_err(), "page.operator_requires");
     assert_eq!(check(page(json!({"requires": {"profiles": ["m:nobody"]}}))).unwrap_err(), "page.requires_unknown");
-    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:Nothing", "room": "root"}}}))).unwrap_err(), "page.requires_unknown");
-    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "oroom"}}}))).unwrap_err(), "page.foreign_room");
-    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "nowhere"}}}))).unwrap_err(), "page.foreign_room");
+    assert_eq!(
+        check(page(json!({"requires": {"may": {"art": "read", "type": "m:Nothing", "room": "root"}}}))).unwrap_err(),
+        "page.requires_unknown"
+    );
+    assert_eq!(
+        check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "oroom"}}}))).unwrap_err(),
+        "page.foreign_room"
+    );
+    assert_eq!(
+        check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "nowhere"}}}))).unwrap_err(),
+        "page.foreign_room"
+    );
     // an unknown art does not parse at all; `*` parses but would never hold
     assert_eq!(check(page(json!({"requires": {"may": {"art": "look", "type": "m:A", "room": "root"}}}))).unwrap_err(), "catalog.parse");
     assert_eq!(check(page(json!({"requires": {"may": {"art": "*", "type": "m:A", "room": "root"}}}))).unwrap_err(), "page.bad_art");
     // a misspelt condition refuses the catalog instead of dropping out
     assert_eq!(check(page(json!({"requires": {"profiles": ["m:reader"], "tenantadmin": true}}))).unwrap_err(), "catalog.parse");
-    assert_eq!(check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "root", "rooms": ["mroom"]}}}))).unwrap_err(), "catalog.parse");
+    assert_eq!(
+        check(page(json!({"requires": {"may": {"art": "read", "type": "m:A", "room": "root", "rooms": ["mroom"]}}}))).unwrap_err(),
+        "catalog.parse"
+    );
 }
 
 /// A page names profiles and types of its own module, of base or of a module its module
@@ -96,9 +112,13 @@ fn malformed_pages_are_refused() {
 #[test]
 fn pages_name_only_what_their_module_requires() {
     let foreign_profile = json!([{"name": "p", "level": "work", "title": "P", "requires": {"profiles": ["o:clerk"]}}]);
-    let foreign_type = json!([{"name": "p", "level": "work", "title": "P", "requires": {"may": {"art": "read", "type": "o:B", "room": "root"}}}]);
-    let base_type = json!([{"name": "p", "level": "work", "title": "P", "requires": {"may": {"art": "read", "type": "base:Room", "room": "root"}}}]);
-    let load = |pages: &Value, requires: &[&str]| Model::from_json(&catalog_requiring(pages.clone(), requires).to_string()).map(|_| ()).map_err(|e| e.error_id);
+    let foreign_type =
+        json!([{"name": "p", "level": "work", "title": "P", "requires": {"may": {"art": "read", "type": "o:B", "room": "root"}}}]);
+    let base_type =
+        json!([{"name": "p", "level": "work", "title": "P", "requires": {"may": {"art": "read", "type": "base:Room", "room": "root"}}}]);
+    let load = |pages: &Value, requires: &[&str]| {
+        Model::from_json(&catalog_requiring(pages.clone(), requires).to_string()).map(|_| ()).map_err(|e| e.error_id)
+    };
     assert_eq!(load(&foreign_profile, &[]).unwrap_err(), "page.not_required");
     assert_eq!(load(&foreign_type, &[]).unwrap_err(), "page.not_required");
     assert_eq!(load(&foreign_profile, &["o"]), Ok(()));

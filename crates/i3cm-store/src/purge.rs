@@ -2,11 +2,11 @@
 //! parts, and file store blobs nothing refers to any more. They bypass versioning on purpose and
 //! record who removed what and when, never the content.
 
+use crate::Store;
 use crate::context::db;
 use crate::schema::ref_table;
-use crate::Store;
 use i3cm_core::{BaseError, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -56,7 +56,13 @@ impl Store {
         tx.query("SELECT id FROM object WHERE tenant_id=$1 ORDER BY id FOR UPDATE", &[&tenant]).await.map_err(db)?;
         // uploads with their parts: the rows deleted are exactly the ones whose parts go (an upload
         // opened meanwhile cannot keep parts without its row); their staging files go after the commit
-        let uploads: Vec<String> = tx.query("DELETE FROM upload WHERE tenant_id=$1 RETURNING id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let uploads: Vec<String> = tx
+            .query("DELETE FROM upload WHERE tenant_id=$1 RETURNING id", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
         if !uploads.is_empty() {
             counts.insert("upload".to_string(), uploads.len() as u64);
@@ -81,9 +87,12 @@ impl Store {
         }
         tx.execute("DELETE FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?;
         let summary = json!({"tenant": name, "id": tenant, "rows": counts, "uploads": uploads.len()});
-        tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'tenant',$2,$3,$4)", &[&tenant, &name, &who, &summary])
-            .await
-            .map_err(db)?;
+        tx.execute(
+            "INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'tenant',$2,$3,$4)",
+            &[&tenant, &name, &who, &summary],
+        )
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         if let Some(fs) = self.files_opt() {
             for u in &uploads {
@@ -131,20 +140,31 @@ impl Store {
         let mut locked: BTreeSet<Uuid> = BTreeSet::new();
         loop {
             let rooms: Vec<Uuid> = tx
-                .query("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &all.iter().copied().collect::<Vec<Uuid>>()])
+                .query(
+                    "SELECT room_id FROM person_room WHERE tenant_id=$1 AND account = ANY($2)",
+                    &[&tenant, &all.iter().copied().collect::<Vec<Uuid>>()],
+                )
                 .await
                 .map_err(db)?
                 .iter()
                 .map(|r| r.get(0))
                 .collect();
-            for row in tx.query("SELECT DISTINCT object_id FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &rooms]).await.map_err(db)? {
+            for row in tx
+                .query("SELECT DISTINCT object_id FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &rooms])
+                .await
+                .map_err(db)?
+            {
                 all.insert(row.get(0));
             }
             all.extend(rooms);
             let mut todo: Vec<Uuid> = all.iter().copied().collect();
             while let Some(x) = todo.pop() {
                 for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                    for row in tx.query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x]).await.map_err(db)? {
+                    for row in tx
+                        .query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x])
+                        .await
+                        .map_err(db)?
+                    {
                         let p: Uuid = row.get(0);
                         if all.insert(p) {
                             todo.push(p);
@@ -156,15 +176,20 @@ impl Store {
             if new.is_empty() {
                 break;
             }
-            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &new]).await.map_err(db)?;
+            tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &new])
+                .await
+                .map_err(db)?;
             locked.extend(new);
         }
         let mut ids: Vec<Uuid> = all.iter().copied().collect();
         let rooms: i64 = tx.query_one("SELECT (SELECT count(*) FROM module_room WHERE tenant_id=$1 AND room_id = ANY($2)) + (SELECT count(*) FROM person_room WHERE tenant_id=$1 AND room_id = ANY($2) AND NOT (account = ANY($2)))", &[&tenant, &ids]).await.map_err(db)?.get(0);
         let root: Option<Uuid> = tx.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if rooms > 0 || root.is_some_and(|r| all.contains(&r)) {
-            return Err(BaseError::invalid("purge.room_in_use", "the root room, rooms of modules and the own rooms of people cannot be purged (a person's room goes with the account)")
-                .hint("purge the objects inside instead"));
+            return Err(BaseError::invalid(
+                "purge.room_in_use",
+                "the root room, rooms of modules and the own rooms of people cannot be purged (a person's room goes with the account)",
+            )
+            .hint("purge the objects inside instead"));
         }
         // a room that still holds objects or rooms (other than the purged ones) stays
         let inside: i64 = tx
@@ -223,11 +248,17 @@ impl Store {
                     ref_table(r)
                 );
                 if let Some(row) = tx.query_opt(&sql, &[&tenant, &ids]).await.map_err(db)? {
-                    return Err(BaseError::conflict("object.frozen", "a frozen object points to the object").with("id", row.get::<_, Uuid>(0).to_string()).hint("frozen objects keep their data, and what they point to stays"));
+                    return Err(BaseError::conflict("object.frozen", "a frozen object points to the object")
+                        .with("id", row.get::<_, Uuid>(0).to_string())
+                        .hint("frozen objects keep their data, and what they point to stays"));
                 }
             }
         }
-        let carriers: i64 = tx.query_one("SELECT count(*) FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.get(0);
+        let carriers: i64 = tx
+            .query_one("SELECT count(*) FROM module_carrier WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .get(0);
         if carriers > 0 {
             return Err(BaseError::invalid("purge.carrier_in_use", "a carrier account of a module cannot be purged")
                 .hint("carriers belong to their module; remove the module from the tenant instead"));
@@ -240,26 +271,40 @@ impl Store {
             .iter()
             .map(|r| r.get(0))
             .collect();
-        tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &creds]).await.map_err(db)?;
+        tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE", &[&tenant, &creds])
+            .await
+            .map_err(db)?;
         ids.extend(creds);
         let mut counts = BTreeMap::new();
         // the room tree and placements in purged rooms (of objects deleted earlier) go with them
         tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         for t in tables_with(&*tx, &["tenant_id", "object_id"]).await? {
-            let n = tx.execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids]).await.map_err(db)?;
+            let n = tx
+                .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids])
+                .await
+                .map_err(db)?;
             if n > 0 {
                 counts.insert(t, n);
             }
         }
         for t in tables_with(&*tx, &["tenant_id", "a_id", "b_id"]).await? {
-            let n = tx.execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND (a_id = ANY($2) OR b_id = ANY($2))", quote(&t)), &[&tenant, &ids]).await.map_err(db)?;
+            let n = tx
+                .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND (a_id = ANY($2) OR b_id = ANY($2))", quote(&t)), &[&tenant, &ids])
+                .await
+                .map_err(db)?;
             if n > 0 {
                 counts.insert(t, n);
             }
         }
         // rights derived from assignments of or for the purged objects
-        let n = tx.execute("DELETE FROM room_grant WHERE tenant_id=$1 AND (holder = ANY($2) OR assignment_id = ANY($2) OR room_id = ANY($2))", &[&tenant, &ids]).await.map_err(db)?;
+        let n = tx
+            .execute(
+                "DELETE FROM room_grant WHERE tenant_id=$1 AND (holder = ANY($2) OR assignment_id = ANY($2) OR room_id = ANY($2))",
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?;
         if n > 0 {
             counts.insert("room_grant".into(), n);
         }
@@ -269,10 +314,22 @@ impl Store {
         }
         // what a purged account still held or left: locks, uploads (files after the commit),
         // drone errors, idempotent answers
-        let uploads: Vec<String> =
-            tx.query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let uploads: Vec<String> = tx
+            .query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
-        for (t, col) in [("lease", "holder"), ("upload", "account"), ("drone_error", "account"), ("idempotency", "account"), ("wopi_session", "account"), ("wopi_buffer", "account")] {
+        for (t, col) in [
+            ("lease", "holder"),
+            ("upload", "account"),
+            ("drone_error", "account"),
+            ("idempotency", "account"),
+            ("wopi_session", "account"),
+            ("wopi_buffer", "account"),
+        ] {
             let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
             if n > 0 {
                 *counts.entry(t.to_string()).or_insert(0) += n;
@@ -288,16 +345,21 @@ impl Store {
             .collect();
         if !gens.is_empty() {
             for t in ["generator_template", "generator_run", "generator_notice"] {
-                tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND generator_id = ANY($2)"), &[&tenant, &gens]).await.map_err(db)?;
+                tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND generator_id = ANY($2)"), &[&tenant, &gens])
+                    .await
+                    .map_err(db)?;
             }
             let n = tx.execute("DELETE FROM generator WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &gens]).await.map_err(db)?;
             counts.insert("generator".into(), n);
         }
         tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
-        tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'object',$2,$3,$4)", &[&tenant, &id.to_string(), &who, &summary])
-            .await
-            .map_err(db)?;
+        tx.execute(
+            "INSERT INTO purge_log (tenant_id, kind, target, who, summary) VALUES ($1,'object',$2,$3,$4)",
+            &[&tenant, &id.to_string(), &who, &summary],
+        )
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
         if let Some(fs) = self.files_opt() {
             for u in &uploads {

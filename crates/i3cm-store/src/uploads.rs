@@ -1,9 +1,9 @@
 //! Content bytes (file store or database), the sweep of the staging area, idempotent requests
 //! and moving old database blobs to the file store. Uploads and tickets are in `blobs`.
 
-use crate::context::{db, Ctx};
-use crate::files::{FileStore, IDEMPOTENCY_TTL};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::files::{FileStore, IDEMPOTENCY_TTL};
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -37,7 +37,11 @@ pub fn secret_result_answer() -> Value {
 /// `idempotency.secret_result` (409): the first request with this key ran an operation whose
 /// answer carries a secret, and the answer was not kept.
 pub fn secret_result_error() -> BaseError {
-    BaseError::conflict("idempotency.secret_result", "the first request with this Idempotency-Key answered with a secret, which is not kept").hint("ask for a new secret with a new Idempotency-Key")
+    BaseError::conflict(
+        "idempotency.secret_result",
+        "the first request with this Idempotency-Key answered with a secret, which is not kept",
+    )
+    .hint("ask for a new secret with a new Idempotency-Key")
 }
 
 /// Start of an idempotent request.
@@ -81,7 +85,12 @@ impl Store {
             Some(f) => f.put_bytes(data).await,
             None => {
                 let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
-                c.execute("INSERT INTO blob (sha256, data) VALUES ($1,$2) ON CONFLICT (sha256) DO UPDATE SET stored_at = now()", &[&sha, &data]).await.map_err(db)?;
+                c.execute(
+                    "INSERT INTO blob (sha256, data) VALUES ($1,$2) ON CONFLICT (sha256) DO UPDATE SET stored_at = now()",
+                    &[&sha, &data],
+                )
+                .await
+                .map_err(db)?;
                 Ok(sha)
             }
         }
@@ -118,7 +127,9 @@ impl Store {
     pub async fn sweep(&self) -> Result<u64> {
         let n = self.sweep_tickets().await?;
         let c = self.client().await?;
-        c.execute("DELETE FROM idempotency WHERE created_at < now() - make_interval(secs => $1)", &[&(IDEMPOTENCY_TTL as f64)]).await.map_err(db)?;
+        c.execute("DELETE FROM idempotency WHERE created_at < now() - make_interval(secs => $1)", &[&(IDEMPOTENCY_TTL as f64)])
+            .await
+            .map_err(db)?;
         if let Some(fs) = &self.files {
             // bytes of content staged by orders: an order runs for seconds, an hour is plenty
             for id in fs.staged() {
@@ -162,18 +173,25 @@ impl Store {
             }
             // the row can vanish between insert and select (aborted first request): try again
             match c
-                .query_opt("SELECT scope, body_sha, state, status, response FROM idempotency WHERE tenant_id=$1 AND account=$2 AND key=$3", &[&ctx.tenant, &ctx.me(), &key])
+                .query_opt(
+                    "SELECT scope, body_sha, state, status, response FROM idempotency WHERE tenant_id=$1 AND account=$2 AND key=$3",
+                    &[&ctx.tenant, &ctx.me(), &key],
+                )
                 .await
                 .map_err(db)?
             {
                 Some(r) => break r,
                 None if tries < 3 => tries += 1,
-                None => return Err(BaseError::conflict("idempotency.in_progress", "this Idempotency-Key is changing state").hint("retry in a moment with the same key")),
+                None => {
+                    return Err(BaseError::conflict("idempotency.in_progress", "this Idempotency-Key is changing state")
+                        .hint("retry in a moment with the same key"));
+                }
             }
         };
         let (sc, bs, st): (String, String, String) = (r.get(0), r.get(1), r.get(2));
         if sc != scope || bs != body_sha {
-            return Err(BaseError::conflict("idempotency.conflict", "this Idempotency-Key was used for another request").hint("use a new key for a new request"));
+            return Err(BaseError::conflict("idempotency.conflict", "this Idempotency-Key was used for another request")
+                .hint("use a new key for a new request"));
         }
         if st != "done" {
             // a request that ran longer than the slowest request can run was cut off (server
@@ -188,7 +206,8 @@ impl Store {
             if taken == 1 {
                 return Ok(IdemStart::New);
             }
-            return Err(BaseError::conflict("idempotency.in_progress", "the first request with this Idempotency-Key is still running").hint("retry in a moment with the same key"));
+            return Err(BaseError::conflict("idempotency.in_progress", "the first request with this Idempotency-Key is still running")
+                .hint("retry in a moment with the same key"));
         }
         let status: i32 = r.get(3);
         let response = r.get::<_, Option<Value>>(4).unwrap_or(Value::Null);
@@ -213,7 +232,12 @@ impl Store {
     /// Forget a key whose request failed, so that it can be retried.
     pub async fn idem_abort(&self, ctx: &Ctx, key: &str) -> Result<()> {
         let c = self.client().await?;
-        c.execute("DELETE FROM idempotency WHERE tenant_id=$1 AND account=$2 AND key=$3 AND state='running'", &[&ctx.tenant, &ctx.me(), &key]).await.map_err(db)?;
+        c.execute(
+            "DELETE FROM idempotency WHERE tenant_id=$1 AND account=$2 AND key=$3 AND state='running'",
+            &[&ctx.tenant, &ctx.me(), &key],
+        )
+        .await
+        .map_err(db)?;
         Ok(())
     }
 
@@ -223,7 +247,8 @@ impl Store {
         let c = self.client().await?;
         let mut moved = 0u64;
         loop {
-            let keys: Vec<String> = c.query("SELECT sha256 FROM blob ORDER BY sha256 LIMIT 50", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+            let keys: Vec<String> =
+                c.query("SELECT sha256 FROM blob ORDER BY sha256 LIMIT 50", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
             if keys.is_empty() {
                 break;
             }

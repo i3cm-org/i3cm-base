@@ -456,7 +456,19 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 11] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History, Art::Hide];
+    pub const EVERY: [Art; 11] = [
+        Art::Read,
+        Art::Write,
+        Art::Create,
+        Art::Place,
+        Art::Remove,
+        Art::Delete,
+        Art::Grant,
+        Art::Freeze,
+        Art::Derive,
+        Art::History,
+        Art::Hide,
+    ];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
@@ -839,7 +851,9 @@ impl Model {
             }
         }
         if let Some((module, how)) = guardian_outside_base(&catalog) {
-            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles").with("module", module).with("profile", how));
+            return Err(BaseError::invalid("profile.guardian_not_allowed", "only the module base brings guardian profiles")
+                .with("module", module)
+                .with("profile", how));
         }
         let mut types = HashMap::new();
         for (i, t) in catalog.types.iter().enumerate() {
@@ -859,7 +873,21 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), module_subtypes: HashMap::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
+        let mut m = Model {
+            catalog,
+            types,
+            refs,
+            children,
+            rights_relevant: HashSet::new(),
+            whole_plans: Default::default(),
+            module_subtypes: HashMap::new(),
+            not_loaded: vec![],
+            untrusted: vec![],
+            bundled: vec![],
+            code: BTreeMap::new(),
+            checking: false,
+            rules: Default::default(),
+        };
         crate::checker::check(&m)?;
         m.rules = crate::placement::RuleIndex::build(&m)?;
         let mut subtypes = HashMap::new();
@@ -875,7 +903,8 @@ impl Model {
                 let Some(w) = &r.when else { continue };
                 for t in &r.types {
                     // the checker accepted every condition; an error here must not be swallowed
-                    let rc = crate::paths::rights_cond_in(&m, t, w, Model::module_of(&p.name), &std::collections::BTreeSet::new()).map_err(|e| e.with("profile", p.name.clone()))?;
+                    let rc = crate::paths::rights_cond_in(&m, t, w, Model::module_of(&p.name), &std::collections::BTreeSet::new())
+                        .map_err(|e| e.with("profile", p.name.clone()))?;
                     // `_room` is the room assignment, not a reference
                     relevant.extend(rc.steps().iter().filter(|st| !st.is_room()).map(|st| st.reference.clone()));
                 }
@@ -1007,7 +1036,13 @@ impl Model {
     /// structural type, a type the module names in `park.types` or one of its subtypes.
     pub fn allowed_in_park(&self, module: &str, t: &str) -> bool {
         Self::PARK_STRUCTURE.contains(&t)
-            || self.catalog.modules.iter().filter(|m| m.name == module).flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
+            || self
+                .catalog
+                .modules
+                .iter()
+                .filter(|m| m.name == module)
+                .flat_map(|m| m.park.iter().flat_map(|p| &p.types))
+                .any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
     }
 
     /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
@@ -1037,7 +1072,14 @@ impl Model {
         let base: &'static str = match base {
             PERSON_SETTINGS => PERSON_SETTINGS,
             MODULE_CONFIG => MODULE_CONFIG,
-            _ => return self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str()),
+            _ => {
+                return self
+                    .catalog
+                    .types
+                    .iter()
+                    .find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base))
+                    .map(|t| t.name.as_str());
+            }
         };
         self.module_subtypes.get(&(module.to_string(), base)).map(String::as_str)
     }
@@ -1259,12 +1301,18 @@ impl Model {
     /// Text type by full or local name, owned by one of the given types.
     pub fn text_type_for(&self, set: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
         let tables = self.table_types(set);
-        self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
+        self.catalog
+            .text_types
+            .iter()
+            .find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
     }
 
     /// A text type by its name (`md` or `dms:md`) whose owner is one of the given table types.
     pub fn text_type_in(&self, tables: &BTreeSet<String>, name: &str) -> Option<&TextTypeDef> {
-        self.catalog.text_types.iter().find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
+        self.catalog
+            .text_types
+            .iter()
+            .find(|t| tables.contains(&t.owner) && (t.name == name || t.name.split_once(':').map(|x| x.1) == Some(name)))
     }
 
     pub fn text_type(&self, name: &str) -> Option<&TextTypeDef> {
@@ -1288,7 +1336,11 @@ impl Model {
         self.catalog
             .references
             .iter()
-            .filter(|r| r.part_of && r.target.type_name != ANY && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name) || self.is_a(&r.holder.type_name, t)))
+            .filter(|r| {
+                r.part_of
+                    && r.target.type_name != ANY
+                    && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name) || self.is_a(&r.holder.type_name, t))
+            })
             .collect()
     }
 
@@ -1387,7 +1439,9 @@ mod mandatory_tests {
             module("studio", &["base", "devtool", "crm"], Development, false),
             module("broken", &["base", "devtool"], Yes, false),
         ];
-        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []})).unwrap();
+        let c: Catalog =
+            serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []}))
+                .unwrap();
         let m = Model::new(c).unwrap();
         let set = |dev: bool| m.default_modules_in(dev).into_iter().collect::<Vec<_>>();
         // mail brings dms and contacts with it, directly required, and so on down the chain
@@ -1410,7 +1464,9 @@ mod mandatory_tests {
             module("usesselfish", &["selfish"], Yes, false),
             module("outside", &["ringa"], No, false),
         ];
-        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []})).unwrap();
+        let c: Catalog =
+            serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": [], "references": [], "textTypes": []}))
+                .unwrap();
         let m = Model::new(c).unwrap();
         let set = m.default_modules_in(false).into_iter().collect::<Vec<_>>();
         assert_eq!(set, vec!["base", "ringa", "ringb", "ringc", "selfish", "usesselfish"]);

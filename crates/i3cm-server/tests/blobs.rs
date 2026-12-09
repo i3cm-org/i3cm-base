@@ -1,11 +1,11 @@
 //! Blobs per tenant, upload tokens and pickup tickets, counted references and the collector.
 
 use i3cm_client::{Client, Order};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -96,7 +96,11 @@ fn err_id(e: i3cm_client::ClientError) -> String {
 impl Env {
     async fn user(&self, profile: Option<&str>) -> Client {
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         if let Some(p) = profile {
             self.admin.assign(p, id).await.unwrap();
@@ -132,13 +136,23 @@ impl Env {
             )
             .await
             .unwrap();
-        let bad = rows.iter().filter(|r| r.get::<_, i64>(1) != r.get::<_, i64>(2)).map(|r| format!("{}: {} vs {}", r.get::<_, String>(0), r.get::<_, i64>(1), r.get::<_, i64>(2))).collect();
+        let bad = rows
+            .iter()
+            .filter(|r| r.get::<_, i64>(1) != r.get::<_, i64>(2))
+            .map(|r| format!("{}: {} vs {}", r.get::<_, String>(0), r.get::<_, i64>(1), r.get::<_, i64>(2)))
+            .collect();
         (rows.len(), bad)
     }
 }
 
 async fn up(url: &str, token: &str, body: &[u8]) -> (u16, Value) {
-    let r = reqwest::Client::new().post(format!("{url}?single=1")).header("authorization", format!("Upload {token}")).body(body.to_vec()).send().await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{url}?single=1"))
+        .header("authorization", format!("Upload {token}"))
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
     let st = r.status().as_u16();
     (st, r.json().await.unwrap_or(Value::Null))
 }
@@ -204,7 +218,10 @@ async fn tickets_are_attached_once() {
     let t = env.admin.upload(data).await.unwrap();
 
     // the hash is not a ticket
-    let r: Result<Value, _> = env.admin.post_value("/orders", &json!({"ops": [{"op": "content", "id": f1, "sha256": sha_hex(data), "mediaType": "text/plain"}]})).await;
+    let r: Result<Value, _> = env
+        .admin
+        .post_value("/orders", &json!({"ops": [{"op": "content", "id": f1, "sha256": sha_hex(data), "mediaType": "text/plain"}]}))
+        .await;
     assert_eq!(err_id(r.unwrap_err()), "content.source");
     let mut o = Order::new();
     o.content_ticket(f1, &sha_hex(data), "text/plain", None);
@@ -249,7 +266,15 @@ async fn tickets_are_attached_once() {
     assert_eq!(err_id(u1.upload(&[2u8; 60]).await.unwrap_err()), "upload.staging_full");
     let t = u1.upload_token().await.unwrap();
     let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
-    let s: Value = reqwest::Client::new().post(format!("{url}/sessions")).header("authorization", format!("Upload {tok}")).send().await.unwrap().json().await.unwrap();
+    let s: Value = reqwest::Client::new()
+        .post(format!("{url}/sessions"))
+        .header("authorization", format!("Upload {tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let r = reqwest::Client::new()
         .put(format!("{url}/sessions/{}/parts/1", s["id"].as_str().unwrap()))
         .header("authorization", format!("Upload {tok}"))
@@ -351,7 +376,12 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     env.admin.upload(gone).await.unwrap();
     let pg = fs.tenant_blob_path(env.tenant, &sha_hex(gone), gone.len() as i64);
     let pk = fs.tenant_blob_path(env.tenant, &sha_hex(kept), kept.len() as i64);
-    c.execute("UPDATE pickup SET expires_at = now() - interval '1 second' WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(gone)]).await.unwrap();
+    c.execute(
+        "UPDATE pickup SET expires_at = now() - interval '1 second' WHERE tenant_id=$1 AND sha256=$2",
+        &[&env.tenant, &sha_hex(gone)],
+    )
+    .await
+    .unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), false).await.unwrap();
     assert_eq!(r["removed"], 0, "within the grace period: {r}");
     assert!(pg.is_file());
@@ -369,7 +399,12 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     env.attach(&env.admin, f, &t).await.unwrap();
 
     // a counter too low is corrected, nothing is removed
-    c.execute("UPDATE tenant_blob SET refs=0, unref_at = now() - interval '1 hour' WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(kept)]).await.unwrap();
+    c.execute(
+        "UPDATE tenant_blob SET refs=0, unref_at = now() - interval '1 hour' WHERE tenant_id=$1 AND sha256=$2",
+        &[&env.tenant, &sha_hex(kept)],
+    )
+    .await
+    .unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), false).await.unwrap();
     assert_eq!((r["mismatches"].as_u64(), r["removed"].as_u64()), (Some(1), Some(0)), "{r}");
     assert!(pk.is_file());
@@ -399,7 +434,12 @@ async fn the_collector_removes_only_unreferenced_blobs() {
     let stray = fs.tenant_blob_path(env.tenant, &"ab".repeat(32), 3);
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, b"abc").unwrap();
-    std::fs::File::options().write(true).open(&stray).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stray)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
     let r = env.store.gc_blobs(Some(env.tenant), true).await.unwrap();
     assert_eq!(r["strayFiles"], 1, "{r}");
     assert!(!stray.exists() && pk.is_file());

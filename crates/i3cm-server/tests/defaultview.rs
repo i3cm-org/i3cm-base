@@ -4,11 +4,11 @@
 //! queries per request.
 
 use i3cm_client::{Client, Order, SearchQuery};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -81,7 +81,10 @@ fn model() -> Model {
     c.types.push(ty("d:Secret", json!([code.clone()]), json!({})));
     c.types.push(ty("d:Plain", json!([code]), json!({})));
     c.types.push(ty("x:Flag", json!([s("note")]), json!({"defaultView": {"icon": "flag.svg", "views": ["x:cards"]}})));
-    c.text_types.push(serde_json::from_value(json!({"name": "d:body", "mediaType": "text/markdown", "owner": "d:Card", "grep": true, "derived": false})).unwrap());
+    c.text_types.push(
+        serde_json::from_value(json!({"name": "d:body", "mediaType": "text/markdown", "owner": "d:Card", "grep": true, "derived": false}))
+            .unwrap(),
+    );
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     let aspect = |name: &str, entry: &str, filter: Option<&str>| {
         let mut a = json!({"name": name, "entry": {"type": entry, "groupBy": []}, "nodes": {}});
@@ -92,7 +95,11 @@ fn model() -> Model {
     };
     let mut all = aspect("d:all", "d:Card", None);
     all["icons"] = json!({"d:Card": "card-all.svg"});
-    let mut icons: serde_json::Map<String, Value> = ["card.svg", "card-open.svg", "card-closed.svg", "card-all.svg", "tag.svg", "ticket.svg", "stamp.svg"].iter().map(|f| (f.to_string(), json!(SVG))).collect();
+    let mut icons: serde_json::Map<String, Value> =
+        ["card.svg", "card-open.svg", "card-closed.svg", "card-all.svg", "tag.svg", "ticket.svg", "stamp.svg"]
+            .iter()
+            .map(|f| (f.to_string(), json!(SVG)))
+            .collect();
     // an icon the server refuses to serve, whatever the catalog says
     icons.insert("bad.svg".into(), json!("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"));
     let en = "d-Card-name = { $title }\n\
@@ -113,13 +120,15 @@ fn model() -> Model {
               d-all--label-_name = Alle Karten\n\
               d-Tag-name = Marke { $label }\n";
     c.modules.push(
-        serde_json::from_value(json!({"name": "d", "requires": ["base"], "rooms": [], "mandatory": true, "i18n": {"en": en, "de": de}, "icons": icons,
+        serde_json::from_value(
+            json!({"name": "d", "requires": ["base"], "rooms": [], "mandatory": true, "i18n": {"en": en, "de": de}, "icons": icons,
             "aspects": [all, aspect("d:open", "d:Card", Some("state = 'open'")), aspect("d:titled", "d:Card", None)],
             "profiles": [
                 {"name": "d:reader", "rights": [plus(&["read"], &["d:Card", "d:SubCard", "d:Tag", "d:Ticket", "d:Stamp", "d:Plain"])]},
                 {"name": "d:subcard-reader", "rights": [plus(&["read"], &["d:SubCard"])]},
                 {"name": "d:card-reader", "rights": [plus(&["read"], &["d:Card", "d:Ticket"])]}
-            ]}))
+            ]}),
+        )
         .unwrap(),
     );
     c.modules.push(
@@ -140,7 +149,11 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-dv-{}", Uuid::new_v4()))).unwrap();
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-dv-{}", Uuid::new_v4())))
+        .unwrap();
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
@@ -151,7 +164,11 @@ async fn env() -> Env {
 impl Env {
     async fn user(&self, profile: &str) -> (Uuid, Client) {
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         self.admin.assign(profile, id).await.unwrap();
         let tok = self.admin.create_token(id).await.unwrap();
@@ -410,7 +427,14 @@ async fn language_and_fallback() {
     let (_, cl, _) = e.get(&e.token, id, "", Some("fr")).await;
     assert_eq!(cl.as_deref(), Some("en"));
     // the batch route and the search name the language too
-    let r = reqwest::Client::new().post(format!("{}/v1/objects/default-views", e.base)).bearer_auth(&e.token).header("accept-language", "de").json(&json!({"ids": [id]})).send().await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/objects/default-views", e.base))
+        .bearer_auth(&e.token)
+        .header("accept-language", "de")
+        .json(&json!({"ids": [id]}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.headers().get("content-language").unwrap(), "de");
 }
 
@@ -507,7 +531,11 @@ async fn search_hits_carry_default_views() {
     assert_eq!(named.body["hits"], json!([]));
     assert!(named.body["warnings"].as_array().unwrap().iter().any(|w| w["id"] == "search.no_default_view"), "{}", named.body);
     let named = e.admin.search(&SearchQuery { types: Some("d:Card".into()), ..q("nightjar", false) }).await.unwrap();
-    assert!(!named.body.get("warnings").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| w["id"] == "search.no_default_view")), "{}", named.body);
+    assert!(
+        !named.body.get("warnings").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| w["id"] == "search.no_default_view")),
+        "{}",
+        named.body
+    );
     let found = e.admin.search(&q("quokka", true)).await.unwrap();
     let mut got: Vec<Value> = found.body["hits"].as_array().unwrap().iter().map(|h| h["id"].clone()).collect();
     got.sort_by_key(|v| v.to_string());
@@ -529,7 +557,11 @@ async fn queries_do_not_grow_with_the_objects_and_times_are_measured() {
         let mut o = Order::new();
         for i in 0..50 {
             let state = ["open", "closed", "archived"][i % 3];
-            o.create(&format!("c{i}"), None, json!({"d:Card": {"title": format!("card {chunk}-{i}"), "state": state}, "d:Tag": {"label": format!("t{i}")}}));
+            o.create(
+                &format!("c{i}"),
+                None,
+                json!({"d:Card": {"title": format!("card {chunk}-{i}"), "state": state}, "d:Tag": {"label": format!("t{i}")}}),
+            );
         }
         ids.extend(e.admin.order(&o).await.unwrap().created.into_values());
     }
@@ -562,13 +594,27 @@ async fn queries_do_not_grow_with_the_objects_and_times_are_measured() {
         out
     }
     let (a, all): (&Client, &[Uuid]) = (&e.admin, &ids);
-    let m25 = p95(runs(move || async move { a.default_views(&all[..25], false, None).await.unwrap(); }).await);
-    let m200 = p95(runs(move || async move { a.default_views(all, false, None).await.unwrap(); }).await);
+    let m25 = p95(runs(move || async move {
+        a.default_views(&all[..25], false, None).await.unwrap();
+    })
+    .await);
+    let m200 = p95(runs(move || async move {
+        a.default_views(all, false, None).await.unwrap();
+    })
+    .await);
     let one = ids[0];
-    let m1 = p95(runs(move || async move { a.get_q_value(&format!("/objects/{one}/default-views"), &[]).await.unwrap(); }).await);
+    let m1 = p95(runs(move || async move {
+        a.get_q_value(&format!("/objects/{one}/default-views"), &[]).await.unwrap();
+    })
+    .await);
     // the extra cost of the default views of a search page of 20 hits
     let (store, ctx) = (&e.store, &ctx);
     let page = &ids[..20];
-    let m20 = p95(runs(move || async move { store.default_views(ctx, page, false, None, "en").await.unwrap(); }).await);
-    println!("measure default_views_25 p95 {m25:.1} ms (target 20), default_views_200 p95 {m200:.1} ms (target 50), default_view_one p95 {m1:.1} ms (target 10), search page of 20 hits +{m20:.1} ms (target 20)");
+    let m20 = p95(runs(move || async move {
+        store.default_views(ctx, page, false, None, "en").await.unwrap();
+    })
+    .await);
+    println!(
+        "measure default_views_25 p95 {m25:.1} ms (target 20), default_views_200 p95 {m200:.1} ms (target 50), default_view_one p95 {m1:.1} ms (target 10), search page of 20 hits +{m20:.1} ms (target 20)"
+    );
 }

@@ -124,10 +124,15 @@ fn ident_char(c: char) -> bool {
 /// The source of one `export const <name>` up to the next `export` at the top level (or the end);
 /// `export` inside strings or nested code does not count. Comments must be stripped first.
 fn export_block<'a>(source: &'a str, name: &str) -> Option<&'a str> {
-    let starts: Vec<usize> = outside_strings(source).into_iter()
-        .filter(|&(i, c, d)| d == 0 && c == 'e' && source[i..].starts_with("export")
-            && !source[..i].chars().next_back().is_some_and(ident_char)
-            && !source[i + 6..].chars().next().is_some_and(ident_char))
+    let starts: Vec<usize> = outside_strings(source)
+        .into_iter()
+        .filter(|&(i, c, d)| {
+            d == 0
+                && c == 'e'
+                && source[i..].starts_with("export")
+                && !source[..i].chars().next_back().is_some_and(ident_char)
+                && !source[i + 6..].chars().next().is_some_and(ident_char)
+        })
         .map(|(i, _, _)| i)
         .collect();
     for (k, &at) in starts.iter().enumerate() {
@@ -227,10 +232,10 @@ pub fn module_code(source: &str) -> ModuleCode {
     let source = &strip_comments(source);
     let mut code = ModuleCode::default();
     for item in export_block(source, "operations").map(items).unwrap_or_default() {
-        if let Some(n) = field(item, "name") {
-            if !code.operations.contains(&n) {
-                code.operations.push(n);
-            }
+        if let Some(n) = field(item, "name")
+            && !code.operations.contains(&n)
+        {
+            code.operations.push(n);
         }
     }
     for item in export_block(source, "hooks").map(items).unwrap_or_default() {
@@ -413,7 +418,11 @@ pub fn aspects_in(source: &str) -> Vec<(String, Vec<String>)> {
             let Some(k) = after.find('"') else { break };
             let key = &after[..k];
             let tail = after[k + 1..].trim_start();
-            if tail.starts_with(':') && key.contains(':') && !key.contains(' ') && key.split(':').nth(1).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase())) {
+            if tail.starts_with(':')
+                && key.contains(':')
+                && !key.contains(' ')
+                && key.split(':').nth(1).is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase()))
+            {
                 types.insert(key.to_string());
             }
             b = &after[k + 1..];
@@ -456,14 +465,24 @@ pub fn ui(module: &str, aspects: &[(String, Vec<String>)], code: bool) -> Files 
         }
     }
     if html.is_empty() {
-        html.push_str("<!-- one <template data-aspect=\"…\" data-type=\"…\"> per node type of an aspect; see the kernel's docs/developer/ui.md -->\n");
+        html.push_str(
+            "<!-- one <template data-aspect=\"…\" data-type=\"…\"> per node type of an aspect; see the kernel's docs/developer/ui.md -->\n",
+        );
     }
     let mut files = vec![(format!("i3cm/ui/{module}.html"), html)];
     if code {
-        let words: String = tag.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default() }).collect();
+        let words: String = tag
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+            })
+            .collect();
         let class = if words.starts_with(|c: char| c.is_ascii_digit()) { format!("M{words}") } else { words };
-        files.push((format!("i3cm/ui/{module}.ts"), format!(
-            r#"// Browser code of the module `{module}`: the entry the frame imports (see the kernel's docs/developer/ui.md).
+        files.push((
+            format!("i3cm/ui/{module}.ts"),
+            format!(
+                r#"// Browser code of the module `{module}`: the entry the frame imports (see the kernel's docs/developer/ui.md).
 // Imports: "@i3cm/ui" and this module's own files only; tags start with `{prefix}-`.
 import {{ I3cmElement, el }} from "@i3cm/ui";
 
@@ -476,8 +495,9 @@ class {class} extends I3cmElement {{
 }}
 customElements.define("{tag}", {class});
 "#,
-            prefix = module
-        )));
+                prefix = module
+            ),
+        ));
     }
     files
 }
@@ -720,7 +740,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 /// Write files below `root`; refuses existing files unless `force`. Returns the written paths.
 pub fn write(root: &Path, files: &Files, force: bool) -> Result<Vec<PathBuf>, String> {
     for (p, _) in files {
-        let inside = !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+        let inside =
+            !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
         if !inside {
             return Err(format!("{p}: not a path inside the repository"));
         }
@@ -833,7 +854,10 @@ export const hooks = [ { type: "x:Y", on: "create", op: "a" } ]; // "export cons
         assert!(lib.contains("/// Run by schedule: FREQ=DAILY;BYHOUR=7."));
         assert!(!lib.contains("op_hello"));
         let clash = ops_rust("x", &module_code("export const operations = [ { name: \"checkPath\" }, { name: \"check_path\" } ];"));
-        assert!(clash[1].1.contains("\"checkPath\" => op_check_path(conn, &p),") && clash[1].1.contains("\"check_path\" => op_check_path_2(conn, &p),"));
+        assert!(
+            clash[1].1.contains("\"checkPath\" => op_check_path(conn, &p),")
+                && clash[1].1.contains("\"check_path\" => op_check_path_2(conn, &p),")
+        );
         assert!(lib.contains("\"status\": status"));
     }
 
@@ -850,10 +874,13 @@ export const loans = aspect("loans", {
 });
 export const people = aspect('people', { entry: { type: "base:Person" }, nodes: { "base:Person": {} } });
 "#;
-        assert_eq!(aspects_in(src), vec![
-            ("loans".to_string(), vec!["lend:Item".to_string(), "lend:Loan".to_string()]),
-            ("people".to_string(), vec!["base:Person".to_string()]),
-        ]);
+        assert_eq!(
+            aspects_in(src),
+            vec![
+                ("loans".to_string(), vec!["lend:Item".to_string(), "lend:Loan".to_string()]),
+                ("people".to_string(), vec!["base:Person".to_string()]),
+            ]
+        );
     }
 
     #[test]
@@ -962,19 +989,40 @@ export const schedules = [ { op: "b", rrule: "FREQ=DAILY\nINJECTED" } ];
     #[test]
     fn worker_reads_its_input_within_limits() {
         let src = &worker_rust("count")[2].1;
-        for needle in ["pub const MAX_INPUT", "pub const MAX_READS", "pub fn read_all", "ReadError::TooLarge", "ReadError::TooManyReads",
-                       "fn a_host_that_ignores_the_offset_cannot_keep_it_reading"] {
+        for needle in [
+            "pub const MAX_INPUT",
+            "pub const MAX_READS",
+            "pub fn read_all",
+            "ReadError::TooLarge",
+            "ReadError::TooManyReads",
+            "fn a_host_that_ignores_the_offset_cannot_keep_it_reading",
+        ] {
             assert!(src.contains(needle), "{needle}");
         }
     }
 
     #[test]
     fn worker_scaffold() {
-        assert!(worker_name_ok("ocr-pages2") && !worker_name_ok("Ocr") && !worker_name_ok("2x") && !worker_name_ok("a/b") && !worker_name_ok(""));
+        assert!(
+            worker_name_ok("ocr-pages2")
+                && !worker_name_ok("Ocr")
+                && !worker_name_ok("2x")
+                && !worker_name_ok("a/b")
+                && !worker_name_ok("")
+        );
         let files = worker_rust("count");
         let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, ["workers/count/Cargo.toml", "workers/count/worker.json", "workers/count/src/lib.rs",
-            "workers/count/wit/worker.wit", "workers/count/README.md", "workers/count/.gitignore"]);
+        assert_eq!(
+            paths,
+            [
+                "workers/count/Cargo.toml",
+                "workers/count/worker.json",
+                "workers/count/src/lib.rs",
+                "workers/count/wit/worker.wit",
+                "workers/count/README.md",
+                "workers/count/.gitignore"
+            ]
+        );
         let json: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
         assert_eq!(json["world"], "i3cm:worker@0.1.0");
         assert_eq!(json["name"], "count");

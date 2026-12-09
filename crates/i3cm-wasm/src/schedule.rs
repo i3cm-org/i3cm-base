@@ -9,7 +9,7 @@ use i3cm_core::{BaseError, Result};
 use i3cm_store::generators::{Generator, Origin};
 use i3cm_store::order::Order;
 use i3cm_store::session::Audit;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Runs taken per pass (the rest follows on the next pass).
 const RUNS_PER_PASS: i64 = 200;
@@ -163,9 +163,12 @@ impl Runtime {
             Ok(true) => {}
             Ok(false) => {
                 session.abort().await;
-                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
-                    .with("identity", g.identity.to_string())
-                    .hint("reactivate the account, or delete the generator"));
+                return Err(BaseError::invalid(
+                    "generator.identity_inactive",
+                    "the account this generator runs as is deactivated or deleted",
+                )
+                .with("identity", g.identity.to_string())
+                .hint("reactivate the account, or delete the generator"));
             }
             Err(e) => {
                 session.abort().await;
@@ -251,30 +254,49 @@ impl Runtime {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         if !caller.development {
-            return Err(BaseError::invalid("module.development_only", "running a schedule on demand is only possible in a development tenant").with("module", module));
+            return Err(BaseError::invalid(
+                "module.development_only",
+                "running a schedule on demand is only possible in a development tenant",
+            )
+            .with("module", module));
         }
         if caller.inactive.contains(module) {
             return Err(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", module));
         }
         let store = self.store();
-        let m = store.model.catalog.modules.iter().find(|x| x.name == module).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
+        let m = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|x| x.name == module)
+            .ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
         if !m.schedules.iter().any(|s| s.op == op) {
-            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation").with("module", module).with("op", op));
+            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation")
+                .with("module", module)
+                .with("op", op));
         }
-        let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
+        let carrier = m.carriers.first().ok_or_else(|| {
+            BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none")
+                .with("module", module)
+        })?;
         let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
         let mut ctx = store.ctx(caller.tenant, identity).await?;
         ctx.order.as_module = true;
-        let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
+        let audit =
+            Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
         let mut session = store.begin(&ctx, &audit).await?;
         // as the scheduler: the carrier must still be active, checked inside this order
         match store.identity_active_on(session.client(), caller.tenant, identity).await {
             Ok(true) => {}
             Ok(false) => {
                 session.abort().await;
-                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
-                    .with("identity", identity.to_string())
-                    .hint("reactivate the account, or delete the generator"));
+                return Err(BaseError::invalid(
+                    "generator.identity_inactive",
+                    "the account this generator runs as is deactivated or deleted",
+                )
+                .with("identity", identity.to_string())
+                .hint("reactivate the account, or delete the generator"));
             }
             Err(e) => {
                 session.abort().await;
@@ -286,13 +308,24 @@ impl Runtime {
         let name = format!("schedule:{op}");
         let held = session
             .client()
-            .query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &module, &name])
+            .query_opt(
+                "SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED",
+                &[&caller.tenant, &module, &name],
+            )
             .await;
-        let exists = session.client().query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&caller.tenant, &module, &name]).await;
+        let exists = session
+            .client()
+            .query_opt(
+                "SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3",
+                &[&caller.tenant, &module, &name],
+            )
+            .await;
         match (held, exists) {
             (Ok(None), Ok(Some(_))) => {
                 session.abort().await;
-                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now")
+                    .with("module", module)
+                    .with("op", op));
             }
             (Err(e), _) | (_, Err(e)) => {
                 session.abort().await;

@@ -405,10 +405,14 @@ fn add_column(tb: &str, name: &str, sql: &str) -> String {
 /// attribute dropped by an earlier version and declared again with another value type would
 /// silently get the old column.
 pub fn expected_columns(m: &Model) -> Vec<(String, String, &'static str)> {
-    m.catalog.types.iter().flat_map(|t| {
-        let tb = type_table(t);
-        t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
-    }).collect()
+    m.catalog
+        .types
+        .iter()
+        .flat_map(|t| {
+            let tb = type_table(t);
+            t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
+        })
+        .collect()
 }
 
 /// Prefix of the unique indexes that keep one live configuration per tenant: a violation of one of
@@ -459,7 +463,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         ));
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
         // default order of lists (and keyset paging over it)
-        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"));
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"
+        ));
         // one live configuration of a module per tenant (`config.exists`): of two orders creating
         // one at the same time, one gets through. Where a tenant already holds two, the index
         // cannot be made: the statement leaves it out, and every start tries again and names the
@@ -473,12 +479,14 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
             if a.unique && !a.list {
                 out.push(format!(
                     "CREATE UNIQUE INDEX IF NOT EXISTS {tb}_{}_u ON {tb} (tenant_id, {}) WHERE valid_to IS NULL AND deleted_at IS NULL",
-                    ident(&a.name), col(&a.name)
+                    ident(&a.name),
+                    col(&a.name)
                 ));
             } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
-                    ident(&a.name), col(&a.name)
+                    ident(&a.name),
+                    col(&a.name)
                 ));
             }
         }
@@ -496,7 +504,10 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
     // finds the placements an earlier version made through wholes (see `whole_origin_conversion`)
-    out.push("CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL".to_string());
+    out.push(
+        "CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL"
+            .to_string(),
+    );
     out
 }
 
@@ -546,7 +557,11 @@ fn rooms_migration(parent: &str, parts: Vec<String>) -> String {
     let is_part = if parts.is_empty() {
         "false".to_string()
     } else {
-        parts.iter().map(|tb| format!("EXISTS (SELECT 1 FROM {tb} l WHERE l.tenant_id=s.tenant_id AND l.a_id=s.object_id AND l.valid_to IS NULL)")).collect::<Vec<_>>().join(" OR ")
+        parts
+            .iter()
+            .map(|tb| format!("EXISTS (SELECT 1 FROM {tb} l WHERE l.tenant_id=s.tenant_id AND l.a_id=s.object_id AND l.valid_to IS NULL)"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
     };
     format!(
         "DO $$ BEGIN

@@ -95,7 +95,11 @@ pub fn load() -> Result<Config, String> {
         c.lang = lang_from_env();
     }
     if c.server.is_empty() || c.token.is_empty() {
-        return Err(format!("not configured: run i3cm-init (or set I3CM_SERVER and I3CM_TOKEN_FILE); expected {} and {}", p.display(), tp.display()));
+        return Err(format!(
+            "not configured: run i3cm-init (or set I3CM_SERVER and I3CM_TOKEN_FILE); expected {} and {}",
+            p.display(),
+            tp.display()
+        ));
     }
     Ok(c)
 }
@@ -103,7 +107,8 @@ pub fn load() -> Result<Config, String> {
 fn write_private(p: &std::path::Path, text: &str) -> Result<(), String> {
     let tmp = p.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut f =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(f);
     std::fs::rename(&tmp, p).map_err(|e| format!("{}: {e}", p.display()))
@@ -143,14 +148,20 @@ pub fn describe(repo: Option<&Path>) -> Vec<(String, String, String)> {
     if let Some((r, rc)) = repo.and_then(|r| read_repo(r).ok().flatten().map(|c| (r, c))) {
         let rp = repo_file(r).display().to_string();
         let mut eff = vec![];
-        for (name, var, rv, uv) in [("server", "I3CM_SERVER", &rc.server, &file.server), ("tenant", "I3CM_TENANT", &rc.tenant, &file.tenant)] {
+        for (name, var, rv, uv) in
+            [("server", "I3CM_SERVER", &rc.server, &file.server), ("tenant", "I3CM_TENANT", &rc.tenant, &file.tenant)]
+        {
             let ev = std::env::var(var).ok();
             let label = format!("environment {var}");
             let (v, from, _) = rank(name, &[(&label, ev.as_deref()), (&rp, rv.as_deref()), (&fp, Some(uv.as_str()))]);
             eff.push(v.clone().unwrap_or_default());
             out.push((name.to_string(), v.unwrap_or_else(|| "(not set)".into()), from));
         }
-        out.push(("lang".into(), std::env::var("I3CM_LANG").ok().or(Some(file.lang.clone())).filter(|l| !l.is_empty()).unwrap_or_else(lang_from_env), "-".into()));
+        out.push((
+            "lang".into(),
+            std::env::var("I3CM_LANG").ok().or(Some(file.lang.clone())).filter(|l| !l.is_empty()).unwrap_or_else(lang_from_env),
+            "-".into(),
+        ));
         let token = match std::env::var("I3CM_TOKEN_FILE") {
             Ok(f) => ("(hidden)".to_string(), format!("environment I3CM_TOKEN_FILE ({f})")),
             Err(_) => match token_for(&eff[0], &eff[1], &file) {
@@ -247,7 +258,10 @@ pub fn repo_file(repo: &Path) -> PathBuf {
 pub fn parse_repo(text: &str, file: &Path) -> Result<RepoConfig, String> {
     let table: toml::Table = toml::from_str(text).map_err(|e| format!("{}: {e}", file.display()))?;
     if table.contains_key("token") {
-        return Err(format!("{}: tokens never go into the repository; remove the key `token` and store the token with i3cm studio register --token-file FILE", file.display()));
+        return Err(format!(
+            "{}: tokens never go into the repository; remove the key `token` and store the token with i3cm studio register --token-file FILE",
+            file.display()
+        ));
     }
     toml::from_str(text).map_err(|e| format!("{}: {e}", file.display()))
 }
@@ -262,7 +276,10 @@ pub fn read_repo(repo: &Path) -> Result<Option<RepoConfig>, String> {
 }
 
 pub fn repo_text(c: &RepoConfig) -> String {
-    format!("# Written by `i3cm studio register`. Not committed. The token is never stored here.\n{}", toml::to_string(c).unwrap_or_default())
+    format!(
+        "# Written by `i3cm studio register`. Not committed. The token is never stored here.\n{}",
+        toml::to_string(c).unwrap_or_default()
+    )
 }
 
 /// The value of the highest source that has one (sources from high to low, `(label, value)`;
@@ -273,7 +290,8 @@ pub fn rank(what: &str, sources: &[(&str, Option<&str>)]) -> (Option<String>, St
     let Some(&(label, value)) = present.first() else {
         return (None, "-".into(), vec![]);
     };
-    let notices = present[1..].iter().filter(|(_, v)| *v != value).map(|(l, _)| format!("i3cm: {what} from {label} covers the one in {l}")).collect();
+    let notices =
+        present[1..].iter().filter(|(_, v)| *v != value).map(|(l, _)| format!("i3cm: {what} from {label} covers the one in {l}")).collect();
     (Some(value.to_string()), label.to_string(), notices)
 }
 
@@ -315,13 +333,19 @@ pub fn tenant_token_path(server: &str, tenant: &str) -> Result<PathBuf, String> 
 /// The token for `server` and `tenant` (not `I3CM_TOKEN_FILE`): `tokens/<host>/<tenant>`, else
 /// `token` only if the pair is the one in `config.toml` (the one `i3cm init` stored it for).
 pub fn token_for(server: &str, tenant: &str, user: &Config) -> Option<(String, String)> {
-    let per_tenant = tenant_token_path(server, tenant).ok().and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (t.trim().to_string(), p.display().to_string())));
+    let per_tenant = tenant_token_path(server, tenant)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (t.trim().to_string(), p.display().to_string())));
     if let Some(found) = per_tenant.filter(|(t, _)| !t.is_empty()) {
         return Some(found);
     }
     if same_server(server, &user.server) && tenant == user.tenant {
         let tp = token_path();
-        let t = std::fs::read_to_string(&tp).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).or_else(|| Some(user.token.clone()).filter(|t| !t.is_empty()));
+        let t = std::fs::read_to_string(&tp)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| Some(user.token.clone()).filter(|t| !t.is_empty()));
         return t.map(|t| (t, tp.display().to_string()));
     }
     None
@@ -354,13 +378,17 @@ pub fn load_for(repo: Option<&Path>) -> Result<(Config, Origin), String> {
     for n in n1.iter().chain(&n2) {
         eprintln!("{n}");
     }
-    let server = server.ok_or_else(|| format!("no server: run i3cm studio register --server URL --tenant NAME (or i3cm-init); expected {up}"))?;
+    let server =
+        server.ok_or_else(|| format!("no server: run i3cm studio register --server URL --tenant NAME (or i3cm-init); expected {up}"))?;
     let tenant = tenant.ok_or_else(|| "no tenant: run i3cm studio register --tenant NAME".to_string())?;
     check_tenant(&tenant)?;
     let (token, token_from) = match std::env::var("I3CM_TOKEN_FILE") {
         Ok(f) => (read_token(&f)?, format!("I3CM_TOKEN_FILE ({f})")),
         Err(_) => token_for(&server, &tenant, &user).ok_or_else(|| {
-            format!("no token for tenant {tenant} on {}; store it with i3cm studio register --tenant {tenant} --token-file FILE", host_of(&server).unwrap_or_else(|_| server.clone()))
+            format!(
+                "no token for tenant {tenant} on {}; store it with i3cm studio register --tenant {tenant} --token-file FILE",
+                host_of(&server).unwrap_or_else(|_| server.clone())
+            )
         })?,
     };
     let mut lang = std::env::var("I3CM_LANG").ok().filter(|l| !l.is_empty()).unwrap_or(user.lang);
@@ -375,7 +403,8 @@ pub fn write_atomic(p: &Path, text: &str, mode: u32) -> Result<(), String> {
     let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{}: no file name", p.display()))?;
     let tmp = p.with_file_name(format!(".{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut f =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     drop(f);

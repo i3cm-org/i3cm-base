@@ -1,11 +1,11 @@
 //! Protection of the last administrator: no order may leave a tenant without an active account
 //! that can grant rights at the root room.
 
+use crate::Store;
 use crate::context::db;
 use crate::credentials::TOKENS;
 use crate::schema::{ref_table, type_table};
-use crate::Store;
-use i3cm_core::catalog::{Art, ANY};
+use i3cm_core::catalog::{ANY, Art};
 use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -43,7 +43,13 @@ impl Store {
         if admins.is_empty() {
             return Ok(false);
         }
-        Ok(c.query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
+        Ok(c.query_opt(
+            &format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"),
+            &[&tenant, &admins],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
     }
 
     /// The active person accounts (no agent or drone) that may grant rights on all types at the
@@ -68,8 +74,10 @@ impl Store {
     async fn admin_candidates<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<Uuid>> {
         let m = &self.model;
         let acc = type_table(m.require_type("base:Account")?);
-        let member = ref_table(m.ref_def("base:GroupMembership.member").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
-        let group = ref_table(m.ref_def("base:GroupMembership.group").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
+        let member =
+            ref_table(m.ref_def("base:GroupMembership.member").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
+        let group =
+            ref_table(m.ref_def("base:GroupMembership.group").ok_or_else(|| BaseError::internal("catalog lacks base:GroupMembership"))?);
         // candidates: active accounts holding, directly or through groups, a profile that is a
         // guardian or grants (itself or through includes); their effective rights decide below
         let sql = format!(

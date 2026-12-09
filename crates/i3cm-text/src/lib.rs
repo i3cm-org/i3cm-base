@@ -27,9 +27,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-mod htmltext;
 #[cfg(feature = "html")]
 mod html;
+mod htmltext;
 #[cfg(feature = "html")]
 pub use html::{html_to_md, promote_headers};
 
@@ -181,7 +181,8 @@ fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
                 let lead = prose.rfind('\n').map_or(0, |i| i + 1);
                 let lead = prose.split_off(lead);
                 flush(&mut out, &mut prose, &mut blanks);
-                let code: String = lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
+                let code: String =
+                    lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
                 out.push_str(&code);
                 if !code.ends_with('\n') {
                     out.push('\n');
@@ -257,9 +258,7 @@ pub struct Verdict {
 
 /// Is this a character a reader sees as damage? U+FFFD, controls, private use.
 fn is_replacement(c: char) -> bool {
-    c == '\u{FFFD}'
-        || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}')
-        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+    c == '\u{FFFD}' || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}') || ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
 /// Counts the tables of a Markdown text.
@@ -325,7 +324,8 @@ mod tests {
 
     #[test]
     fn reference_links_keep_their_text_and_lose_the_definition() {
-        let md = "See [the docs][d] and [Other] and ![pic][p].\n\n[d]: https://x.y/z \"Title\"\n[other]: <https://o.example>\n[p]: img.png\n";
+        let md =
+            "See [the docs][d] and [Other] and ![pic][p].\n\n[d]: https://x.y/z \"Title\"\n[other]: <https://o.example>\n[p]: img.png\n";
         assert_eq!(to_mdplain(md), "See the docs and Other and .\n");
     }
 
@@ -337,7 +337,9 @@ mod tests {
         for w in ["Before", "inside & more", "After", "text", "end", "Last"] {
             assert!(p.contains(w), "{w}: {p}");
         }
-        let p = to_mdplain("Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n");
+        let p = to_mdplain(
+            "Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n",
+        );
         for w in ["Text", "Betrag: 12 €", "next line", "12,50", "EUR"] {
             assert!(p.contains(w), "{w}: {p}");
         }
@@ -387,7 +389,16 @@ mod tests {
 
     #[test]
     fn hostile_inputs_end_quickly() {
-        for md in ["[".repeat(50_000), "![".repeat(50_000), "<".repeat(50_000), "> ".repeat(20_000) + "x", "*".repeat(50_000), "[a](".repeat(20_000), "<!--".repeat(20_000), "`".repeat(50_000)] {
+        for md in [
+            "[".repeat(50_000),
+            "![".repeat(50_000),
+            "<".repeat(50_000),
+            "> ".repeat(20_000) + "x",
+            "*".repeat(50_000),
+            "[a](".repeat(20_000),
+            "<!--".repeat(20_000),
+            "`".repeat(50_000),
+        ] {
             let t = std::time::Instant::now();
             let p = to_mdplain(&md);
             assert!(t.elapsed().as_secs() < 5 && p.ends_with('\n'));

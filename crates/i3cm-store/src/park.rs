@@ -6,9 +6,9 @@
 //! ten minutes (same account, same module) count as one look. More than
 //! [`RATE_PER_MINUTE`] looks of one account in a minute are refused with `park.rate` (429).
 
-use crate::context::{db, Ctx};
-use crate::read::ObjectView;
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::read::ObjectView;
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +23,8 @@ pub const RATE_PER_MINUTE: usize = 60;
 const SAME_LOOK_MINUTES: i32 = 10;
 
 /// Looks per (tenant, account) in the last minute, in this process.
-static LOOKS: Mutex<Option<HashMap<(Uuid, Uuid), VecDeque<Instant>>>> = Mutex::new(None);
+static LOOKS: Mutex<Option<Looks>> = Mutex::new(None);
+type Looks = HashMap<(Uuid, Uuid), VecDeque<Instant>>;
 
 fn count_look(tenant: Uuid, account: Uuid) -> Result<()> {
     let now = Instant::now();
@@ -34,7 +35,9 @@ fn count_look(tenant: Uuid, account: Uuid) -> Result<()> {
         q.pop_front();
     }
     if q.len() >= RATE_PER_MINUTE {
-        return Err(BaseError::new(ErrorKind::TooMany, "park.rate", "too many looks into park rooms").with("limit", RATE_PER_MINUTE as u64).hint("wait a minute"));
+        return Err(BaseError::new(ErrorKind::TooMany, "park.rate", "too many looks into park rooms")
+            .with("limit", RATE_PER_MINUTE as u64)
+            .hint("wait a minute"));
     }
     q.push_back(now);
     Ok(())
@@ -56,13 +59,17 @@ impl Store {
     /// `rights.denied`); `module.unknown` when the module has none there.
     async fn park_room(&self, c: &tokio_postgres::Client, ctx: &Ctx, module: &str) -> Result<Uuid> {
         if !ctx.subject.guardian || ctx.subject.drone {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "park").hint("only a tenant administrator looks into park rooms"));
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                .with("art", "park")
+                .hint("only a tenant administrator looks into park rooms"));
         }
         c.query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&ctx.tenant, &format!("{module}:park")])
             .await
             .map_err(db)?
             .map(|r| r.get(0))
-            .ok_or_else(|| BaseError::not_found("module.unknown", "the module has no park room in this tenant").with("module", module.to_string()))
+            .ok_or_else(|| {
+                BaseError::not_found("module.unknown", "the module has no park room in this tenant").with("module", module.to_string())
+            })
     }
 
     /// Record one look (see the module documentation); `page` marks a further page of a list.
@@ -83,7 +90,8 @@ impl Store {
                 return Ok(());
             }
         }
-        let mut sess = self.begin(ctx, &crate::session::Audit { module: Some(module.to_string()), function: Some("park".into()), tool: None }).await?;
+        let mut sess =
+            self.begin(ctx, &crate::session::Audit { module: Some(module.to_string()), function: Some("park".into()), tool: None }).await?;
         sess.mark_wrote();
         sess.audit(ctx, 0, Some(module), Some("park"), "park.read", Some(target)).await?;
         let mut c = ctx.clone();

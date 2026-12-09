@@ -4,6 +4,11 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.5 (unreleased)
+
+- **Build:** the workspace is formatted with rustfmt (`rustfmt.toml`: width 140) and clippy-clean;
+  CI checks both again (`cargo fmt --check`, `cargo clippy -- -D warnings`). No behaviour change.
+
 ## 0.12.4 (2026-12-09)
 
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and

@@ -21,20 +21,20 @@
 //!   acknowledgement leave a line in the audit of the operator tenant and one in the drone's
 //!   tenant (`bridge:<host>`), in one transaction; the token itself is in neither.
 
-use crate::context::{db, Ctx};
+use crate::context::{Ctx, db};
 use crate::credentials::{self as cr, CredWrite, TOKENS};
-use crate::operator::{kernel_ctx, no_tenant, OperatorCaller};
+use crate::operator::{OperatorCaller, kernel_ctx, no_tenant};
 use crate::order::{Op, Order};
 use crate::schema::type_table;
-use crate::session::{audit_line, commit_seq, Audit, Session};
-use crate::tenant::{hash_token, new_token, Issued, TOKEN_TTL_DAYS};
+use crate::session::{Audit, Session, audit_line, commit_seq};
+use crate::tenant::{Issued, TOKEN_TTL_DAYS, hash_token, new_token};
 use crate::{Auth, Store};
 use chrono::{DateTime, Duration, Utc};
 use i3cm_core::catalog::Model;
 use i3cm_core::{BaseError, ErrorKind, Result};
-use serde_json::{json, Map, Value};
-use tokio_postgres::types::ToSql;
+use serde_json::{Map, Value, json};
 use tokio_postgres::GenericClient;
+use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 pub const HOST: &str = "base:Host";
@@ -79,7 +79,9 @@ pub(crate) fn denied() -> BaseError {
 }
 
 pub(crate) fn host_reserved(holder: Uuid) -> BaseError {
-    BaseError::not_found("grant.reserved", "the account of a host's controller holds no profile and belongs to no group").with("holder", holder.to_string()).with("reason", "host")
+    BaseError::not_found("grant.reserved", "the account of a host's controller holds no profile and belongs to no group")
+        .with("holder", holder.to_string())
+        .with("reason", "host")
 }
 
 fn host_not_found(id: &str) -> BaseError {
@@ -102,7 +104,11 @@ pub(crate) fn bad(id: &str, d: &str) -> BaseError {
 
 /// The cap of acknowledged bridge tokens per deployment and 24 hours.
 pub fn tokens_per_day() -> i64 {
-    std::env::var("I3CM_BRIDGE_TOKENS_PER_DAY").ok().and_then(|v| v.trim().parse::<i64>().ok()).filter(|n| *n >= 1).unwrap_or(TOKENS_PER_DAY)
+    std::env::var("I3CM_BRIDGE_TOKENS_PER_DAY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(TOKENS_PER_DAY)
 }
 
 /// A host's name: 1 to 64 letters, digits, underscores and hyphens.
@@ -210,10 +216,13 @@ pub struct HostCaller {
 pub(crate) async fn is_host_account<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, account: Uuid) -> Result<bool> {
     let Some(t) = m.type_def(HOST) else { return Ok(false) };
     let tb = type_table(t);
-    Ok(c.query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND \"account\"=$2 AND valid_to IS NULL AND deleted_at IS NULL LIMIT 1"), &[&tenant, &account.to_string()])
-        .await
-        .map_err(db)?
-        .is_some())
+    Ok(c.query_opt(
+        &format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND \"account\"=$2 AND valid_to IS NULL AND deleted_at IS NULL LIMIT 1"),
+        &[&tenant, &account.to_string()],
+    )
+    .await
+    .map_err(db)?
+    .is_some())
 }
 
 /// A deployment as stored (the object's attributes).
@@ -246,8 +255,16 @@ impl Dep {
             module: v.get("module").and_then(Value::as_str).unwrap_or_default().to_string(),
             form: v.get("form").and_then(Value::as_str).unwrap_or_default().to_string(),
             state: v.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
-            egress: v.get("egress").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            host_change: v.get("hostChange").and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc)),
+            egress: v
+                .get("egress")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            host_change: v
+                .get("hostChange")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc)),
             recover: v.get("recoverAllowed").and_then(Value::as_bool).unwrap_or(false),
             form_trusted: v.get("formTrusted").and_then(Value::as_bool).unwrap_or(false),
         }
@@ -279,12 +296,23 @@ impl Store {
     /// The operator tenant and its root room, or `operator.no_tenant`.
     pub(crate) async fn op_tenant(&self) -> Result<(Uuid, Uuid)> {
         let c = self.client().await?;
-        c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| (r.get(0), r.get(1))).ok_or_else(no_tenant)
+        c.query_opt("SELECT id, root_room FROM tenant WHERE operator", &[])
+            .await
+            .map_err(db)?
+            .map(|r| (r.get(0), r.get(1)))
+            .ok_or_else(no_tenant)
     }
 
     /// Live objects of type `t` in `tenant` that meet `cond` (parameters from `$2`): id and the
     /// stored row as JSON, by id.
-    pub(crate) async fn live_rows<C: GenericClient>(&self, c: &C, tenant: Uuid, t: &str, cond: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<(Uuid, Value)>> {
+    pub(crate) async fn live_rows<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        t: &str,
+        cond: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<(Uuid, Value)>> {
         let tb = type_table(self.model.require_type(t)?);
         let sql = format!(
             "SELECT x.object_id, to_jsonb(x) FROM {tb} x \
@@ -358,7 +386,8 @@ impl Store {
 
     async fn host_view(&self, id: Uuid, v: &Value) -> Result<Value> {
         let c = self.client().await?;
-        let st = c.query_opt("SELECT lock_holder, lock_until, reported_at, report FROM host_state WHERE host=$1", &[&id]).await.map_err(db)?;
+        let st =
+            c.query_opt("SELECT lock_holder, lock_until, reported_at, report FROM host_state WHERE host=$1", &[&id]).await.map_err(db)?;
         let lock = st.as_ref().and_then(|r| {
             let until: Option<DateTime<Utc>> = r.get(1);
             let holder: Option<String> = r.get(0);
@@ -410,7 +439,8 @@ impl Store {
                 "name" => {}
                 "restartWindow" => {
                     if !(v.is_null() || v.as_str().is_some_and(window_ok)) {
-                        return Err(bad("host.bad_window", "restartWindow is \"always\", \"HH:MM-HH:MM\" in UTC, or null").with("attribute", "restartWindow"));
+                        return Err(bad("host.bad_window", "restartWindow is \"always\", \"HH:MM-HH:MM\" in UTC, or null")
+                            .with("attribute", "restartWindow"));
                     }
                     out.insert(k.clone(), v.clone());
                 }
@@ -449,14 +479,34 @@ impl Store {
         acc.insert("purpose".into(), json!("host"));
         let account = w
             .sess
-            .apply(self, &mut w.ctx, &Op::Create { local: None, room: None, types: [("base:AgentAccount".to_string(), acc)].into(), same_rooms_as: None, same_whole_as: None })
+            .apply(
+                self,
+                &mut w.ctx,
+                &Op::Create {
+                    local: None,
+                    room: None,
+                    types: [("base:AgentAccount".to_string(), acc)].into(),
+                    same_rooms_as: None,
+                    same_whole_as: None,
+                },
+            )
             .await?
             .ok_or_else(|| BaseError::internal("host account not created"))?;
         values.insert("name".into(), json!(name));
         values.insert("account".into(), json!(account.to_string()));
         let host = w
             .sess
-            .apply(self, &mut w.ctx, &Op::Create { local: None, room: Some(park.to_string()), types: [(HOST.to_string(), values)].into(), same_rooms_as: None, same_whole_as: None })
+            .apply(
+                self,
+                &mut w.ctx,
+                &Op::Create {
+                    local: None,
+                    room: Some(park.to_string()),
+                    types: [(HOST.to_string(), values)].into(),
+                    same_rooms_as: None,
+                    same_whole_as: None,
+                },
+            )
             .await?
             .ok_or_else(|| BaseError::internal("host not created"))?;
         self.op_end(w, &actor, "host.created", &format!("{host} {name}")).await?;
@@ -496,8 +546,13 @@ impl Store {
         let old = uuid_of(&row, "account");
         let actor = Actor::Operator(caller);
         // the drones' tenants first (in a fixed order), then the operator tenant
-        let others: std::collections::BTreeSet<Uuid> =
-            self.deployments_where(tenant, "x.\"host\"=$2", &[&uid.to_string()]).await?.iter().filter(|d| d.tenant != tenant).map(|d| d.tenant).collect();
+        let others: std::collections::BTreeSet<Uuid> = self
+            .deployments_where(tenant, "x.\"host\"=$2", &[&uid.to_string()])
+            .await?
+            .iter()
+            .filter(|d| d.tenant != tenant)
+            .map(|d| d.tenant)
+            .collect();
         let mut turns = vec![];
         for t in &others {
             turns.push(self.write_turn(*t).await);
@@ -522,7 +577,17 @@ impl Store {
         acc.insert("purpose".into(), json!("host"));
         let account = w
             .sess
-            .apply(self, &mut w.ctx, &Op::Create { local: None, room: None, types: [("base:AgentAccount".to_string(), acc)].into(), same_rooms_as: None, same_whole_as: None })
+            .apply(
+                self,
+                &mut w.ctx,
+                &Op::Create {
+                    local: None,
+                    room: None,
+                    types: [("base:AgentAccount".to_string(), acc)].into(),
+                    same_rooms_as: None,
+                    same_whole_as: None,
+                },
+            )
             .await?
             .ok_or_else(|| BaseError::internal("host account not created"))?;
         let mut hv = Map::new();
@@ -531,7 +596,9 @@ impl Store {
         if let Some(old) = old {
             let mut off = Map::new();
             off.insert("deactivated".into(), json!(true));
-            w.sess.apply(self, &mut w.ctx, &Op::Update { id: old.to_string(), types: [("base:AgentAccount".to_string(), off)].into() }).await?;
+            w.sess
+                .apply(self, &mut w.ctx, &Op::Update { id: old.to_string(), types: [("base:AgentAccount".to_string(), off)].into() })
+                .await?;
             let mut cw = CredWrite::in_order(&mut w.sess, tenant, Uuid::nil());
             cw.revoke_tokens_where(w.sess.client(), &self.model, "t.account=$2", &[&old]).await?;
         }
@@ -544,14 +611,25 @@ impl Store {
             dv.insert("hostChange".into(), json!(now.to_rfc3339()));
             w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), dv)].into() }).await?;
             if let Some(drone) = d.drone {
-                if !creds.contains_key(&d.tenant) {
-                    let cw = if d.tenant == tenant { CredWrite::in_order(&mut w.sess, tenant, Uuid::nil()) } else { CredWrite::new(d.tenant, Uuid::nil()) };
-                    creds.insert(d.tenant, cw);
+                if let std::collections::btree_map::Entry::Vacant(e) = creds.entry(d.tenant) {
+                    let cw = if d.tenant == tenant {
+                        CredWrite::in_order(&mut w.sess, tenant, Uuid::nil())
+                    } else {
+                        CredWrite::new(d.tenant, Uuid::nil())
+                    };
+                    e.insert(cw);
                 }
                 if let Some(cw) = creds.get_mut(&d.tenant) {
                     cw.revoke_tokens_where(w.sess.client(), &self.model, "t.account=$2", &[&drone]).await?;
                 }
-                w.sess.client().execute("UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&d.id]).await.map_err(db)?;
+                w.sess
+                    .client()
+                    .execute(
+                        "UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL",
+                        &[&d.id],
+                    )
+                    .await
+                    .map_err(db)?;
             }
         }
         // the tenants whose drones lost their tokens learn it in their own audit, in the same
@@ -582,7 +660,12 @@ impl Store {
 
     /// A deployment read inside an open transaction `c` (after its lock was taken).
     async fn deployment_in<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Dep> {
-        self.live_rows(c, tenant, DEPLOYMENT, "x.object_id=$2", &[&id]).await?.iter().map(|(id, v)| Dep::from_row(*id, v)).next().ok_or_else(|| deployment_not_found(&id.to_string()))
+        self.live_rows(c, tenant, DEPLOYMENT, "x.object_id=$2", &[&id])
+            .await?
+            .iter()
+            .map(|(id, v)| Dep::from_row(*id, v))
+            .next()
+            .ok_or_else(|| deployment_not_found(&id.to_string()))
     }
 
     async fn deployment(&self, tenant: Uuid, id: &str) -> Result<Dep> {
@@ -593,7 +676,10 @@ impl Store {
     /// What the bridge knows of a deployment (inside a transaction, or not).
     async fn bridge_of<C: GenericClient>(c: &C, deployment: Uuid) -> Result<Bridge> {
         let last = c
-            .query_opt("SELECT token, acked_at FROM bridge_token WHERE deployment=$1 AND acked_at IS NOT NULL ORDER BY acked_at DESC LIMIT 1", &[&deployment])
+            .query_opt(
+                "SELECT token, acked_at FROM bridge_token WHERE deployment=$1 AND acked_at IS NOT NULL ORDER BY acked_at DESC LIMIT 1",
+                &[&deployment],
+            )
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1)));
@@ -608,9 +694,19 @@ impl Store {
             .await
             .map_err(db)?
             .map(|r| (r.get(0), r.get(1), r.get(2)));
-        let acked_today: i64 = c.query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1 AND acked_at > now() - interval '24 hours'", &[&deployment]).await.map_err(db)?.get(0);
-        let issued_today: i64 =
-            c.query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1 AND replaces=0 AND issued_at > now() - interval '24 hours'", &[&deployment]).await.map_err(db)?.get(0);
+        let acked_today: i64 = c
+            .query_one("SELECT count(*) FROM bridge_token WHERE deployment=$1 AND acked_at > now() - interval '24 hours'", &[&deployment])
+            .await
+            .map_err(db)?
+            .get(0);
+        let issued_today: i64 = c
+            .query_one(
+                "SELECT count(*) FROM bridge_token WHERE deployment=$1 AND replaces=0 AND issued_at > now() - interval '24 hours'",
+                &[&deployment],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
         Ok(Bridge { last_ack: last, open, acked_today, issued_today })
     }
 
@@ -731,9 +827,13 @@ impl Store {
         let dynamic = f.as_ref().map(i3cm_core::drones::egress_dynamic_of).unwrap_or_default();
         let mut per_port: std::collections::HashMap<i64, i64> = Default::default();
         for e in egress {
-            let ok_form = e.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<i64>().ok()?))).filter(|(h, p)| i3cm_core::drones::is_hostname(h) && i3cm_core::drones::EGRESS_PORTS.contains(p));
+            let ok_form = e
+                .rsplit_once(':')
+                .and_then(|(h, p)| Some((h, p.parse::<i64>().ok()?)))
+                .filter(|(h, p)| i3cm_core::drones::is_hostname(h) && i3cm_core::drones::EGRESS_PORTS.contains(p));
             let Some((_, port)) = ok_form else {
-                return Err(bad("deployment.bad_egress", "an outbound target is host:port, a fully qualified name and 443, 465 or 993").with("target", e.clone()));
+                return Err(bad("deployment.bad_egress", "an outbound target is host:port, a fully qualified name and 443, 465 or 993")
+                    .with("target", e.clone()));
             };
             if fixed.contains(e) {
                 continue;
@@ -741,7 +841,11 @@ impl Store {
             let n = per_port.entry(port).or_default();
             *n += 1;
             if !dynamic.iter().any(|(p, max)| *p == port && *n <= *max) {
-                return Err(BaseError::conflict("deployment.egress_not_requested", "the module's drone form does not ask for this outbound target").with("target", e.clone()));
+                return Err(BaseError::conflict(
+                    "deployment.egress_not_requested",
+                    "the module's drone form does not ask for this outbound target",
+                )
+                .with("target", e.clone()));
             }
         }
         Ok(())
@@ -760,10 +864,18 @@ impl Store {
             Ok(u) => u,
             Err(_) => self.tenant_by_name(t).await?,
         };
-        let drone = Uuid::parse_str(drone).map_err(|_| bad("deployment.bad_drone", "drone is the id of a drone account of the tenant").with("drone", drone.to_string()))?;
+        let drone = Uuid::parse_str(drone).map_err(|_| {
+            bad("deployment.bad_drone", "drone is the id of a drone account of the tenant").with("drone", drone.to_string())
+        })?;
         self.check_drone_account(target, drone).await?;
-        if !self.deployments_where(tenant, "x.\"drone\"=$2 AND x.\"tenant\"=$3", &[&drone.to_string(), &target.to_string()]).await?.is_empty() {
-            return Err(BaseError::conflict("deployment.exists", "the drone account is in another deployment").with("drone", drone.to_string()));
+        if !self
+            .deployments_where(tenant, "x.\"drone\"=$2 AND x.\"tenant\"=$3", &[&drone.to_string(), &target.to_string()])
+            .await?
+            .is_empty()
+        {
+            return Err(
+                BaseError::conflict("deployment.exists", "the drone account is in another deployment").with("drone", drone.to_string())
+            );
         }
         let host = match s("host") {
             Some(h) => Some(self.host_id(tenant, h).await?),
@@ -785,22 +897,47 @@ impl Store {
         let c = self.client().await?;
         let set = crate::read::types_of(&**c, tenant, drone, None).await?;
         if !self.model.set_is_a(set.keys(), "base:DroneAccount") || !self.account_active(&**c, tenant, drone).await? {
-            return Err(bad("deployment.bad_drone", "drone is the id of an active drone account of the tenant").with("drone", drone.to_string()));
+            return Err(
+                bad("deployment.bad_drone", "drone is the id of an active drone account of the tenant").with("drone", drone.to_string())
+            );
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_deployment(&self, actor: &Actor<'_>, tenant: Uuid, root: Uuid, target: Uuid, drone: Uuid, module: &str, form: &str, host: Option<Uuid>, egress: Vec<String>, trusted: bool) -> Result<Uuid> {
+    async fn insert_deployment(
+        &self,
+        actor: &Actor<'_>,
+        tenant: Uuid,
+        root: Uuid,
+        target: Uuid,
+        drone: Uuid,
+        module: &str,
+        form: &str,
+        host: Option<Uuid>,
+        egress: Vec<String>,
+        trusted: bool,
+    ) -> Result<Uuid> {
         let mut w = self.op_begin(tenant, root, actor).await?;
         // one deployment per tenant, module and form, and per drone account, also when two
         // containers request it at once
-        w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-deployment:' || ($1::uuid)::text, 0))", &[&target]).await.map_err(db)?;
+        w.sess
+            .client()
+            .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-deployment:' || ($1::uuid)::text, 0))", &[&target])
+            .await
+            .map_err(db)?;
         let have = self
-            .live_rows(w.sess.client(), tenant, DEPLOYMENT, "x.\"tenant\"=$2 AND (x.\"drone\"=$3 OR (x.\"module\"=$4 AND x.\"form\"=$5))", &[&target.to_string(), &drone.to_string(), &module, &form])
+            .live_rows(
+                w.sess.client(),
+                tenant,
+                DEPLOYMENT,
+                "x.\"tenant\"=$2 AND (x.\"drone\"=$3 OR (x.\"module\"=$4 AND x.\"form\"=$5))",
+                &[&target.to_string(), &drone.to_string(), &module, &form],
+            )
             .await?;
         if let Some((id, _)) = have.first() {
-            return Err(BaseError::conflict("deployment.exists", "the drone account or the form has a deployment already").with("deployment", id.to_string()));
+            return Err(BaseError::conflict("deployment.exists", "the drone account or the form has a deployment already")
+                .with("deployment", id.to_string()));
         }
         let park = self.base_park(w.sess.client(), tenant).await?;
         let mut v = Map::new();
@@ -817,7 +954,17 @@ impl Store {
         }
         let id = w
             .sess
-            .apply(self, &mut w.ctx, &Op::Create { local: None, room: Some(park.to_string()), types: [(DEPLOYMENT.to_string(), v)].into(), same_rooms_as: None, same_whole_as: None })
+            .apply(
+                self,
+                &mut w.ctx,
+                &Op::Create {
+                    local: None,
+                    room: Some(park.to_string()),
+                    types: [(DEPLOYMENT.to_string(), v)].into(),
+                    same_rooms_as: None,
+                    same_whole_as: None,
+                },
+            )
             .await?
             .ok_or_else(|| BaseError::internal("deployment not created"))?;
         self.op_end(w, actor, "deployment.requested", &format!("{id} {target} {module}:{form}")).await?;
@@ -861,7 +1008,9 @@ impl Store {
                     v.insert("egress".into(), json!(list));
                 }
                 "recoverAllowed" => {
-                    let b = val.as_bool().ok_or_else(|| bad("deployment.bad_value", "recoverAllowed is true or false").with("attribute", "recoverAllowed"))?;
+                    let b = val.as_bool().ok_or_else(|| {
+                        bad("deployment.bad_value", "recoverAllowed is true or false").with("attribute", "recoverAllowed")
+                    })?;
                     v.insert("recoverAllowed".into(), json!(b));
                 }
                 _ => return Err(bad("deployment.bad_value", "unknown attribute of a deployment").with("attribute", k.clone())),
@@ -874,7 +1023,8 @@ impl Store {
                 (a, b) if a == b => {}
                 ("requested" | "stopped", "approved") => {
                     if host.is_none() {
-                        return Err(BaseError::conflict("deployment.no_host", "a deployment is approved for a host").hint("name the host in the same request (host)"));
+                        return Err(BaseError::conflict("deployment.no_host", "a deployment is approved for a host")
+                            .hint("name the host in the same request (host)"));
                     }
                     let Some(drone) = d.drone else {
                         return Err(BaseError::conflict("deployment.no_drone", "the deployment has no drone account"));
@@ -908,14 +1058,20 @@ impl Store {
         // what was checked above still holds: a bridge step or another change came in between
         let now = self.deployment_in(w.sess.client(), tenant, d.id).await?;
         if now.state != d.state || now.host != d.host {
-            return Err(BaseError::conflict("deployment.bad_state", "the deployment changed meanwhile").with("from", now.state.clone()).hint("read the deployment again and repeat the change"));
+            return Err(BaseError::conflict("deployment.bad_state", "the deployment changed meanwhile")
+                .with("from", now.state.clone())
+                .hint("read the deployment again and repeat the change"));
         }
         let ends = action == "deployment.stopped" || v.contains_key("host");
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), v)].into() }).await?;
         if ends {
             // the provisional token lies in the drone's tenant: within this order when that is the
             // operator tenant, else under a transaction of the drone's tenant
-            let mut cw = if d.tenant == tenant { CredWrite::in_order(&mut w.sess, tenant, Uuid::nil()) } else { CredWrite::new(d.tenant, Uuid::nil()) };
+            let mut cw = if d.tenant == tenant {
+                CredWrite::in_order(&mut w.sess, tenant, Uuid::nil())
+            } else {
+                CredWrite::new(d.tenant, Uuid::nil())
+            };
             end_open_bridge(w.sess.client(), &self.model, &mut cw, d.id).await?;
         }
         if two {
@@ -942,7 +1098,12 @@ impl Store {
             .modules
             .iter()
             .filter(|m| !inactive.contains(&m.name))
-            .flat_map(|m| m.drones.as_ref().map(|d| i3cm_core::drones::forms(d).into_iter().map(|(f, v)| (m.name.clone(), f, v)).collect::<Vec<_>>()).unwrap_or_default())
+            .flat_map(|m| {
+                m.drones
+                    .as_ref()
+                    .map(|d| i3cm_core::drones::forms(d).into_iter().map(|(f, v)| (m.name.clone(), f, v)).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            })
             .collect();
         if wanted.is_empty() {
             return Ok(vec![]);
@@ -960,7 +1121,9 @@ impl Store {
         let root = self.tenant_root(tenant).await?.ok_or_else(|| BaseError::internal("tenant without root room"))?;
         let is_op = tenant == op;
         for (module, form, def) in wanted {
-            let have = self.deployments_where(op, "x.\"tenant\"=$2 AND x.\"module\"=$3 AND x.\"form\"=$4", &[&tenant.to_string(), &module, &form]).await?;
+            let have = self
+                .deployments_where(op, "x.\"tenant\"=$2 AND x.\"module\"=$3 AND x.\"form\"=$4", &[&tenant.to_string(), &module, &form])
+                .await?;
             if let Some(d) = have.first() {
                 // a deployment not running whose drone account was deleted gets a new one
                 if !d.live() && !self.drone_exists(tenant, d.drone).await? {
@@ -991,7 +1154,13 @@ impl Store {
 
     async fn object_live(&self, tenant: Uuid, id: Uuid) -> Result<bool> {
         let c = self.client().await?;
-        Ok(c.query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&tenant, &id]).await.map_err(db)?.is_some())
+        Ok(c.query_opt(
+            "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
     }
 
     /// Whether `drone` is a live drone account of `tenant` (deactivated or not).
@@ -1007,13 +1176,22 @@ impl Store {
 
     /// The kernel's drone account for a module's form in `tenant` (`drone:<module>:<form>`),
     /// created when missing; `Err(warning)` when the login is taken by an account that is no drone.
-    async fn drone_account(&self, tenant: Uuid, root: Uuid, is_op: bool, module: &str, form: &str) -> Result<std::result::Result<Uuid, String>> {
+    async fn drone_account(
+        &self,
+        tenant: Uuid,
+        root: Uuid,
+        is_op: bool,
+        module: &str,
+        form: &str,
+    ) -> Result<std::result::Result<Uuid, String>> {
         let login = format!("drone:{module}:{form}");
         let mut login = login;
         if let Ok(id) = self.account_by_login(tenant, &login).await {
             if self.object_live(tenant, id).await? {
                 if !self.drone_exists(tenant, Some(id)).await? {
-                    return Ok(Err(format!("deployment.bad_drone: the login {login} is taken by an account that is not a drone; no deployment requested for {module}:{form}")));
+                    return Ok(Err(format!(
+                        "deployment.bad_drone: the login {login} is taken by an account that is not a drone; no deployment requested for {module}:{form}"
+                    )));
                 }
                 return Ok(Ok(id));
             }
@@ -1024,7 +1202,13 @@ impl Store {
         attrs.insert("login".into(), json!(login));
         attrs.insert("purpose".into(), json!("drone"));
         let mut kctx = kernel_ctx(tenant, root, is_op);
-        let op_ = Op::Create { local: Some("d".into()), room: None, types: [("base:DroneAccount".to_string(), attrs)].into(), same_rooms_as: None, same_whole_as: None };
+        let op_ = Op::Create {
+            local: Some("d".into()),
+            room: None,
+            types: [("base:DroneAccount".to_string(), attrs)].into(),
+            same_rooms_as: None,
+            same_whole_as: None,
+        };
         match self.execute(&mut kctx, &Order { ops: vec![op_], ..Default::default() }).await {
             Ok(res) => Ok(Ok(*res.created.get("d").ok_or_else(|| BaseError::internal("drone account not created"))?)),
             // another container created it at the same moment
@@ -1048,14 +1232,24 @@ impl Store {
         v.insert("drone".into(), json!(drone.to_string()));
         w.sess.apply(self, &mut w.ctx, &Op::Update { id: d.id.to_string(), types: [(DEPLOYMENT.to_string(), v)].into() }).await?;
         if d.tenant != op {
-            other_line(w.sess.client(), d.tenant, Uuid::nil(), "kernel", "deployment.drone_renewed", &format!("{} {}:{} {drone}", d.id, d.module, d.form)).await?;
+            other_line(
+                w.sess.client(),
+                d.tenant,
+                Uuid::nil(),
+                "kernel",
+                "deployment.drone_renewed",
+                &format!("{} {}:{} {drone}", d.id, d.module, d.form),
+            )
+            .await?;
         }
         self.op_end(w, &actor, "deployment.drone_renewed", &format!("{} {drone}", d.id)).await
     }
 
     /// An approved or running deployment of `tenant` (of the drone account `account`, if given).
     pub(crate) async fn active_deployment_of<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Option<Uuid>) -> Result<Option<Uuid>> {
-        let Some(op) = c.query_opt("SELECT id FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| r.get::<_, Uuid>(0)) else { return Ok(None) };
+        let Some(op) = c.query_opt("SELECT id FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| r.get::<_, Uuid>(0)) else {
+            return Ok(None);
+        };
         let Some(t) = self.model.type_def(DEPLOYMENT) else { return Ok(None) };
         let tb = type_table(t);
         let acc = account.map(|a| a.to_string());
@@ -1091,7 +1285,9 @@ impl Store {
             && cur != holder
             && until > Utc::now()
         {
-            return Err(BaseError::conflict("host.locked", "another controller holds the lock of this host").with("holder", cur).with("until", until.to_rfc3339()));
+            return Err(BaseError::conflict("host.locked", "another controller holds the lock of this host")
+                .with("holder", cur)
+                .with("until", until.to_rfc3339()));
         }
         let until = Utc::now() + Duration::seconds(LOCK_SECS);
         tx.execute("UPDATE host_state SET lock_holder=$2, lock_until=$3 WHERE host=$1", &[&h.host, &holder, &until]).await.map_err(db)?;
@@ -1197,9 +1393,11 @@ impl Store {
         check_controller(self, &*tx, h).await?;
         // what changed against the previous report of the host: its trusted lists, the kind of
         // its runtime and its mode, each a line in the audit of the operator tenant
-        let before: Option<Value> = tx.query_opt("SELECT report FROM host_state WHERE host=$1", &[&h.host]).await.map_err(db)?.and_then(|r| r.get(0));
+        let before: Option<Value> =
+            tx.query_opt("SELECT report FROM host_state WHERE host=$1", &[&h.host]).await.map_err(db)?.and_then(|r| r.get(0));
         if let Some(before) = before.filter(Value::is_object) {
-            let changes = [("host.trust_changed", trust_change(&before, report)), ("host.runtime_changed", runtime_change(&before, report))];
+            let changes =
+                [("host.trust_changed", trust_change(&before, report)), ("host.runtime_changed", runtime_change(&before, report))];
             if changes.iter().any(|(_, c)| c.is_some()) {
                 crate::session::set_token(&*tx, Some(h.auth.token)).await?;
             }
@@ -1248,7 +1446,8 @@ impl Store {
             return Err(deployment_not_found(deployment));
         }
         if !d.live() {
-            return Err(BaseError::conflict("deployment.not_approved", "an operator has not approved this deployment").with("state", d.state.clone()));
+            return Err(BaseError::conflict("deployment.not_approved", "an operator has not approved this deployment")
+                .with("state", d.state.clone()));
         }
         let Some(drone) = d.drone else {
             return Err(BaseError::conflict("deployment.no_drone", "the deployment has no drone account"));
@@ -1269,7 +1468,8 @@ impl Store {
             return Err(deployment_not_found(deployment));
         }
         if !d.live() {
-            return Err(BaseError::conflict("deployment.not_approved", "an operator has not approved this deployment").with("state", d.state.clone()));
+            return Err(BaseError::conflict("deployment.not_approved", "an operator has not approved this deployment")
+                .with("state", d.state.clone()));
         }
         if d.drone != Some(drone) {
             return Err(BaseError::conflict("deployment.no_drone", "the drone account of the deployment changed"));
@@ -1291,15 +1491,21 @@ impl Store {
                 "replace" => "no host change is booked after the last acknowledged token",
                 _ => "an operator has not set recoverAllowed",
             };
-            return Err(BaseError::conflict("bridge.reason_mismatch", "the reason does not fit the state of the deployment").with("reason", reason.to_string()).with("why", why));
+            return Err(BaseError::conflict("bridge.reason_mismatch", "the reason does not fit the state of the deployment")
+                .with("reason", reason.to_string())
+                .with("why", why));
         }
         let replaces = match b.open {
             // a repeat after a lost answer names the reason it asked with
             Some((_, _, ref r)) if r != reason => {
-                return Err(BaseError::conflict("bridge.reason_mismatch", "a provisional token for another reason is open").with("reason", reason.to_string()).with("why", "repeat with the reason of the open provisional token").with("open", r.clone()));
+                return Err(BaseError::conflict("bridge.reason_mismatch", "a provisional token for another reason is open")
+                    .with("reason", reason.to_string())
+                    .with("why", "repeat with the reason of the open provisional token")
+                    .with("open", r.clone()));
             }
             Some((_, n, _)) if n >= MAX_REPLACEMENTS => {
-                return Err(BaseError::new(ErrorKind::TooMany, "bridge.retry_limit", "the provisional token was replaced 5 times").with("limit", MAX_REPLACEMENTS as i64));
+                return Err(BaseError::new(ErrorKind::TooMany, "bridge.retry_limit", "the provisional token was replaced 5 times")
+                    .with("limit", MAX_REPLACEMENTS as i64));
             }
             Some((open, n, _)) => {
                 // a repeat after a lost answer: the provisional token is replaced, the cap untouched
@@ -1310,12 +1516,18 @@ impl Store {
             None => {
                 let cap = tokens_per_day();
                 if b.acked_today >= cap {
-                    return Err(BaseError::new(ErrorKind::TooMany, "bridge.cap", "the deployment had its acknowledged tokens for 24 hours").with("limit", cap));
+                    return Err(BaseError::new(
+                        ErrorKind::TooMany,
+                        "bridge.cap",
+                        "the deployment had its acknowledged tokens for 24 hours",
+                    )
+                    .with("limit", cap));
                 }
                 // provisional tokens left to lapse count too, or a controller could keep a
                 // fresh one at all times without ever acknowledging
                 if b.issued_today >= cap * ISSUES_PER_CAP {
-                    return Err(BaseError::new(ErrorKind::TooMany, "bridge.cap", "the deployment had its tokens for 24 hours").with("limit", cap * ISSUES_PER_CAP));
+                    return Err(BaseError::new(ErrorKind::TooMany, "bridge.cap", "the deployment had its tokens for 24 hours")
+                        .with("limit", cap * ISSUES_PER_CAP));
                 }
                 0
             }
@@ -1323,7 +1535,13 @@ impl Store {
         let token = new_token();
         let provisional_until = Utc::now() + Duration::minutes(PROVISIONAL_MINUTES);
         let expires = Utc::now() + Duration::days(TOKEN_TTL_DAYS);
-        let vals = cr::values([("account", cr::id(drone)), ("kind", json!("bearer")), ("label", json!("bridge")), ("expiresAt", cr::ts(provisional_until)), ("provisional", json!(true))]);
+        let vals = cr::values([
+            ("account", cr::id(drone)),
+            ("kind", json!("bearer")),
+            ("label", json!("bridge")),
+            ("expiresAt", cr::ts(provisional_until)),
+            ("provisional", json!(true)),
+        ]);
         let id = cw.create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.execute(
             "INSERT INTO bridge_token (token, deployment, tenant_id, account, reason, expires_at, replaces) VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -1332,7 +1550,13 @@ impl Store {
         .await
         .map_err(db)?;
         let note = note.map(|n| format!(" {n}")).unwrap_or_default();
-        two_sided(&*tx, (h.tenant, h.auth.account, &format!("host:{}", h.name), &format!("{} {reason}{note}", d.id)), (d.tenant, &format!("bridge:{}", h.name), &format!("{drone} {reason} {id}")), "bridge.issued").await?;
+        two_sided(
+            &*tx,
+            (h.tenant, h.auth.account, &format!("host:{}", h.name), &format!("{} {reason}{note}", d.id)),
+            (d.tenant, &format!("bridge:{}", h.name), &format!("{drone} {reason} {id}")),
+            "bridge.issued",
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
         Ok(json!({"token": token, "tokenId": id, "expires": expires, "provisional": true, "provisionalUntil": provisional_until}))
     }
@@ -1344,13 +1568,28 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         lock_host(&*tx, h.host).await?;
         check_controller(self, &*tx, h).await?;
-        let n: i64 = tx.query_one("SELECT count(*) FROM host_renewal WHERE host=$1 AND issued_at > now() - interval '24 hours'", &[&h.host]).await.map_err(db)?.get(0);
+        let n: i64 = tx
+            .query_one("SELECT count(*) FROM host_renewal WHERE host=$1 AND issued_at > now() - interval '24 hours'", &[&h.host])
+            .await
+            .map_err(db)?
+            .get(0);
         if n >= RENEWALS_PER_DAY {
-            return Err(BaseError::new(ErrorKind::TooMany, "host.renew_limit", "the controller renewed its token within the last 24 hours").with("limit", RENEWALS_PER_DAY));
+            return Err(BaseError::new(
+                ErrorKind::TooMany,
+                "host.renew_limit",
+                "the controller renewed its token within the last 24 hours",
+            )
+            .with("limit", RENEWALS_PER_DAY));
         }
         let token = new_token();
         let expires = Utc::now() + Duration::days(TOKEN_TTL_DAYS);
-        let vals = cr::values([("account", cr::id(h.auth.account)), ("kind", json!("bearer")), ("label", json!("host")), ("expiresAt", cr::ts(expires)), ("provisional", json!(true))]);
+        let vals = cr::values([
+            ("account", cr::id(h.auth.account)),
+            ("kind", json!("bearer")),
+            ("label", json!("host")),
+            ("expiresAt", cr::ts(expires)),
+            ("provisional", json!(true)),
+        ]);
         let id = CredWrite::new(h.tenant, h.auth.account).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.execute("INSERT INTO host_renewal (token, old, host) VALUES ($1,$2,$3)", &[&id, &h.auth.token, &h.host]).await.map_err(db)?;
         other_line(&*tx, h.tenant, h.auth.account, &format!("host:{}", h.name), "host.token_renewed", &format!("{} {id}", h.host)).await?;
@@ -1370,7 +1609,9 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         lock_host(&*tx, host).await?;
         let row = tx.query_opt("SELECT old FROM host_renewal WHERE token=$1 AND used_at IS NULL", &[&token]).await.map_err(db)?;
-        let Some(row) = row else { return Err(BaseError::conflict("bridge.not_provisional", "the renewed token was acknowledged already")) };
+        let Some(row) = row else {
+            return Err(BaseError::conflict("bridge.not_provisional", "the renewed token was acknowledged already"));
+        };
         let old: Uuid = row.get(0);
         // a controller's tokens lie in the operator tenant
         let tenant: Uuid = tx.query_one("SELECT id FROM tenant WHERE operator", &[]).await.map_err(db)?.get(0);
@@ -1389,7 +1630,12 @@ impl Store {
         if d.host != Some(h.host) {
             return Err(deployment_not_found(deployment));
         }
-        let tid = Uuid::parse_str(token).map_err(|_| BaseError::conflict("bridge.not_provisional", "no provisional token of this deployment; tokenId is the id the bridge answered, never the token"))?;
+        let tid = Uuid::parse_str(token).map_err(|_| {
+            BaseError::conflict(
+                "bridge.not_provisional",
+                "no provisional token of this deployment; tokenId is the id the bridge answered, never the token",
+            )
+        })?;
         self.ack_bridge(tid, Some((d.id, h))).await?;
         Ok(json!({"acknowledged": tid, "deployment": d.id}))
     }
@@ -1402,9 +1648,12 @@ impl Store {
         let (op, op_root) = self.op_tenant().await?;
         let row = {
             let c = self.client().await?;
-            c.query_opt("SELECT deployment, tenant_id, account, reason, acked_at FROM bridge_token WHERE token=$1", &[&token]).await.map_err(db)?
+            c.query_opt("SELECT deployment, tenant_id, account, reason, acked_at FROM bridge_token WHERE token=$1", &[&token])
+                .await
+                .map_err(db)?
         };
-        let not_open = || BaseError::conflict("bridge.not_provisional", "no provisional token of this deployment").with("tokenId", token.to_string());
+        let not_open =
+            || BaseError::conflict("bridge.not_provisional", "no provisional token of this deployment").with("tokenId", token.to_string());
         let Some(row) = row else { return Err(not_open()) };
         let (dep, tenant, drone, reason): (Uuid, Uuid, Uuid, String) = (row.get(0), row.get(1), row.get(2), row.get(3));
         let acked: Option<DateTime<Utc>> = row.get(4);
@@ -1420,7 +1669,12 @@ impl Store {
         let host_name = match by {
             Some((_, h)) => h.name.clone(),
             None => match d.host {
-                Some(hid) => self.host_rows(op, Some(hid)).await?.first().and_then(|(_, v)| v.get("name").and_then(Value::as_str).map(String::from)).unwrap_or_default(),
+                Some(hid) => self
+                    .host_rows(op, Some(hid))
+                    .await?
+                    .first()
+                    .and_then(|(_, v)| v.get("name").and_then(Value::as_str).map(String::from))
+                    .unwrap_or_default(),
                 None => String::new(),
             },
         };
@@ -1549,9 +1803,17 @@ pub(crate) async fn check_controller<C: GenericClient>(store: &Store, c: &C, h: 
 
 /// End the open provisional token of a deployment (stopped, or moved to another host).
 async fn end_open_bridge<C: GenericClient>(c: &C, m: &Model, cw: &mut CredWrite, dep: Uuid) -> Result<()> {
-    let open: Vec<Uuid> = c.query("SELECT token FROM bridge_token WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+    let open: Vec<Uuid> = c
+        .query("SELECT token FROM bridge_token WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     cw.revoke_tokens(c, m, &open).await?;
-    c.execute("UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep]).await.map_err(db)?;
+    c.execute("UPDATE bridge_token SET ended_at=now() WHERE deployment=$1 AND acked_at IS NULL AND ended_at IS NULL", &[&dep])
+        .await
+        .map_err(db)?;
     Ok(())
 }
 
@@ -1563,9 +1825,21 @@ pub(crate) async fn bump_generation<C: GenericClient>(c: &C) -> Result<()> {
 
 /// One audit line in `tenant` in a transaction of its own number, inside the open database
 /// transaction `c` (numbered at once: the tenant's clock stays locked until the commit).
-pub(crate) async fn other_line<C: GenericClient>(c: &C, tenant: Uuid, identity: Uuid, tool: &str, action: &str, target: &str) -> Result<()> {
+pub(crate) async fn other_line<C: GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    identity: Uuid,
+    tool: &str,
+    action: &str,
+    target: &str,
+) -> Result<()> {
     let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-    c.execute("INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,$3,NULL,'operator',$4)", &[&tenant, &txn, &identity, &tool]).await.map_err(db)?;
+    c.execute(
+        "INSERT INTO txn (tenant_id, id, account, module, function, tool) VALUES ($1,$2,$3,NULL,'operator',$4)",
+        &[&tenant, &txn, &identity, &tool],
+    )
+    .await
+    .map_err(db)?;
     audit_line(c, tenant, txn, 0, None, Some("operator"), identity, action, Some(target)).await?;
     commit_seq(c, tenant, txn).await?;
     Ok(())
@@ -1589,7 +1863,10 @@ const MAX_CHANGE_CHARS: usize = 1000;
 /// change with every update of the list).
 fn trust_of(r: &Value) -> std::collections::BTreeMap<String, Value> {
     let sorted = |v: Option<&Value>| {
-        let mut a: Vec<String> = v.and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
+        let mut a: Vec<String> = v
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect())
+            .unwrap_or_default();
         a.sort();
         a
     };
