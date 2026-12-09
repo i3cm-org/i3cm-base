@@ -77,6 +77,7 @@ generator-identity = Nutzer-Generatoren laufen als ihr Nutzer; Mandanten-Generat
 generator-identity_inactive = aktiviere das Konto wieder, oder lösche den Generator
 generator-no_templates = füge mit POST /v1/generators/{id}/templates eine Vorlage hinzu
 generator-not_found = die Generatoren, die du ändern darfst, listet GET /v1/generators
+generator-running = wiederhole die Anfrage, wenn der Lauf fertig ist
 generator-origin = dieser Generator gehört seiner Herkunft (Modul, Mandant oder Nutzer); nur sie ändert ihn
 generator-tenant_limit = lösche einen Generator, den der Mandant nicht mehr braucht, oder bitte den Betreiber, die Grenze anzuheben
 generator-too_frequent = nimm FREQ=HOURLY oder eine gröbere Regel
@@ -270,6 +271,8 @@ tab-bad_format = schreibe den Reiter im Format, das er erklärt
 template-bad = eine Vorlage ist {"types": {...}, "texts": {...}, "content": {"from": id}, "links": [...]}
 template-no_clone = setze das Ziel des Generators auf {"clone": true, "room": "<room id>"}
 template-not_found = die Vorlagen des Generators listet GET /v1/generators/{id}
+template-source_gone = ersetze die Vorlage durch eine, die ihren Inhalt von einem anderen Objekt nimmt (PUT /v1/generators/{id}/templates/{tid})
+template-source_unreadable = gib dem Konto des Generators Leserecht auf das Objekt, oder nimm den Inhalt von einem anderen
 tenant-busy = wiederhole die Anfrage gleich
 operator-unknown_job = Abgleichsaufträge leben im Serverprozess, der sie gestartet hat (die letzten 100); frage diesen Container oder starte den Abgleich neu
 tenant-syncing = wiederhole die Anfrage nach Retry-After Sekunden; der Mandant wird auf die installierten Modulversionen gebracht

@@ -40,6 +40,7 @@ pub mod settings;
 pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
+pub mod tenant_settings;
 pub mod uploads;
 pub mod write;
 pub mod wopi;
@@ -452,6 +453,10 @@ impl Store {
             // the index of the hashes, derived from the tokens and invitations (after a restore it
             // is rebuilt here)
             self.rebuild_token_hash_on(&**c, None).await?;
+            // generators with their templates and runs, and the settings of the tenants, of an
+            // earlier version become objects; the settings columns are derived from the objects
+            self.migrate_generators(&**c).await?;
+            self.migrate_tenant_settings(&**c).await?;
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;

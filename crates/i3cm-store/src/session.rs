@@ -98,6 +98,9 @@ pub struct Session {
     client: Option<deadpool_postgres::Object>,
     pub txn: i64,
     state: State,
+    /// The generator whose run this order is (its claim wrote the run's version): what the run
+    /// created goes into that version's `lastRun` before the commit.
+    pub(crate) run_of: Option<Uuid>,
     /// Largest base64 content in this order (orders of clients; `None` for module code).
     inline_limit: Option<usize>,
     /// The order runs lifecycle hooks (activation, module sync): it may record module versions
@@ -188,9 +191,12 @@ pub(crate) async fn commit_seq<C: tokio_postgres::GenericClient>(c: &C, tenant: 
 /// the tenant is open, then allocate the transaction number and the tenant's commit sequence.
 ///
 /// Writes of one tenant are serialised by the row lock on `tenant_clock`, held until commit or
-/// rollback. Transaction numbers are therefore increasing in commit order within a tenant, so a
-/// version is never closed by an older transaction than the one that opened it, and `seq` counts
-/// the committed writing transactions of the tenant without gaps (a rollback undoes the step).
+/// rollback, so `seq` counts the committed writing transactions of the tenant without gaps (a
+/// rollback undoes the step). A writer that takes its number here gets it in commit order. An
+/// order takes its number when it begins and its `seq` when it commits (`commit_seq`): across
+/// different objects its number may be older than that of a write committed before it. Versions
+/// of one object never go back: a write that finds the object changed under a later number takes
+/// a newer one while it has written nothing, else answers `order.retry`.
 /// Lock order of a transaction: objects (by id), then admins, then leases, then the tenant clock.
 /// Seconds a writing transaction waits for the write turn of its tenant held in another container.
 pub const WRITE_WAIT_SECS: u64 = 20;
@@ -228,7 +234,7 @@ impl Store {
         client.batch_execute("BEGIN").await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
-        let mut s = Session { client: Some(client), txn: 0, state: State::default(), inline_limit, lifecycle: false, kernel_off: Default::default(), skip_frozen: false, frozen_skipped: BTreeMap::new(), guards: 0 };
+        let mut s = Session { client: Some(client), txn: 0, state: State::default(), run_of: None, inline_limit, lifecycle: false, kernel_off: Default::default(), skip_frozen: false, frozen_skipped: BTreeMap::new(), guards: 0 };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
         // label (the column defaults read these settings; they end with the transaction)
@@ -745,7 +751,19 @@ impl Session {
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
-                let indexed = store.index_written(&**client, ctx, &searched, &pruned, self.txn).await;
+                // a generator's run: what it created (the clones, or the operation's answer) in
+                // the run's version
+                let indexed = match self.run_of {
+                    Some(g) => {
+                        let created = match answer.as_ref() {
+                            Some(a) => serde_json::json!({ "result": a }),
+                            None => serde_json::json!(result.created),
+                        };
+                        crate::generators::note_created(&**client, ctx.tenant, g, self.txn, &created).await
+                    }
+                    None => Ok(()),
+                };
+                let indexed = match indexed { Ok(()) => store.index_written(&**client, ctx, &searched, &pruned, self.txn).await, Err(e) => Err(e) };
                 if let Err(e) = match indexed { Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await, Err(e) => Err(e) } {
                     let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
@@ -875,6 +893,62 @@ impl Session {
         if let Some(c) = self.client.take() {
             let _ = c.batch_execute("ROLLBACK").await;
         }
+    }
+
+    /// Whether the order has written nothing yet (no operation, no row outside them).
+    /// Whether the order has written nothing that carries its transaction number yet (staged
+    /// uploads, promotions and filter events do not carry it), so it may still take a newer one.
+    fn unwritten(&self) -> bool {
+        let s = &self.state;
+        !s.marked && s.locked.is_empty() && s.touched.is_empty() && s.new_objects.is_empty() && s.links.is_empty() && s.ends.is_empty()
+    }
+
+    /// Lock objects of `tenant` the kernel itself writes inside this order (generators from module
+    /// code, the run of a generator, the settings of the tenant), in id order, as an operation
+    /// locks what it changes. An object a later order committed while this one waited: an order
+    /// that has written nothing yet takes a newer number and goes on, otherwise `order.retry`.
+    /// With `skip_locked` an object another transaction holds is passed over and the answer is
+    /// `None`. Returns the transaction the kernel writes under (the order's own); the objects count
+    /// as written by the order from here on.
+    pub(crate) async fn kernel_lock(&mut self, tenant: Uuid, ids: &[Uuid], skip_locked: bool) -> Result<Option<i64>> {
+        let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.state.locked.contains(i)).collect();
+        want.sort();
+        want.dedup();
+        if !want.is_empty() {
+            let skip = if skip_locked { " SKIP LOCKED" } else { "" };
+            let rows = self
+                .client()
+                .query(&format!("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR UPDATE{skip}"), &[&tenant, &want])
+                .await
+                .map_err(db)?;
+            if skip_locked && rows.len() < want.len() {
+                return Ok(None);
+            }
+            let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
+            if newest > self.txn && self.unwritten() {
+                let old = self.txn;
+                let c = self.client();
+                let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+                c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+                c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+                self.txn = new;
+            }
+            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > self.txn) {
+                return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
+                    .with("id", r.get::<_, Uuid>(0).to_string())
+                    .hint("repeat the order (with the same Idempotency-Key)"));
+            }
+        }
+        self.kernel_wrote(ids);
+        Ok(Some(self.txn))
+    }
+
+    /// Objects the kernel wrote (or created) in this order under its transaction: the order gets a
+    /// commit number, keeps its transaction number, and no operation versions them again.
+    pub(crate) fn kernel_wrote(&mut self, ids: &[Uuid]) {
+        self.state.marked = true;
+        self.state.locked.extend(ids.iter().copied());
+        self.state.bumped.extend(ids.iter().copied());
     }
 }
 
