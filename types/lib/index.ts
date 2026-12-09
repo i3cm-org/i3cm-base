@@ -50,6 +50,9 @@ export function hasContent(_mediaType?: string): ClassDeco { return noopC; }
 export function texts(..._defs: string[]): ClassDeco { return noopC; }
 /** Text types of this class (by name) that `grep` does not search, e.g. the OCR of a scan. */
 export function noGrep(..._names: string[]): ClassDeco { return noopC; }
+/** Text types of this class (by name) that the full-text search leaves out (`GET /v1/search`);
+ *  `grep` still searches them unless `@noGrep` names them too. */
+export function noSearch(..._names: string[]): ClassDeco { return noopC; }
 /** Text types of this class or a supertype (by name) that are derived from the object (a
  *  rendering, OCR): written with the art `derive`, also on a frozen object. Every other text type
  *  is content and freezes with the object. */
@@ -59,6 +62,24 @@ export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
 export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
+/** The default view of a type: how an object of it shows in a mixed list (search hits, the header
+ *  of a viewer, generic lists). `icon`: an SVG file of the module under `ui/icons/`; `iconRule`:
+ *  another icon by the value of an enumeration of the type or a supertype (a value without an
+ *  entry shows `icon`); `views`: aspects that show the object as a node, offered as links. The
+ *  description is the Fluent message `<ns>-<Type>--view-description`. Subtypes inherit it along
+ *  `extends`; a subtype's own one replaces it. */
+export interface DefaultViewDef {
+  icon: string;
+  iconRule?: { attr: string; map: Record<string, string> };
+  views?: string[];
+  /** The view provider: a data-source operation of this module (`op` or `ns:op`) that the kernel
+   *  calls with a page of objects, with the caller's rights, to add display values (variables of
+   *  the Fluent messages) and fields (`<ns>-<Type>--field-<key>` as label). */
+  provider?: string;
+}
+export function defaultView(_def: DefaultViewDef): ClassDeco { return noopC; }
+/** Order of the icons and entries of an object's types, highest first: 0 to 1000, default 0. */
+export function iconWeight(_n: number): ClassDeco { return noopC; }
 
 /* ---------- field decorators ---------- */
 /** Minimum number of entries for a list reference at this end. */
@@ -78,6 +99,12 @@ export const mutual: FieldDeco = noopF;
 export const ordered: FieldDeco = noopF;
 /** Index the attribute for listing and range queries. */
 export const indexed: FieldDeco = noopF;
+/** The full-text search finds the attribute's value (string, text, enum by its display text,
+ *  date as ISO text, formatted). `@searchable` weighs its words like `@searchable("B")`; `"A"`
+ *  ranks highest, `"D"` lowest. */
+export function searchable(target: any, key: string): void;
+export function searchable(weight: "A" | "B" | "C" | "D"): FieldDeco;
+export function searchable(a: any, _key?: string): any { return typeof a === "string" ? noopF : undefined; }
 /** Attribute value is unique per tenant among current objects. */
 export const unique: FieldDeco = noopF;
 /** Attribute value is unique within a scope: `"room"` (among current objects of the type in the
@@ -91,21 +118,46 @@ export function uniqueIn(_scope: "room", _attr?: string): any { return _attr ===
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
 /** `*` names every art. */
-export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "backup" | "*";
+/** `hide`: hide objects, show them again and see hidden ones (a hidden object is unreadable for
+ *  everyone else; its parts are hidden with it). */
+export type Art = "read" | "write" | "create" | "place" | "remove" | "delete" | "grant" | "freeze" | "derive" | "history" | "hide" | "backup" | "*";
 /** `when`: condition in the filter language, e.g. `"status = 'submitted' and applicant.team.leader = %me"`
  *  or a named filter `"@submitted"` (plus rights on named types only). */
-export interface RightDef { sign: Sign; art: Art[]; types: string[]; room: string; when?: string }
+/** `room`: "root", a room the module declares (its path, such as "tpl/active"), "park" or a path
+ *  under it, or a room of a required module. Without `room` the right has no fixed room: it acts
+ *  only at the room of an assignment made there (not through an assignment with `profileRooms`). */
+export interface RightDef { sign: Sign; art: Art[]; types: string[]; room?: string; when?: string }
+/** `export const park: ParkDef` in module.ts: the types the module keeps in its park room, a room
+ *  outside the tree that only the module's carriers write. `types` names types of the module itself
+ *  or of a module in `requires`. */
+export interface ParkDef { types: string[] }
 /** `selfService`: why this profile may write data its own conditions depend on (silences the
  *  `rights.self_service` warning of `typecat check`). */
-export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string }
+/** `assign`: who the profile is meant for, for the generic user administration: `person`
+ *  (default; assigned to people), `account` (drones, workers, carriers) or `data` (assigned by
+ *  module code from data, never by hand). */
+export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string; assign?: "person" | "account" | "data" }
+/** `export const color: ColorDef` in module.ts: the number in the color scheme the module starts
+ *  at (an integer from 0, default 0); after the scheme's last number it goes on at 0. */
+export interface ColorDef { start: number }
 
 /* ---------- module code (WebAssembly component) ---------- */
 /** An operation exported by the module's component. `impersonates`: carriers of this module the
  *  operation may swap to with `conn.impersonate`. `dataSource`: it only reads, whoever calls it;
  *  every write it (or what it calls) tries is refused with `module.read_only`. `hookOnly`: only
  *  the module's hooks run it; requests, schedules, user functions and calls are refused with
- *  `module.hook_only`. */
-export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean }
+ *  `module.hook_only`. `directOnly`: runs only when an account starts it with a request of its own
+ *  (`POST /v1/modules/{m}/ops/{op}`, a function at a node, a pane route); a call from module code,
+ *  a hook, a schedule or a generator is refused with `operation.direct_only`. `humanOnly`: as
+ *  `directOnly`, and the account is a person's (`operation.human_only` for agent accounts).
+ *  `secretResult`: the answer carries a secret (a redemption code): it is never kept for a repeat
+ *  with the same `Idempotency-Key` (`idempotency.secret_result`), nor by a generator run. */
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean }
+/** `export const pane: PaneDef` in module.ts: the module offers the panes of agents. `type`: a type
+ *  of the module with exactly one reference to `base:AgentAccount` (or a subtype); `show` and
+ *  `keys`: operations of the module marked `directOnly` (or `humanOnly`), run in the caller's
+ *  identity by `GET /v1/agents/{a}/pane` and `POST /v1/agents/{a}/pane/keys`. */
+export interface PaneDef { type: string; show: string; keys: string }
 /** A hook: the module's operation `op` runs `before` or `after` (default) `create`, `update`,
  *  `delete` of objects carrying `type`, or a write of their `content` or a `text` (only `textType`
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which
@@ -121,6 +173,8 @@ export type HookDef =
   /** Freezing an object of `type`: `before` at the operation (the hook may still write the object
    *  and its parts), `commit` on the frozen end state. Also for `@autoFreeze` types at creation. */
   | { type: string; on: "freeze"; phase: "before" | "commit"; op: string }
+  /** Hiding an object of `type` or showing it again (`before` reads only and may refuse). */
+  | { type: string; on: "hide" | "unhide"; phase?: "before" | "after" | "commit"; op: string }
   /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
    *  module (`activate`, params `{ on, module, version }`) or brings a new module version into the
    *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
@@ -171,6 +225,9 @@ export interface AspectDef {
    *  `columns` shown as a grid, without as a list. */
   entry: { type: string; groupBy?: string[]; where?: string; groupTabs?: Record<string, { columns?: Record<string, string> }>[] };
   nodes: Record<string, NodeDef>;
+  /** Per type (`ns:Type`, also of other modules) an icon of the aspect's module (`ui/icons/`) that
+   *  replaces the type's default icon where the default view is asked for in this aspect. */
+  icons?: Record<string, string>;
 }
 /** A business aspect: traversal and display rules. The order of keys is the display order. */
 export function aspect(_name: string, def: AspectDef): AspectDef { return def; }

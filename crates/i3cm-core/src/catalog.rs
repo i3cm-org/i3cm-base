@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+/// The settings of a person for one module (see [`Model::settings_type`]).
+pub const PERSON_SETTINGS: &str = "base:PersonSettings";
+/// The configuration of a module in a tenant (see [`Model::config_type`]).
+pub const MODULE_CONFIG: &str = "base:ModuleConfig";
+/// The profile the kernel assigns to each person at the person's own room.
+pub const SELF_PROFILE: &str = "base:self";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -39,21 +45,139 @@ pub struct Module {
     /// Named filters (qualified names), referenced as `@name` from profiles and aspects.
     #[serde(default)]
     pub filters: Vec<FilterDef>,
-    /// Delivered with the kernel and activated in every tenant at creation.
+    /// Activated by the kernel itself: in every tenant (`true`), or in every development tenant
+    /// and nowhere else (`"development"`); see [`Mandatory`].
     #[serde(default)]
-    pub mandatory: bool,
-    /// Only for development tenants: activation elsewhere is refused (studio).
+    pub mandatory: Mandatory,
+    /// Only for development tenants: activation elsewhere is refused.
     #[serde(rename = "developmentOnly", default)]
     pub development_only: bool,
+    /// The smallest kernel version the module runs on (`MAJOR.MINOR.PATCH`); an older kernel
+    /// leaves the module out at start and refuses to install it.
+    #[serde(rename = "minKernel", default, skip_serializing_if = "Option::is_none")]
+    pub min_kernel: Option<String>,
     /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,
     /// The module's own version (`module.version` in its declaration), if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// What the module's park room may hold besides structure (`park.types`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park: Option<ParkDef>,
     /// Browser pages of the module, each for one level (see [`crate::pages`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageDef>,
+    /// Where the module starts in the color scheme (`color` in `module.ts`); none: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorDef>,
+    /// Placement rules (see [`crate::placement`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<crate::placement::PlacementDef>,
+    /// Assurances (see [`crate::placement`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assurances: Vec<crate::placement::AssuranceDef>,
+    /// The module's icons (`ui/icons/*.svg`) as typecat checked them, by file name; served under
+    /// `/v1/ui/modules/<module>/icons/<file>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
+    /// The drone forms the module brings (`drones.json` of its package, see [`crate::drones`]):
+    /// activating the module in a tenant requests a deployment per form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drones: Option<serde_json::Value>,
+    /// The module offers the panes of agents (`pane` in `module.ts`): `GET /v1/agents/{a}/pane`
+    /// and `POST /v1/agents/{a}/pane/keys` run its operations `show` and `keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneDef>,
+}
+
+/// A module as provider of agent panes: the type of its objects that point to an agent account
+/// (over exactly one reference to `base:AgentAccount` or a subtype), and the two operations the
+/// kernel runs in the caller's identity. Both operations are `directOnly` (`pane.not_direct`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub show: String,
+    pub keys: String,
+}
+
+/// The module's place in the color scheme: the number it starts at. The kernel does not check it
+/// against the length of a scheme; after the scheme's last number it goes on at 0.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColorDef {
+    pub start: u32,
+}
+
+/// When the kernel activates a module by itself (`mandatory` in the catalog): `false` never (the
+/// tenant administrator activates it), `true` in every tenant from its creation, `"development"`
+/// in every development tenant (at creation and in the module sync) and never elsewhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mandatory {
+    #[default]
+    No,
+    Yes,
+    Development,
+}
+
+impl Mandatory {
+    /// Whether the module is active by itself in a tenant of this kind.
+    pub fn in_tenant(self, development: bool) -> bool {
+        match self {
+            Mandatory::No => false,
+            Mandatory::Yes => true,
+            Mandatory::Development => development,
+        }
+    }
+}
+
+impl Serialize for Mandatory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Mandatory::No => s.serialize_bool(false),
+            Mandatory::Yes => s.serialize_bool(true),
+            Mandatory::Development => s.serialize_str("development"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Mandatory {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Flag(false) => Ok(Mandatory::No),
+            Raw::Flag(true) => Ok(Mandatory::Yes),
+            Raw::Word(w) if w == "development" => Ok(Mandatory::Development),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!("mandatory is true, false or \"development\", not {w:?}"))),
+        }
+    }
+}
+
+/// The park room of a module: a room outside the tree under `root` that only the module writes
+/// (its carriers through `impersonate`, and the module sync).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParkDef {
+    /// Types allowed in the park room and below it, besides rooms, groups, memberships and
+    /// assignments: the module's own types and those of modules it requires.
+    #[serde(default)]
+    pub types: Vec<String>,
+}
+
+impl Module {
+    /// The declared room paths of the module under `root` (not under its park room).
+    pub fn tree_rooms(&self) -> impl Iterator<Item = &String> {
+        self.rooms.iter().filter(|r| !is_park_path(r))
+    }
+}
+
+/// Whether a declared room path lies in the module's park room (`park` or `park/...`).
+pub fn is_park_path(path: &str) -> bool {
+    path == "park" || path.starts_with("park/")
 }
 
 /// An operation exported by a module's WebAssembly component.
@@ -72,6 +196,28 @@ pub struct OperationDef {
     /// pass it hook parameters (`phase`, `on`, …) of their own.
     #[serde(rename = "hookOnly", default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_only: bool,
+    /// Runs only when an account started it with a request of its own (`POST
+    /// /v1/modules/{m}/ops/{op}`, a function at a node, a pane route): a call from module code
+    /// (`call`, `call-data`, also of its own module), a hook, a schedule or a generator is refused
+    /// with `operation.direct_only`.
+    #[serde(rename = "directOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_only: bool,
+    /// As `directOnly`, and the account is a person's: an agent account (a drone, a module
+    /// carrier, an invited agent) is refused with `operation.human_only`.
+    #[serde(rename = "humanOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub human_only: bool,
+    /// The answer carries a secret (a redemption code from `issue-redeem-code`): it is not kept
+    /// for a repeat with the same `Idempotency-Key` (a repeat answers
+    /// `idempotency.secret_result`), nor as the result of a generator run.
+    #[serde(rename = "secretResult", default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret_result: bool,
+}
+
+impl OperationDef {
+    /// Started only by a request of an account (`directOnly`, or `humanOnly`, which implies it).
+    pub fn direct(&self) -> bool {
+        self.direct_only || self.human_only
+    }
 }
 
 /// A named filter: a condition in the filter language on objects of a type (and its subtypes).
@@ -135,6 +281,10 @@ pub struct AspectDef {
     pub name: String,
     pub entry: AspectEntry,
     pub nodes: BTreeMap<String, NodeDef>,
+    /// Per type, an icon of the aspect's module that replaces the type's default icon where the
+    /// default view is asked for in this aspect.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,14 +389,31 @@ pub struct ProfileDef {
     /// `rights.self_service` warning of `typecat check`).
     #[serde(rename = "selfService", default, skip_serializing_if = "Option::is_none")]
     pub self_service: Option<String>,
+    /// Who the profile is meant for: `person` (none given), `account` (drones, workers,
+    /// carriers) or `data` (assigned by module code from data, not by hand).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign: Option<String>,
 }
+
+impl ProfileDef {
+    /// Who the profile is meant for (see `assign`).
+    pub fn assign(&self) -> &str {
+        self.assign.as_deref().unwrap_or("person")
+    }
+}
+
+/// The values of `assign` in a profile.
+pub const PROFILE_ASSIGN: [&str; 3] = ["person", "account", "data"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RightDef {
     pub sign: Sign,
     pub art: Vec<Art>,
     pub types: Vec<String>,
-    /// "root" or the name of a module room.
+    /// The fixed room of the right: "root", the path of a module room (`tpl/active`), "park" or a
+    /// path under it (the module's park room), or a room of a required module. Empty: no fixed
+    /// room; the right acts only at the room of an assignment without `profileRooms`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room: String,
     /// Rights path: the right applies only to objects for which this condition holds, e.g.
     /// `applicant.team.leader = %me` (plus rights and blocks).
@@ -280,6 +447,8 @@ pub enum Art {
     Derive,
     /// Read earlier versions of an object.
     History,
+    /// Hide an object and show it again, and see hidden objects.
+    Hide,
     /// Read the backup of tenants (the routes under `/v1/backup/` and contents named with
     /// `tenant`); never part of the joker `*`.
     Backup,
@@ -290,11 +459,11 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 10] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History];
+    pub const EVERY: [Art; 11] = [Art::Read, Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze, Art::Derive, Art::History, Art::Hide];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
-        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History)
+        matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -317,6 +486,7 @@ impl Art {
             Art::Freeze => "freeze",
             Art::Derive => "derive",
             Art::History => "history",
+            Art::Hide => "hide",
             Art::Backup => "backup",
             Art::All => "*",
         }
@@ -351,6 +521,36 @@ pub struct TypeDef {
     /// An object carrying this type cannot be frozen (`@noFreeze`).
     #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_freeze: bool,
+    /// How an object of this type shows in mixed lists (`@defaultView`); subtypes without their
+    /// own inherit it (see [`Model::default_view`]).
+    #[serde(rename = "defaultView", default, skip_serializing_if = "Option::is_none")]
+    pub default_view: Option<DefaultViewDef>,
+    /// Order of the icons and default-view entries of an object's types (`@iconWeight`, 0 to
+    /// 1000); subtypes without their own inherit it, none anywhere is 0.
+    #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
+    pub icon_weight: Option<i64>,
+}
+
+/// The default view of a type: an icon of its module, optionally another icon by the value of an
+/// enumeration, and the aspects that show its objects as nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefaultViewDef {
+    pub icon: String,
+    #[serde(rename = "iconRule", default, skip_serializing_if = "Option::is_none")]
+    pub icon_rule: Option<IconRule>,
+    #[serde(default)]
+    pub views: Vec<String>,
+    /// The view provider (`ns:op`): a data-source operation of the declaring type's module that
+    /// assembles display values and fields for a page of objects, with the caller's rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// An icon by the value of an enumeration attribute (`map`: value -> file; others show `icon`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IconRule {
+    pub attr: String,
+    pub map: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +584,10 @@ pub struct AttrDef {
     /// type in the same room).
     #[serde(rename = "uniqueIn", default, skip_serializing_if = "Option::is_none")]
     pub unique_in: Option<String>,
+    /// Found by the full-text search (`@searchable`), with the weight of its words: `A` (highest)
+    /// to `D`; `B` when the decorator names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searchable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -423,6 +627,11 @@ pub struct RefDef {
     /// `partOf` (set when the model is built; `@inheritsRights` is accepted and changes nothing).
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
+    /// A part reference declared without `@inheritsRights`: before kernel 0.12 the part did not
+    /// take the rights on its whole, now it does (the module sync lists it as `partsWidened`
+    /// whenever a new version of the module reaches a tenant).
+    #[serde(rename = "rightsWidened", default, skip_serializing_if = "std::ops::Not::not")]
+    pub rights_widened: bool,
     pub ordered: bool,
     /// Both ends are data of their objects (`@mutual`): linking needs write on both, and both
     /// get a version. Otherwise only the holder's end is a datum; the target's end is a lookup.
@@ -476,6 +685,13 @@ pub struct TextTypeDef {
     /// also on a frozen object. Otherwise the text is content and freezes with the object.
     #[serde(default)]
     pub derived: bool,
+    /// Found by the full-text search (default); off with `@noSearch`. Independent of `grep`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub search: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// Which side of a reference an end belongs to.
@@ -505,6 +721,8 @@ pub struct Model {
     pub bundled: Vec<String>,
     /// Per type part, the placements a part has through its wholes (see [`Model::whole_plan`]).
     whole_plans: std::sync::Mutex<HashMap<String, std::sync::Arc<Vec<WholeOrigin>>>>,
+    /// Per module, its subtypes of `base:PersonSettings` and `base:ModuleConfig` (filled once).
+    module_subtypes: HashMap<(String, &'static str), String>,
     /// The checked code of the modules loaded from a trusted package or from the image's bundle:
     /// what the code and browser files must be when they are read for use (a file changed after
     /// the check is refused). Modules without an entry were loaded unchecked.
@@ -512,11 +730,19 @@ pub struct Model {
     /// The module parts were checked for production (no unsigned packages): browser files are
     /// then served only for modules in [`Model::code`], never unchecked ones.
     pub checking: bool,
+    /// The placement rules and assurances of the modules, resolved.
+    rules: crate::placement::RuleIndex,
 }
 
 /// How many levels of wholes a part takes its rights from (part of a part of …): a part deeper
 /// down still lies where its wholes lie, but needs rights of its own.
 pub const INHERIT_DEPTH: usize = 4;
+
+/// How far down parts take the hidden state of their whole: four times as far as rights reach,
+/// so a part is hidden with its whole however its chain mixes part types (each nesting up to
+/// [`INHERIT_DEPTH`] levels); the bound also ends a cycle of part references. A part further
+/// down is not hidden through that whole.
+pub const HIDDEN_DEPTH: usize = 4 * INHERIT_DEPTH;
 
 /// One origin of the placements a part has through its wholes: `whole:<reference>:<level>`, and
 /// the whole types up the chain whose rights reach a placement of that origin.
@@ -637,8 +863,16 @@ impl Model {
                 children.entry(p.clone()).or_default().push(t.name.clone());
             }
         }
-        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false };
+        let mut m = Model { catalog, types, refs, children, rights_relevant: HashSet::new(), whole_plans: Default::default(), module_subtypes: HashMap::new(), not_loaded: vec![], untrusted: vec![], bundled: vec![], code: BTreeMap::new(), checking: false, rules: Default::default() };
         crate::checker::check(&m)?;
+        m.rules = crate::placement::RuleIndex::build(&m)?;
+        let mut subtypes = HashMap::new();
+        for base in [PERSON_SETTINGS, MODULE_CONFIG] {
+            for t in m.catalog.types.iter().filter(|t| t.name != base && m.is_a(&t.name, base)) {
+                subtypes.entry((t.ns.clone(), base)).or_insert_with(|| t.name.clone());
+            }
+        }
+        m.module_subtypes = subtypes;
         let mut relevant: HashSet<String> = HashSet::new();
         for p in m.profiles() {
             for r in &p.rights {
@@ -662,6 +896,11 @@ impl Model {
             return Err(BaseError::invalid("catalog.format", "unsupported catalog format").with("format", c.format));
         }
         Model::new(c)
+    }
+
+    /// The placement rules and assurances of the catalog.
+    pub fn rules(&self) -> &crate::placement::RuleIndex {
+        &self.rules
     }
 
     pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
@@ -694,6 +933,17 @@ impl Model {
     }
 
     /// True if `t` equals `of` or is a subtype of it; everything is a subtype of ANY.
+    /// The default view in force for type `t`: its own, else the nearest supertype's; with the
+    /// type that declares it (whose module holds its icons).
+    pub fn default_view(&self, t: &str) -> Option<(&TypeDef, &DefaultViewDef)> {
+        self.ancestors(t).into_iter().find_map(|a| a.default_view.as_ref().map(|d| (a, d)))
+    }
+
+    /// The icon weight in force for type `t`: its own, else the nearest supertype's, else 0.
+    pub fn icon_weight(&self, t: &str) -> i64 {
+        self.ancestors(t).iter().find_map(|a| a.icon_weight).unwrap_or(0)
+    }
+
     pub fn is_a(&self, t: &str, of: &str) -> bool {
         of == ANY || self.ancestors(t).iter().any(|a| a.name == of)
     }
@@ -753,8 +1003,81 @@ impl Model {
     }
 
     /// Modules a tenant has without activation: the base and the mandatory ones.
+    /// The types allowed in park rooms besides what modules declare in `park.types`: rooms and
+    /// what shapes rights.
+    pub const PARK_STRUCTURE: [&'static str; 4] = ["base:Room", "base:Group", "base:GroupMembership", "base:Assignment"];
+
+    /// May type `t` (or the type part `t` of an object) lie in a park room of `module`: a
+    /// structural type, a type the module names in `park.types` or one of its subtypes.
+    pub fn allowed_in_park(&self, module: &str, t: &str) -> bool {
+        Self::PARK_STRUCTURE.contains(&t)
+            || self.catalog.modules.iter().filter(|m| m.name == module).flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| p == t || self.ancestors(t).iter().any(|a| &a.name == p))
+    }
+
+    /// Can objects carrying type part `t` lie in some park room? Queries over such types keep
+    /// to the root where they would otherwise take everything.
+    pub fn parkable(&self, t: &str) -> bool {
+        // settings lie in the person's own room, outside the tree as well
+        if t == ANY || Self::PARK_STRUCTURE.contains(&t) || self.is_settings(t) {
+            return true;
+        }
+        let ancestors_t: Vec<&str> = self.ancestors(t).iter().map(|a| a.name.as_str()).collect();
+        let imprints: Vec<&String> = self.type_def(t).map(|d| d.imprints_on.iter().collect()).unwrap_or_default();
+        self.catalog.modules.iter().flat_map(|m| m.park.iter().flat_map(|p| &p.types)).any(|p| {
+            let up: Vec<&str> = self.ancestors(p).iter().map(|a| a.name.as_str()).collect();
+            // a subtype of a park type, a supertype of one, or a type imprinted on one
+            ancestors_t.contains(&p.as_str()) || up.contains(&t) || p == t || imprints.iter().any(|h| up.contains(&h.as_str()))
+        })
+    }
+
+    /// Is `t` the settings of a person (`base:PersonSettings` or a subtype)?
+    pub fn is_settings(&self, t: &str) -> bool {
+        t != ANY && self.is_a(t, PERSON_SETTINGS)
+    }
+
+    /// The subtype of `base` (`base:PersonSettings`, `base:ModuleConfig`) that `module` declares,
+    /// if any (typecat and the checker allow at most one).
+    pub fn module_subtype(&self, module: &str, base: &str) -> Option<&str> {
+        let base: &'static str = match base {
+            PERSON_SETTINGS => PERSON_SETTINGS,
+            MODULE_CONFIG => MODULE_CONFIG,
+            _ => return self.catalog.types.iter().find(|t| t.ns == module && t.name != base && self.is_a(&t.name, base)).map(|t| t.name.as_str()),
+        };
+        self.module_subtypes.get(&(module.to_string(), base)).map(String::as_str)
+    }
+
+    /// The type of the person settings `module` declares, if any.
+    pub fn settings_type(&self, module: &str) -> Option<&str> {
+        self.module_subtype(module, PERSON_SETTINGS)
+    }
+
+    /// The type of the configuration `module` declares, if any.
+    pub fn config_type(&self, module: &str) -> Option<&str> {
+        self.module_subtype(module, MODULE_CONFIG)
+    }
+
+    /// Whether a module is active in every tenant by itself: `base` and the modules mandatory
+    /// everywhere (not those mandatory in development tenants only; see [`Self::is_default_module_in`]).
     pub fn is_default_module(&self, name: &str) -> bool {
-        name == "base" || self.catalog.modules.iter().any(|m| m.name == name && m.mandatory)
+        name == "base" || self.mandatory_of(name) == Mandatory::Yes
+    }
+
+    /// Whether a module is active by itself in a tenant that is (`development`) or is not a
+    /// development tenant.
+    pub fn is_default_module_in(&self, name: &str, development: bool) -> bool {
+        name == "base" || self.mandatory_of(name).in_tenant(development)
+    }
+
+    /// How a module of the catalog is mandatory (`No` for one the catalog lacks).
+    pub fn mandatory_of(&self, name: &str) -> Mandatory {
+        self.catalog.modules.iter().find(|m| m.name == name).map(|m| m.mandatory).unwrap_or_default()
+    }
+
+    /// Whether some module of the catalog is only for development tenants (`developmentOnly`, or
+    /// mandatory in development tenants only): only then does the kind of a tenant change which
+    /// modules are active there.
+    pub fn has_development_modules(&self) -> bool {
+        self.catalog.modules.iter().any(|m| m.development_only || m.mandatory == Mandatory::Development)
     }
 
     /// Closure under implications, leaving out types of modules not active in the tenant.
@@ -991,5 +1314,37 @@ impl Model {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod mandatory_tests {
+    use super::*;
+
+    #[test]
+    fn mandatory_reads_true_false_and_development_and_nothing_else() {
+        let m = |v: &str| serde_json::from_str::<Mandatory>(v);
+        assert_eq!(m("false").unwrap(), Mandatory::No);
+        assert_eq!(m("true").unwrap(), Mandatory::Yes);
+        assert_eq!(m("\"development\"").unwrap(), Mandatory::Development);
+        assert!(m("\"always\"").is_err());
+        assert!(m("1").is_err());
+        for v in [Mandatory::No, Mandatory::Yes, Mandatory::Development] {
+            assert_eq!(m(&serde_json::to_string(&v).unwrap()).unwrap(), v);
+        }
+        assert_eq!(serde_json::to_string(&Mandatory::Development).unwrap(), "\"development\"");
+        assert!(Mandatory::Development.in_tenant(true) && !Mandatory::Development.in_tenant(false));
+        assert!(Mandatory::Yes.in_tenant(false) && !Mandatory::No.in_tenant(true));
+    }
+
+    #[test]
+    fn a_module_without_mandatory_or_min_kernel_reads_as_before() {
+        let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}}"#).unwrap();
+        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::No, None));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["mandatory"], serde_json::json!(false));
+        assert!(v.get("minKernel").is_none());
+        let m: Module = serde_json::from_str(r#"{"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "mandatory": "development", "developmentOnly": true, "minKernel": "0.12.1"}"#).unwrap();
+        assert_eq!((m.mandatory, m.min_kernel.as_deref()), (Mandatory::Development, Some("0.12.1")));
     }
 }

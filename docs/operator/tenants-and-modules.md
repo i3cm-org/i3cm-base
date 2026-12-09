@@ -6,7 +6,7 @@ Many tenants share one database and one main container; every record carries its
 separation is done by the base alone (modules know nothing of tenants).
 
 ```sh
-i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>]
+i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--operator] [--out <file>] [--label <label>] [--json]
 ```
 
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
@@ -15,6 +15,240 @@ day. `--time-zone` sets the tenant's zone for `today()` at once (an unknown name
 without it the server's `I3CM_TIMEZONE` applies. The mandatory modules `tasks` and `dms` are active in every tenant from its creation. Run it with
 the same `I3CM_MODULES_DIR` as the server (inside the main container it is set), so that it knows the
 installed modules.
+
+With `--out <file>` the start token goes into a new file with mode 0600 and the output names the
+file (`tokenFile`) instead of the token; an existing file is never overwritten (the command stops
+with exit code 2, `out.exists`, and creates nothing). The secret is written to a temporary file beside
+it first and put in place only when complete; a command that fails leaves nothing behind (if
+writing fails after the tenant was made, the message says how to issue a new token).
+`create-token --out` writes the token (output: `id`, `expiresAt`, `tokenFile`), `invite --out` the
+whole link (output: `id`, `expiresAt`, `linkFile`).
+
+A tenant whose creation fails half-way is removed again, so the name (and, with `--operator`, the
+one operator tenant) stays free for the next attempt; the purge log records it.
+
+### Commands for scripts and controllers
+
+`init-tenant` and `create-token` take `--label <label>` (at most 200 characters, no control
+characters; default `command line`): the token carries it in the token list (`GET /v1/tokens`) and
+in every transaction written with it. `init-tenant` names the start token's id (`token_id`, in snake
+case like its other fields), `create-token` names it as `id` (camel case like `expiresAt`; without
+`--out` and `--json` on stderr as `id: …`, the token alone on stdout).
+
+`init-tenant`, `create-token`, `invite`, `module install` and `worker install` each write one line
+in the audit trail (`txn_audit`, `function` `cli`, the transaction's tool `cli:<user>` with the
+user running the command as the host's `USER` says, without control characters and cut to 64
+characters, the kernel as identity): in the tenant for the first three (`cli.init_tenant`,
+`cli.create_token`, `cli.invite`, naming the login, the token or invitation id and, for tokens, the
+label), in the operator tenant for the installations (`cli.module_install`, `cli.worker_install`,
+naming package and checksum and `unchanged` for a repeat); without an operator tenant an
+installation is in no audit trail (a note on stderr), and a `worker install` without a configured
+database is in none either (it needs no database for the installation itself; a note on stderr).
+A line holds no secret. The line is written after the command did its work; if it cannot be
+written, also because the database cannot be reached, the command is not undone: a warning goes to
+stderr and the answer carries `auditFailed` with the error id. To write the line an installation
+opens the database like the other commands, which brings its tables up to the version of the
+command, as `module install` does anyway.
+
+`--json` and `--db-file` are global options and may stand anywhere in the call. With `--json` these
+commands answer with one JSON object on stdout: `create-token` gives `id`, `expiresAt`, `label` and
+the token (`token`) unless `--out` takes it (`tokenFile`); `invite` gives `id`, `expiresAt` and the
+link (`link`) unless `--out` takes it (`linkFile`); `upload-key` gives `key`; `health` gives
+`healthy` and `url`. `init-tenant`, `new-claim`, `module install`, `worker install`, `purge-tenant`,
+`purge-object`, `repair`, `reindex-search`, `gc-blobs` and `migrate-blobs` answer JSON with or
+without it. A failure of any command answers `{"error": {"exitCode", "errorId", "description"}}` on
+stdout (the message also goes to stderr), also a call the command line cannot parse (exit code 2,
+`errorId` `usage`; without `--json` only the message on stderr). Not covered: `serve` and `dev`
+(they run until stopped and log on stderr), `offers` (text for people) and `catalog check`, which
+answers its own object (`ok`, and on failure `error_id`, `description`, `params` with exit code 1).
+A crash (code 101) or a signal is outside the table below.
+
+Exit codes are fixed:
+
+| Code | Meaning | Error ids the command line gives itself |
+|---|---|---|
+| 0 | done, including a repeat that changed nothing (`module install` and `worker install` of an installed package say `unchanged`) | |
+| 1 | any other failure, among them a malformed `I3CM_TRUSTED_KEYS_FILE` and an unhealthy server (`health`) | `failed`, `health.failed` |
+| 2 | a wrong call or input: unknown option or missing argument, bad value (a label, a lifetime out of range), an `--out` file that exists, no modules directory, `set-development` without `--confirm` naming the tenant | `usage`, `token.bad_label`, `token.bad_ttl`, `out.exists`, `modules_dir.missing`, `tenant.development_not_confirmed` |
+| 3 | what the command would create exists already: `init-tenant` for an existing tenant or a second operator tenant; nothing changed | `tenant.exists`, `operator.exists` |
+| 4 | something named does not exist: tenant, login, or a file the command reads (package, catalog, key file) | `tenant.not_found`, `account.not_found`, `file.not_found` |
+| 5 | the database is not configured, both `I3CM_DATABASE_URL` and `I3CM_DATABASE_URL_FILE` are set, or the database cannot be reached | `database.not_configured`, `database.unreachable` |
+| 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, switching development mode off or switching the operator tenant, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed`, `tenant.development_one_way`, `tenant.development_operator` |
+
+Other errors of the kernel keep their own ids and take the code of their class (not found 4,
+invalid 2, conflict or refusal 6, anything else 1).
+
+### The operator tenant
+
+Every instance, a single-user installation as well as a backend, has at most one operator tenant.
+It is a tenant like any other (mandatory modules, backup, sign-in) whose people hold the profile
+`base:operator`; it is where the operator of the instance works.
+
+```sh
+docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant ops --operator --admin alice --out /tmp/ops.token
+docker compose -f deploy/compose.yaml cp server:/tmp/ops.token ./ops.token
+docker compose -f deploy/compose.yaml exec server rm /tmp/ops.token
+```
+
+creates it; its first person holds `base:admin` (through the group `admins`) and `base:operator`.
+The server runs as uid 10001, so `--out` needs a directory it can write in the container (`/tmp`);
+copy the file out and remove it there. The start token is valid for one day: for a lasting token
+use `create-token ops alice --out …`, for a browser `invite ops alice --out …`.
+A second one is refused with `operator.exists`. An instance upgraded from an earlier version has no
+operator tenant until the operator creates it this way; nothing else changes for its tenants.
+
+`base:operator` is assigned only in the operator tenant, only at its root, only to person accounts
+and only by a person who holds it (`grant.reserved` otherwise); the last assignment to an active
+person does not end (`operator.last`). It gives no rights on objects, in the operator tenant or
+anywhere else: an operator reads no tenant's data through the object API. It opens the operator
+routes for people (below). A tenant administrator never assigns it, not even in the operator
+tenant without holding it: it belongs to the instance, not to a tenant.
+
+Purging the operator tenant (`purge-tenant`), or purging the last holder's account with
+`POST /v1/operator/purge/object`, is not held back by `operator.last`: whoever has the operator
+secret or the host can do that. The instance then has no operator tenant again until you create
+one.
+
+**What this does not mean.** `base:operator` is a position of trust close to whoever runs the
+host. Whoever holds it will be able to give a drone the right to read backups of all tenants and so
+read their data indirectly, and approves what runs on the hosts. Each such step is recorded in the
+audit of both sides; it is not prevented. Whoever has access to the host or the database can do
+everything anyway.
+
+### Hosts and deployments
+
+The operator tenant also records the machines that run drones (hosts) and what runs on them
+(deployments: one drone of one tenant on one host). The controller on a host (`i3cm-start`) works
+through an agent account of the operator tenant bound to that host; it reads the desired state of
+its host, holds the host's lock, reports, renews its own token, and fetches the tokens of the
+drones of its host. It can do nothing else: no profile, no group and no token can be given to it,
+not even by the operator tenant's administrators, and its account cannot be deleted
+(`host.active`). The examples use an operator session in `$SESSION`
+([below](#the-operator-surface-over-http)).
+
+```sh
+# a host and its controller's token (shown once; hand it to the controller, see the documentation of i3cm-start)
+curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"name": "box1", "restartWindow": "02:00-04:00"}' https://<instance>/v1/operator/hosts
+```
+
+The answer is `{"host", "token"}`. The token is valid for 90 days; the controller renews it itself
+(once a day at most; the old token ends when the new one is first used). A host keeps its name and
+is not deleted; its account is named `host:<name>:<suffix>`.
+
+`restartWindow` is when a new module package may restart the server on this host: `"always"`,
+`"HH:MM-HH:MM"` in UTC, or `null` (only after you confirm the install), see
+[installs requested by tenants](#installs-requested-by-tenants); `"22:00-04:00"` runs over midnight,
+the end is not included. `confirmGeneration` is for a controller that stops and waits for your
+confirmation before it acts on a change: set it to the generation of the desired state you
+confirmed, and the controller goes on up to that generation.
+
+**Deployments come from modules.** When a module whose package brings a drone form is activated in a
+tenant, the kernel requests a deployment for each form, with a drone account in that tenant
+(`drone:<module>:<form>`, without profiles: the tenant's administrator gives it what it needs and
+configures it). It waits as `requested` until you approve it; `GET /v1/operator/deployments` lists
+them (`"state": "requested"`):
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"state": "approved", "host": "<host id>", "egress": ["api.example.org:443"]}' \
+     https://<instance>/v1/operator/deployments/<id>
+```
+
+You may shorten the outbound targets the module asks for, never extend them; without `egress` the
+form's fixed targets stay as requested. Stopping (`"state": "stopped"`) and approving write a line
+in the audit of the operator tenant and of the tenant concerned. While a deployment is approved or
+running, its drone account and its tenant cannot be removed, and the tenant's administrator issues
+no new token for the drone (`deployment.active`). If the tenant deleted the drone account before
+you approved it, approving gives the deployment a new one. A module activated before the operator
+tenant exists requests its deployments at the next start of the server.
+
+**The bridge.** A drone's token lives in its own tenant, where the controller has no right. The
+controller asks the kernel for it with a reason the kernel checks against what it records itself:
+`start` (no token acknowledged yet), `due` (the running token expires within 14 days), `replace`
+(you moved the deployment to another host, or replaced the host's account), `recover` (you set
+`recoverAllowed` on the deployment; it falls with the next acknowledged token). The new token is
+provisional for 10 minutes: the drone's old token keeps working until the new one is acknowledged,
+by the controller or by the drone's first sign-in with it; then it is valid for 90 days and the old
+ones end. At most 6 tokens per deployment and 24 hours are acknowledged
+(`I3CM_BRIDGE_TOKENS_PER_DAY`), and at most 12 issued, acknowledged or not. Every issue and
+acknowledgement stands in the audit of the operator tenant and of the drone's tenant
+(`bridge:<host>`), never the token itself. You, as a person, get no drone token over the bridge:
+tokens go as files into the containers.
+
+**A lost drone token.** If a drone's token file is lost or unreadable while its token is still
+valid, no reason fits and the controller cannot fetch a new one. Allow it once:
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+     -d '{"recoverAllowed": true}' https://<instance>/v1/operator/deployments/<id>
+```
+
+**Moving a deployment** to another host: `PATCH /v1/operator/deployments/<id>` with
+`{"host": "<new host id>"}`. The new host's controller fetches a token with the reason `replace`;
+the drone on the old host keeps its token until the new one is acknowledged.
+
+**Replacing a host.** When a machine or its controller is replaced or may be compromised,
+`POST /v1/operator/hosts/{id}/account` gives the host a new controller account (its token in the
+answer, once). The old account is deactivated, its tokens and those of the drone accounts of the
+host's deployments end, and its lock is released. **The drones of the host stop at once**; they
+run again when the new controller has fetched and acknowledged new tokens with the reason
+`replace`. Requests of the old controller that are still under way are refused. For a token that
+is only about to expire, the controller's renewal is enough.
+
+**Listening instead of asking.** The controller may wait for a change of its desired state instead
+of reading it on a timer: `GET /v1/operator/hosts/me/events?after=<generation>&wait=60` answers as
+soon as the generation is above the one it knows, or after the wait with `changed: false`. A change
+made in the same container wakes it at once, one made in another container within about a second.
+
+**Reports name changes of trust.** When a host's report names other trusted lists (a list added or
+removed, or another address, registry prefix, root fingerprint or package key of a list) or another
+kind of runtime, mode or development flag than its previous report, the kernel writes a line in the
+audit of the operator tenant (`host.trust_changed`, `host.runtime_changed`; the controller as
+actor, the list names or old and new values as target). A new version of a list is not a change.
+This is the kernel's trace of what was decided on the host (adding a list of your own, for
+example), which the controller cannot alter afterwards.
+
+The routes, the desired state and the errors are in
+[api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens).
+
+### Creating a tenant without handing out its secret
+
+Through the operator routes a tenant is created without any start token or invitation passing
+through the operator. The future administrator makes a secret and gives the operator only its hash:
+
+```sh
+i3cm claim new --out ~/acme.claim     # prints the SHA-256 of the secret
+```
+
+`i3cm` is the agent program (in the image, and built from this repository); `claim new` needs no
+server, no token and no network.
+
+**The hash is not secret, but it must arrive unchanged:** whoever replaces it on the way becomes
+the tenant's administrator. Take it over a channel that shows who sent it (a signed mail, a ticket
+from the known account), and before creating the tenant compare the first and last eight digits
+with the administrator by phone or in person.
+
+The operator creates the tenant with that hash:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d '{"name":"acme","adminLogin":"bob","adminClaim":"<64 hex digits>"}' https://<instance>/v1/operator/tenants
+```
+
+The answer names the tenant's id, its root room, the administrator's account and `claimExpiresAt`,
+never a secret; pass the expiry on. Tenant, claim and audit stand or fall together. The
+administrator then opens `https://<instance>/#invite=<secret>` (the content of the file) and is
+signed in as the tenant's administrator. A claim is redeemed once and within 7 days; any failure
+answers `claim.invalid`, without saying why. `init-tenant` on the host stays the way with a start
+token: whoever works there has access to the host.
+
+**A claim that lapsed or got lost.** The tenant name stays taken. As long as no claim of the
+tenant was redeemed, the operator gives it a new one with the hash of a new secret:
+`POST /v1/operator/tenants/{id}/claim` with `{"adminClaim"}`, or on the host
+`i3cm-server new-claim <tenant> <hash>`. The open claims of the tenant end; the new one is valid 7
+days. A tenant claimed already answers `claim.redeemed`: its administrators invite people, and on
+the host `i3cm-server invite <tenant> <login>` still works.
 
 ### Development tenants
 
@@ -25,9 +259,74 @@ per instance:
 I3CM_ALLOW_DEVELOPMENT=true i3cm-server init-tenant acme-dev --development
 ```
 
-A module that declares `developmentOnly: true` can only be activated in such a tenant. The flag is a
-convenience, not a security boundary: run development tenants on an instance of their own when the
+A module that declares `developmentOnly: true` can only be activated in such a tenant. A module that
+declares `mandatory: "development"` is active in every development tenant without activation: in a
+new one from its creation, in an existing one after the module sync at the next start; in other
+tenants it is never active and cannot be activated (`module.development_only`). `developmentOnly`
+is a convenience, not a security boundary: run development tenants on an instance of their own when the
 business data matters.
+
+**Switching an existing tenant, for good.** A tenant created as an ordinary one can be made a
+development tenant later, one tenant at a time, and only in that direction:
+
+```sh
+I3CM_ALLOW_DEVELOPMENT=true i3cm-server set-development acme --confirm acme
+```
+
+or `PUT /v1/operator/tenants/{id}/development` with `{"development": true, "confirm": "acme"}`
+(routes for people, [below](#the-operator-surface-over-http)). Both answer `id`, `name`,
+`development`, `developmentSince`, `unchanged` and any `warnings`.
+
+* Only where the instance allows development tenants: otherwise `tenant.development_not_allowed`
+  (exit code 6, 409), nothing changed. The operator tenant is never switched
+  (`tenant.development_operator`, exit code 6, 409).
+* The tenant's name as confirmation (`--confirm`, `"confirm"`), since the switch cannot be undone:
+  without it `tenant.development_not_confirmed` (exit code 2, 400).
+* Never back: `set-development <tenant> --off`, `"development": false` and
+  `DELETE /v1/operator/tenants/{id}/development` are always refused with
+  `tenant.development_one_way` (exit code 6, 409). An ordinary tenant again means a new tenant into
+  which you move the data you still trust.
+* A tenant that is a development tenant already stays as it is: exit code 0, `"unchanged": true`,
+  no confirmation needed, as long as the instance still allows development tenants; the module
+  sync runs again.
+* Audited: a line `tenant.development_on` in the tenant (`function` `cli` with the tool
+  `cli:<user>`, or `operator` with `operator:<login>`), written in the same transaction as the
+  switch; through the operator route also one in the operator tenant.
+* Right after the switch, the modules mandatory in development tenants are synced into the tenant
+  (rooms, profiles, carriers), as for a tenant created as one, and deployments are requested for
+  their drone forms. The sync covers all of the tenant's modules, so run `set-development` with the
+  same catalog and modules directory as the server (as in its container). A sync that fails is named in
+  `warnings` and repeated at the next start; repeating the switch syncs again.
+* Shown in the tenant's info: `development` and `developmentSince` in `GET /v1/operator/tenants` and
+  in `_tenant` of `GET /v1/me` (for a tenant created as a development tenant, `developmentSince` is
+  its creation).
+
+What development mode unlocks in the tenant, from the moment of the switch:
+
+* Modules with `developmentOnly: true` can be activated; those with `mandatory: "development"` are
+  active.
+* The source check (`POST /v1/catalog/check`) for any signed-in account of the tenant, and the
+  sources of every installed module, not only of active ones (`GET /v1/modules/{name}/sources`).
+* Tenant administrators can run a schedule on demand (`POST /v1/modules/{name}/schedules/{op}/run`).
+* `purge-tenant` and `purge-object` (and `POST /v1/operator/purge/object`) no longer ask for the
+  tenant's name as confirmation.
+* On a plain-HTTP development instance (`I3CM_DEV_HTTP`), device cookies go without `Secure`; with
+  the office's proof check in log mode (`I3CM_WOPI_PROOF=log`), office calls with a bad proof are let through with a warning.
+* Module code sees the tenant as a development tenant from the next request and may behave
+  differently there.
+* Not unsigned packages by itself: packages without a trusted signature and catalog entries of the
+  source `dev` are an instance-wide matter and need `I3CM_ALLOW_UNSIGNED_PACKAGES` as well (below).
+  On such an instance, `dev` entries the operator offers can be requested by every tenant,
+  development tenant or not; the switch of one tenant changes nothing about that.
+
+Why there is no way back: from the switch on, data in the tenant may have been written by modules
+or schedules nobody reviewed, by an office whose proof was not checked, or under looser checks of
+sources, and the kernel cannot tell those writes apart from the ones before. Switching back would
+present that data as production data again. The tenant keeps its history, and `developmentSince`
+says from when on its data cannot be trusted as such.
+
+Source checks (`POST /v1/catalog/check`) run a Node process each; at most 2 run at the same time per
+tenant and 4 per instance, one more is answered with 429 `check.busy`.
 
 ## Installing modules
 
@@ -41,9 +340,20 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   `I3CM_REGISTRY_TOKEN` for private release assets.
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.
   customisations of your own) with `--trusted`, `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`.
-* A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) also installs packages without a trusted
-  signature, with a warning, so that a module under development need not be signed for every
-  build. Do not set it on instances with business data.
+  Your keys add to the built-in key and never replace it; the built-in key itself changes only with
+  a new kernel release.
+* A development instance (`I3CM_ALLOW_DEVELOPMENT=true`) that also sets
+  `I3CM_ALLOW_UNSIGNED_PACKAGES=true` installs packages without a trusted signature, with a
+  warning, so that a module under development need not be signed for every build. Do not set them
+  on instances with business data. `I3CM_ALLOW_UNSIGNED_PACKAGES` without
+  `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12.4:** `I3CM_ALLOW_DEVELOPMENT` alone
+  now allows development tenants only; an existing development instance refuses unsigned packages
+  after the upgrade until the second switch is set.
+* Installing the same package again (same bytes, same signature, same version name) with all its
+  files in place changes nothing: `module install` and `worker install` end with exit code 0, say
+  `unchanged` on the error output and answer `"unchanged": true`. A different signature, another
+  version name or a missing or altered file installs it again; files the package does not have
+  (for example under `ui/`) are not looked at then.
 
 The installer checks the package, its catalog part against the installed catalog, creates the tables of
 the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI templates and sources into
@@ -72,6 +382,58 @@ the hash of the frame's import map, `deploy/ui/nginx.conf`): a proxy of your own
 on, or set the same value. The policy allows connections only to the page's own origin
 (`connect-src 'self'`): an API on another host needs that host added there. Changing `ui/index.html` changes the hash (`ui/test/csp.test.mjs` fails
 until both agree).
+
+### Installs requested by tenants
+
+With an operator tenant, tenants request modules themselves, and you decide what they may request
+and when the instance restarts for it ([API](../developer/api.md#catalog-and-installs)):
+
+* **The catalog** is written by the controller of a host (`i3cm-start`) from its checked lists, one
+  call per source. It shows up as `base:RegistryEntry` objects in the operator tenant; look at it
+  before you offer anything, like any objects of that tenant:
+
+  ```sh
+  curl -s -H "Authorization: Bearer $TOKEN" \
+       'https://<instance>/v1/types/base:RegistryEntry/objects?attr=name&eq=crm'
+  ```
+
+  Each entry shows `offered` and `withdrawn`. Entries missing from a newer list become `withdrawn`,
+  they are not deleted. A list never changes the bytes of an entry it named before: a changed
+  package needs a new version.
+* **Offer** an entry with `PATCH /v1/operator/registry/{source}/{name}/{version}`
+  `{"offered": true}` (and take the offer back with `false`); this offers every kind of that name
+  and version (package and image) at once, and the answer shows the entries as stored. Only offered
+  entries are visible to tenants (`GET /v1/registry`). With `I3CM_REGISTRY_OFFER_DEFAULT=all` every
+  new entry is offered at once; keep the default `none` on a shared instance.
+* **A source stuck on a wrong list version** (every list answers `registry.stale_list`):
+  `DELETE /v1/operator/registry/{source}` forgets its version and withdraws its entries; the next
+  list of the controller is taken again, and entries it names keep their offer.
+* **An install of a package that is already in the modules directory** (in the requested version)
+  becomes active in the tenant at once. Nothing restarts.
+* **An install of a new package** needs a restart, which interrupts every tenant. The controller may
+  fetch and check the package at any time, but the kernel accepts the step that leads to the restart
+  (`waiting_restart`) only within the host's `restartWindow`, or within 24 hours after you confirmed
+  this one install. Without a window `next` says "waits for the operator's restart window". Find the
+  install with `GET /v1/operator/installs?state=requested` (every tenant's installs, with `id`,
+  `tenantName`, state and the serving `host`), then confirm it:
+
+  ```sh
+  curl -s -X PATCH -H "Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+       -d '{"confirmRestart": true}' https://<instance>/v1/operator/installs/<id>
+  ```
+
+  Several tenants asking for the same package share one fetch and one restart. A tenant requests at
+  most 3 new packages in 24 hours; taken back and failed requests count.
+* **Several hosts:** the first host whose controller moves an install serves it, and its window
+  decides; other hosts no longer see it.
+* **Another version** of a package that is on the instance, or being installed, is refused
+  (`install.version_conflict`): changing the version applies to all tenants, so it stays your
+  decision (`i3cm-server module install`, see above).
+* The kernel, the database and the controller are listed but never installed this way
+  (`install.not_installable`).
+
+Every step is in the tenant's audit and, for the controller's and your steps, in the operator
+tenant's.
 
 ### What module code may do with uploads
 
@@ -228,6 +590,62 @@ its held modules) that fails as a whole leaves the tenant open.
 
 The next start repeats an incomplete sync; the operator repeats it at once (below).
 
+**Lifecycle hooks in sections.** A lifecycle hook with much to do runs in sections, each an order
+of its own; while a hook has sections left, the module waits (`module.upgrade_pending`). After a
+restart the next sync continues the hook where it stopped. If the module's new code no longer
+declares that hook, the sync fails with `module.section_hook_gone`; if a newer version arrives
+meanwhile, the unfinished sections are dropped and the newer version's hooks run from the start.
+
+### Placement rules of a module
+
+When a module version changes its placement rules, assurances or rooms (also when it drops all
+its rules), the sync applies them to the stock of each tenant after the modules are synced; an
+activation of such a module applies them at its end. The run goes in batches of 1,000 objects,
+each its own order in the history (`function` `rules`, the module's carrier as identity; batches
+that change nothing leave no order), each taking the tenant's sync lock on its own, so a waiting
+sync gets its turn between two batches; the assurance pass at the end only reads. The sync's
+result names the run (`<module>: placement rules applied (N objects)`; N counts the objects each
+pass went over, so an object can count more than once).
+
+Until the run of a tenant is done, the module's operations, its schedules, its hooks in others'
+orders and writers of its types (and of the types its rules look at) there answer
+`module.upgrade_pending`; reads go on. The tenant's sync record stays incomplete until the run is
+done, so a run cut short (a deploy stops the container, a batch fails) starts over at the next
+start or with the scheduler's retry; it finds what it already wrote. An activation whose rules run
+fails answers the error, but the module is active and waits until a sync applies its rules.
+
+When a tenant's stock breaks an assurance, the module stays held there and the other tenants go
+on. The failure (`module.assurance_failed` in the job's `tenants[].failed` of
+`GET /v1/operator/modules/sync/{job}`, and in the log) carries the broken check under `cause`:
+`assurance`, `id` (the object), `room`, and `reason`. For `excludes`, have the tenant
+administrator end the assignment or group membership that breaks it; that is still possible while
+the module is held. For `requires`, set the object's room end with `repair room-end` (below). Held
+modules are retried by the scheduler at most every five minutes, and each retry runs the module's
+rules over the whole stock again; to retry at once, use the forced sync (below).
+
+A reference a placement rule or assurance reads rooms from (a room end) is set only by its module.
+When one is wrong and the module offers no operation to fix it (a `requires` assurance holds the
+module, a rule keeps answering `placement.no_target`, an end points at a wrong room), repair it:
+
+```sh
+i3cm-server repair room-end --tenant T --object ID --end room --room ROOM --who "J. Doe" --reason "wrong project room"
+i3cm-server repair room-end --tenant T --object ID --end room --clear --who "J. Doe" --reason "room deleted"
+```
+
+`--tenant` is the tenant's name. `--end` names the end as seen from `--object`; for a rule reading
+`end.end2`, repair `end2` on the object reached. Either `--room` or `--clear` is required. The
+repair runs as the kernel, so the rights and a waiting or held module do not stop it. It needs the
+same database and catalog settings as `purge-object`, and it prints the result as JSON (`txn`,
+`object`, `end`, `before`, `room`, `movements`). It is one order of its own (`function` `repair`
+in the history, an audit line `repair.room_end` with who, why and the rooms before), and the rules
+are evaluated again at its end. It refuses an empty `--who` or `--reason`
+(`repair.reason_required`), an end that no rule or assurance reads (`repair.not_a_room_end`), an
+unknown object (`object.not_found`), a room that is not a live room or is the root
+(`repair.bad_room`), a room on the other side of the park boundary than the object
+(`room.park_boundary`), a room at or above where a `reparent` rule hangs the object's room
+(`room.cycle`), and, like any order, a broken assurance or a rule that cannot follow; then nothing
+changes. There is no HTTP route for it yet.
+
 ### Status and a forced sync
 
 These calls belong to the operator surface (next section) and answer for **the container that
@@ -279,24 +697,74 @@ running: stop or update it.
 
 ## The operator surface over HTTP
 
-For operators without a shell, the server offers these calls when `I3CM_OPERATOR_TOKEN` (at least 32
-characters) and a modules directory are set:
+For operators without a shell, the server offers these calls over HTTP. With `I3CM_OPERATOR_TOKEN`
+(at least 32 characters) and a modules directory set, the secret opens all of them except the
+operator session. The routes for people, marked below, are also open to a person holding
+`base:operator` in the operator tenant, with or without the secret.
 
-| Call | Purpose |
-|---|---|
-| `GET /v1/operator/registry` | entries of the configured registry |
-| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry |
-| `GET /v1/operator/packages` | the installed module packages (below) |
-| `GET /v1/operator/modules/sync` | sync state of the container (above) |
-| `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) |
-| `GET /v1/operator/modules/sync/{job}` | state and result of such a sync |
-| `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) |
-| `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) |
-| `GET /v1/operator/ui/pages` | the operator pages the loaded modules declare: `module`, `moduleTitle`, `name`, `title` ([api.md](../developer/api.md#pages-of-the-user-interface)) |
-| `GET`/`PUT`/`DELETE /v1/operator/backup-scopes/{drone}?tenant=` | the tenants a backup reader reads ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) |
+| Call | Purpose | People |
+|---|---|---|
+| `GET /v1/operator/registry` | entries of the configured registry | |
+| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only) | |
+| `GET /v1/operator/packages` | the installed module packages (below) | |
+| `GET /v1/operator/modules/sync` | sync state of the container (above) | |
+| `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) | |
+| `GET /v1/operator/modules/sync/{job}` | state and result of such a sync | |
+| `POST /v1/operator/purge/object` | remove one object for good ([README.md](README.md#removing-data-for-good)) | |
+| `POST /v1/operator/gc-blobs` | remove blobs nothing refers to, and stray files ([README.md](README.md#removing-data-for-good)) | |
+| `GET /v1/operator/ui/pages` | the operator pages the loaded modules declare: `module`, `moduleTitle`, `name`, `title` ([api.md](../developer/api.md#pages-of-the-user-interface)) | yes |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator`, `development`, `developmentSince` (development tenants only) | yes |
+| `POST /v1/operator/tenants` | create a tenant with a claim (above) | yes |
+| `POST /v1/operator/tenants/{id}/claim` | a new claim for a tenant nobody claimed (above) | yes |
+| `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<name>"}`: switch the tenant to development mode for good; `DELETE` is always `tenant.development_one_way`, for an id that is no tenant `tenant.not_found` ([above](#development-tenants)) | yes |
+| `GET`, `POST /v1/operator/hosts`, `GET`, `PATCH /v1/operator/hosts/{id}`, `POST /v1/operator/hosts/{id}/account` | hosts and their controller's account ([above](#hosts-and-deployments)) | yes |
+| `GET`, `POST /v1/operator/deployments`, `GET`, `PATCH /v1/operator/deployments/{id}` | deployments: approve, stop, host, outbound targets, `recoverAllowed` ([above](#hosts-and-deployments)) | yes |
+| `PATCH /v1/operator/registry/{source}/{name}/{version}` | offer an entry of the catalog, or take the offer back ([above](#installs-requested-by-tenants)) | yes |
+| `DELETE /v1/operator/registry/{source}` | reset a source: forget its list version, withdraw its entries ([above](#installs-requested-by-tenants)) | yes |
+| `GET /v1/operator/installs` | every tenant's installs, `?state=` to filter ([above](#installs-requested-by-tenants)) | yes |
+| `PATCH /v1/operator/installs/{id}` | `{"confirmRestart": true}`: allow the restart for one install for 24 hours ([above](#installs-requested-by-tenants)) | yes |
+| `GET /v1/operator/backup-scopes`, `PUT`, `DELETE /v1/operator/backup-scopes/{drone}` | the tenants a backup reader reads, as `base:BackupScope` objects of the operator tenant ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) | yes |
+| `/v1/operator/hosts/me/…` | the controller of a host with its account's token: lock, desired state, report, the bridge ([api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens)) | controller |
+| `PUT /v1/operator/registry/{source}`, `PATCH /v1/operator/installs/{id}` with `state` | the controller writes the catalog and moves installs on ([api.md](../developer/api.md#catalog-and-installs)) | controller |
+| `POST /v1/operator/session` | open an operator session; not with the secret (below) | only |
+| `DELETE /v1/operator/session` | end the operator session sent with it (below) | only |
 
-All are authenticated with `Authorization: Bearer <operator token>`, separate from tenant tokens. Without
-the variable the surface does not exist.
+With the secret, every call sends `Authorization: Bearer <operator token>`, separate from tenant
+tokens. Without the variable, the calls without a mark do not exist. Installing, the module sync,
+purging and removing blobs stay with the secret: they act on the whole instance or remove data for
+good.
+
+People holding `base:operator` reach the routes marked "yes":
+
+* with their own token, issued on the command line (`create-token`, the start token of
+  `init-tenant`) or by a request made with such a token, never one made in a browser session;
+* or with an operator session, opened with that token:
+
+  ```sh
+  i3cm-server create-token ops alice --ttl 1 --out /tmp/alice.token    # on the host, then copy it out
+  curl -s -X POST -H "Authorization: Bearer $(cat alice.token)" https://<instance>/v1/operator/session
+  ```
+
+  answers `{"token", "id", "expiresAt"}`. Send that token as `Authorization: Bearer` to the routes
+  marked "yes", for 30 minutes at most and never longer than the token it was opened with; it ends
+  when that token is revoked. A session does not open another one, and opens no other route
+  (`auth.operator_session`). A person has at most five open sessions; opening a sixth ends the
+  oldest. `DELETE /v1/operator/session` with the session itself ends it at once.
+
+From the command line your own token reaches the routes directly; the session is meant for a page
+that should not hold a long-lived token, so keep the token you open it with short-lived
+(`--ttl 1`). **The operator page (`operator.html`) does not open sessions yet:** it still takes the
+operator secret, so without the secret a person reaches these routes over HTTP as shown.
+
+They never take the device cookie of a browser sign-in (`operator.session_required`): code of a
+module page runs in the same origin as the person and could otherwise call them. A person without
+the profile, an agent and a module's carrier get `rights.denied`.
+
+Audit: opening and ending a session, creating a tenant, a new claim and listing the tenants (a read
+across the instance) each write a line in the audit of the operator tenant with the person as actor
+(with the secret: the kernel, tool `operator:secret`; from `new-claim` on the host:
+`operator:host`), and one in the tenant acted in, if any, with the actor `operator:<login>`. Listing
+the modules' operator pages reads only the catalog and writes nothing.
 
 `GET /v1/operator/packages` answers the installed packages, one entry per module:
 

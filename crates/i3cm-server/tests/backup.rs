@@ -1,5 +1,7 @@
 //! Backup and restore: the right `backup` and its scope, the routes of a backup reader, the
-//! rows of `changes`, and restores of what a reader fetched into another database.
+//! rows of `changes`, and restores of what a reader fetched into another database. Backup
+//! readers are drone accounts of the operator tenant (one per database, made by the first test
+//! that needs it).
 
 use i3cm_client::{Client, Order};
 use i3cm_core::Model;
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-static DB_URLS: OnceLock<(String, String)> = OnceLock::new();
+static DB_URLS: OnceLock<(String, String, String)> = OnceLock::new();
 static PG_STOP: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
 unsafe extern "C" {
@@ -27,8 +29,9 @@ extern "C" fn stop_pg() {
     }
 }
 
-/// The database written to and the one restored into.
-fn urls() -> (String, String) {
+/// The database written to, the one restored into, and one for the bridge (its own operator
+/// tenant with a deployment).
+fn urls() -> (String, String, String) {
     DB_URLS
         .get_or_init(|| {
             std::thread::spawn(|| {
@@ -37,11 +40,12 @@ fn urls() -> (String, String) {
                     let db = EmbeddedDb::start(None).await.expect("embedded postgres");
                     let src = db.database("backup_src").await.unwrap();
                     let dst = db.database("backup_dst").await.unwrap();
+                    let bridge = db.database("backup_bridge").await.unwrap();
                     let st = db.pg.settings();
                     *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
-                    (src, dst)
+                    (src, dst, bridge)
                 })
             })
             .join()
@@ -68,6 +72,20 @@ fn model() -> Model {
         serde_json::from_value(json!({"name": LONG, "ns": "f", "local": &LONG[2..], "abstract": false, "extends": null,
             "attributes": [{"name": "note", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
+        .unwrap(),
+    );
+    // settings of a person: the first write makes the person's own room
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Settings", "ns": "f", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "theme", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    // a module with a drone form, activated only in the operator tenant of the bridge's database
+    c.modules.push(
+        serde_json::from_value(json!({"name": "dronemod", "requires": [], "rooms": [], "profiles": [], "i18n": {}, "drones": {"format": 2, "drones": {"worker": {
+            "image": "ghcr.io/i3cm-org/i3cm-drone", "size": "S", "egress": [{"host": "api.example.org", "port": 443}]
+        }}}}))
         .unwrap(),
     );
     c.modules.push(
@@ -103,12 +121,70 @@ async fn tenant(store: &Store, base: &str) -> Tenant {
     Tenant { id: init.tenant, name, admin: Client::new(base, &init.token), admin_account: init.admin_account }
 }
 
-/// A drone with the profile `base:backupReader` and a scope over `tenants`: its id and token.
-async fn reader(store: &Store, t: &Tenant, tenants: &[Uuid]) -> (Uuid, String) {
-    let d = t.admin.post_value("/drones", &json!({"name": format!("shipper-{}", &Uuid::new_v4().simple().to_string()[..8]), "profiles": ["base:backupReader"]})).await.unwrap();
-    let id: Uuid = serde_json::from_value(d["id"].clone()).unwrap();
-    store.set_backup_scope(&t.name, id, Some((tenants.to_vec(), false)), "test").await.unwrap();
-    (id, d["token"]["token"].as_str().unwrap().to_string())
+/// The operator tenant of a database: its id, its administrator (who holds `base:operator`) and
+/// the administrator's token.
+#[derive(Clone)]
+struct Ops {
+    id: Uuid,
+    admin: Uuid,
+    token: String,
+}
+
+static OPS: tokio::sync::Mutex<BTreeMap<String, Ops>> = tokio::sync::Mutex::const_new(BTreeMap::new());
+
+async fn ops(store: &Store) -> Ops {
+    let db: String = store.client().await.unwrap().query_one("SELECT current_database()::text", &[]).await.unwrap().get(0);
+    let mut all = OPS.lock().await;
+    if let Some(o) = all.get(&db) {
+        return o.clone();
+    }
+    let i = store.init_operator_tenant(&format!("ops-{db}"), "alice", None).await.unwrap();
+    let o = Ops { id: i.tenant, admin: i.admin_account, token: i.token };
+    all.insert(db, o.clone());
+    o
+}
+
+/// A request with a bearer token: status and body (JSON, or the text as a string).
+async fn call(base: &str, method: &str, path: &str, body: Option<Value>, token: &str) -> (u16, Value) {
+    let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut r = reqwest::Client::new().request(m, format!("{base}{path}")).bearer_auth(token);
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let resp = r.send().await.unwrap();
+    let st = resp.status().as_u16();
+    let text = resp.text().await.unwrap();
+    (st, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn short() -> String {
+    Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+/// A drone of the operator tenant with `profiles` (and `ttl` days for its token): id and token.
+async fn ops_drone(store: &Store, base: &str, profiles: &[&str], ttl: Option<i64>) -> (Uuid, String) {
+    let o = ops(store).await;
+    let mut body = json!({"name": format!("shipper-{}", short()), "profiles": profiles});
+    if let Some(t) = ttl {
+        body["ttl"] = json!(t);
+    }
+    let d = Client::new(base, &o.token).post_value("/drones", &body).await.unwrap();
+    (serde_json::from_value(d["id"].clone()).unwrap(), d["token"]["token"].as_str().unwrap().to_string())
+}
+
+/// Set the scope of a drone through the operator route.
+async fn set_scope(store: &Store, base: &str, drone: Uuid, body: Value) -> (u16, Value) {
+    let o = ops(store).await;
+    call(base, "PUT", &format!("/v1/operator/backup-scopes/{drone}"), Some(body), &o.token).await
+}
+
+/// A backup reader (a drone of the operator tenant with `base:backupReader`) with a scope over
+/// `tenants`: its id and token.
+async fn reader(store: &Store, base: &str, tenants: &[Uuid]) -> (Uuid, String) {
+    let (id, token) = ops_drone(store, base, &["base:backupReader"], None).await;
+    let (st, v) = set_scope(store, base, id, json!({"tenants": tenants})).await;
+    assert_eq!(st, 200, "{v}");
+    (id, token)
 }
 
 /// Some history in a tenant: objects, versions, a deletion, links made and ended, contents in
@@ -194,7 +270,8 @@ async fn fetch(base: &str, token: &str, dir: &Path, page: i64) {
 }
 
 /// The rows of a tenant in every table of the backup and the derived ones, without the tenant
-/// id: transactions up to `last` only (the module sync after a restore adds one).
+/// id, as they stood at the transaction `last` (the module sync and the revocations of a restore
+/// add later ones).
 async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<String>> {
     let c = store.client().await.unwrap();
     let tables: Vec<String> = c
@@ -208,18 +285,27 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
     let max_txn: i64 = c.query_one("SELECT coalesce(max(id), 0) FROM txn WHERE tenant_id=$1 AND seq <= $2", &[&tenant, &last]).await.unwrap().get(0);
     let mut out = BTreeMap::new();
     for t in tables {
+        let cols: Vec<String> =
+            c.query("SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1", &[&t]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let has = |n: &str| cols.iter().any(|c| c == n);
         let (drop, cond) = match t.as_str() {
             "txn" => ("", format!("AND seq <= {last}")),
-            "txn_audit" => ("", format!("AND txn <= {max_txn}")),
+            "txn_audit" | "object_change" => ("", format!("AND txn <= {max_txn}")),
             "purge_log" => (" - 'id'", String::new()),
-            // credentials as restored: a restore may revoke them (checked on their own)
-            "token" | "invitation" => (" - 'last_used' - 'revoked_at' - 'txn'", format!("AND (txn <= {max_txn} OR txn IN (SELECT id FROM txn WHERE tenant_id=$1 AND function='restore'))")),
-            // a restore ends the scopes: compared as they stood at `last`
-            "backup_scope" => (" - 'valid_to'", format!("AND valid_from <= {max_txn}")),
+            // derived from the transactions that touched the object
+            "object" => (" - 'last_txn'", String::new()),
+            _ if has("valid_from") => ("", format!("AND valid_from <= {max_txn}")),
             _ => ("", String::new()),
         };
-        let mut rows: Vec<String> =
-            c.query(&format!("SELECT ((to_jsonb(x) - 'tenant_id'){drop})::text FROM {t} x WHERE tenant_id=$1 {cond}"), &[&tenant]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        // a version closed after `last` was open then
+        let open = if has("valid_to") { format!(" || CASE WHEN x.valid_to > {max_txn} THEN '{{\"valid_to\": null}}'::jsonb ELSE '{{}}'::jsonb END") } else { String::new() };
+        let mut rows: Vec<String> = c
+            .query(&format!("SELECT (((to_jsonb(x) - 'tenant_id'){drop}){open})::text FROM {t} x WHERE tenant_id=$1 {cond}"), &[&tenant])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         rows.sort();
         out.insert(t, rows);
     }
@@ -232,11 +318,39 @@ fn assert_same(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<Strin
     }
 }
 
-/// As `assert_same`, without tokens and invitations (a copy under a new name has its own).
+/// The type tables of tokens and invitations: a copy under a new name has other hashes there.
+const CREDENTIALS: [&str; 2] = ["t_base_token", "t_base_invitation"];
+
+/// As `assert_same`, without the hashes of tokens and invitations.
 fn assert_same_but_credentials(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<String>>) {
-    for (t, rows) in a.iter().filter(|(t, _)| !["token", "invitation"].contains(&t.as_str())) {
-        assert_eq!(Some(rows), b.get(t), "table {t} differs");
+    for t in CREDENTIALS {
+        assert!(a.contains_key(t), "no table {t}");
     }
+    for (t, rows) in a {
+        if CREDENTIALS.contains(&t.as_str()) {
+            let strip = |rows: &Vec<String>| {
+                let mut v: Vec<Value> = rows.iter().map(|r| serde_json::from_str::<Value>(r).unwrap()).collect();
+                v.iter_mut().for_each(|r| {
+                    r.as_object_mut().unwrap().remove("hash");
+                });
+                let mut v: Vec<String> = v.iter().map(Value::to_string).collect();
+                v.sort();
+                v
+            };
+            assert_eq!(strip(rows), strip(b.get(t).unwrap()), "table {t} differs beyond the hashes");
+        } else {
+            assert_eq!(Some(rows), b.get(t), "table {t} differs");
+        }
+    }
+}
+
+/// The rows a tenant has in a derived table, sorted (columns `cols`).
+async fn derived(store: &Store, tenant: Uuid, table: &str, cols: &str) -> Vec<String> {
+    let c = store.client().await.unwrap();
+    let mut v: Vec<String> =
+        c.query(&format!("SELECT jsonb_build_array({cols})::text FROM {table} WHERE tenant_id=$1"), &[&tenant]).await.unwrap().iter().map(|r| serde_json::from_str::<Value>(r.get(0)).unwrap().to_string()).collect();
+    v.sort();
+    v
 }
 
 /// The audit lines of a tenant with an action.
@@ -282,9 +396,12 @@ async fn the_routes_of_a_backup_reader() {
     let t = tenant(&store, &base).await;
     let other = tenant(&store, &base).await;
     let f = history(&t).await;
-    let (_drone, token) = reader(&store, &t, &[t.id]).await;
+    let (drone, token) = reader(&store, &base, &[t.id]).await;
     let http = reqwest::Client::new();
+    // a transaction on behalf of a person, as an agent writes it
+    let c = store.client().await.unwrap();
     let highest = seq_of(&store, t.id).await;
+    c.execute("UPDATE txn SET on_behalf_of=$2 WHERE tenant_id=$1 AND seq=$3", &[&t.id, &t.admin_account, &highest]).await.unwrap();
 
     // the scope: only its tenants
     let list: Value = get(&http, &format!("{base}/v1/backup/tenants"), &token).send().await.unwrap().json().await.unwrap();
@@ -322,6 +439,11 @@ async fn the_routes_of_a_backup_reader() {
     let rows: Vec<Value> = lines[..lines.len() - 1].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
     let heads: Vec<i64> = rows.iter().filter(|r| r.get("txn").is_some()).map(|r| r["seq"].as_i64().unwrap()).collect();
     assert_eq!(heads, (1..=highest).collect::<Vec<_>>());
+    // every head names the person a transaction was made for, null for most
+    for h in rows.iter().filter(|r| r.get("txn").is_some()) {
+        let want = if h["seq"] == highest { json!(t.admin_account) } else { Value::Null };
+        assert_eq!(h["txn"].get("onBehalfOf"), Some(&want), "{h}");
+    }
     let file = rows.iter().find(|r| r["table"] == "t_f_file" && r["op"] == "opened" && r["row"]["objectId"] == f.to_string()).unwrap();
     assert!(file["row"]["validTo"].is_null());
     // numbers keep every digit in the line
@@ -362,24 +484,24 @@ async fn the_routes_of_a_backup_reader() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "backup.right_required");
     let r = get(&http, &format!("{base}/v1/objects/{f}/content?tenant={}", t.id), other.admin.token()).send().await.unwrap();
     assert_eq!(r.status(), 404);
-    // the right gives nothing elsewhere
+    // the right gives nothing elsewhere: not the tenant's objects, not those of its own tenant
     let r = get(&http, &format!("{base}/v1/objects/{f}"), &token).send().await.unwrap();
     assert_eq!(r.status(), 404);
-
-    // the profile only for drones, and only with tokens that expire within 90 days
-    let r = t.admin.assign("base:backupReader", t.admin_account).await.unwrap_err();
-    assert_eq!(r.error_id(), Some("grant.reserved"));
-    let d = t.admin.post_value("/drones", &json!({"name": "other-drone", "profiles": [], "ttl": 365})).await.unwrap();
-    let id: Uuid = serde_json::from_value(d["id"].clone()).unwrap();
-    assert_eq!(t.admin.assign("base:backupReader", id).await.unwrap_err().error_id(), Some("token.ttl_required"));
+    let o = ops(&store).await;
+    let r = get(&http, &format!("{base}/v1/objects/{}", o.admin), &token).send().await.unwrap();
+    assert_eq!(r.status(), 404);
 
     // a scope over a tenant the instance does not have: refused
-    let e = store.set_backup_scope(&t.name, _drone, Some((vec![Uuid::new_v4()], false)), "test").await.unwrap_err();
-    assert_eq!(e.error_id, "backup.tenant_unknown");
+    let (st, v) = set_scope(&store, &base, drone, json!({"tenants": [Uuid::new_v4()]})).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("backup.tenant_unknown")), "{v}");
     // ended scope: the tenant is unknown at the next request
-    store.set_backup_scope(&t.name, _drone, None, "test").await.unwrap();
+    let (st, v) = call(&base, "DELETE", &format!("/v1/operator/backup-scopes/{drone}"), None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
     let r = get(&http, &format!("{base}/v1/backup/tenants/{}/changes", t.id), &token).send().await.unwrap();
     assert_eq!(r.status(), 404);
+    // nothing to end any more
+    let (st, v) = call(&base, "DELETE", &format!("/v1/operator/backup-scopes/{drone}"), None, &o.token).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("backup.no_scope")), "{v}");
 }
 
 #[tokio::test]
@@ -393,7 +515,7 @@ async fn too_many_downloads_are_refused() {
     let mut o = Order::new();
     o.content_ticket(f, &ticket, "application/octet-stream", None);
     t.admin.order(&o).await.unwrap();
-    let (_d, token) = reader(&store, &t, &[t.id]).await;
+    let (_d, token) = reader(&store, &base, &[t.id]).await;
     let http = reqwest::Client::new();
     let limit = i3cm_api::backup::downloads_limit().unwrap() as usize;
     let mut held = vec![];
@@ -423,7 +545,16 @@ async fn restore_round_trip() {
     let w = tenant(&src, &base).await;
     let f = history(&t).await;
     history(&u).await;
-    let (_d, token) = reader(&src, &t, &[t.id, u.id, v.id, w.id]).await;
+    // a hidden object and a person's own room (with base:self there): derived by the restore
+    let mut o = Order::new();
+    o.create("h", None, json!({"f:File": {"title": "spam"}}));
+    let hidden = t.admin.order(&o).await.unwrap().created["h"];
+    let mut o = Order::new();
+    o.hide(hidden, Some("spam"));
+    t.admin.order(&o).await.unwrap();
+    let (st, sv) = call(&base, "PUT", "/v1/settings/f", Some(json!({"values": {"theme": "dark"}})), t.admin.token()).await;
+    assert_eq!(st, 200, "{sv}");
+    let (_d, token) = reader(&src, &base, &[t.id, u.id, v.id, w.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 7).await;
     let last = seq_of(&src, t.id).await;
@@ -445,20 +576,27 @@ async fn restore_round_trip() {
     let (a, b) = (life(src.backup_tenants().await.unwrap(), t.id), life(dst.backup_tenants().await.unwrap(), t.id));
     assert_ne!(a["lifeId"], b["lifeId"]);
     assert!(a["lastSeqAt"].is_string());
-    // tokens come back: the administrator's token of the source works here; the backup
-    // reader's token is revoked and its scope ended
+    // tokens come back as objects, with their index of hashes: the administrator's token of the
+    // source works here; the tenant has no backup reader, nothing is revoked
     let rt = r["tenants"].as_array().unwrap().iter().find(|x| x["id"] == t.id.to_string()).unwrap().clone();
-    assert!(rt["tokens"]["restored"].as_i64().unwrap() >= 2, "{rt:#}");
-    assert_eq!(rt["tokens"]["revoked"], 1, "{rt:#}");
+    assert!(rt["tokens"]["restored"].as_i64().unwrap() >= 1, "{rt:#}");
+    assert_eq!(rt["tokens"]["revoked"], 0, "{rt:#}");
     assert_eq!(rt["tokens"]["invitationsRevoked"], 0);
-    assert_eq!(rt["scopesEnded"], 1);
-    assert_eq!(audits(&dst, t.id, "restore.tokens_revoked").await.len(), 1);
-    assert_eq!(audits(&dst, t.id, "restore.scopes_ended").await.len(), 1);
+    assert!(audits(&dst, t.id, "restore.tokens_revoked").await.is_empty());
+    assert_eq!(derived(&src, t.id, "token_hash", "hash, kind, object_id, account").await, derived(&dst, t.id, "token_hash", "hash, kind, object_id, account").await);
     assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
+    // the derived tables: grants, own rooms, hidden objects (without the reason, which is not
+    // in the backup)
+    assert_eq!(derived(&src, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await, derived(&dst, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await);
+    let own = derived(&src, t.id, "person_room", "account, room_id").await;
+    assert_eq!(own.len(), 1);
+    assert_eq!(own, derived(&dst, t.id, "person_room", "account, room_id").await);
+    let hid = derived(&src, t.id, "object_hidden", "object_id, by_account, on_behalf_of").await;
+    assert_eq!(hid, vec![json!([hidden, t.admin_account, null]).to_string()]);
+    assert_eq!(hid, derived(&dst, t.id, "object_hidden", "object_id, by_account, on_behalf_of").await);
     let http = reqwest::Client::new();
+    // the reader belongs to the operator tenant of the source
     assert_eq!(get(&http, &format!("{dbase}/v1/backup/tenants"), &token).send().await.unwrap().status(), 401);
-    let open: i64 = dst.client().await.unwrap().query_one("SELECT count(*) FROM backup_scope WHERE tenant_id=$1 AND valid_to IS NULL", &[&t.id]).await.unwrap().get(0);
-    assert_eq!(open, 0);
     // usable: a new token, the content, a new order
     let tok = dst.create_token_unchecked(t.id, t.admin_account, None).await.unwrap().token;
     let c = Client::new(&dbase, &tok);
@@ -480,6 +618,10 @@ async fn restore_round_trip() {
     assert_same_but_credentials(&want, &dump(&dst, copy, last).await);
     assert!(r["tenants"][0]["tokens"]["revoked"].as_i64().unwrap() >= 1, "{r:#}");
     assert_eq!(audits(&dst, copy, "restore.tokens_revoked").await.len(), 1);
+    // its hashes are nobody's secret
+    let hashes = derived(&dst, copy, "token_hash", "hash").await;
+    assert_eq!(hashes.len(), derived(&src, t.id, "token_hash", "hash").await.len());
+    assert!(hashes.iter().all(|h| h.starts_with("[\"restored:")), "{hashes:?}");
     // the original's token still works
     assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
     // --as onto a name that exists: refused
@@ -536,7 +678,7 @@ async fn restore_until_purges_and_phases() {
     let mut o = Order::new();
     o.update(f, json!({"f:File": {"title": "third"}}));
     t.admin.order(&o).await.unwrap();
-    let (_d, token) = reader(&src, &t, &[t.id]).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 1000).await;
     let before_purge = seq_of(&src, t.id).await;
@@ -645,7 +787,7 @@ async fn contents_follow_the_export() {
     let (src, base) = served(&urls().0).await;
     let t = tenant(&src, &base).await;
     let f = history(&t).await;
-    let (_d, token) = reader(&src, &t, &[t.id]).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 1000).await;
     let (dst, dbase) = served(&urls().1).await;
@@ -712,7 +854,7 @@ async fn redactions_are_applied() {
     let (src, base) = served(&urls().0).await;
     let t = tenant(&src, &base).await;
     let f = history(&t).await;
-    let (_d, token) = reader(&src, &t, &[t.id]).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 1000).await;
     // a redaction as the next transaction: the title of every earlier version, and the content
@@ -760,7 +902,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 async fn a_large_transaction_streams_whole() {
     let (src, base) = served(&urls().0).await;
     let t = tenant(&src, &base).await;
-    let (_d, token) = reader(&src, &t, &[t.id]).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
     let before = seq_of(&src, t.id).await;
     // one transaction with several thousand rows
     let mut o = Order::new();
@@ -805,21 +947,220 @@ async fn rows_without_their_transaction_are_stamped() {
     let before = seq_of(&store, t.id).await;
     let c = store.client().await.unwrap();
     // as written before rows named their transaction, or by an older process
-    c.execute("UPDATE token SET txn=NULL WHERE tenant_id=$1", &[&t.id]).await.unwrap();
     c.execute("UPDATE module_version SET txn=NULL WHERE tenant_id=$1", &[&t.id]).await.unwrap();
     // (another test's start may stamp them first: the count is not checked)
     store.stamp_unnumbered().await.unwrap();
     let after = seq_of(&store, t.id).await;
     assert!(after > before);
     let open: i64 = c
-        .query_one("SELECT (SELECT count(*) FROM token WHERE tenant_id=$1 AND txn IS NULL) + (SELECT count(*) FROM module_version WHERE tenant_id=$1 AND txn IS NULL)", &[&t.id])
+        .query_one("SELECT count(*) FROM module_version WHERE tenant_id=$1 AND txn IS NULL", &[&t.id])
         .await
         .unwrap()
         .get(0);
     assert_eq!(open, 0);
     // the stamped rows come with the next transaction of the tenant
-    let (_d, token) = reader(&store, &t, &[t.id]).await;
+    let (_d, token) = reader(&store, &base, &[t.id]).await;
     let http = reqwest::Client::new();
     let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}", t.id), &token).send().await.unwrap().text().await.unwrap();
     assert!(text.lines().any(|l| l.contains("\"table\":\"module_version\"") && l.contains(&format!("\"seq\":{after}"))), "{text}");
+}
+
+/// `base:backupReader` is assigned only in the operator tenant, at its root, to a drone
+/// account, by a holder of `base:operator`; `*` does not include `backup`, and the right counts
+/// at no other route. Other profiles beside it are allowed.
+#[tokio::test]
+async fn the_right_backup_is_reserved() {
+    let (store, base) = served(&urls().0).await;
+    let o = ops(&store).await;
+    let t = tenant(&store, &base).await;
+    let reason = |v: &Value| (v["error_id"].as_str().map(String::from), v["params"]["reason"].as_str().map(String::from));
+    // not in an ordinary tenant, also not when a drone is made there
+    let d = t.admin.post_value("/drones", &json!({"name": format!("d-{}", short()), "profiles": []})).await.unwrap();
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": d["id"]})), t.admin.token()).await;
+    assert_eq!((st, reason(&v)), (404, (Some("grant.reserved".into()), Some("tenant".into()))), "{v}");
+    let e = t.admin.post_value("/drones", &json!({"name": format!("d-{}", short()), "profiles": ["base:backupReader"]})).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("grant.reserved"));
+    // not to a person
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": o.admin})), &o.token).await;
+    assert_eq!((st, reason(&v)), (404, (Some("grant.reserved".into()), Some("holder".into()))), "{v}");
+    // not away from the root
+    let oc = Client::new(&base, &o.token);
+    let mut ord = Order::new();
+    ord.create("r", None, json!({"base:Room": {"name": format!("room-{}", short())}}));
+    let room = oc.order(&ord).await.unwrap().created["r"];
+    let (drone, _) = ops_drone(&store, &base, &[], None).await;
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone, "room": room})), &o.token).await;
+    assert_eq!((st, reason(&v)), (404, (Some("grant.reserved".into()), Some("root".into()))), "{v}");
+    // not by an administrator of the operator tenant without base:operator (here a drone, which
+    // grants nothing at all)
+    let (_, admin_token) = ops_drone(&store, &base, &["base:admin"], None).await;
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone})), &admin_token).await;
+    assert_eq!(st, 404, "{v}");
+    // the joker `*` gives no `backup`: neither the operator tenant's administrator nor the tenant's
+    for tok in [o.token.as_str(), t.admin.token(), admin_token.as_str()] {
+        let (st, v) = call(&base, "GET", "/v1/backup/tenants", None, tok).await;
+        assert_eq!((st, v["error_id"].as_str()), (403, Some("backup.right_required")), "{v}");
+    }
+    // a reader with another profile beside it: both work, each where it counts
+    let (id, token) = ops_drone(&store, &base, &["base:backupReader", "f:writer"], None).await;
+    let (st, v) = set_scope(&store, &base, id, json!({"tenants": [t.id]})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = call(&base, "GET", "/v1/backup/tenants", None, &token).await;
+    assert_eq!(st, 200, "{v}");
+    let mut ord = Order::new();
+    ord.create("x", None, json!({"f:File": {"title": "by the reader"}}));
+    let made = Client::new(&base, &token).order(&ord).await.unwrap().created["x"];
+    // backup gives no read in its own tenant
+    let (st, _) = call(&base, "GET", &format!("/v1/objects/{room}"), None, &token).await;
+    assert_eq!(st, 404);
+    let (st, _) = call(&base, "GET", &format!("/v1/objects/{made}"), None, &token).await;
+    assert_eq!(st, 200);
+    // the scope object is the kernel's: no order writes it
+    let (st, v) = call(&base, "GET", &format!("/v1/operator/backup-scopes/{id}"), None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let mut ord = Order::new();
+    ord.update(v["id"].as_str().unwrap(), json!({"base:BackupScope": {"allTenants": true}}));
+    let e = oc.order(&ord).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("base.managed"), "{e:?}");
+}
+
+/// Tokens of a reader expire within 90 days; the scope is set through the operator routes with
+/// audit lines on both sides; a running answer breaks off within the interval of its checks
+/// once the scope is gone; `allTenants` takes in a new tenant.
+#[tokio::test]
+async fn scopes_tokens_and_running_answers() {
+    let (store, base) = served(&urls().0).await;
+    let o = ops(&store).await;
+    let t = tenant(&store, &base).await;
+    // tokens: 90 days at most, also for a drone that gets the profile later
+    let (id, token) = reader(&store, &base, &[t.id]).await;
+    let (st, v) = call(&base, "POST", "/v1/tokens", Some(json!({"account": id, "ttl": 365})), &o.token).await;
+    assert_eq!((st, v["error_id"].as_str()), (409, Some("token.ttl_required")), "{v}");
+    let (st, v) = call(&base, "POST", "/v1/tokens", Some(json!({"account": id, "ttl": 90})), &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let (long, _) = ops_drone(&store, &base, &[], Some(365)).await;
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": long})), &o.token).await;
+    assert_eq!((st, v["error_id"].as_str()), (409, Some("token.ttl_required")), "{v}");
+
+    // the scope: shown, checked, audited in the operator tenant and in the tenant
+    let (st, v) = call(&base, "GET", &format!("/v1/operator/backup-scopes/{id}"), None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["tenants"], json!([t.id]), "{v}");
+    let (st, list) = call(&base, "GET", "/v1/operator/backup-scopes", None, &o.token).await;
+    assert_eq!(st, 200, "{list}");
+    assert!(list.as_array().unwrap().iter().any(|x| x["drone"] == json!(id)), "{list}");
+    assert!(!audits(&store, o.id, "backup.scope_set").await.is_empty());
+    let granted = audits(&store, t.id, "backup.scope_granted").await;
+    assert!(granted.iter().any(|a| a.contains(&id.to_string())), "{granted:?}");
+    for (body, want) in [
+        (json!({"tenants": "x"}), "backup.bad_scope"),
+        (json!({"tenants": [t.id], "allTenants": true}), "backup.bad_scope"),
+        (json!({"tenants": [t.id], "other": 1}), "backup.bad_scope"),
+    ] {
+        let (st, v) = set_scope(&store, &base, id, body.clone()).await;
+        assert_eq!((st, v["error_id"].as_str()), (400, Some(want)), "{body}: {v}");
+    }
+    let (st, v) = set_scope(&store, &base, o.admin, json!({"tenants": [t.id]})).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("backup.not_a_drone")), "{v}");
+    // only an operator sets it
+    let (st, v) = call(&base, "PUT", &format!("/v1/operator/backup-scopes/{id}"), Some(json!({"allTenants": true})), t.admin.token()).await;
+    assert!(st == 403 || st == 404 || st == 401, "{st} {v}");
+
+    // a running download breaks off once the scope is gone
+    i3cm_api::backup::RECHECK_SECS.store(1, std::sync::atomic::Ordering::Relaxed);
+    let f = history(&t).await;
+    let ticket = t.admin.upload(&vec![7u8; 48 << 20]).await.unwrap();
+    let mut ord = Order::new();
+    ord.content_ticket(f, &ticket, "application/octet-stream", None);
+    t.admin.order(&ord).await.unwrap();
+    let http = reqwest::Client::new();
+    let mut r = get(&http, &format!("{base}/v1/objects/{f}/content?tenant={}", t.id), &token).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let mut got = r.chunk().await.unwrap().map_or(0, |c| c.len());
+    let (st, v) = call(&base, "DELETE", &format!("/v1/operator/backup-scopes/{id}"), None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let broke = loop {
+        match r.chunk().await {
+            Ok(Some(c)) => got += c.len(),
+            Ok(None) => break false,
+            Err(_) => break true,
+        }
+    };
+    assert!(broke && got < 48 << 20, "the answer went on: {got} bytes");
+    let ended = audits(&store, t.id, "backup.scope_ended").await;
+    assert!(ended.iter().any(|a| a.contains(&id.to_string())), "{ended:?}");
+    assert!(!audits(&store, o.id, "backup.scope_ended").await.is_empty());
+
+    // allTenants: a new tenant is in the scope, with a line in its audit
+    let (st, v) = set_scope(&store, &base, id, json!({"allTenants": true})).await;
+    assert_eq!(st, 200, "{v}");
+    let n = tenant(&store, &base).await;
+    let (st, v) = call(&base, "GET", "/v1/backup/tenants", None, &token).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["tenants"].as_array().unwrap().iter().any(|x| x["id"] == json!(n.id)), "{v}");
+    assert!(audits(&store, n.id, "backup.scope_granted").await.iter().any(|a| a.contains(&id.to_string())));
+    let (st, _) = call(&base, "GET", &format!("/v1/backup/tenants/{}/changes", n.id), None, &token).await;
+    assert_eq!(st, 200);
+}
+
+/// The operator tenant restored into an instance without one: an operator tenant again, its
+/// backup readers' tokens revoked (they are set up anew).
+#[tokio::test]
+async fn restoring_the_operator_tenant_revokes_readers() {
+    let (src, base) = served(&urls().0).await;
+    let o = ops(&src).await;
+    let (_d, token) = reader(&src, &base, &[o.id]).await;
+    let dir = tmp("ops");
+    fetch(&base, &token, &dir, 1000).await;
+    let (dst, dbase) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[], &[], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let rt = &r["tenants"][0];
+    assert_eq!(rt["operator"], true, "{rt:#}");
+    assert!(rt["tokens"]["revoked"].as_i64().unwrap() >= 1, "{rt:#}");
+    assert_eq!(rt["tokens"]["reason"], "backup readers set up anew");
+    assert_eq!(audits(&dst, o.id, "restore.tokens_revoked").await.len(), 1);
+    assert_eq!(call(&dbase, "GET", "/v1/backup/tenants", None, &token).await.0, 401);
+    // the operator's own token works; the scopes came back as objects
+    let (st, v) = call(&dbase, "GET", "/v1/operator/backup-scopes", None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(!v.as_array().unwrap().is_empty());
+}
+
+/// A backup reader's token comes through the bridge like any drone's: a deployment of the
+/// operator tenant, approved for a host; the token the controller gets reads backups and expires
+/// within 90 days.
+#[tokio::test]
+async fn a_backup_reader_renews_through_the_bridge() {
+    let (store, base) = served(&urls().2).await;
+    let o = ops(&store).await;
+    let (st, v) = call(&base, "POST", "/v1/operator/hosts", Some(json!({"name": "h1"})), &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let host = v["token"]["token"].as_str().unwrap().to_string();
+    let (st, v) = call(&base, "POST", "/v1/modules/dronemod/activate", None, &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, all) = call(&base, "GET", "/v1/operator/deployments", None, &o.token).await;
+    assert_eq!(st, 200, "{all}");
+    let dep = all.as_array().unwrap().iter().find(|d| d["tenant"] == json!(o.id)).cloned().expect("a deployment of the operator tenant");
+    let drone: Uuid = serde_json::from_value(dep["drone"].clone()).unwrap();
+    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone})), &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = set_scope(&store, &base, drone, json!({"tenants": [o.id]})).await;
+    assert_eq!(st, 200, "{v}");
+    let dep_id = dep["id"].as_str().unwrap();
+    let (st, v) = call(&base, "PATCH", &format!("/v1/operator/deployments/{dep_id}"), Some(json!({"state": "approved"})), &o.token).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = call(&base, "POST", &format!("/v1/operator/hosts/me/deployments/{dep_id}/token"), Some(json!({"reason": "start"})), &host).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, a) = call(&base, "POST", &format!("/v1/operator/hosts/me/deployments/{dep_id}/token/ack"), Some(json!({"tokenId": v["tokenId"]})), &host).await;
+    assert_eq!(st, 200, "{a}");
+    let token = v["token"].as_str().unwrap();
+    let (st, list) = call(&base, "GET", "/v1/backup/tenants", None, token).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list["tenants"][0]["id"], json!(o.id));
+    let c = store.client().await.unwrap();
+    let exp: chrono::DateTime<chrono::Utc> =
+        c.query_one("SELECT max(\"expiresAt\") FROM t_base_token WHERE tenant_id=$1 AND \"account\"=$2::text AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&o.id, &drone.to_string()]).await.unwrap().get(0);
+    assert!(exp <= chrono::Utc::now() + chrono::Duration::days(90) + chrono::Duration::minutes(1), "{exp}");
 }

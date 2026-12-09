@@ -28,6 +28,9 @@ pub struct TenantInit {
     pub admin_account: Uuid,
     pub admin_group: Uuid,
     pub token: String,
+    /// The id of `token` (to revoke it with `DELETE /v1/tokens/{id}`); nil while there is none.
+    #[serde(skip_serializing_if = "Uuid::is_nil", default)]
+    pub token_id: Uuid,
     /// Problems that did not stop the creation (e.g. a module sync to be repeated at server start).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -65,6 +68,48 @@ impl Store {
         development: bool,
         time_zone: Option<&str>,
     ) -> Result<TenantInit> {
+        let made = self.setup_tenant(name, admin_login, development, time_zone, false).await?;
+        self.with_start_token_or_undo(name, made, None).await
+    }
+
+    /// Create a tenant from the command line (`init-tenant`): an ordinary or development tenant,
+    /// or with `operator` the operator tenant; the start token carries `label` (default
+    /// `command line`). A tenant of that name existing already answers `tenant.exists` and nothing
+    /// changes.
+    pub async fn init_tenant_cli(&self, name: &str, admin_login: &str, development: bool, operator: bool, time_zone: Option<&str>, label: Option<&str>) -> Result<TenantInit> {
+        let label = check_label(label)?;
+        let made = self.setup_tenant(name, admin_login, development && !operator, time_zone, operator).await?;
+        self.with_start_token_or_undo(name, made, label.as_deref()).await
+    }
+
+    /// Create the operator tenant of the instance (`init-tenant --operator`): a tenant like any
+    /// other whose first person holds `base:admin` (through the group "admins") and
+    /// `base:operator`. A second one is `operator.exists`.
+    pub async fn init_operator_tenant(&self, name: &str, admin_login: &str, time_zone: Option<&str>) -> Result<TenantInit> {
+        let made = self.setup_tenant(name, admin_login, false, time_zone, true).await?;
+        self.with_start_token_or_undo(name, made, None).await
+    }
+
+    /// The first token of a new tenant: a start key, valid for one day. Without it nobody gets in:
+    /// when it cannot be issued, the tenant is removed again.
+    async fn with_start_token_or_undo(&self, name: &str, mut made: TenantInit, label: Option<&str>) -> Result<TenantInit> {
+        match self.create_token_labeled(made.tenant, made.admin_account, Some(INIT_TOKEN_TTL_DAYS), label).await {
+            Ok(t) => {
+                made.token = t.token;
+                made.token_id = t.id;
+                Ok(made)
+            }
+            Err(e) => {
+                self.undo_tenant(name).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Create a tenant without any token (`token` stays empty): root room, module rooms and
+    /// profiles, the group "admins" with the guardian profile and the first person in it; in the
+    /// operator tenant that person also holds `base:operator`.
+    pub(crate) async fn setup_tenant(&self, name: &str, admin_login: &str, development: bool, time_zone: Option<&str>, operator: bool) -> Result<TenantInit> {
         let time_zone = time_zone.map(str::trim).filter(|z| !z.is_empty());
         if let Some(z) = time_zone {
             self.check_zone_known(z).await?;
@@ -74,12 +119,16 @@ impl Store {
         {
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
-            tx.execute("INSERT INTO tenant (id, name, root_room, development, time_zone) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &root, &development, &time_zone])
-                .await
-                .map_err(|e| match e.as_db_error().map(|d| d.code().code().to_string()) {
-                    Some(code) if code == "23505" => BaseError::conflict("tenant.exists", "tenant name already used").with("name", name),
-                    _ => db(e),
-                })?;
+            tx.execute(
+                "INSERT INTO tenant (id, name, root_room, development, time_zone, operator, development_since) VALUES ($1,$2,$3,$4,$5,$6, CASE WHEN $4 THEN now() END)",
+                &[&tenant, &name, &root, &development, &time_zone, &operator],
+            )
+            .await
+            .map_err(|e| match e.as_db_error().map(|d| (d.code().code().to_string(), d.constraint().map(str::to_string))) {
+                Some((code, Some(c))) if code == "23505" && c == "tenant_one_operator" => crate::operator::exists_error(),
+                Some((code, _)) if code == "23505" => BaseError::conflict("tenant.exists", "tenant name already used").with("name", name),
+                _ => db(e),
+            })?;
             let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
             tx.execute("INSERT INTO txn (tenant_id, id, seq) VALUES ($1,$2,$3)", &[&tenant, &txn, &seq]).await.map_err(db)?;
             tx.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &root, &txn]).await.map_err(db)?;
@@ -93,98 +142,135 @@ impl Store {
             tx.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"), &[&tenant, &root, &txn])
                 .await
                 .map_err(db)?;
+            // a new tenant's index is complete from the start: its objects are indexed as they
+            // are written
+            self.mark_index_built(&*tx, tenant, root, txn).await?;
             tx.commit().await.map_err(db)?;
         }
-        let mut ctx = Ctx {
-            tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false },
-            root,
-            inactive: Default::default(),
-            development,
-            time_zone: time_zone.map(String::from),
-            order: Default::default(),
-        };
-        let mut ops = vec![];
-        for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
-            for r in &m.rooms {
-                let local = format!("room:{r}");
-                ops.push(Op::Create { local: Some(local.clone()), room: None, types: [("base:Room".into(), attrs(json!({"name": r})))].into() });
-                ops.push(Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None });
-            }
-        }
-        ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into() });
-        ops.push(Op::Create {
-            local: Some("admin".into()),
-            room: None,
-            types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
-        });
-        ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into() });
-        ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
-        ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
-        let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
-        let created: BTreeMap<String, Uuid> = res.created;
+        // from here on the tenant exists: a step that fails removes it again, so that a retry
+        // under the same name (or a second `--operator`) is not blocked by a half-made tenant
+        let res: Result<TenantInit> = async {
+            let mut ctx = Ctx {
+                tenant,
+                subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
+                root,
+                inactive: Default::default(),
+                development,
+                operator,
+                time_zone: time_zone.map(String::from),
+                search_configs: None,
+                hides: false,
+                show_hidden: false,
+                hide_limit: None,
+                order: Default::default(),
+                requested: false,
+                delegated: None,
+                pane_op: None,
+                session: false,
+                token: None,
+            };
+            let mut ops = vec![];
+            ops.push(Op::Create { local: Some("admins".into()), room: None, types: [("base:Group".into(), attrs(json!({"name": "admins"})))].into(), same_rooms_as: None, same_whole_as: None });
+            ops.push(Op::Create {
+                local: Some("admin".into()),
+                room: None,
+                types: [("base:Person".into(), attrs(json!({"lastName": admin_login}))), ("base:PersonAccount".into(), attrs(json!({"login": admin_login})))].into(),
+                same_rooms_as: None,
+                same_whole_as: None,
+            });
+            ops.push(Op::Create { local: Some("m".into()), room: None, types: [("base:GroupMembership".into(), Map::new())].into(), same_rooms_as: None, same_whole_as: None });
+            ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
+            ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
+            let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
+            let created: BTreeMap<String, Uuid> = res.created;
 
-        let turn = self.write_turn(tenant).await;
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        // the write turn first (a module sync of another container may already work on the tenant)
-        let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
-        let room_of = |name: &str| -> Uuid { if name == "root" { root } else { created[&format!("room:{name}")] } };
-        for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
-            for r in &m.rooms {
-                tx.execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &room_of(r), &txn]).await.map_err(db)?;
+            // the rooms (park rooms included) and profiles of the default modules, as the kernel
+            {
+                let _turn = self.write_turn(tenant).await;
+                let mut sess = self.begin(&ctx, &crate::session::Audit { module: None, function: Some("setup".into()), tool: None }).await?;
+                let res = async {
+                    // a module sync of another instance may have reached the new tenant first: the
+                    // rooms and profiles it wrote stay as it wrote them; the tenant clock row (written by
+                    // the order above) is locked first so that such a sync has committed or waits
+                    sess.client().execute("SELECT seq FROM tenant_clock WHERE tenant_id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
+                    let mut have: HashMap<String, Uuid> =
+                        sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                        self.ensure_module_rooms(&mut sess, &mut ctx, m, root, &mut have).await?;
+                    }
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module_in(&m.name, development)) {
+                        for profile in &m.profiles {
+                            let exists = sess.client().query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&tenant, &profile.name]).await.map_err(db)?.is_some();
+                            if exists {
+                                continue;
+                            }
+                            let rights = profile_rows(m, profile, root, &have)?;
+                            write_profile(sess.client(), tenant, profile, &rights).await?;
+                        }
+                    }
+                    // their records as objects (the module sync that follows adds versions and carriers)
+                    for m in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)) {
+                        self.mirror_module(&mut sess, &mut ctx, m).await?;
+                    }
+                    sess.mark_wrote();
+                    Ok::<_, BaseError>(())
+                }
+                .await;
+                match res {
+                    Ok(()) => {
+                        sess.finish(self, &mut ctx, true).await?;
+                    }
+                    Err(e) => {
+                        sess.abort().await;
+                        return Err(e);
+                    }
+                }
             }
-        }
-        for profile in self.model.catalog.modules.iter().filter(|m| self.model.is_default_module(&m.name)).flat_map(|m| m.profiles.iter()) {
-            tx.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &guardian_of(profile)]).await.map_err(db)?;
-            for (i, r) in profile.rights.iter().enumerate() {
-                let sign = match r.sign {
-                    Sign::Plus => "+",
-                    Sign::Minus => "-",
-                    Sign::Block => "block",
-                };
-                let arts: Vec<String> = r.art.iter().map(|a| a.as_str().to_string()).collect();
-                tx.execute(
-                    "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-                    &[&tenant, &profile.name, &(i as i32), &sign, &arts, &r.types, &room_of(&r.room), &r.when],
-                )
-                .await
-                .map_err(db)?;
+            let admins = created["admins"];
+            // the group "admins" gets the guardian profile: an assignment in the root
+            self.execute(&mut ctx, &Order { dry_run: false, ops: crate::order::assignment_ops("a", "base:admin", admins, None), ..Default::default() }).await?;
+            let admin = created["admin"];
+            // the operator tenant: its first person holds `base:operator`, assigned to the person at
+            // the root (never to a group)
+            if operator {
+                let ops = crate::order::assignment_ops("o", crate::operator::OPERATOR_PROFILE, admin, Some(root));
+                self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
             }
-            for inc in &profile.includes {
-                tx.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &profile.name, inc]).await.map_err(db)?;
+            // the first token is a start key: valid for one day
+            // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
+            // a failure here does not undo the tenant: the sync is repeated at every server start
+            let mut warnings = vec![];
+            match self.sync_new_tenant(tenant).await {
+                Ok(s) => {
+                    warnings.extend(s.warnings);
+                    warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+                }
+                Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
             }
-        }
-        tx.execute("INSERT INTO txn (tenant_id, id, seq) VALUES ($1,$2,$3)", &[&tenant, &txn, &seq]).await.map_err(db)?;
-        let admins = created["admins"];
-        tx.execute(
-            "INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,'base:admin',$3,$4)",
-            &[&tenant, &Uuid::new_v4(), &admins, &txn],
-        )
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        drop(c);
-        // the sync below takes the write turn itself
-        drop(turn);
-        let admin = created["admin"];
-        // the first token is a start key: valid for one day
-        // carriers (agent accounts) of the mandatory modules, and anything else their definition needs;
-        // a failure here does not undo the tenant: the sync is repeated at every server start
-        let mut warnings = vec![];
-        match self.sync_new_tenant(tenant).await {
-            Ok(s) => {
-                warnings.extend(s.warnings);
-                warnings.extend(s.failed.iter().map(|e| format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))));
+            // mandatory modules with drone forms: their deployments wait for an operator
+            match self.ensure_deployments(tenant).await {
+                Ok(w) => warnings.extend(w.into_iter().filter(|w| !operator || !w.starts_with("operator.no_tenant"))),
+                Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of the mandatory modules: {}", e.error_id, e.description)),
             }
-            Err(e) => warnings.push(format!("module sync failed, repeated at the next server start: {} {}", e.error_id, Value::Object(e.params.clone()))),
+            // drones that read the backup of every tenant read this one too: its audit says so
+            if let Err(e) = self.note_backup_scopes(tenant).await {
+                warnings.push(format!("backup scopes not recorded in the new tenant: {} {}", e.error_id, e.description));
+            }
+            Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token: String::new(), token_id: Uuid::nil(), warnings })
         }
-        // drones that read the backup of every tenant read this one too: its audit says so
-        if let Err(e) = self.note_backup_scopes(tenant).await {
-            warnings.push(format!("backup scopes not recorded in the new tenant: {} {}", e.error_id, e.description));
+        .await;
+        if res.is_err() {
+            self.undo_tenant(name).await;
         }
-        let token = self.create_token_unchecked(tenant, admin, Some(INIT_TOKEN_TTL_DAYS)).await?.token;
-        Ok(TenantInit { tenant, root_room: root, admin_account: admin, admin_group: admins, token, warnings })
+        res
+    }
+
+    /// Remove a tenant whose creation failed half-way (the whole of it, as `purge-tenant` does;
+    /// recorded in the purge log). A failure here is logged: the operator purges by hand.
+    pub(crate) async fn undo_tenant(&self, name: &str) {
+        if let Err(e) = self.purge_tenant(name, Some(name), "kernel: undo of a failed tenant creation").await {
+            tracing::error!(tenant = name, error = %e, "removing a half-made tenant failed; remove it with purge-tenant");
+        }
     }
 
     /// Name of a tenant (`GET /v1/me` reports it so that tools can check where they write).
@@ -254,26 +340,37 @@ impl Store {
     /// Issue a token without rights check (command line, bootstrap). `ttl_days`: default 90,
     /// at most 365; every token expires.
     pub async fn create_token_unchecked(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>) -> Result<Issued> {
+        self.create_token_labeled(tenant, account, ttl_days, None).await
+    }
+
+    /// Like [`Self::create_token_unchecked`], the token labelled `label` (default `command line`;
+    /// at most [`MAX_LABEL_CHARS`] characters, no control characters: `token.bad_label`).
+    pub async fn create_token_labeled(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>, label: Option<&str>) -> Result<Issued> {
         let days = check_ttl(ttl_days)?;
-        self.issue_token(tenant, account, Some("command line"), Some(Utc::now() + Duration::days(days))).await
+        let label = check_label(label)?;
+        self.issue_token(tenant, account, Some(label.as_deref().unwrap_or("command line")), Some(Utc::now() + Duration::days(days))).await
     }
 
     /// Issue a token without rights check.
     pub async fn issue_token(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>) -> Result<Issued> {
+        self.issue_token_from(tenant, account, label, expires_at, false).await
+    }
+
+    /// Issue a token without rights check; `from_session`: the request that asks for it was
+    /// signed in through a browser session (or with a token made in one).
+    pub async fn issue_token_from(&self, tenant: Uuid, account: Uuid, label: Option<&str>, expires_at: Option<DateTime<Utc>>, from_session: bool) -> Result<Issued> {
+        use crate::credentials::{self as cr, CredWrite};
         let token = new_token();
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        crate::backup::check_backup_ttl(&*tx, tenant, account, expires_at).await?;
-        let id: Uuid = tx
-            .query_one(
-                "INSERT INTO token (hash, tenant_id, account, label, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id",
-                &[&hash_token(&token), &tenant, &account, &label, &expires_at],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
-        let txn = crate::backup::kernel_txn(&*tx, tenant, Some(account), "token").await?;
-        tx.execute("UPDATE token SET txn=$2 WHERE id=$1", &[&id, &txn]).await.map_err(db)?;
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("kind", json!("bearer")),
+            ("label", json!(label)),
+            ("expiresAt", expires_at.map(cr::ts).unwrap_or(Value::Null)),
+            ("fromSession", json!(from_session)),
+        ]);
+        let id = CredWrite::new(tenant, Uuid::nil()).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.commit().await.map_err(db)?;
         Ok(Issued { id, token, expires_at })
     }
@@ -284,7 +381,7 @@ impl Store {
 
     /// Issue a token for an account (needs the right to grant rights).
     pub async fn create_token(&self, ctx: &Ctx, account: Uuid) -> Result<String> {
-        let auth = Auth { tenant: ctx.tenant, account: ctx.me(), token: Uuid::nil(), expires_at: None };
+        let auth = Auth { tenant: ctx.tenant, account: ctx.me(), token: Uuid::nil(), expires_at: None, kind: "bearer".into(), from_session: false };
         Ok(self.create_token_with(ctx, &auth, Some(account), None, None).await?.token)
     }
 
@@ -292,7 +389,13 @@ impl Store {
     /// expires no later than the token of the request); for another account the right to grant
     /// rights is needed. `ttl_days`: default 90, at most 365.
     pub async fn create_token_with(&self, ctx: &Ctx, auth: &Auth, account: Option<Uuid>, label: Option<&str>, ttl_days: Option<i64>) -> Result<Issued> {
+        if ctx.delegated.is_some() {
+            // a second line behind the route guard: an agent a person invited makes no tokens or invitations
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
+        }
         let days = check_ttl(ttl_days)?;
+        let label = check_label(label)?;
+        let label = label.as_deref();
         let mut expires = Utc::now() + Duration::days(days);
         let account = match account {
             Some(a) if a != ctx.me() => {
@@ -304,6 +407,15 @@ impl Store {
                 if !self.model.set_is_a(set.keys(), "base:Account") {
                     return Err(BaseError::invalid("token.not_an_account", "tokens can only be issued for accounts"));
                 }
+                // a module's carrier acts only through the module's code
+                if c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&ctx.tenant, &a]).await.map_err(db)?.is_some() {
+                    return Err(BaseError::invalid("token.carrier_account", "a module's carrier acts only through the module's code; no token is issued for it")
+                        .hint("use the module's operations"));
+                }
+                // a host controller's tokens come only from the operator routes for hosts
+                if crate::hosts::is_host_account(&**c, &self.model, ctx.tenant, a).await? {
+                    return Err(BaseError::not_found("grant.reserved", "a host controller's account gets its tokens only from the operator routes for hosts").with("reason", "host"));
+                }
                 a
             }
             _ => {
@@ -313,7 +425,7 @@ impl Store {
                 ctx.me()
             }
         };
-        self.issue_token(ctx.tenant, account, label, Some(expires)).await
+        self.issue_token_from(ctx.tenant, account, label, Some(expires), auth.taints()).await
     }
 
     /// Tokens of the caller; with the right to grant rights all tokens of the tenant (optionally
@@ -327,7 +439,10 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM token WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                &format!(
+                    "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM {} t WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                    crate::credentials::TOKENS
+                ),
                 &[&ctx.tenant, &filter],
             )
             .await
@@ -349,6 +464,19 @@ impl Store {
 pub const TOKEN_TTL_DAYS: i64 = 90;
 /// Lifetime of the first token of a new tenant (start key).
 pub const INIT_TOKEN_TTL_DAYS: i64 = 1;
+
+/// Characters a token's label may have (command line and `POST /v1/tokens`).
+pub const MAX_LABEL_CHARS: usize = 200;
+
+/// A token's label as given (command line, `POST /v1/tokens`): trimmed, empty is none; too long or
+/// with control characters `token.bad_label`.
+pub fn check_label(label: Option<&str>) -> Result<Option<String>> {
+    let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) else { return Ok(None) };
+    if l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control) {
+        return Err(BaseError::invalid("token.bad_label", format!("a label has at most {MAX_LABEL_CHARS} characters and no control characters")).with("maxChars", MAX_LABEL_CHARS as i64));
+    }
+    Ok(Some(l.to_string()))
+}
 /// Longest lifetime of a token.
 pub const TOKEN_TTL_MAX_DAYS: i64 = 365;
 
@@ -406,9 +534,16 @@ pub struct Activation {
     pub rights: Vec<serde_json::Value>,
     /// Objects that received imprinted types (catch-up).
     pub imprinted: i64,
+    /// Per type, writes left out because the object is frozen: imprinting (a frozen host keeps
+    /// its types) and operations of the module's `activate` hooks.
+    #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub frozen_skipped: std::collections::BTreeMap<String, u64>,
     /// A dry run: everything was checked and computed, nothing was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// What did not happen beside the activation (no deployment requested for a drone form).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Store {
@@ -480,14 +615,16 @@ impl Store {
     /// back: the answer is the one a real activation gives, nothing of it stays. A dry run does
     /// not run the module's `activate` hooks (module code may reach beyond the transaction).
     pub async fn activate_module_with(&self, ctx: &Ctx, name: &str, dry_run: bool) -> Result<Activation> {
-        if !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
+        // the kernel itself (an install it carries out) needs no right
+        let kernel = ctx.subject.account.is_nil() && ctx.subject.guardian && ctx.subject.carriers.is_empty();
+        if !kernel && !ctx.subject.may(i3cm_core::Art::Grant, i3cm_core::ANY, &[vec![ctx.root]]) {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let m = self.model.catalog.modules.iter().find(|m| m.name == name).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", name))?.clone();
         if !ctx.inactive.contains(name) {
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
         }
-        if m.development_only && !ctx.development {
+        if (m.development_only || m.mandatory == i3cm_core::catalog::Mandatory::Development) && !ctx.development {
             return Err(BaseError::invalid("module.development_only", "this module can only be activated in a development tenant").with("module", name));
         }
         for r in &m.requires {
@@ -514,79 +651,55 @@ impl Store {
             sess.abort().await;
             return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
         }
+        // the kernel writes what the module declares: its rooms (the park room included) and the
+        // assignments of its carriers there
+        let mut kctx = gctx.clone();
+        kctx.subject.account = Uuid::nil();
         let res = async {
-            let mut created: BTreeMap<String, Uuid> = BTreeMap::new();
-            for r in &m.rooms {
-                let local = format!("room:{r}");
-                let id = sess.apply(self, &mut gctx, &Op::Create { local: Some(local.clone()), room: None, types: [("base:Room".into(), attrs(json!({"name": r})))].into() }).await?;
-                sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
-                created.insert(r.clone(), id.ok_or_else(|| BaseError::internal("room not created"))?);
-            }
-            // rooms of required modules (active before this one) by name; a room that is found
+            // rooms of required modules (active before this one) by key; a room that is found
             // nowhere refuses the activation instead of landing on root
+            let mut have: HashMap<String, Uuid> =
+                sess.client().query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+            self.ensure_module_rooms(&mut sess, &mut kctx, &m, root, &mut have).await?;
             let c = sess.client();
-            let others: HashMap<String, Uuid> =
-                c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-            for p in &m.profiles {
-                for r in &p.rights {
-                    if r.room != "root" && !created.contains_key(&r.room) && !others.contains_key(&r.room) {
-                        return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
-                            .hint("activate the module the room belongs to first (it must be in `requires`)")
-                            .with("profile", p.name.clone())
-                            .with("room", r.room.clone()));
-                    }
-                }
-            }
-            let room_of = |n: &str| -> Uuid { if n == "root" { root } else { created.get(n).or_else(|| others.get(n)).copied().unwrap_or(root) } };
-            for r in &m.rooms {
-                c.execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &room_of(r), &sess.txn]).await.map_err(db)?;
-            }
             let mut rights = vec![];
             for profile in &m.profiles {
-                c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &profile.name, &guardian_of(profile)]).await.map_err(db)?;
-                for (i, r) in profile.rights.iter().enumerate() {
-                    let sign = match r.sign {
-                        Sign::Plus => "+",
-                        Sign::Minus => "-",
-                        Sign::Block => "block",
-                    };
+                let rows = profile_rows(&m, profile, root, &have)?;
+                write_profile(c, tenant, profile, &rows).await?;
+                for r in &profile.rights {
+                    let sign = sign_str(r.sign);
                     let arts: Vec<String> = r.art.iter().map(|a| a.as_str().to_string()).collect();
-                    c.execute(
-                        "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-                        &[&tenant, &profile.name, &(i as i32), &sign, &arts, &r.types, &room_of(&r.room), &r.when],
-                    )
-                    .await
-                    .map_err(db)?;
-                    // outside the module's own rooms (root or a room of another module) is foreign
-                    let foreign = !m.rooms.contains(&r.room) || r.types.iter().any(|t| t == "*" || Model::module_of(t) != name);
+                    // outside the module's own rooms (root or a room of another module) is foreign;
+                    // a right without a fixed room acts only where it is assigned
+                    let foreign = r.room == "root" || (!r.room.is_empty() && !m.rooms.contains(&r.room)) || r.types.iter().any(|t| t == "*" || Model::module_of(t) != name);
                     rights.push(json!({ "profile": profile.name, "art": arts, "types": r.types, "room": r.room, "color": if foreign && sign == "+" { "red" } else { "green" } }));
-                }
-                for inc in &profile.includes {
-                    c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &profile.name, inc]).await.map_err(db)?;
                 }
             }
             // carriers: agent accounts of the module with their profiles
             let mut carriers = vec![];
             for cr in &m.carriers {
                 let id = sess
-                    .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
+                    .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into(), same_rooms_as: None, same_whole_as: None })
                     .await?
                     .ok_or_else(|| BaseError::internal("carrier not created"))?;
-                let txn = sess.txn;
                 sess.client()
                     .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                     .await
                     .map_err(db)?;
+                // the carrier's profiles come from the package: assigned by the kernel, as the
+                // module sync does (a profile may hold rights in the module's park room, which the
+                // administrator does not reach)
                 for p in &cr.profiles {
-                    sess.client()
-                        .execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &Uuid::new_v4(), p, &id, &txn])
-                        .await
-                        .map_err(db)?;
+                    for op in crate::order::assignment_ops(&format!("assign:{}:{p}", cr.name), p, id, None) {
+                        sess.apply(self, &mut kctx, &op).await?;
+                    }
                 }
+                self.ensure_park_assignments(&mut sess, &mut kctx, &m.name, cr, id, &have).await?;
                 carriers.push(cr.name.clone());
             }
-            // catch-up of imprinting rules on existing objects
+            // catch-up of imprinting rules on existing objects (frozen ones keep their types)
             let mut imprinted = 0i64;
+            let mut frozen_skipped: std::collections::BTreeMap<String, u64> = Default::default();
             for t in self.model.catalog.types.iter().filter(|t| Model::module_of(&t.name) == name && !t.imprints_on.is_empty()) {
                 if t.attributes.iter().any(|a| a.required) {
                     return Err(BaseError::invalid("module.catch_up_value", "an imprinted type with required attributes needs catch-up values").with("type", t.name.clone()));
@@ -600,7 +713,7 @@ impl Store {
                     .query(
                         "SELECT o.id, coalesce(o.last_txn, o.created_txn) FROM object o WHERE o.tenant_id=$1 AND o.id IN ( \
                            SELECT DISTINCT ot.object_id FROM object_type ot \
-                           JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+                           JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL AND NOT st.frozen \
                            WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
                            AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)) \
                          ORDER BY o.id FOR UPDATE",
@@ -608,6 +721,21 @@ impl Store {
                     )
                     .await
                     .map_err(db)?;
+                let frozen: i64 = sess
+                    .client()
+                    .query_one(
+                        "SELECT count(DISTINCT ot.object_id) FROM object_type ot \
+                         JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL AND st.frozen \
+                         WHERE ot.tenant_id=$1 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ot.type_name = ANY($2) \
+                         AND NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.type_name=$3 AND x.valid_to IS NULL AND x.deleted_at IS NULL)",
+                        &[&tenant, &hosts, &t.name],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0);
+                if frozen > 0 {
+                    frozen_skipped.insert(t.name.clone(), frozen as u64);
+                }
                 if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > sess.txn) {
                     return Err(BaseError::conflict("order.retry", "a later order changed an object first").with("id", r.get::<_, Uuid>(0).to_string()).hint("activate the module again"));
                 }
@@ -634,17 +762,43 @@ impl Store {
                 .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                 .await
                 .map_err(db)?;
-            Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted))
+            // the module, its profiles and what it registered, as objects
+            self.mirror_module(&mut sess, &mut kctx, &m).await?;
+            Ok::<_, BaseError>((m.rooms.clone(), m.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), carriers, rights, imprinted, frozen_skipped))
         }
         .await;
         match res {
-            Ok((rooms, profiles, carriers, rights, imprinted)) => {
+            Ok((rooms, profiles, carriers, rights, imprinted, mut frozen_skipped)) => {
                 let txn = sess.txn;
                 // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
                 let sess = if dry_run { sess } else { self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version })).await? };
+                for (t, n) in sess.frozen_skipped() {
+                    *frozen_skipped.entry(t.clone()).or_default() += n;
+                }
                 sess.finish(self, &mut gctx, !dry_run).await?;
-                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, dry_run })
+                if !dry_run {
+                    self.reindex_module(tenant, name).await;
+                    // the module's placement rules, once, over the stock it finds
+                    if self.rules_pending_on(&**self.client().await?, tenant, name).await? {
+                        if let Err(e) = self.run_rules(tenant, name).await {
+                            // the tenant's sync record is no longer complete: the next start or
+                            // retry runs the rules again
+                            let c = self.client().await?;
+                            c.execute("UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog]).await.map_err(db)?;
+                            return Err(e.hint("the module is active; it waits until its placement rules are applied at the next module sync"));
+                        }
+                    }
+                }
+                // a module with drone forms: a deployment per form waits for an operator
+                let mut warnings = vec![];
+                if !dry_run && m.drones.is_some() {
+                    match self.ensure_deployments(tenant).await {
+                        Ok(w) => warnings = w,
+                        Err(e) => warnings.push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
+                    }
+                }
+                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, frozen_skipped, dry_run, warnings })
             }
             Err(e) => {
                 sess.abort().await;
@@ -683,17 +837,30 @@ impl Store {
         if !m.hooks.iter().any(|h| h.on == "activate" || h.on == "upgrade") {
             return Ok(false);
         }
-        let had: Option<Option<String>> = c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.map(|r| r.get(0));
+        let row = c.query_opt("SELECT version, sections IS NOT NULL FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?;
+        // a lifecycle hook in sections that has not ended
+        if row.as_ref().is_some_and(|r| r.get::<_, bool>(1)) {
+            return Ok(true);
+        }
+        let had: Option<Option<String>> = row.map(|r| r.get(0));
         Ok(match had {
             // nothing recorded: pending only for a module active in the tenant (a module not
             // active waits for nothing; its activation runs the hooks)
             None => {
-                self.model.is_default_module(module)
+                self.default_module_on(c, tenant, module).await?
                     || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some()
             }
             Some(v) if v == m.version => false,
             Some(v) => !matches!(version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
         })
+    }
+
+    /// Note (or clear, `None`) that a lifecycle hook of `module` continues in sections: the hook,
+    /// the state it handed on and its parameters. A module with a note waits for its hooks
+    /// (`module.upgrade_pending`); the next sync continues the hook from the note.
+    pub async fn mark_sections<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str, marker: Option<&Value>) -> Result<()> {
+        c.execute("UPDATE module_version SET sections=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &module, &marker]).await.map_err(db)?;
+        Ok(())
     }
 
     /// The account of a carrier owned by a module in a tenant (created on activation); only these
@@ -716,8 +883,148 @@ impl Store {
 /// End of the warning for lifecycle hooks that wait for a server with module code.
 const WAIT_FOR_CODE: &str = " hooks wait for a server with module code";
 
-/// One row of `profile_right`: index, sign, arts, types, room, condition.
-type RightRow = (i32, String, Vec<String>, Vec<String>, Uuid, Option<String>);
+/// One row of `profile_right`: index, sign, arts, types, fixed room (none: the room of the
+/// assignment), condition.
+type RightRow = (i32, String, Vec<String>, Vec<String>, Option<Uuid>, Option<String>);
+
+pub(crate) fn sign_str(s: Sign) -> &'static str {
+    match s {
+        Sign::Plus => "+",
+        Sign::Minus => "-",
+        Sign::Block => "block",
+    }
+}
+
+/// The key a declared room is recorded under in `module_room`: its path for a room under the
+/// root, `<module>:<path>` for the module's park room (`park`) and the rooms below it.
+pub(crate) fn room_key(module: &str, path: &str) -> String {
+    if i3cm_core::catalog::is_park_path(path) { format!("{module}:{path}") } else { path.to_string() }
+}
+
+/// The rows of `profile_right` for a profile of module `m`: each right's fixed room resolved
+/// (`root`, a declared path of the module or a required one, `park…` of the module itself); a
+/// room found nowhere refuses instead of landing on root.
+fn profile_rows(m: &i3cm_core::catalog::Module, p: &i3cm_core::catalog::ProfileDef, root: Uuid, rooms: &HashMap<String, Uuid>) -> Result<Vec<RightRow>> {
+    p.rights
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let room = match r.room.as_str() {
+                "" => None,
+                "root" => Some(root),
+                path => Some(*rooms.get(&room_key(&m.name, path)).ok_or_else(|| {
+                    BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
+                        .hint("activate the module the room belongs to first (it must be in `requires`)")
+                        .with("profile", p.name.clone())
+                        .with("room", r.room.clone())
+                })?),
+            };
+            Ok((i as i32, sign_str(r.sign).to_string(), r.art.iter().map(|a| a.as_str().to_string()).collect(), r.types.clone(), room, r.when.clone()))
+        })
+        .collect()
+}
+
+/// Write a profile that does not exist yet: the profile, its rights and includes.
+async fn write_profile<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
+    c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
+    write_rights(c, tenant, p, rows).await
+}
+
+/// Write the rights and includes of a profile (after the old ones were removed).
+async fn write_rights<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
+    for (i, sign, arts, types, room, cond) in rows {
+        c.execute(
+            "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            &[&tenant, &p.name, i, sign, arts, types, room, cond],
+        )
+        .await
+        .map_err(db)?;
+    }
+    let mut inc = p.includes.clone();
+    inc.sort();
+    for i in &inc {
+        c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, i]).await.map_err(db)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Create the rooms a module declares where they are missing: its park room (a room without
+    /// a parent) first, then the declared paths, parents before children. `have` holds the
+    /// tenant's recorded rooms by key and is extended. Returns the paths created.
+    pub(crate) async fn ensure_module_rooms(&self, sess: &mut crate::session::Session, kctx: &mut Ctx, m: &i3cm_core::catalog::Module, root: Uuid, have: &mut HashMap<String, Uuid>) -> Result<Vec<String>> {
+        let tenant = kctx.tenant;
+        let mut made = vec![];
+        let park_key = room_key(&m.name, "park");
+        if !have.contains_key(&park_key) {
+            let id = self.create_park_room(sess, tenant).await?;
+            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, &park_key, &id, &sess.txn]).await.map_err(db)?;
+            have.insert(park_key, id);
+            made.push("park".to_string());
+        }
+        let mut paths: Vec<&String> = m.rooms.iter().filter(|p| p.as_str() != "park").collect();
+        paths.sort_by_key(|p| p.matches('/').count());
+        for p in paths {
+            let key = room_key(&m.name, p);
+            if have.contains_key(&key) {
+                continue;
+            }
+            let (parent, name) = match p.rsplit_once('/') {
+                Some((up, n)) => (
+                    *have.get(&room_key(&m.name, up)).ok_or_else(|| BaseError::invalid("rooms.bad_path", "a room path whose parent the module does not declare").with("module", m.name.clone()).with("room", p.clone()))?,
+                    n,
+                ),
+                None => (root, p.as_str()),
+            };
+            let id = sess
+                .apply(self, kctx, &Op::Create { local: Some(format!("room:{key}")), room: Some(parent.to_string()), types: [("base:Room".into(), attrs(json!({"name": name})))].into(), same_rooms_as: None, same_whole_as: None })
+                .await?
+                .ok_or_else(|| BaseError::internal("room not created"))?;
+            sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, &key, &id, &sess.txn]).await.map_err(db)?;
+            have.insert(key, id);
+            made.push(p.clone());
+        }
+        Ok(made)
+    }
+
+    /// A park room: a room that lies nowhere (its own only ancestor), like the root.
+    async fn create_park_room(&self, sess: &mut crate::session::Session, tenant: Uuid) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        let txn = sess.txn;
+        let c = sess.client();
+        c.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &id]).await.map_err(db)?;
+        c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        let rt = type_table(self.model.require_type("base:Room")?);
+        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"), &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        sess.mark_wrote();
+        Ok(id)
+    }
+
+    /// The assignments of a carrier's profiles at its module's park room (each right acting
+    /// there): created where missing. Returns whether one was created.
+    pub(crate) async fn ensure_park_assignments(&self, sess: &mut crate::session::Session, kctx: &mut Ctx, module: &str, cr: &i3cm_core::catalog::CarrierDef, id: Uuid, have: &HashMap<String, Uuid>) -> Result<bool> {
+        let Some(park) = have.get(&room_key(module, "park")).copied() else { return Ok(false) };
+        let mut made = false;
+        for p in &cr.profiles {
+            let has: bool = sess
+                .client()
+                .query_one("SELECT EXISTS (SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND room_id=$4 AND NOT profile_rooms)", &[&kctx.tenant, &id, p, &park])
+                .await
+                .map_err(db)?
+                .get(0);
+            if !has {
+                for op in crate::order::assignment_ops(&format!("park:{}:{p}", cr.name), p, id, Some(park)) {
+                    sess.apply(self, kctx, &op).await?;
+                }
+                made = true;
+            }
+        }
+        Ok(made)
+    }
+}
 
 /// What `sync_modules` changed or noticed in one tenant.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -732,6 +1039,15 @@ pub struct ModuleSync {
     /// `module.upgrade_pending` until a later sync succeeds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<BaseError>,
+    /// Per type, operations of `activate` and `upgrade` hooks left out because the object is
+    /// frozen (frozen objects keep their data; new required attributes do not reach them).
+    #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub frozen_skipped: std::collections::BTreeMap<String, u64>,
+    /// Parts whose whole's rights now reach them (`@partOf` without `@inheritsRights`), per
+    /// module that reached a new version in the tenant (not at its first activation):
+    /// `{"part", "end", "whole", "reference"}` each.
+    #[serde(rename = "partsWidened", default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_widened: Vec<Value>,
 }
 
 /// Order of two module versions by semantic versioning (`MAJOR.MINOR.PATCH`, a pre-release
@@ -800,8 +1116,8 @@ impl Store {
         }
         // what the sync works from, read with the tenant held
         let root: Uuid = lock.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
-        let inactive = self.inactive_modules(&*lock, tenant).await?;
         let development: bool = lock.query_opt("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.map(|r| r.get(0)).unwrap_or(false);
+        let inactive = self.inactive_modules_in(&*lock, tenant, development).await?;
         let mut todo: Vec<_> = self.model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).cloned().collect();
         // a module whose lifecycle hooks reach a module still waiting for its own (its hooks on
         // the types written, a call) fails with `module.upgrade_pending`; it is tried again once
@@ -840,6 +1156,9 @@ impl Store {
             todo = again;
         }
         out.failed = failed;
+        // agents a person invited that hold a profile they never act with (it gained `grant`,
+        // became a guardian profile): named, so that their sponsors can shorten the copy
+        out.warnings.extend(self.agents_with_excluded_profiles(&*lock, tenant).await?);
         // a warning may be noted again when a module is tried again
         let mut seen = std::collections::HashSet::new();
         out.warnings.retain(|w| seen.insert(w.clone()));
@@ -848,6 +1167,34 @@ impl Store {
         let complete = out.failed.is_empty() && !out.warnings.iter().any(|w| w.ends_with(WAIT_FOR_CODE));
         let held: Vec<(String, String)> =
             out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        // placement rules that changed are applied to the stock once the modules are synced (a
+        // module that failed its sync keeps its old rules and waits); until their run is done the
+        // record stays incomplete, so that a run cut short (a stop, a crash) is taken up again by
+        // the next start or retry
+        let skip: Vec<String> = out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(str::to_string)).collect();
+        let rules_wait = !self.pending_rules_on(&*lock, tenant).await?.iter().all(|m| skip.contains(m));
+        self.record_sync_on(&*lock, tenant, &held, complete && !rules_wait).await?;
+        lock.commit().await.map_err(db)?;
+        drop(lc);
+        // tokens and invitations of an earlier version waited for the park room of base
+        if let Err(e) = self.migrate_credentials_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "tokens and invitations of an earlier version were not moved into objects");
+        }
+        self.note_open(tenant, !complete || rules_wait);
+        if !rules_wait {
+            return Ok(out);
+        }
+        // in batches that each take the sync lock; a run that fails holds its module
+        let (changes, mut broke) = self.run_pending_rules(tenant, &skip).await;
+        out.changes.extend(changes);
+        let ran = broke.is_empty();
+        out.failed.append(&mut broke);
+        let held: Vec<(String, String)> =
+            out.failed.iter().filter_map(|e| e.params.get("module").and_then(Value::as_str).map(|m| (m.to_string(), e.error_id.clone()))).collect();
+        let complete = complete && ran;
+        let mut lc = self.client().await?;
+        let lock = lc.transaction().await.map_err(db)?;
+        self.take_sync_lock(&lock, tenant).await?;
         self.record_sync_on(&*lock, tenant, &held, complete).await?;
         lock.commit().await.map_err(db)?;
         self.note_open(tenant, !complete);
@@ -860,12 +1207,22 @@ impl Store {
         let name = m.name.clone();
         let mut gctx = Ctx {
             tenant,
-            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false },
+            subject: Subject { account: Uuid::nil(), carriers: vec![], rights: HashMap::new(), assigned_rooms: vec![], profiles: Default::default(), guardian: true, drone: false, root: Uuid::nil(), personal: Uuid::nil() },
             root,
             inactive: inactive.clone(),
             development,
+            operator: false,
             time_zone: None,
+            search_configs: None,
+            hides: false,
+            show_hidden: false,
+            hide_limit: None,
             order: Default::default(),
+            requested: false,
+            delegated: None,
+            pane_op: None,
+            session: false,
+            token: None,
         };
         let mut sess = self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an
@@ -905,49 +1262,19 @@ impl Store {
                 changes.push(format!("{name}: released after an earlier failed sync"));
             }
             let mut room_ids = have_rooms.clone();
-            for r in m.rooms.iter().filter(|r| !have_rooms.contains_key(*r)) {
-                let local = format!("room:{r}");
-                let id = sess
-                    .apply(self, &mut gctx, &Op::Create { local: Some(local.clone()), room: None, types: [("base:Room".into(), attrs(json!({"name": r})))].into() })
-                    .await?
-                    .ok_or_else(|| BaseError::internal("room not created"))?;
-                sess.apply(self, &mut gctx, &Op::Link { reference: "base:Room.parent".into(), from: local, to: root.to_string(), rank: None }).await?;
-                sess.client().execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, r, &id, &sess.txn]).await.map_err(db)?;
-                room_ids.insert(r.clone(), id);
+            for r in self.ensure_module_rooms(&mut sess, &mut gctx, m, root, &mut room_ids).await? {
                 changes.push(format!("{name}: room {r} created"));
             }
-            // a room found nowhere refuses the sync instead of landing on root
             for p in &m.profiles {
-                for r in &p.rights {
-                    if r.room != "root" && !room_ids.contains_key(&r.room) {
-                        return Err(BaseError::invalid("profile.foreign_room", "a profile names a room that does not exist in the tenant")
-                            .hint("activate the module the room belongs to first (it must be in `requires`)")
-                            .with("profile", p.name.clone())
-                            .with("room", r.room.clone()));
-                    }
-                }
-            }
-            let room_of = |n: &str| -> Uuid { if n == "root" { root } else { room_ids.get(n).copied().unwrap_or(root) } };
-            for p in &m.profiles {
+                // a room found nowhere refuses the sync instead of landing on root
+                let want: Vec<RightRow> = profile_rows(m, p, root, &room_ids)?;
                 let c = sess.client();
-                let want: Vec<RightRow> = p
-                    .rights
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        let sign = match r.sign {
-                            Sign::Plus => "+",
-                            Sign::Minus => "-",
-                            Sign::Block => "block",
-                        };
-                        (i as i32, sign.to_string(), r.art.iter().map(|a| a.as_str().to_string()).collect(), r.types.clone(), room_of(&r.room), r.when.clone())
-                    })
-                    .collect();
                 let mut want_inc = p.includes.clone();
                 want_inc.sort();
                 if !have_profiles.contains(&p.name) {
-                    c.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1,$2,$3)", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
+                    write_profile(c, tenant, p, &want).await?;
                     changes.push(format!("{name}: profile {} created", p.name));
+                    continue;
                 } else {
                     let have: Vec<RightRow> = c
                         .query("SELECT idx, sign, arts, types, room_id, cond FROM profile_right WHERE tenant_id=$1 AND profile=$2 ORDER BY idx", &[&tenant, &p.name])
@@ -968,17 +1295,7 @@ impl Store {
                     c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
                     changes.push(format!("{name}: profile {} updated", p.name));
                 }
-                for (i, sign, arts, types, room, cond) in &want {
-                    c.execute(
-                        "INSERT INTO profile_right (tenant_id, profile, idx, sign, arts, types, room_id, cond) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-                        &[&tenant, &p.name, i, sign, arts, types, room, cond],
-                    )
-                    .await
-                    .map_err(db)?;
-                }
-                for inc in &want_inc {
-                    c.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1,$2,$3)", &[&tenant, &p.name, inc]).await.map_err(db)?;
-                }
+                write_rights(c, tenant, p, &want).await?;
             }
             for cr in &m.carriers {
                 let owner: Option<String> = sess
@@ -995,7 +1312,7 @@ impl Store {
                     Some(id) => *id,
                     None => {
                         let id = sess
-                            .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into() })
+                            .apply(self, &mut gctx, &Op::Create { local: Some(format!("carrier:{}", cr.name)), room: None, types: [("base:AgentAccount".into(), attrs(json!({"login": cr.name, "purpose": format!("module {name}")})))].into(), same_rooms_as: None, same_whole_as: None })
                             .await?
                             .ok_or_else(|| BaseError::internal("carrier not created"))?;
                         sess.client()
@@ -1006,21 +1323,22 @@ impl Store {
                         id
                     }
                 };
-                let txn = sess.txn;
                 for p in &cr.profiles {
                     let has: bool = sess
                         .client()
-                        .query_one("SELECT EXISTS (SELECT 1 FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND profile=$3 AND valid_to IS NULL)", &[&tenant, &id, p])
+                        .query_one("SELECT EXISTS (SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND profile_rooms)", &[&tenant, &id, p])
                         .await
                         .map_err(db)?
                         .get(0);
                     if !has {
-                        sess.client()
-                            .execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &Uuid::new_v4(), p, &id, &txn])
-                            .await
-                            .map_err(db)?;
+                        for op in crate::order::assignment_ops(&format!("assign:{}:{p}", cr.name), p, id, None) {
+                            sess.apply(self, &mut gctx, &op).await?;
+                        }
                         changes.push(format!("{name}: carrier {} assigned {p}", cr.name));
                     }
+                }
+                if self.ensure_park_assignments(&mut sess, &mut gctx, &name, cr, id, &room_ids).await? {
+                    changes.push(format!("{name}: carrier {} assigned at the park room", cr.name));
                 }
             }
             // lifecycle: a module first seen here runs its `activate` hooks (a mandatory module
@@ -1046,6 +1364,36 @@ impl Store {
                 },
                 Some(_) => None,
             };
+            // a hook in sections that did not end (the process stopped): it continues from its note
+            let marker: Option<Value> =
+                sess.client().query_opt("SELECT sections FROM module_version WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.and_then(|r| r.get(0));
+            // the version changed again meanwhile: the new code's hooks start from the beginning
+            let marker = match marker {
+                Some(_) if life.is_some() => {
+                    self.mark_sections(sess.client(), tenant, &name, None).await?;
+                    changes.push(format!("{name}: a lifecycle hook in sections of an earlier version was dropped; this version's hooks run from the start"));
+                    None
+                }
+                m => m,
+            };
+            let (life, resumed) = match (life, marker) {
+                (None, Some(mk)) => {
+                    let on = if mk.get("on").and_then(Value::as_str) == Some("activate") { "activate" } else { "upgrade" };
+                    let mut params = mk.get("params").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(o) = params.as_object_mut() {
+                        o.insert("state".into(), mk.get("state").cloned().unwrap_or(Value::Null));
+                        o.insert("section".into(), mk.get("section").cloned().unwrap_or(Value::Null));
+                        o.insert("resume".into(), mk.get("op").cloned().unwrap_or(Value::Null));
+                    }
+                    (Some((on, params)), true)
+                }
+                (l, _) => (l, false),
+            };
+            if resumed && self.order_runner().is_some() {
+                self.mark_sections(sess.client(), tenant, &name, None).await?;
+                changes.push(format!("{name}: lifecycle hook continued in sections"));
+                return Ok::<_, BaseError>((changes, life, false));
+            }
             let life = match life {
                 Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
                     warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));
@@ -1064,25 +1412,43 @@ impl Store {
                 }
                 None => None,
             };
-            Ok::<_, BaseError>((changes, life))
+            // the module, its profiles and what it registered, as objects: written where missing
+            // (a tenant of an earlier version), brought to the package where they differ
+            let (wrote, mut notes) = self.mirror_module(&mut sess, &mut gctx, m).await?;
+            if wrote {
+                changes.push(format!("{name}: module records written"));
+            }
+            warnings.append(&mut notes);
+            // a new version of the module (not its first activation in the tenant): the parts its
+            // whole's rights reach now that it did not declare so (`@inheritsRights`) are listed
+            let widen = matches!(life, Some(("upgrade", _)));
+            Ok::<_, BaseError>((changes, life, widen))
         }
         .await;
         out.warnings.append(&mut warnings);
         // a module that fails is reported and left as it was; the other modules go on
         match res {
-            Ok((changes, _)) if changes.is_empty() => {
+            Ok((changes, _, _)) if changes.is_empty() => {
                 sess.abort().await;
                 Ok(false)
             }
-            Ok((changes, life)) => {
+            Ok((changes, life, widen)) => {
+                let widened = if widen { self.parts_widened(&name) } else { vec![] };
                 let sess = match life {
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
                     None => Ok(sess),
                 };
                 let mut sess = sess?;
                 sess.mark_wrote();
+                let skipped = sess.frozen_skipped().clone();
                 sess.finish(self, &mut gctx, true).await?;
+                for (t, n) in skipped {
+                    *out.frozen_skipped.entry(t).or_default() += n;
+                }
+                out.parts_widened.extend(widened);
                 out.changes.extend(changes);
+                // searchable attributes, display names or imprinted types may have changed
+                self.reindex_module(tenant, &name).await;
                 Ok(true)
             }
             Err(e) => {
@@ -1113,9 +1479,24 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The references of a module whose part now takes every right on its whole although the
+    /// module did not declare `@inheritsRights` (`rightsWidened` in the catalog): `{"part",
+    /// "end", "whole", "reference"}` each.
+    pub fn parts_widened(&self, module: &str) -> Vec<Value> {
+        self.model
+            .catalog
+            .references
+            .iter()
+            .filter(|r| r.rights_widened && Model::module_of(&r.holder.type_name) == module)
+            .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
+            .collect()
+    }
+}
+
 /// Whether a profile is stored as guardian: only profiles of the module base are (the catalog
 /// check and the loader refuse others before; this is the last safeguard).
-fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
+pub(crate) fn guardian_of(p: &i3cm_core::catalog::ProfileDef) -> bool {
     p.guardian && i3cm_core::Model::module_of(&p.name) == "base"
 }
 
@@ -1129,7 +1510,7 @@ mod guardian_tests {
 
     #[test]
     fn only_profiles_of_base_are_stored_as_guardian() {
-        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None };
+        let p = |name: &str| ProfileDef { name: name.into(), guardian: true, includes: vec![], rights: vec![], self_service: None, assign: None };
         assert!(guardian_of(&p("base:admin")));
         assert!(!guardian_of(&p("crm:boss")), "a module's guardian profile is stored without guardian");
         assert!(!guardian_of(&ProfileDef { guardian: false, ..p("base:admin") }));

@@ -47,8 +47,17 @@ impl Runtime {
         // a tenant still syncing, or a module waiting for its lifecycle hooks: skipped like a run
         // claimed elsewhere, without a failure counted and without resting; a later pass runs it
         match held(store, g).await {
-            Ok(false) => {}
-            Ok(true) => return false,
+            Ok(Gate::Run) => {}
+            Ok(Gate::Wait) => return false,
+            // a module not installed (its package left out at start) or not active in the
+            // tenant: the occurrence is closed as skipped, not counted; later ones run once the
+            // module is back (closed, so that skipped occurrences do not pile up)
+            Ok(Gate::Skip(e)) => {
+                if let Err(e2) = store.note_generator_passed(g, due, worker, "skipped", &e).await {
+                    tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
+                }
+                return false;
+            }
             Err(e) => {
                 tracing::warn!(error = %e.description, "generator sync check failed");
                 return false;
@@ -95,6 +104,20 @@ impl Runtime {
             // held between the check above and the run (a hook of a module waiting for its
             // lifecycle hooks, say): skipped as above
             Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
+            Err(e) if e.error_id == "module.inactive" || e.error_id == "module.not_installed" => {
+                if let Err(e2) = store.note_generator_passed(g, due, worker, "skipped", &e).await {
+                    tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
+                }
+                false
+            }
+            // a passing conflict (a lock on one object, a newer version, a busy tenant): logged,
+            // not counted toward rest; the next occurrence tries again
+            Err(e) if PASSING.contains(&e.error_id.as_str()) => {
+                if let Err(e2) = store.note_generator_passed(g, due, worker, "conflict", &e).await {
+                    tracing::warn!(error = %e2.description, "noting a generator conflict failed");
+                }
+                false
+            }
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
@@ -113,6 +136,8 @@ impl Runtime {
         let store = self.store();
         let mut ctx = store.ctx(g.tenant, g.identity).await?;
         let op = g.target.get("op").and_then(Value::as_str).map(str::to_string);
+        // a module's operation run by the generator is module code
+        ctx.order.as_module = op.is_some();
         let (module, function) = match &op {
             Some(op) => {
                 let (m, f) = op.split_once(':').unwrap_or((op.as_str(), ""));
@@ -178,15 +203,42 @@ impl Runtime {
     }
 }
 
-/// Whether a generator's tenant or the module of its operation cannot run yet.
-async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<bool> {
+/// Errors of a generator run that pass by themselves: they do not count toward rest.
+const PASSING: &[&str] = &["lock.held", "lock.expired", "version.changed", "order.retry", "tenant.busy"];
+
+/// Whether an occurrence runs now.
+enum Gate {
+    Run,
+    /// the tenant is still syncing or the module waits for its lifecycle hooks: left open, a
+    /// later pass runs it (briefly)
+    Wait,
+    /// the module is not installed or not active in the tenant: closed as skipped
+    Skip(BaseError),
+}
+
+/// Whether a generator's tenant or the module of its operation can run.
+async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<Gate> {
     let module = match g.target.get("op").and_then(Value::as_str) {
         Some(op) => Some(op.split_once(':').map(|(m, _)| m).unwrap_or(op).to_string()),
         None => g.module.clone(),
     };
     match module {
-        Some(m) => store.module_held(g.tenant, &m).await,
-        None => Ok(!store.tenant_synced(g.tenant).await?),
+        Some(m) => {
+            // a tenant still syncing first: what is installed and active is not settled yet
+            if !store.tenant_synced(g.tenant).await? {
+                return Ok(Gate::Wait);
+            }
+            // then a missing or inactive module (before the hook check, which a module never
+            // activated would never pass: it would stay open for good)
+            if !store.model.catalog.modules.iter().any(|x| x.name == m) {
+                return Ok(Gate::Skip(BaseError::not_found("module.not_installed", "module is not installed").with("module", m)));
+            }
+            if !store.module_active(g.tenant, &m).await? {
+                return Ok(Gate::Skip(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", m)));
+            }
+            Ok(if store.module_held(g.tenant, &m).await? { Gate::Wait } else { Gate::Run })
+        }
+        None => Ok(if store.tenant_synced(g.tenant).await? { Gate::Run } else { Gate::Wait }),
     }
 }
 
@@ -211,7 +263,8 @@ impl Runtime {
         }
         let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
         let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
-        let ctx = store.ctx(caller.tenant, identity).await?;
+        let mut ctx = store.ctx(caller.tenant, identity).await?;
+        ctx.order.as_module = true;
         let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
         let mut session = store.begin(&ctx, &audit).await?;
         // as the scheduler: the carrier must still be active, checked inside this order

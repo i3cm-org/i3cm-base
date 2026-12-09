@@ -17,14 +17,36 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 
 The image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
 kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). Both
+module `office` (not mandatory: tenants activate it when an online office is set up). The build
+takes the bundled modules from two places: published packages named with version and SHA-256 in
+`deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
+modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
+`office`); see [deploy/modules/README.md](../../deploy/modules/README.md). Both
 programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
 works; a setup that mounts the binaries elsewhere calls them by their full path.
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant ops --operator --admin <you>
 docker compose -f deploy/compose.yaml exec server i3cm-server init-tenant acme
 ```
+
+On a new instance, create the operator tenant first (`--operator`), then the tenants for business
+data. The operator tenant is where you work as the operator: its first person holds `base:operator`
+([tenants-and-modules.md](tenants-and-modules.md#the-operator-tenant)). There you also record the
+hosts that run drones and approve the deployments modules ask for
+([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)).
+
+Each release from 0.12.1 on also publishes the image as `ghcr.io/i3cm-org/i3cm-base:<version>`
+(linux/amd64), signed with cosign; check it with cosign v2 (v3 looks for the signature
+elsewhere) against `cosign.pub` from the tagged state of the repository before running it:
+
+```sh
+cosign verify --key cosign.pub --insecure-ignore-tlog ghcr.io/i3cm-org/i3cm-base:0.12.1
+```
+
+To run the published image instead of building, replace `build:` of the service `server` in
+`deploy/compose.yaml` by `image: ghcr.io/i3cm-org/i3cm-base:<version>`.
 
 The server runs as user `i3cm` (uid 10001). Installed modules and contents are state: the compose files
 keep the modules directory on the volume `modules` (`/var/lib/i3cm/modules`) and the file store on the
@@ -36,18 +58,20 @@ local `GET /health`); compose restarts the server unless it was stopped.
 The database is PostgreSQL 14 or later (the compose file ships 17). On an older server the start
 fails while the schema is set up: its triggers are written with `CREATE OR REPLACE TRIGGER`.
 
-`init-tenant` prints a start token for the login `admin` that is valid for one day. A token issued
+`init-tenant` prints a start token for the login `admin` that is valid for one day (with `--out <file>`
+it goes into a new file with mode 0600 instead). A token issued
 with it over the API (`POST /v1/tokens`) never outlives it; a lasting token comes from the command
 line: `i3cm-server create-token <tenant> <login>` (see [tokens-backup-fuse.md](tokens-backup-fuse.md)). The server listens on port 8480.
 TLS belongs to a reverse proxy in front of it.
 
 People sign in through invitations, not tokens. The first administrator gets the first link from the
-command line, `i3cm-server invite <tenant> <login> [--ttl <hours>]`; set `I3CM_PUBLIC_URL` to the
+command line, `i3cm-server invite <tenant> <login> [--ttl <hours>] [--out <file>] [--json]`; set `I3CM_PUBLIC_URL` to the
 address of the web interface (for example `https://erp.example.org`) so that links are complete. The
 link is valid once; the browser that opens it keeps a device cookie with the `Secure` flag, so the web
-interface must be reached over HTTPS. Only for a development instance on plain HTTP, set
-`I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server warns at start;
-never on a production instance). Redeeming is limited per source address. Behind a proxy, name the
+interface must be reached over HTTPS. There are two exceptions. On a development instance on plain
+HTTP, set `I3CM_DEV_HTTP=1`: cookies of development tenants then go without `Secure` (the server
+warns at start; never on a production instance). On a single-user installation over local HTTP,
+cookies of every tenant go without `Secure` ([below](#single-user-installation)). Redeeming is limited per source address. Behind a proxy, name the
 proxy in `I3CM_TRUSTED_PROXIES` (addresses or CIDR ranges, for compose the network of the web
 container, e.g. `172.16.0.0/12`): only from there does the server believe the `X-Real-IP` the bundled
 nginx sets; otherwise every request counts for the proxy's own address.
@@ -63,12 +87,64 @@ from the host through the UI port, e.g.
 Without Docker, build with `cargo build --release -p i3cm-server -p i3cm-cli` and the catalog with
 `make catalog`, then run `i3cm-server serve` with the settings from [configuration.md](configuration.md).
 
+## Single-user installation
+
+A single-user installation is an ordinary instance reached only from its own machine; it differs
+from a backend in configuration, not in kind, and checks module signatures like any other. With
+`I3CM_PUBLIC_URL=http://localhost:8480` (or `http://127.0.0.1`, with or without port) people of every
+tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature `solo-http` in
+`GET /v1/version`). `I3CM_ALLOW_DEVELOPMENT` and `I3CM_DEV_HTTP` are not needed for it.
+
+* A sign-in by the cookie, and redeeming an invitation (whatever else the request carries), counts
+  only when two things hold. First, the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (with or
+  without port). Second, the connection comes from an allowed peer:
+  * with `I3CM_SOLO_PEERS` set: from those addresses or networks (comma separated; entries that
+    do not parse allow nothing; `*` allows any peer, on purpose);
+  * without it, outside a container: from loopback;
+  * without it, inside a container (the server looks for `/.dockerenv` or `/run/.containerenv`):
+    from nowhere. The server cannot tell this machine from others there, so it refuses and says
+    so at start.
+
+  Anything else answers `403 signin.not_local`. Other requests with a token do not depend on
+  `Host`.
+* **In a container, publish the port on loopback only** and name where its connections arrive
+  from:
+
+  ```sh
+  docker run -p 127.0.0.1:8480:8480 -e I3CM_PUBLIC_URL=http://localhost:8480 \
+    -e I3CM_SOLO_PEERS=172.16.0.0/12 … ghcr.io/i3cm-org/i3cm-base:<version>
+  ```
+
+  With Docker's default port forwarding every connection through the published port arrives from
+  the bridge gateway (`172.17.0.1` on the default bridge; a compose network has its own address in
+  `172.16.0.0/12`). `I3CM_SOLO_PEERS` therefore narrows which networks may reach the server; it
+  does not tell this machine from another one. The binding to `127.0.0.1` is the guard that counts.
+* **A proxy in front** (the web container of `compose.ui.yaml`, a reverse proxy on the host) makes
+  every connection come from the proxy, so the peer check sees only the proxy. Bind the proxy to
+  `127.0.0.1` as well; the server cannot check anything behind it.
+* The server does not bind to loopback itself: keep its port unreachable from the network
+  (`i3cm-start` binds it to loopback). The server warns about this at start.
+* The `Host` header is no security boundary. It keeps a browser from being led to the installation
+  under another name; whoever reaches the port from the network sets it as they like, and if the
+  port is open by mistake, sign-in and cookies cross the network unencrypted.
+
 ## Development instance
 
 `cargo run -p i3cm-server -- dev` (or `make dev`) starts an embedded PostgreSQL in `.pgdata`, a tenant
-`dev` and the API on `127.0.0.1:8480`, and prints an admin token. Not for production.
+`dev` and the API on `127.0.0.1:8480`, and prints an admin token. Not for production. It reads the
+same switches as every command: it accepts unsigned packages only with both `I3CM_ALLOW_DEVELOPMENT`
+and `I3CM_ALLOW_UNSIGNED_PACKAGES`.
 
 ## Upgrades
+
+> **To 0.12.4: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` alone no longer
+> admits packages without a trusted signature. On a development instance that runs unsigned (or
+> foreign-signed) modules or workers, set `I3CM_ALLOW_UNSIGNED_PACKAGES=true` next to it before the
+> upgrade: otherwise, from the first start of 0.12.4, those modules stay out (`module.untrusted` in
+> `GET /v1/modules`, their browser files not served), those workers do not load (`loadError` in
+> `GET /v1/workers`), and new unsigned packages are refused. Setting `I3CM_ALLOW_UNSIGNED_PACKAGES`
+> without `I3CM_ALLOW_DEVELOPMENT` stops the start. The precompile caches take new file names and a
+> key of their own: every module and worker compiles once more at the first start.
 
 > **0.11.0 → 0.11.1 is not a rolling upgrade.** Stop every container of 0.11.0 before the first
 > container of 0.11.1 starts. 0.11.1 decides through sync records which container's module state
@@ -156,11 +232,32 @@ can share a database within one major version; not 0.11.0 together with 0.11.1, 
 above). The schema migrates itself on start; migrations run only when the
 schema version changes. Installed modules are in force after the next start.
 
-The mandatory modules come with the image. At start the server copies them into the modules directory
-when they are missing there, or when the copy there came from an older image (all files of the module
-are compared); a version the operator installed over them, or a copy that did not come from an image,
-is kept (the log says so: `bundled modules: …`). A new image therefore updates the
-mandatory modules without touching modules you installed.
+The bundled modules come with the image. At start the server copies them into the modules
+directory when they are missing there, or when the copy there came from an older image (all files
+of the module are compared). A version the operator installed over them, or a copy that did not
+come from an image, is kept (the log says so: `bundled modules: …`), unless the image brings a
+higher version of the module (from 0.12.2 on): then the image's copy replaces all files of the
+module, and the log warns with both versions (for instance `bundled modules: dms: replaced version
+0.4.3 installed by the operator with the image's version 0.5.0`). Versions are compared by semantic
+versioning, a pre-release below its release (`0.3.1` < `0.4.0-pre.2` < `0.4.0`); when the
+installed module or the image's names no version, the installed one is kept. A lower version
+cannot be kept against the image: to stay on an older version of a bundled module, stay on the
+older image. Copies that came from an image always follow the image, also an older one.
+
+A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on). An older
+kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
+directory anyway, leaves it out at the start (with every module that requires it) and starts with
+the others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error.
+The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
+instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
+start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A
+module that is mandatory in development tenants only (`"mandatory": "development"`) is refused by
+them on install with a parse error of `module.json` ("expected a boolean"), because they read
+`mandatory` as true or false only, and they do not start with its files in the modules directory.
+**Before going back to a kernel before 0.12.2**, remove every module with
+`"mandatory": "development"` from the modules directory, also one the image copied there
+(`<name>.json`, `<name>.wasm`, `ui/<name>.html`, `ui/<name>/`, `src/<name>/` and
+`.bundled/<name>.sha256`).
 
 Checks that became stricter (a module that passed before may be refused on install or at start):
 
@@ -230,6 +327,79 @@ Checks that became stricter (a module that passed before may be refused on insta
   carrier and does not name them answers `rights.denied` until it is updated.
 - **0.12:** ending the parent link of a room no longer takes it out of the tree: the room stays
   where it is. `room.has_parent` is gone: linking a new parent, or `move` on the room, moves it.
+- **0.12.4:** tokens and invitations become objects (`base:Token`, `base:Invitation`) with their
+  ids and the hashes of their secrets (never the secrets); the index of hashes `token_hash` is
+  derived from them and rebuilt at every start (`i3cm-server repair token-hash` rebuilds it on
+  demand). The times of last use move to `token_use`, the attempts after an agent invitation was
+  used to `invitation_attempt`. Take a backup first. Existing tokens, devices and invitations keep
+  working.
+  - **No rolling update, no way back without the dump.** Stop every older server before starting
+    the new one. An older server does not see the moved tokens: nobody signs in through it, and
+    tokens it issues land in its own table. Going back means restoring the dump taken before.
+  - The tables `token` and `invitation` are renamed `token_moved` and `invitation_moved` once
+    every tenant is moved; they are dropped in a later release, and you may drop them yourself.
+    A tenant from a version before park rooms is moved after its first module sync; until then
+    its tokens and invitations are not accepted.
+  - A tenant whose move fails keeps its rows and logs "tokens and invitations of the tenant could
+    not be moved"; nobody of that tenant signs in until a later start or module sync moves them.
+    A row that cannot become an object (no account, or an object has its id) is logged and kept
+    in the table `credentials_unmoved`; it lets nobody in. Issue that account a new token.
+- **0.12.3:** the first start adds:
+  - a flag to tenants (the operator tenant), to invitations (claims), and to tokens (made in a
+    browser session; the token an operator session was opened with; provisional);
+  - the tables of hosts and the bridge (`host_state`, `host_generation`, `host_renewal`,
+    `bridge_token`) and the types `base:Host` and `base:Deployment`;
+  - the tables of the catalog and installs (`registry_source`, `install_request`), the types
+    `base:RegistryEntry` and `base:Install`, and the profile `base:installer` (assigned to no one).
+
+  An instance has no operator tenant until you create one with `init-tenant <name> --operator`;
+  nothing else changes for existing tenants. Once it exists, **do not run older servers beside the
+  new ones**: they issue tokens without the mark that keeps tokens made in a browser away from the
+  operator routes. Modules that bring drone forms request their deployments at activation, and at
+  the first start for modules already active, each with a new drone account
+  (`drone:<module>:<form>`), also where a tenant made a drone account for the module by hand;
+  without an operator tenant they request nothing until one exists and the server starts again.
+  `I3CM_BRIDGE_TOKENS_PER_DAY` is optional. Tenants see an empty catalog
+  (`nothing_offered`) until a controller writes one and you offer entries, or set
+  `I3CM_REGISTRY_OFFER_DEFAULT=all`. Nothing answers differently for existing tenants; existing
+  installs and `i3cm-server module install` are unchanged.
+
+  What answers differently:
+  - a tenant token at `GET /v1/operator/ui/pages` answers 404 `rights.denied` instead of 401, and
+    the route exists without `I3CM_OPERATOR_TOKEN` (for people holding `base:operator`);
+  - a redeem secret that is not an invitation (`inv_…`) answers 409 `claim.invalid` instead of 401
+    `invitation.unknown`;
+  - deleting a drone account or purging a tenant with an approved or running deployment, and a new
+    token for such a drone, is 409 `deployment.active`;
+  - `POST /v1/tokens` for a host's controller account by anyone else is 404 `grant.reserved`, and
+    deleting that account is 409 `host.active`;
+  - the answer of a module activation may carry `warnings`;
+  - stricter: a package whose `module.json` or `drones.json` carries a `drones` section that does
+    not fit, or where the two differ, is refused at install, and a module part with such a section
+    is left out at load (`module.drones_invalid`).
+- **0.12.2:** the module sync records the modules, profiles and the rooms and carriers modules
+  brought as objects (`base:Module`, `base:Profile`, `base:Registered`). The first sync of each
+  tenant after the upgrade writes them (the catalog changed, so every tenant is synced at the
+  start); later syncs write nothing unless a package changed. This adds a version to every module
+  room and carrier account (the attached `base:Registered`) and creates the records in the park
+  room of `base`; the sync result lists `<module>: module records written` per module. A key
+  already used by another object is skipped with the warning
+  `<module>: <key> is registered on another object`. A
+  [forced sync](tenants-and-modules.md#status-and-a-forced-sync) of one tenant writes what is
+  missing there.
+- **0.12.1:** assignments become objects (`base:Assignment`). The first start converts the
+  assignments of every tenant once and records that it did. Take a backup first, and keep it.
+  - **No rolling update.** Stop every server of the database before the first 0.12.1 server
+    starts. An older server that still runs writes its assignments where 0.12.1 no longer reads
+    them: they give no rights, and the conversion does not run again.
+  - **No way back without the backup.** An older version reads the assignments as they were
+    before the conversion, including those ended since, which would give their rights again.
+    Going back means restoring the database from the backup taken before the upgrade.
+  - A tenant without a root room has nowhere to put its assignments: they are not converted and
+    give no rights. The start logs a warning naming each such tenant
+    (`tenant without a root room`).
+  - The limit of sixty looks a minute into a park room (`park.rate`) is counted by each server
+    process: with several containers an account gets up to sixty looks a minute from each.
 - **0.11.3:** with an office offer, run `offers enable <offer>` again after the upgrade (an office
   run elsewhere: `offers external`): the overlays are new and `offers/office.env` gains
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
@@ -246,8 +416,9 @@ signature beside the module (`<modules dir>/.packages/<module>.tar.gz` and `.sig
 server checks each installed module against the trusted keys it has then and against the files in
 use: a package signed by a key that was removed from `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`,
 an unsigned package, or files that differ from the kept package (`<module>.json`, `<module>.wasm`)
-keep the module out on a production instance (`module.untrusted`); a development instance loads it,
-listed with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
+keep the module out (`module.untrusted`, the hint names both switches); an instance that allows
+unsigned packages (`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`) loads it, listed
+with `"trusted": false`. Give the key back and restart, and it loads again. The kept package
 must also be one recorded at installation on this instance (`module_install_history`): an earlier
 installed package still loads (see [Upgrades](#upgrades)), a package never installed here keeps the
 module out even when it is validly signed. The mandatory modules of the
@@ -313,10 +484,11 @@ docker compose -f deploy/compose.yaml run --rm server worker install <name>-<ver
 ```
 
 The signature (`<package>.sig`) is checked against the same trusted keys as for modules; an unsigned
-package is accepted only on a development instance (`I3CM_ALLOW_DEVELOPMENT`). The server checks the
+package is accepted only on a development instance that also allows unsigned packages
+(`I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`). The server checks the
 signature again at every start, against the trusted keys it has then: remove a key from
 `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE` and restart, and the workers it signed no longer load
-(on a development instance they load marked `trusted: false`, and drones get
+(on an instance that allows unsigned packages they load marked `trusted: false`, and drones get
 `I3cm-Signature-Trusted: false`). A worker that does not load is listed with its reason in
 `GET /v1/workers` (`loadError`); the server starts anyway. The worker that runs in the preview and
 the manifest that is listed are the ones in the signed package: changed copies next to it keep the
@@ -342,8 +514,20 @@ and the directory must belong to the server's user and be writable by nobody els
 not used at all (logged; every start compiles). The server cleans up itself: files of a package
 that is no longer trusted go at the start, files no worker of the container uses after an hour
 unchanged, files of other wasmtime versions (containers of two kernel versions sharing the volume)
-after 30 days. `I3CM_WORKER_CACHE=off` runs without the cache. Details:
+after 30 days. `I3CM_WORKER_CACHE=off` (or `I3CM_WASM_CACHE=off`) runs without the cache. Details:
 [workers.md](../developer/workers.md).
+
+Module code is compiled once in the same way and kept in `<modules dir>/.cache`, one file per code
+(its SHA-256), wasmtime version and kernel version: another kernel version or new module code
+compiles again,
+the log line `module loaded` says `precompiled=true` when the file was used. The same secret signs
+the files, so several containers of the same user on one modules volume and one database share
+them; files are
+written to a temporary file and renamed. A damaged or foreign file is removed and compiled again,
+never a reason not to start. Each cache directory holds at most `I3CM_WASM_CACHE_MAX_MB` (default
+2048) MiB of files in all, files in use and files of other versions included; above it, the oldest
+files unchanged for an hour go at the start, and files in use stay even above the bound (logged).
+`I3CM_WASM_CACHE=off` runs module code and workers without the caches and cleans up nothing there.
 
 Upgrading from a version that kept contents in the database (before the file store): add the `data`
 volume, start the new version (it reads old contents from the database), then move them once with
@@ -358,6 +542,12 @@ tables wait meanwhile; nothing is to be run by hand. The database must be Postgr
 Content files written before 0.12 stay where they were (the shared `blobs/` of the data directory)
 and are still read from there; the collector and `purge-object` do not remove them yet.
 
+A warning `two or more live configurations of one type in a tenant` at the start (with the tenant
+and the type, logged at every start until it is resolved): the tenant holds two configurations of
+a module from before the server kept one per tenant. Delete all but one of them; the next start
+makes the index, and from then on the server refuses a second one (`config.exists`). Until then a
+second configuration can be created in every tenant for that type.
+
 ## Removing data for good
 
 These commands bypass versioning; they record who removed what and when in `purge_log`, never content.
@@ -370,7 +560,9 @@ These commands bypass versioning; they record who removed what and when in `purg
 * `i3cm-server purge-object <tenant> <id>` removes one object with all versions, its parts (also
   former ones), references, content and texts. Outside development tenants only with
   `--confirm <tenant name>`. A purged account takes its tokens, locks, uploads, drone errors and
-  idempotent answers with it. Refused: the root room and module rooms, a room that still holds
+  idempotent answers with it, and its personal room with everything that ever lay there (its
+  settings of every module, with their versions). Refused: the root room, module rooms and the
+  personal room of a person on its own (it goes with the account), a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`.
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
@@ -398,8 +590,21 @@ These commands bypass versioning; they record who removed what and when in `purg
 After an upgrade, compare `GET /v1/version` with the version and revision you meant to deploy; the start
 log ends with a line `ready` that names address, version and revision.
 
+## Repairs
+
+* `i3cm-server repair room-end --tenant <name> --object <id> --end <end> (--room <id> | --clear)
+  --who <name> --reason <text>` sets or clears a room end of a module's placement rule or
+  assurance that the module cannot fix itself; see
+  [tenants and modules](tenants-and-modules.md#placement-rules-of-a-module).
+* `i3cm-server repair token-hash [--tenant <name>]` rebuilds the index of token and invitation
+  hashes from the objects (the server does this at every start as well) and prints what it added,
+  removed and could not add (`conflicts`: a hash another tenant holds, as after restoring a tenant
+  under another id beside the original).
+
 ## Checking an instance
 
-* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version and source revision (also `i3cm-server --version`).
-* `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE).
+* `GET /health` — liveness (also `i3cm-server health`, exit code 0 when healthy); `GET /v1/version` — version, source revision (also `i3cm-server --version`) and `features`, what this kernel offers (among them `agent-invitations`, `agent-panes`, `cli-out`, `host-objects`, `install-objects`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`).
+* `GET /v1/metrics` — requests served by this process (useful to measure clients such as FUSE), and
+  the placements written by placement rules and by parts following their wholes since the start
+  (`placementMovements`).
 * `i3cm-server catalog check [catalog.json]` — checks a catalog with the server's checker, no database.

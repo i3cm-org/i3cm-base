@@ -36,6 +36,12 @@ pub trait Tree: Send + Sync {
     fn candidates<'a>(&'a self, _literal: &'a str, _icase: bool) -> Fut<'a, Option<HashSet<String>>> {
         Box::pin(async { None })
     }
+    /// Keys of files that may contain `word` as a whole word (`grep -w` with one word of letters
+    /// and digits), from a word index; `None` if the index cannot answer. Like `candidates`, it
+    /// only narrows: every file with the word must be among them.
+    fn word_candidates<'a>(&'a self, _word: &'a str, _icase: bool) -> Fut<'a, Option<HashSet<String>>> {
+        Box::pin(async { None })
+    }
     /// Write files back as one order (sed -i); returns the transaction.
     fn write<'a>(&'a self, _files: &'a [(Node, Vec<u8>)]) -> Fut<'a, Result<i64, String>> {
         Box::pin(async { Err("writing is not supported here".to_string()) })
@@ -65,6 +71,8 @@ struct Run<'a> {
     started: std::time::Instant,
     nodes: usize,
     too_large: Option<&'static str>,
+    /// How `grep` chose the files it read: `search` (word index), `trigram`, `scan`.
+    prefilter: Option<&'static str>,
 }
 
 fn child_display(parent: &str, name: &str) -> String {
@@ -93,7 +101,7 @@ pub fn run<'a>(tree: &'a dyn Tree, call: &'a Call) -> Fut<'a, Response> {
 /// (`too_large`) instead of carrying a partial result.
 pub fn run_limited<'a>(tree: &'a dyn Tree, call: &'a Call, limits: Limits) -> Fut<'a, Response> {
     Box::pin(async move {
-        let mut r = Run { tree, call, out: vec![], status: 0, limits, started: std::time::Instant::now(), nodes: 0, too_large: None };
+        let mut r = Run { tree, call, out: vec![], status: 0, limits, started: std::time::Instant::now(), nodes: 0, too_large: None, prefilter: None };
         match call.tool {
             Tool::Ls => r.ls().await,
             Tool::Cat | Tool::Head | Tool::Tail => r.bytes().await,
@@ -107,9 +115,9 @@ pub fn run_limited<'a>(tree: &'a dyn Tree, call: &'a Call, limits: Limits) -> Fu
         let too_large = r.too_large.map(|l| TooLarge { limit: l.to_string(), max_nodes: limits.max_nodes, max_seconds: limits.max_time.as_secs() });
         if too_large.is_some() {
             // no partial answer
-            return Response { status: 2, records: vec![], too_large };
+            return Response { status: 2, records: vec![], too_large, prefilter: None };
         }
-        Response { status: r.status, records: r.out, too_large: None }
+        Response { status: r.status, records: r.out, too_large: None, prefilter: r.prefilter.map(String::from) }
     })
 }
 
@@ -370,10 +378,21 @@ impl<'a> Run<'a> {
                 return;
             }
         };
-        let cand = match literal(&o.patterns, o.fixed, o.extended) {
-            Some(lit) if !o.invert && lit.chars().count() >= 3 => self.tree.candidates(&lit, o.ignore_case).await,
-            _ => None,
-        };
+        // `-w` with one word: the word index; other literals: the trigram prefilter; else all
+        let lit = literal(&o.patterns, o.fixed, o.extended).filter(|_| !o.invert);
+        let mut cand = None;
+        if let Some(l) = lit.as_deref().filter(|l| o.word && is_word(l)) {
+            cand = self.tree.word_candidates(l, o.ignore_case).await;
+            if cand.is_some() {
+                self.prefilter = Some("search");
+            }
+        }
+        if cand.is_none() {
+            if let Some(l) = lit.as_deref().filter(|l| l.chars().count() >= 3) {
+                cand = self.tree.candidates(l, o.ignore_case).await;
+            }
+            self.prefilter = Some(if cand.is_some() { "trigram" } else { "scan" });
+        }
         let ops = self.operands(o.recursive, 2).await;
         let with_name = o.recursive || self.call.req.paths.len() > 1;
         let mut any = false;
@@ -761,6 +780,11 @@ fn grep_regex(patterns: &[String], fixed: bool, extended: bool, word: bool, icas
     Regex::new(&src).map_err(|e| format!("invalid pattern: {e}"))
 }
 
+/// One word of letters and ASCII digits (what the word index answers for `grep -w`).
+pub fn is_word(p: &str) -> bool {
+    !p.is_empty() && p.len() < 2000 && p.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
+}
+
 /// The pattern as a plain literal, if it is one (for the search prefilter).
 fn literal(patterns: &[String], fixed: bool, extended: bool) -> Option<String> {
     let [p] = patterns else { return None };
@@ -776,6 +800,24 @@ mod tests {
     use super::*;
     use crate::{render, Options, Request};
     use std::collections::BTreeMap;
+
+    /// The word index keeps letters and ASCII digits together and splits at everything else: each
+    /// of those characters must be a word character of `-w`, else a word `grep -w` finds next to
+    /// it would be missing from the index; `²`, `₂`, `½` are none and split both.
+    #[test]
+    fn word_index_characters_are_word_characters() {
+        let w = Regex::new(r"^\w$").unwrap();
+        for c in "azAZ09äßẞΣσſK\u{212A}ⅫЖ漢あ한ء".chars() {
+            assert!(c.is_alphabetic() || c.is_ascii_digit(), "{c:?}");
+            assert!(w.is_match(c.encode_utf8(&mut [0; 4]).as_bytes()), "{c:?}");
+        }
+        for c in "²₂½-_ .\u{0301}".chars() {
+            assert!(!(c.is_alphabetic() || c.is_ascii_digit()), "{c:?}");
+        }
+        let re = grep_regex(&["m".to_string()], true, false, true, false).unwrap();
+        assert!(re.is_match("100 m² area".as_bytes()), "m before ² is a word for grep -w");
+        assert!(is_word("m") && is_word("Straße") && !is_word("m²") && !is_word("a_b"));
+    }
 
     /// A tree from a map path -> content (directories end with `/`).
     struct MapTree(BTreeMap<String, Option<Vec<u8>>>);

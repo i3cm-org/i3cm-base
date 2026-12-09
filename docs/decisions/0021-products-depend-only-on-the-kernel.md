@@ -30,3 +30,5 @@ would ripple through the others, and versions would have to be matched in many p
 - A product is built against one kernel version, nothing else.
 - Shared libraries change with kernel releases; a product that needs a change proposes it to the
   kernel.
+- `pack` warns with `pack.foreign_dependency` about a git dependency of a module's code (`ops/`)
+  that is not the kernel repository pinned by commit or tag; it still packs.

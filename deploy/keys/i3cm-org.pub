@@ -1,5 +1,5 @@
 # Public ed25519 key (hex) of i3cm-org, built into the server and always trusted for module
-# packages. Operators add their own keys with I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE.
+# and worker packages. Operators add their own keys with I3CM_TRUSTED_KEYS or
+# I3CM_TRUSTED_KEYS_FILE; those add to this key, they never replace it.
 # One key per line; lines starting with # are comments.
-#
-# The key of i3cm-org is not published yet; until then only the operator's keys are trusted.
+5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0

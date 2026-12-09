@@ -120,14 +120,26 @@ impl Env {
         // a directory with workers was filled from the test packages: trust their key, whichever
         // test runs first
         let keys = if dir.join("workers").is_dir() { vec![worker_packages().1.clone()] } else { WORKER_PACKAGES.get().map(|w| vec![w.1.clone()]).unwrap_or_default() };
-        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true }).await
+        Env::with_dir_trust(model, url, dir, &i3cm_server::install::Trust { keys, allow_unsigned: true, bound: vec![] }).await
     }
 
     async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
-        let init = store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        // tests run side by side on one database: a collision with another test's writes answers
+        // `order.retry`, and like any client the harness repeats the request then
+        let mut attempt = 0;
+        let init = loop {
+            match store.init_tenant(&format!("m-{}", uuid::Uuid::new_v4()), "admin").await {
+                Err(e) if e.error_id == "order.retry" && attempt < 5 => {
+                    attempt += 1;
+                    eprintln!("init_tenant collided with another test (order.retry), attempt {attempt}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+                }
+                r => break r.unwrap(),
+            }
+        };
         let (addr, _t) = serve_with(store.clone(), Some(rt.clone()), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         Env { base: format!("http://{addr}"), token: init.token, store, rt, tenant: init.tenant, http: reqwest::Client::new(), data }
     }
@@ -190,7 +202,7 @@ fn activation_makes_the_module_visible_per_tenant() {
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
         assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader"]));
+        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader", "example:configurator"]));
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -394,6 +406,83 @@ fn written_hides_what_the_carrier_wrote_for_the_caller() {
 
 /// `_written` judges at most 1000 links one by one; beyond that the lists are cut and the report
 /// says `truncated`.
+/// Hiding as the module's carrier records the carrier and, on whose behalf, the caller; hooks
+/// on `hide` and `unhide` run after the operation; events of a hidden object reach only a
+/// subscriber who asks for hidden objects.
+#[test]
+fn hide_as_carrier_runs_hooks_and_silences_events() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        for p in ex["profiles"].as_array_mut().unwrap() {
+            if p["name"] == "example:writer" || p["name"] == "writer" {
+                p["rights"][0]["art"].as_array_mut().unwrap().push(json!("hide"));
+            }
+        }
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "hide", "phase": "after", "op": "onEnter"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "unhide", "phase": "after", "op": "onLeave"}));
+        let p = model.with_file_name("catalog-hide.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("hide_hooks")).await;
+        e.activate().await;
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap().to_string();
+        let system = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap().to_string();
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let head = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "spam", "status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "o", "types": {"example:Note": {"title": "ham", "status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+
+        // the carrier hides on behalf of the caller of the operation
+        let (code, v) = e.op("orderAsSystem", json!({"order": {"ops": [{"op": "hide", "id": n, "reason": "spam"}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 200, "the administrator holds hide: {o}");
+        assert_eq!((o["hidden"]["by"].as_str(), o["hidden"]["onBehalfOf"].as_str(), o["hidden"]["reason"].as_str()), (Some(system.as_str()), Some(admin.as_str()), Some("spam")), "{o}");
+        assert!(o["hidden"]["at"].is_string(), "{o}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the hook on hide ran");
+
+        // the enter event of the hidden note: only with hidden=true
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1")).await;
+        assert!(!v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n)), "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={head}&wait=1&hidden=true")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "{v}");
+
+        // the carrier lists the hidden note only when the caller holds hide and asks for it
+        let found = |v: &Value| v["ids"].as_array().unwrap().iter().any(|x| x == &json!(n));
+        let (code, v) = e.post("/v1/modules/example/ops/queryAsSystem?hidden=true", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(found(&v), "the administrator holds hide: {v}");
+        let (_, v) = e.op("queryAsSystem", json!({})).await;
+        assert!(!found(&v), "without hidden=true: {v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "p", "types": {"base:Person": {"firstName": "N", "lastName": "H"}, "base:PersonAccount": {"login": "nohide"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let pid = v["created"]["p"].as_str().unwrap().to_string();
+        let (_, t) = e.post("/v1/tokens", json!({"account": pid})).await;
+        let ptoken = t["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/modules/example/ops/queryAsSystem?hidden=true", e.base)).bearer_auth(&ptoken).json(&json!({})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["ids"].as_array().unwrap().is_empty(), "the carrier finds the other notes: {v}");
+        assert!(!found(&v), "a caller without hide gets nothing hidden through the carrier: {v}");
+
+        // showing it again runs the hook on unhide and the note enters `open` again
+        let (_, v) = e.get("/v1/filters/example:open/events").await;
+        let before_unhide = v["next"].as_i64().unwrap();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unhide", "id": n}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/filters/example:open/events?after={before_unhide}&wait=2")).await;
+        assert!(v["events"].as_array().unwrap().iter().any(|x| x["id"] == json!(n) && x["kind"] == "enter"), "an enter on unhide: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert!(o.get("hidden").is_none_or(Value::is_null), "{o}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the hook on unhide ran");
+    });
+}
+
 #[test]
 fn written_cuts_more_than_1000_links() {
     rt().block_on(async {
@@ -532,6 +621,9 @@ fn module_queries_page_through_filter_expressions_and_read_references() {
         let bob = v["created"]["bob"].as_str().unwrap().to_string();
         let (code, v) = e.post("/v1/assignments", json!({"profile": "example:roomReader", "carrier": bob})).await;
         assert_eq!(code, 200, "{v}");
+        // a label is held to the same limit as on the command line (it is copied into the audit)
+        let (code, v) = e.post("/v1/tokens", json!({"account": bob, "label": "x".repeat(201), "ttl": 1})).await;
+        assert!(code == 400 && v.to_string().contains("token.bad_label"), "{code} {v}");
         let (code, t) = e.post("/v1/tokens", json!({"account": bob, "label": "test", "ttl": 1})).await;
         assert_eq!(code, 200, "{t}");
         let r = e.http.post(format!("{}/v1/modules/example/ops/refs", e.base)).bearer_auth(t["token"].as_str().unwrap()).json(&json!({"id": p})).send().await.unwrap();
@@ -623,7 +715,16 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         // the right key installs: module part, code, tables
         let r = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
         assert_eq!(r.module, "example");
+        assert!(!r.unchanged);
         assert!(mods.join("example.wasm").exists() && mods.join("example.json").exists());
+        // the same package again: nothing to do, said so; a file gone is put back
+        let again = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
+        assert!(again.unchanged && again.files.is_empty(), "{again:?}");
+        assert_eq!(serde_json::to_value(&again).unwrap()["unchanged"], json!(true));
+        std::fs::remove_file(mods.join("example.wasm")).unwrap();
+        let restored = i3cm_server::install::install(&pkg_db, &base, &mods, &pkg, std::slice::from_ref(&pubkey)).await.unwrap();
+        assert!(!restored.unchanged && mods.join("example.wasm").exists(), "{restored:?}");
+        assert!(serde_json::to_value(&restored).unwrap().get("unchanged").is_none());
         let model = i3cm_server::install::load_model(&base, Some(&mods)).unwrap();
         assert!(model.catalog.modules.iter().any(|m| m.name == "example" && !m.operations.is_empty()));
         // a tampered package fails the signature check
@@ -652,6 +753,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
             modules_dir: mods2.clone(),
             registry: Some(reg.display().to_string()),
             trust: i3cm_server::install::Trust::keys(std::slice::from_ref(&pubkey)),
+            reload_trust: false,
         };
         let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let http = reqwest::Client::new();
@@ -686,7 +788,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
 
 #[test]
 fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instances() {
-    use i3cm_server::install::{verify_with, Trust};
+    use i3cm_server::install::{check_key_file, verify_with, Refused, Trust};
     let (_, _) = example();
     let root = root();
     let work = std::env::temp_dir().join(format!("i3cm-trust-test-{}", std::process::id()));
@@ -732,9 +834,21 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     assert!(verify_with(&org_pkg, Some(&org_sig), &with_file).is_ok(), "operator keys add to the built-in key");
     let with_list = Trust::build(&builtin, &[], &format!(" {own} ,"), None, false);
     assert!(verify_with(&own_pkg, Some(&own_sig), &with_list).is_ok());
-    // unsigned: refused, except on a development instance (with a warning); checksums still count
+    // unsigned: refused, except with both switches (with a warning); checksums still count; the
+    // refusal names the second switch
     let e = verify_with(&own_pkg, None, &plain).unwrap_err();
     assert!(format!("{e:#}").contains("no signature"), "{e:#}");
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    let e = verify_with(&own_pkg, Some(&own_sig), &plain).unwrap_err();
+    assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+    // the real built-in key file: the key of i3cm-org; an operator key adds to it, a package
+    // signed by another key (here the test's "org" key) and an unsigned one are refused
+    let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+    let real = Trust::build(&shipped, &[], &own, None, false);
+    assert!(real.keys.contains(&I3CM_ORG_KEY.to_string()) && real.keys.contains(&own), "{:?}", real.keys);
+    assert!(verify_with(&own_pkg, Some(&own_sig), &real).is_ok(), "the operator's key adds to the built-in one");
+    assert!(verify_with(&org_pkg, Some(&org_sig), &real).is_err(), "signed by a key nobody trusts");
+    assert!(verify_with(&own_pkg, None, &real).is_err(), "unsigned");
     let dev = Trust::build(&builtin, &[], "", None, true);
     let (files, warnings) = verify_with(&own_pkg, None, &dev).unwrap();
     assert!(files.contains_key("module.wasm"));
@@ -747,6 +861,42 @@ fn trust_built_in_and_operator_keys_and_unsigned_packages_on_development_instanc
     let n = bad.len() / 2;
     bad[n] ^= 0xff;
     assert!(verify_with(&bad, None, &dev).is_err(), "a damaged package fails even on a development instance");
+    // a key bound to a name prefix holds only for packages whose name begins with it
+    let bound_ok = Trust::build(&builtin, &[], "", Some(&format!("{own} example # own example modules\n")), false);
+    assert_eq!(bound_ok.bound, vec![(own.clone(), "example".to_string())]);
+    assert!(!bound_ok.keys.contains(&own));
+    assert!(verify_with(&own_pkg, Some(&own_sig), &bound_ok).is_ok());
+    // a prefix holds only up to a separator: `exam` does not cover `example`
+    let bound_short = Trust::build(&builtin, &[], "", Some(&format!("{own} exam\n")), false);
+    let e = verify_with(&own_pkg, Some(&own_sig), &bound_short).unwrap_err();
+    assert!(e.downcast_ref::<Refused>().is_some(), "{e:#}");
+    use i3cm_server::install::prefix_matches;
+    for (name, prefix, ok) in [("acme", "acme", true), ("acme-x", "acme", true), ("acme.x", "acme", true), ("acme:x", "acme", true), ("acmeevil", "acme", false), ("acme-x", "acme-", true), ("acme", "acme-", false), ("acmeevil", "acme-", false), ("x", "", false)] {
+        assert_eq!(prefix_matches(name, prefix), ok, "{name} under {prefix}");
+    }
+    let bound_other = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), false);
+    let e = verify_with(&own_pkg, Some(&own_sig), &bound_other).unwrap_err();
+    assert!(format!("{e:#}").contains("acme-") && e.downcast_ref::<Refused>().is_some(), "{e:#}");
+    // on a development instance the same package is accepted, with a warning
+    let bound_dev = Trust::build(&builtin, &[], "", Some(&format!("{own} acme-\n")), true);
+    let (_, warnings) = verify_with(&own_pkg, Some(&own_sig), &bound_dev).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // the same key also given for every package: no binding
+    let both = Trust::build(&builtin, &[], &own, Some(&format!("{own} acme-\n")), false);
+    assert!(both.bound.is_empty() && verify_with(&own_pkg, Some(&own_sig), &both).is_ok());
+    assert_eq!(bound_other.keys_for("acme-mail"), [vec![org.clone()], vec![own.clone()]].concat());
+    assert_eq!(bound_other.keys_for("example"), vec![org.clone()]);
+    // a key file of comments only is valid; a malformed line is refused
+    assert!(check_key_file("# no own keys yet\n\n").is_ok());
+    assert!(check_key_file(&format!("{own} acme-\n{org}\n")).is_ok());
+    assert!(check_key_file(&format!("{own} acme- extra\n")).is_err());
+    assert!(check_key_file(&format!("{own} acme/\n")).is_err());
+    assert!(check_key_file("abc\n").is_err());
+    // a file without a final newline may be read half written: refused, never read as wider trust
+    assert!(check_key_file("").is_ok());
+    let e = check_key_file(&format!("{own} acme-\n{org}")).unwrap_err();
+    assert!(e.contains("newline"), "{e}");
+    assert!(check_key_file(&format!("{own} ac")).is_err());
     // the shipped key file parses (no key until i3cm-org publishes one)
     let _ = Trust::builtin();
 }
@@ -848,6 +998,17 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         // tasks and dms are active without activation; the optional fibu example and the bundled
         // but optional office module are not
         assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
+        // a development tenant has the same modules active, and those mandatory in development
+        // tenants besides (the image brings none yet)
+        let dev = store.init_tenant_with(&format!("mand-dev-{}", uuid::Uuid::new_v4()), "admin", true).await.unwrap();
+        let dctx = store.ctx(dev.tenant, dev.admin_account).await.unwrap();
+        let for_development: Vec<String> =
+            store.model.catalog.modules.iter().filter(|m| m.mandatory == i3cm_core::catalog::Mandatory::Development).map(|m| m.name.clone()).collect();
+        assert!(for_development.iter().all(|m| ctx.inactive.contains(m) && !dctx.inactive.contains(m)), "{for_development:?}");
+        let mut expected: Vec<String> = ctx.inactive.iter().filter(|m| !for_development.contains(m)).cloned().collect();
+        expected.sort();
+        assert_eq!(dctx.inactive.iter().cloned().collect::<Vec<_>>(), expected);
+        assert_eq!(expected, vec!["fibu".to_string(), "office".to_string()]);
         // the code of tasks comes with the image (deploy/modules/tasks.wasm)
         let rt = i3cm_server::runtime(&store, &root().join("deploy/modules")).unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -884,6 +1045,113 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
             let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
             assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
         }
+    });
+}
+
+/// A module with `mandatory: "development"` (`tests/modules/devmand`) is active in every development
+/// tenant: in a new one from its creation, in one created before the module came after the module
+/// sync. In other tenants it is never active, not after the sync either, and cannot be activated.
+#[test]
+fn a_module_mandatory_in_development_tenants_is_active_there_and_nowhere_else() {
+    rt().block_on(async {
+        let url = db_named("devmand_test");
+        let build = |tag: &str, with: bool| -> PathBuf {
+            let out = root().join(format!("target/devmand-{tag}.json"));
+            let mut cmd = Command::new("node");
+            cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types"));
+            if with {
+                cmd.arg("--module").arg(root().join("tests/modules/devmand"));
+            }
+            assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+            out
+        };
+        let (without, with) = (build("without", false), build("with", true));
+        let name = |p: &str| format!("{p}-{}", uuid::Uuid::new_v4());
+        // tenants created before the module came
+        let before = Store::connect(&url, i3cm_server::load_catalog(&without).unwrap(), 4).await.unwrap();
+        let old_dev = before.init_tenant_with(&name("olddev"), "admin", true).await.unwrap();
+        let old_plain = before.init_tenant(&name("oldplain"), "admin").await.unwrap();
+        let store = Store::connect(&url, i3cm_server::load_catalog(&with).unwrap(), 4).await.unwrap();
+        let m = store.model.catalog.modules.iter().find(|m| m.name == "devmand").unwrap();
+        assert_eq!((m.mandatory, m.development_only, m.min_kernel.as_deref()), (i3cm_core::catalog::Mandatory::Development, true, Some("0.12.0")));
+        let c = store.client().await.unwrap();
+        let has_profile = |t: uuid::Uuid| {
+            let c = &c;
+            async move { c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t]).await.unwrap().is_some() }
+        };
+        let has_room = |t: uuid::Uuid| {
+            let c = &c;
+            async move { c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t]).await.unwrap().is_some() }
+        };
+        // new tenants: active with room and profile in the development tenant only
+        let dev = store.init_tenant_with(&name("dev"), "admin", true).await.unwrap();
+        let plain = store.init_tenant(&name("plain"), "admin").await.unwrap();
+        assert!(store.module_active(dev.tenant, "devmand").await.unwrap());
+        assert!(has_profile(dev.tenant).await && has_room(dev.tenant).await);
+        assert!(!store.module_active(plain.tenant, "devmand").await.unwrap());
+        assert!(!has_profile(plain.tenant).await && !has_room(plain.tenant).await);
+        // tenants from before: the module sync brings it to the development tenant only
+        assert!(!has_profile(old_dev.tenant).await);
+        let s = store.sync_modules(old_dev.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(store.module_active(old_dev.tenant, "devmand").await.unwrap());
+        assert!(has_profile(old_dev.tenant).await && has_room(old_dev.tenant).await, "{s:?}");
+        let s = store.sync_modules(old_plain.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await);
+        // an activation of an earlier version, when the module was not yet only for development
+        // tenants, does not keep it active in another tenant, and the sync leaves it alone there
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'devmand')", &[&old_plain.tenant]).await.unwrap();
+        assert!(!store.module_active(old_plain.tenant, "devmand").await.unwrap());
+        let ctx = store.ctx(old_plain.tenant, old_plain.admin_account).await.unwrap();
+        assert!(ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
+        let s = store.sync_modules(old_plain.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(!has_profile(old_plain.tenant).await && !has_room(old_plain.tenant).await, "{s:?}");
+        // over the API: refused outside development tenants, active already inside
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let activate = |token: String| http.post(format!("http://{addr}/v1/modules/devmand/activate")).bearer_auth(token).send();
+        let r = activate(plain.token.clone()).await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.development_only")), "{v}");
+        let r = activate(dev.token.clone()).await.unwrap();
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("module.active")), "{v}");
+        for (token, active) in [(&dev.token, true), (&plain.token, false)] {
+            let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "devmand").unwrap();
+            assert_eq!((e["mandatory"].as_str(), e["developmentOnly"].as_bool(), e["active"].as_bool()), (Some("development"), Some(true), Some(active)), "{e}");
+        }
+    });
+}
+
+/// An ordinary tenant switched to development mode gets the modules mandatory in development
+/// tenants at once (room, profile, active), like one created as a development tenant.
+#[test]
+fn a_tenant_switched_to_development_gets_the_modules_mandatory_there() {
+    rt().block_on(async {
+        let out = root().join("target/devmand-switch.json");
+        let mut cmd = Command::new("node");
+        cmd.arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--module").arg(root().join("tests/modules/devmand"));
+        assert!(cmd.arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap().success());
+        let store = Store::connect(&db_named("devswitch_test"), i3cm_server::load_catalog(&out).unwrap(), 4).await.unwrap();
+        store.set_development_allowed(true);
+        let name = format!("switch-{}", uuid::Uuid::new_v4());
+        let t = store.init_tenant(&name, "admin").await.unwrap();
+        assert!(!store.module_active(t.tenant, "devmand").await.unwrap());
+        let s = store.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.tenant, true, Some(&name)).await.unwrap();
+        assert!(!s.unchanged && s.development_since.is_some(), "{s:?}");
+        assert!(!s.warnings.iter().any(|w| w.contains("module sync failed")), "{s:?}");
+        assert!(store.module_active(t.tenant, "devmand").await.unwrap());
+        let c = store.client().await.unwrap();
+        assert!(c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name='devmand:reader'", &[&t.tenant]).await.unwrap().is_some());
+        assert!(c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='devmand'", &[&t.tenant]).await.unwrap().is_some());
+        let ctx = store.ctx(t.tenant, t.admin_account).await.unwrap();
+        assert!(ctx.development && !ctx.inactive.contains("devmand"), "{:?}", ctx.inactive);
     });
 }
 
@@ -947,7 +1215,7 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
             .iter()
             .map(|r| r.get(0))
             .collect();
-        assert_eq!(profiles, vec!["example:roomReader".to_string(), "example:writer".to_string()]);
+        assert_eq!(profiles, vec!["example:configurator".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]);
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
         assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
@@ -961,7 +1229,8 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(r.status().as_u16(), 409);
         // the hooks run at the first sync with module code, then there is nothing to do
         let s = store.sync_modules(init.tenant).await.unwrap();
-        assert_eq!(s.changes, vec!["example: version 1.1.0 recorded".to_string()], "{s:?}");
+        // the version is recorded in the module's object as well
+        assert_eq!(s.changes, vec!["example: version 1.1.0 recorded".to_string(), "example: module records written".to_string()], "{s:?}");
         let s = store.sync_modules(init.tenant).await.unwrap();
         assert!(s.changes.is_empty() && s.warnings.is_empty(), "{s:?}");
         // an operation that impersonates the carrier runs without any activation
@@ -989,7 +1258,18 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
         assert_eq!(arts, vec!["read".to_string(), "write".to_string()]);
         let helper = store2.module_carrier(init.tenant, "example", "example:helper").await.unwrap();
         let n: i64 = c
-            .query_one("SELECT count(*) FROM assignment WHERE tenant_id=$1 AND carrier=$2 AND profile='example:auditor' AND valid_to IS NULL", &[&init.tenant, &helper])
+            .query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='example:auditor' AND profile_rooms", &[&init.tenant, &helper])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 1);
+        // and once at the module's park room, where its rights act as well
+        let n: i64 = c
+            .query_one(
+                "SELECT count(*) FROM room_grant g JOIN module_room r ON r.tenant_id=g.tenant_id AND r.room_id=g.room_id AND r.name='example:park' \
+                 WHERE g.tenant_id=$1 AND g.holder=$2 AND g.profile='example:auditor' AND NOT g.profile_rooms",
+                &[&init.tenant, &helper],
+            )
             .await
             .unwrap()
             .get(0);
@@ -1694,6 +1974,67 @@ fn type_listing_honours_where() {
         assert!(names(&v).contains(&"w-open".to_string()) && !names(&v).contains(&"w-done".to_string()), "{v}");
         let (code, v) = e.get("/v1/types/example:Note/objects?where=status%20%3D%20%27done%27&attr=title").await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("list.where_combined")), "{v}");
+    });
+}
+
+/// A filter over a list end (`children.empty()`, the notes without children): as a named filter,
+/// in a listing and in a lock by filter (the work list of a drone), it finds the objects without a
+/// link at that end, and it follows when a link ends. It is a path: no events, and not written
+/// into a query directly.
+#[test]
+fn a_filter_over_a_list_end_finds_objects_without_links() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "k-parent", "status": "open"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "k-child", "status": "open"}}},
+                    {"op": "create", "ref": "l", "types": {"example:Note": {"title": "k-lone", "status": "open"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (parent, child, lone) = (id("p"), id("c"), id("l"));
+        let names = |v: &Value| {
+            let mut n: Vec<String> = v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).filter(|n| n.starts_with("k-")).collect();
+            n.sort();
+            n
+        };
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string()], "{v}");
+        // the path only as a named filter of the catalog, not written into a query
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=children.empty%28%29").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.path_not_allowed")), "{v}");
+        // the work list of a drone
+        let (code, d) = e.post("/v1/drones", json!({"name": "archiver", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dtoken = d["token"]["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:childless", "limit": 10, "ttl": 60})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let lock: Value = r.json().await.unwrap();
+        let mut locked: Vec<String> = lock["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        locked.sort();
+        let mut want = vec![child.clone(), lone.clone()];
+        want.sort();
+        assert_eq!(locked, want, "{lock}");
+        let r = e.http.delete(format!("{}/v1/locks/{}", e.base, lock["lock"].as_str().unwrap())).bearer_auth(&dtoken).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        // the link ends: the parent has no children any more
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": child, "end": "parent"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string(), "k-parent".to_string()], "{v}");
+        let _ = parent;
+        // a path carries no events
+        let (code, v) = e.get("/v1/filters/example:childless/events").await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("filter.not_bindable"), Some("path")), "{v}");
     });
 }
 
@@ -3081,8 +3422,17 @@ fn workers_install_signed_and_preview_without_tools() {
         let e2 = install_worker(&mods, &signed, &Trust::keys(&["00".repeat(32)])).unwrap_err();
         assert!(format!("{e2:#}").contains("signature"), "{e2:#}");
         assert!(!mods.join("workers/mdplain").exists(), "nothing installed after a refusal");
+        // a package that is both a worker and a module package is refused, even on development
+        let both = work.join(format!("both-{}.tar.gz", uuid::Uuid::new_v4()));
+        std::fs::write(&both, repack_with(&std::fs::read(&unsigned).unwrap(), "module.json", br#"{"modules":[{"name":"acme-x"}]}"#)).unwrap();
+        let e3 = install_worker(&mods, &both, &Trust { allow_unsigned: true, ..Default::default() }).unwrap_err();
+        assert_eq!(e3.downcast_ref::<i3cm_server::install::Refused>().map(|r| r.id), Some("package.ambiguous"), "{e3:#}");
+        assert!(!mods.join("workers/mdplain").exists());
         let r = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
-        assert!(r.signed && r.signature_kept && r.tools.is_empty(), "{r:?}");
+        assert!(r.signed && r.signature_kept && r.tools.is_empty() && !r.unchanged, "{r:?}");
+        // the same package again: nothing to do, said so
+        let again = install_worker(&mods, &signed, &Trust::keys(std::slice::from_ref(&key))).unwrap();
+        assert!(again.unchanged && again.signed && again.sha256 == r.sha256, "{again:?}");
         // signed by a key this instance does not trust, on a development instance: taken, and the
         // signature is kept (marked untrusted) for drones that trust that key
         let umods = work.join(format!("modules-u-{}", uuid::Uuid::new_v4()));
@@ -3092,9 +3442,9 @@ fn workers_install_signed_and_preview_without_tools() {
                 std::fs::copy(f.path(), umods.join(f.file_name())).unwrap();
             }
         }
-        let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).unwrap();
+        let ru = install_worker(&umods, &signed, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: true }).unwrap();
         assert!(!ru.signed && ru.signature_kept && !ru.warnings.is_empty(), "{ru:?}");
-        let ue = Env::with_dir_trust(&cat, &db_url(), &umods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: true }).await;
+        let ue = Env::with_dir_trust(&cat, &db_url(), &umods, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: true }).await;
         let (code, w) = ue.get("/v1/workers").await;
         assert_eq!(code, 200, "{w}");
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
@@ -3119,18 +3469,18 @@ fn workers_install_signed_and_preview_without_tools() {
             .output()
             .unwrap();
         assert!(o.status.success());
-        let dev = Trust { keys: vec![key.clone()], allow_unsigned: true };
+        let dev = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true };
         let r2 = install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &dev).unwrap();
         assert!(!r2.signed && !r2.warnings.is_empty(), "{r2:?}");
 
         // a key given only on the command line: the server would not load the worker, so a
         // production instance refuses the install, a development instance warns
-        let cli = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        let cli = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false };
         let elsewhere = work.join(format!("modules-cli-{}", uuid::Uuid::new_v4()));
-        let err = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: false }).unwrap_err();
+        let err = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], bound: vec![], allow_unsigned: false }).unwrap_err();
         assert!(err.to_string().contains("--trusted"), "{err}");
         assert!(!elsewhere.join("workers/mdplain").exists());
-        let r3 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { keys: vec![], allow_unsigned: true }).unwrap();
+        let r3 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         assert!(r3.warnings.iter().any(|w| w.contains("--trusted")), "{r3:?}");
         let r4 = i3cm_server::install::install_worker_for(&elsewhere, &signed, &cli, &cli).unwrap();
         assert!(r4.warnings.is_empty(), "{r4:?}");
@@ -3159,7 +3509,7 @@ fn workers_install_signed_and_preview_without_tools() {
         let mut rec: Value = serde_json::from_slice(&std::fs::read(bad.join("workers/mdplain/installed.json")).unwrap()).unwrap();
         rec["wasmSha256"] = json!(i3cm_wasm::worker::sha256_hex(&std::fs::read(bad.join("workers/mdplain/worker.wasm")).unwrap()));
         std::fs::write(bad.join("workers/mdplain/installed.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
-        let forged = Env::with_dir_trust(&cat, &db_url(), &bad, &Trust { keys: vec![key.clone()], allow_unsigned: false }).await;
+        let forged = Env::with_dir_trust(&cat, &db_url(), &bad, &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false }).await;
         let (_, w) = forged.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("differ from the installed package")), "{w}");
@@ -3167,13 +3517,13 @@ fn workers_install_signed_and_preview_without_tools() {
         // trust is checked at every load: with the key gone from the trust list, the worker
         // installed as trusted is not loaded on a production instance and is untrusted on a
         // development instance
-        let prod = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec!["00".repeat(32)], allow_unsigned: false }).await;
+        let prod = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false }).await;
         let (_, w) = prod.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("trust")), "{w}");
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "ocr-probe").cloned().unwrap();
         assert!(m["loadError"].as_str().is_some_and(|e| e.contains("unsigned")), "{w}");
-        let devk = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { keys: vec![], allow_unsigned: true }).await;
+        let devk = Env::with_dir_trust(&cat, &db_url(), &mods, &Trust { allow_unsigned: true, ..Default::default() }).await;
         let (_, w) = devk.get("/v1/workers").await;
         let m = w.as_array().unwrap().iter().find(|x| x["name"] == "mdplain").cloned().unwrap();
         assert_eq!((m["signature"]["signed"].as_bool(), m["signature"]["trusted"].as_bool(), m["loadError"].is_null()), (Some(true), Some(false), true), "{w}");
@@ -3734,7 +4084,7 @@ fn guardian_profiles_only_from_base() {
         let work = std::env::temp_dir().join(format!("i3cm-guard-test-{}", uuid::Uuid::new_v4()));
         let (pkg, _) = example_package(&work, "0.9.0");
         // a package whose catalog part brings a guardian profile, marked mandatory
-        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { keys: vec![], allow_unsigned: true }).unwrap().0;
+        let files = i3cm_server::install::verify_with(&std::fs::read(&pkg).unwrap(), None, &Trust { allow_unsigned: true, ..Default::default() }).unwrap().0;
         let mut part: Value = serde_json::from_slice(&files["module.json"]).unwrap();
         part["modules"][0]["mandatory"] = json!(true);
         part["modules"][0]["profiles"].as_array_mut().unwrap().push(json!({"name": "example:boss", "guardian": true, "includes": [], "rights": []}));
@@ -3743,7 +4093,7 @@ fn guardian_profiles_only_from_base() {
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let base = i3cm_server::default_catalog();
-        let e = install_with(&db, &base, &mods, &bad, &Trust { keys: vec![], allow_unsigned: true }).await.unwrap_err();
+        let e = install_with(&db, &base, &mods, &bad, &Trust { allow_unsigned: true, ..Default::default() }).await.unwrap_err();
         assert!(format!("{e:#}").contains("profile.guardian_not_allowed"), "{e:#}");
         assert!(!mods.join("example.json").exists(), "nothing written");
         // placed past the installer: left out at start, with a module that requires it; another
@@ -3871,14 +4221,15 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         // a profile of the module inc (not loaded) including base:admin, assigned to the first agent
         client.execute("INSERT INTO profile (tenant_id, name, guardian) VALUES ($1, 'inc:boss', false), ($1, 'old:boss', true) ON CONFLICT DO NOTHING", &[&t]).await.unwrap();
         client.execute("INSERT INTO profile_include (tenant_id, profile, includes) VALUES ($1, 'inc:boss', 'base:admin')", &[&t]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'inc:boss', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[0]]).await.unwrap();
+        let root = init.root_room;
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'inc:boss', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &ids[0], &root]).await.unwrap();
         // the second agent a carrier of the loaded module ok, assigned base:admin
         client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:agent', $2)", &[&t, &ids[1]]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &ids[1]]).await.unwrap();
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'base:admin', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &ids[1], &root]).await.unwrap();
         // the third agent a carrier of the module ok, member of a group assigned base:admin: the
         // group does not make the module carrier a guardian
         client.execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'ok', 'ok:helper', $2)", &[&t, &ids[2]]).await.unwrap();
-        client.execute("INSERT INTO assignment (tenant_id, id, profile, carrier, valid_from) VALUES ($1, $2, 'base:admin', $3, 1)", &[&t, &uuid::Uuid::new_v4(), &gid]).await.unwrap();
+        client.execute("INSERT INTO room_grant (tenant_id, assignment_id, profile, holder, room_id, profile_rooms) VALUES ($1, $2, 'base:admin', $3, $4, true)", &[&t, &uuid::Uuid::new_v4(), &gid, &root]).await.unwrap();
         // the hint of a module not loaded is shown to guardians only
         let guardian = |tok: String| {
             let http = http.clone();
@@ -3918,7 +4269,7 @@ fn a_container_keeps_an_earlier_installed_package() {
         // the later version (other contents) signed by another trusted key of the publisher
         let (v2, key2) = example_package_changed(&work.join("v2"), "1.0.1");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key1, key2], allow_unsigned: false };
+        let prod = Trust { keys: vec![key1, key2], bound: vec![], allow_unsigned: false };
         // container A installs 0.9.0 on its own modules volume
         let mods_a = work.join("modules-a");
         std::fs::create_dir_all(&mods_a).unwrap();
@@ -3943,7 +4294,7 @@ fn a_container_keeps_an_earlier_installed_package() {
         assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
         assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
         // the key no longer trusted: dropped all the same
-        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        let nokey = Trust { keys: vec![], bound: vec![], allow_unsigned: false };
         assert!(matches!(check(&mods_a, &nokey), Verdict::Drop(ref id, _) if id == "module.untrusted"));
         // A reports the package it loaded (version from the history), with the latest beside it
         let sha = |p: &std::path::Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
@@ -3983,7 +4334,7 @@ fn a_reinstall_under_another_version_updates_the_history() {
         let work = std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
         let (v1, key) = example_package(&work.join("v1"), "0.9.0");
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key], allow_unsigned: false };
+        let prod = Trust { keys: vec![key], bound: vec![], allow_unsigned: false };
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         install_with(&db, &base, &mods, &v1, &prod).await.unwrap();
@@ -4014,7 +4365,7 @@ fn module_packages_are_checked_at_every_start() {
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
         let base = i3cm_server::default_catalog();
-        let prod = Trust { keys: vec![key.clone()], allow_unsigned: false };
+        let prod = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: false };
         install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
         let installed = installed_packages(&db).await.unwrap();
         let (kp, ks) = kept_package(&mods, "example");
@@ -4025,13 +4376,13 @@ fn module_packages_are_checked_at_every_start() {
         let verified = |v: Verdict| matches!(v, Verdict::Verified(c) if c.wasm.is_some());
         assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
         // the key removed: production leaves the module out, the server starts with the rest
-        let nokey = Trust { keys: vec![], allow_unsigned: false };
+        let nokey = Trust { keys: vec![], bound: vec![], allow_unsigned: false };
         assert!(matches!(trust_check(&mods, None, &nokey, &installed)(&p, &bytes, &part), Verdict::Drop(ref id, _) if id == "module.untrusted"));
         let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &nokey, &installed)).unwrap();
         assert!(model.catalog.modules.iter().all(|m| m.name != "example") && model.not_loaded.iter().any(|n| n.name == "example" && n.error_id == "module.untrusted" && !n.fetch));
         assert!(model.catalog.modules.iter().any(|m| m.name == "base"));
         // development loads it marked untrusted; the key back, it loads trusted again
-        let dev = Trust { keys: vec![], allow_unsigned: true };
+        let dev = Trust { allow_unsigned: true, ..Default::default() };
         let model = load_model_checked(&base, Some(&mods), &trust_check(&mods, None, &dev, &installed)).unwrap();
         assert!(model.catalog.modules.iter().any(|m| m.name == "example") && model.untrusted == vec!["example".to_string()] && model.code.is_empty());
         assert!(verified(trust_check(&mods, None, &prod, &installed)(&p, &bytes, &part)));
@@ -4074,6 +4425,11 @@ fn module_packages_are_checked_at_every_start() {
         // the sources the installer placed belong to the module's files as well
         let st = Command::new("cp").arg("-r").arg(mods.join("src")).arg(&bundled).status().unwrap();
         assert!(st.success());
+        // and its UI files (the icons of its default views)
+        if mods.join("ui").is_dir() {
+            let st = Command::new("cp").arg("-r").arg(mods.join("ui")).arg(&bundled).status().unwrap();
+            assert!(st.success());
+        }
         std::fs::remove_file(&kp).unwrap();
         assert!(verified(trust_check(&mods, Some(&bundled), &nokey, &installed)(&p, &bytes, &part)));
         // the part named like a bundled module but with other bytes is not the bundle
@@ -4345,6 +4701,46 @@ fn scheduler_skips_a_module_waiting_for_its_lifecycle_hooks_without_failing() {
         c.execute("UPDATE module_version SET version='1.1.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
         e.rt.tick("one").await.unwrap();
         assert_eq!(e.notes().await.iter().filter(|n| *n == "held-run").count(), 1);
+    });
+}
+
+/// A generator of a module that is not active in the tenant is skipped, not failed: its
+/// occurrences are closed as `skipped`, no failure counted, no resting; once the module is
+/// active again, the next occurrence runs.
+#[test]
+fn scheduler_skips_an_inactive_module_without_failing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, g) = e.post("/v1/generators", json!({"rrule": "FREQ=HOURLY", "target": {"op": "example:addNote", "params": {"title": "inactive-run"}}})).await;
+        assert_eq!(code, 200, "{g}");
+        let gid = uuid::Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
+        // one pass while active: the module's schedules become generators
+        e.rt.tick("one").await.unwrap();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE generator SET since = now() - interval '3 hours' WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.unwrap();
+        let active = c.query("DELETE FROM module_active WHERE tenant_id=$1 AND name='example' RETURNING *", &[&e.tenant]).await.unwrap();
+        assert_eq!(active.len(), 1);
+        for _ in 0..4 {
+            e.rt.tick("one").await.unwrap();
+        }
+        let state: (String, i32) = c.query_one("SELECT state, failures FROM generator WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &gid]).await.map(|r| (r.get(0), r.get(1))).unwrap();
+        assert_eq!(state, ("active".to_string(), 0));
+        // the module's schedules are kept while it is inactive
+        let kept: i64 = c.query_one("SELECT count(*) FROM generator WHERE tenant_id=$1 AND module='example' AND name LIKE 'schedule:%'", &[&e.tenant]).await.unwrap().get(0);
+        let declared = e.store.model.catalog.modules.iter().find(|m| m.name == "example").unwrap().schedules.len() as i64;
+        assert_eq!(kept, declared);
+        assert!(!e.notes().await.iter().any(|n| n == "inactive-run"));
+        // the skipped occurrences are closed as such: none stays open to pile up
+        let open: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND done_at IS NULL", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert_eq!(open, 0);
+        let skipped: i64 = c.query_one("SELECT count(*) FROM generator_run WHERE tenant_id=$1 AND generator_id=$2 AND result='skipped'", &[&e.tenant, &gid]).await.unwrap().get(0);
+        assert!(skipped >= 1, "{skipped}");
+        // active again: the next occurrence runs
+        c.execute("INSERT INTO module_active (tenant_id, name) VALUES ($1, 'example')", &[&e.tenant]).await.unwrap();
+        c.execute("INSERT INTO generator_run (tenant_id, generator_id, due) VALUES ($1,$2, now() - interval '1 minute') ON CONFLICT DO NOTHING", &[&e.tenant, &gid]).await.unwrap();
+        e.rt.tick("one").await.unwrap();
+        assert_eq!(e.notes().await.iter().filter(|n| *n == "inactive-run").count(), 1);
     });
 }
 
@@ -5070,7 +5466,7 @@ fn modules_with_workers(tag: &str) -> PathBuf {
         .output()
         .unwrap();
     assert!(o.status.success());
-    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], allow_unsigned: true }).unwrap();
+    install_worker(&mods, &tooldir.join("ocr-probe-0.1.0.tar.gz"), &Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true }).unwrap();
     mods
 }
 
@@ -5240,7 +5636,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         w.cache_key = Some([7u8; 32]);
         w
     };
-    let trusted = Trust { keys: vec![key.clone()], allow_unsigned: true };
+    let trusted = Trust { keys: vec![key.clone()], bound: vec![], allow_unsigned: true };
     let load = |t: &i3cm_wasm::worker::WorkerTrust| i3cm_wasm::worker::Workers::load(&mods.join("workers"), t).unwrap();
     let cache = mods.join("workers/.cache");
     let files = |d: &Path| {
@@ -5346,7 +5742,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
         let saved = mods.join("cache-saved");
         std::fs::rename(&cache, &saved).unwrap();
         std::os::unix::fs::symlink(&real, &cache).unwrap();
-        let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+        let prod = Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false };
         drop(load(&with_key(&prod)));
         drop(load(&with_key(&trusted)));
         for v in &victims {
@@ -5357,7 +5753,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
     }
     // the key withdrawn on a production instance: the signed worker does not load and its file
     // goes at once (also the unsigned one's, which production refuses); the other engine's stays
-    let prod = Trust { keys: vec!["00".repeat(32)], allow_unsigned: false };
+    let prod = Trust { keys: vec!["00".repeat(32)], bound: vec![], allow_unsigned: false };
     let w = load(&with_key(&prod));
     assert!(w.list().iter().all(|x| !x["loadError"].is_null()), "{:?}", w.list());
     assert!(cwasm().is_empty(), "untrusted: removed at once: {:?}", files(&cache));
@@ -5410,6 +5806,532 @@ fn modules_built_against_wit_0_6_keep_running() {
         assert!(e.notes().await.contains(&"from 0.6".to_string()));
         let (code, v) = e.op("dataCall", json!({"op": "example:noteData"})).await;
         assert_eq!(code, 400, "the 0.6 build has no call-data: {v}");
+    });
+}
+
+/// The example component built against WIT `i3cm:module@0.9.0` (once per test run).
+fn v09_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v09", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.9.0".len()).any(|w| w == b"i3cm:module/host@0.9.0"), "built against 0.9.0");
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.9.0.
+async fn v09_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v09-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v09_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Components built against WIT `i3cm:module@0.9.0` search with the rights of their handle; the
+/// index holds committed writes, so an order does not find what it wrote itself.
+#[test]
+fn modules_built_against_wit_0_9_search_committed_objects() {
+    rt().block_on(async {
+        let e = v09_env().await;
+        e.activate().await;
+        let (code, v) = e.op("searchAfterWrite", json!({"title": "zebrafinch"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["found"]["total"], 0, "not within the order: {v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("search", json!({"q": "zebrafinch"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["hits"][0]["id"].as_str(), Some(id.as_str()), "{v}");
+        let (code, v) = e.op("search", json!({"q": "zebrafinch", "limit": 0})).await;
+        assert!(code >= 400 && v.to_string().contains("value.out_of_range"), "{code} {v}");
+    });
+}
+
+/// Settings per person and module are objects in the person's own room: the person reads and
+/// writes them through the shorthand routes, the object API, lists and the mount; nobody else
+/// reaches them, not the tenant administrator either. The room holds only settings, one object
+/// per module; assignments there are the kernel's, and nothing crosses its boundary.
+#[test]
+fn settings_are_the_persons_own_objects() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (p1, t1) = person(&e, &format!("set-a-{n}"), &[]).await;
+        let (_p2, t2) = person(&e, &format!("set-b-{n}"), &[]).await;
+        // before the first write: version 0 and the type's defaults
+        let (code, all) = call(&e, Method::GET, &t1, "/v1/settings", None).await;
+        assert_eq!(code, 200, "{all}");
+        let entry = all.as_array().unwrap().iter().find(|x| x["module"] == "example").cloned().unwrap();
+        assert_eq!((entry["type"].as_str(), entry["version"].as_i64(), entry["id"].is_null()), (Some("example:Settings"), Some(0), true), "{entry}");
+        assert_eq!(entry["values"], json!({}));
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/nothing", None).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("settings.no_type")), "{v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/nothing", Some(json!({"values": {}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("settings.no_type")), "{v}");
+        // the first write makes the room and the object, the second is a second version
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let room = v["room"].as_str().unwrap().to_string();
+        let first = v["version"].as_i64().unwrap();
+        assert!(first > 0, "{v}");
+        assert_eq!(v["values"]["notify"], true, "{v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"signature": "Kind regards"}, "expectVersion": first}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["id"].as_str(), Some(id.as_str()), "the same object: {v}");
+        assert!(v["version"].as_i64().unwrap() > first, "{v}");
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("Kind regards")), "{v}");
+        let (code, h) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}/versions"), None).await;
+        assert_eq!(code, 200, "the person reads the history: {h}");
+        // a value that does not fit the type, an old version
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}, "expectVersion": first}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        // the same object through the object API, an order, the list of its type and the mount
+        let (code, v) = call(&e, Method::GET, &t1, &format!("/v1/objects/{id}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": false}}}]}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
+        assert_eq!((code, v["values"]["notify"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = call(&e, Method::GET, &t1, "/v1/types/example:Settings/objects", None).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&id), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+        assert_eq!((code, v["status"].as_i64()), (200, Some(0)), "{v}");
+        // one object per module, only settings in the room
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Settings": {}}}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.exists")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "room": room, "types": {"example:Note": {"title": "mine"}}}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("personal.type_not_allowed")), "{v}");
+        // nobody else: another person, the tenant administrator (a guardian)
+        for (who, token) in [("another person", t2.as_str()), ("the administrator", e.token.as_str())] {
+            let (code, v) = call(&e, Method::GET, token, &format!("/v1/objects/{id}"), None).await;
+            assert_eq!(code, 404, "{who}: {v}");
+            let (code, v) = call(&e, Method::POST, token, "/v1/orders", Some(json!({"ops": [{"op": "update", "id": id, "types": {"example:Settings": {"notify": true}}}]}))).await;
+            assert!((400..500).contains(&code), "{who}: {code} {v}");
+            let (code, v) = call(&e, Method::GET, token, "/v1/types/example:Settings/objects", None).await;
+            assert!(code != 200 || !v.to_string().contains(&id), "{who}: {v}");
+            let (code, v) = call(&e, Method::POST, token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", format!("/_id/{id}")]}))).await;
+            assert!(code != 200 || v["status"] != 0, "{who}: {v}");
+            let (code, v) = call(&e, Method::GET, token, "/v1/settings/example", None).await;
+            assert_eq!(code, 200, "{v}");
+            assert_ne!(v["id"].as_str(), Some(id.as_str()), "{who} has settings of their own: {v}");
+        }
+        let (code, v) = e.get("/v1/park/base/objects").await;
+        assert!(code != 200 || !v.to_string().contains(&id), "{v}");
+        // the administrator (a guardian) finds their own settings like anyone else: by id, in
+        // lists of the type, with a filter and in the mount
+        let ls = |token: String| {
+            let e = &e;
+            async move { call(e, Method::POST, &token, "/v1/tools/exec", Some(json!({"cwd": "/", "argv": ["ls", "/_type/example:Settings"]}))).await }
+        };
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["stdout"].as_str().map(str::trim), Some(""), "none yet: {v}");
+        let (code, v) = call(&e, Method::PUT, &e.token, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/types/example:Settings/objects").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own) && !v.to_string().contains(&id), "{v}");
+        let (code, v) = e.get("/v1/types/example:Settings/objects?where=notify%20%3D%20true").await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&own), "{v}");
+        let (code, v) = ls(e.token.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!v["stdout"].as_str().unwrap_or_default().trim().is_empty(), "{v}");
+        // assignments there are the kernel's; nothing crosses the boundary
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:writer", "carrier": p1, "room": room})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "someone else learns nothing of the room: {v}");
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "base:self", "carrier": p1})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "outside"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "place", "id": note, "room": room}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let ex_room = rooms["example"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "place", "id": id, "room": ex_room}]}))).await;
+        assert!(code >= 400, "{v}");
+        let c = e.store.client().await.unwrap();
+        let placed: i64 = c
+            .query_one("SELECT count(*) FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(&id).unwrap()])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(placed, 1, "the settings lie only in the person's room");
+        // agents and drones have no settings
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("set-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dtoken = d["token"]["token"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::GET, &dtoken, "/v1/settings", None).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_person")), "{v}");
+        let (code, v) = call(&e, Method::PUT, &dtoken, "/v1/settings/example", Some(json!({"values": {}}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_person")), "{v}");
+        // the room and the settings end with the account
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p1}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        assert_eq!(rooms, 1, "kept until the account is purged");
+        for gone in [&id, &room] {
+            let live: i64 = c
+                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(live, 0, "{gone} ended with the account");
+        }
+        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        assert_eq!(grants, 0, "the assignment of base:self ended too");
+        assert!(e.store.room_grant_mismatches(e.tenant).await.unwrap().is_empty());
+        // purging the account takes the room and everything that lay there along
+        let tname: String = c.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let r = e.store.purge_object(&tname, uuid::Uuid::parse_str(&p1).unwrap(), Some(&tname), "test").await.unwrap();
+        let ids = r["purged"]["ids"].to_string();
+        assert!(ids.contains(&id) && ids.contains(&room), "{r}");
+        for gone in [&p1, &id, &room] {
+            let n: i64 = c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()]).await.unwrap().get(0);
+            assert_eq!(n, 0, "{gone} purged");
+        }
+        let rooms: i64 = c.query_one("SELECT count(*) FROM person_room WHERE tenant_id=$1 AND account=$2", &[&e.tenant, &uuid::Uuid::parse_str(&p1).unwrap()]).await.unwrap().get(0);
+        assert_eq!(rooms, 0);
+    });
+}
+
+/// `PUT /v1/settings/{module}` is one transaction: a refused write leaves no room behind. Two
+/// first writes at once make one object (the second updates it, or answers `version.changed`
+/// when it expected version 0). Named values change, the others stay; `null` clears one.
+#[test]
+fn writing_settings_is_one_transaction_and_takes_turns() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("put-a-{n}"), &[]).await;
+        let room = |token: String| {
+            let e = &e;
+            async move { call(e, Method::GET, &token, "/v1/settings/example", None).await.1["room"].clone() }
+        };
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": "yes"}}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        assert!(room(t1.clone()).await.is_null(), "a refused first write leaves no room");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}, "expectVersion": 5}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+        assert!(room(t1.clone()).await.is_null());
+        // two first writes at once
+        let put = |token: String, body: Value| {
+            let e = &e;
+            async move { call(e, Method::PUT, &token, "/v1/settings/example", Some(body)).await }
+        };
+        let (a, b) = tokio::join!(put(t1.clone(), json!({"values": {"notify": true}})), put(t1.clone(), json!({"values": {"signature": "s"}})));
+        assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
+        assert_eq!(a.1["id"], b.1["id"], "one object");
+        let (_, v) = call(&e, Method::GET, &t1, "/v1/settings/example", None).await;
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"]["signature"]["content"].as_str()), (Some(true), Some("s")), "both writes kept: {v}");
+        // null clears a value, the others stay
+        let (code, v) = put(t1.clone(), json!({"values": {"signature": null}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["values"]["notify"].as_bool(), v["values"].get("signature").is_none_or(Value::is_null)), (Some(true), true), "{v}");
+        let (_, t2) = person(&e, &format!("put-b-{n}"), &[]).await;
+        let (a, b) = tokio::join!(put(t2.clone(), json!({"values": {"notify": true}, "expectVersion": 0})), put(t2.clone(), json!({"values": {"notify": false}, "expectVersion": 0})));
+        let mut codes = [(a.0, a.1["error_id"].as_str().map(str::to_string)), (b.0, b.1["error_id"].as_str().map(str::to_string))];
+        codes.sort();
+        assert_eq!(codes, [(200, None), (409, Some("version.changed".to_string()))], "{a:?} {b:?}");
+    });
+}
+
+/// Catalog with a second module that has settings and no code, hooks of the example module on
+/// settings (a filter on the second module's type, a type hook on every module's settings), an
+/// account that can be a part of a label, and settings and notes that can be parts of each other.
+fn settings_catalog() -> PathBuf {
+    catalog_variant("settings", |cat| {
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [], "operations": [],
+            "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:secondOn", "type": "second:Settings", "where": "flag = true"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@secondOn", "on": "enter", "op": "peekSettings", "phase": "after"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
+            "target": {"type": "example:Label", "end": "unitMembers", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Settings.whole", "holder": {"type": "example:Settings", "end": "whole", "min": 0, "max": 1},
+            "target": {"type": "example:Note", "end": "settingsParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Note.ofSettings", "holder": {"type": "example:Note", "end": "ofSettings", "min": 0, "max": 1},
+            "target": {"type": "example:Settings", "end": "noteParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+    })
+}
+
+fn settings_db() -> String {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| db_named("settings_test")).clone()
+}
+
+/// Module code sees a person's settings only of its own module: hooks of other modules do not run
+/// on them, and a handle of another module cannot read them, not even in the person's own request.
+/// Parts do not carry settings out of the person's room nor objects into it. Deleting an account
+/// that is a part of something ends its room and settings as well.
+#[test]
+fn settings_stay_with_their_module_their_room_and_their_account() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::with_catalog(&settings_catalog(), &settings_db()).await;
+        e.activate().await;
+        let n = rand_u128();
+        let (p1, t1) = person(&e, &format!("iso-a-{n}"), &["example:writer"]).await;
+        // the second module's settings: the example module's hooks do not run on them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": true}}))).await;
+        assert_eq!(code, 200, "the filter hook of another module did not run: {v}");
+        let second = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/second", Some(json!({"values": {"flag": false}}))).await;
+        assert_eq!(code, 200, "the type hook of another module did not run: {v}");
+        // the example module's own: its hook runs and reads them
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": false}}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["read"].as_bool()), (400, Some("example.hook_ran"), Some(true)), "{v}");
+        // an operation of the example module, in the person's own request
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": own}))).await;
+        assert_eq!(code, 200, "its own module's settings: {v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/peekSettings", Some(json!({"id": second}))).await;
+        assert!((400..500).contains(&code), "another module's settings: {code} {v}");
+        // parts cross no boundary: settings into the tree, a note into the person's room
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "a whole"}}}]}))).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Settings.whole", "from": own, "to": note}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [{"op": "link", "reference": "example:Note.ofSettings", "from": note, "to": own}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("room.park_boundary")), "{v}");
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/orders", Some(json!({"ops": [
+            {"op": "create", "ref": "m", "types": {"example:Note": {"title": "new part"}}},
+            {"op": "link", "reference": "example:Note.ofSettings", "from": "m", "to": own}]}))).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        // an account that is a part of a label ends with it, its room and settings too
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("unit-{n}")}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let label = v["created"]["l"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:PersonAccount.unit", "from": p1, "to": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = call(&e, Method::GET, &t1, "/v1/settings/example", None).await.1["room"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        for gone in [&p1, &own, &second, &room] {
+            let live: i64 = c
+                .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&e.tenant, &uuid::Uuid::parse_str(gone).unwrap()])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(live, 0, "{gone} ended with the label");
+        }
+        let grants: i64 = c.query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &uuid::Uuid::parse_str(&room).unwrap()]).await.unwrap().get(0);
+        assert_eq!(grants, 0);
+    });
+}
+
+/// The configuration of a module: one live object per tenant, also when two orders create it at
+/// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
+/// ends with the scheme object. The module list and the catalog name the start color.
+#[test]
+fn the_module_configuration_is_one_object_per_tenant() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let create = json!({"ops": [{"op": "create", "ref": "c", "room": room, "types": {"example:Config": {"greeting": "hello"}}}]});
+        let (code, v) = e.get("/v1/modules/example/config").await;
+        assert_eq!(code, 404, "none yet: {v}");
+        // two at once: exactly one gets through
+        let (a, b) = tokio::join!(e.post("/v1/orders", create.clone()), e.post("/v1/orders", create.clone()));
+        let ok: Vec<&(u16, Value)> = [&a, &b].into_iter().filter(|r| r.0 == 200).collect();
+        assert_eq!(ok.len(), 1, "{a:?} {b:?}");
+        let refused = if a.0 == 200 { &b } else { &a };
+        assert_eq!((refused.0, refused.1["error_id"].as_str()), (409, Some("config.exists")), "{refused:?}");
+        let cid = ok[0].1["created"]["c"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", create.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("config.exists")), "{v}");
+        // read by who may read it, 404 for everyone else
+        let (code, v) = e.get("/v1/modules/example/config").await;
+        assert_eq!((code, v["id"].as_str()), (200, Some(cid.as_str())), "{v}");
+        let n = rand_u128();
+        let (_, nobody) = person(&e, &format!("cfg-none-{n}"), &[]).await;
+        let (code, v) = call(&e, Method::GET, &nobody, "/v1/modules/example/config", None).await;
+        assert_eq!(code, 404, "{v}");
+        let (code, v) = e.get("/v1/modules/nothing/config").await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("config.no_type")), "{v}");
+        // the color scheme: a label will do, a note is refused by the module's hook
+        let (code, v) = e.post("/v1/orders", json!({"ops": [
+            {"op": "create", "ref": "l", "types": {"example:Label": {"code": format!("scheme-{n}")}}},
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "not a scheme"}}}
+        ]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (label, note) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let link = |to: &str| json!({"ops": [{"op": "link", "reference": "base:ModuleConfig.colorScheme", "from": cid, "to": to}]});
+        let (code, v) = e.post("/v1/orders", link(&note)).await;
+        assert_eq!(v["error_id"].as_str(), Some("example.bad_scheme"), "{code} {v}");
+        let (code, v) = e.post("/v1/orders", link(&label)).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.to_string().contains(&label), "{v}");
+        // the scheme object goes, the link ends; the configuration stays
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!v.to_string().contains(&label), "{v}");
+        let (code, _) = e.get("/v1/modules/example/config").await;
+        assert_eq!(code, 200);
+        // the start color, the types of settings and configuration
+        let (code, list) = e.get("/v1/modules").await;
+        assert_eq!(code, 200, "{list}");
+        let ex = list.as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
+        assert_eq!(ex["color"], json!({"start": 7}), "{ex}");
+        assert_eq!((ex["settingsType"].as_str(), ex["configType"].as_str()), (Some("example:Settings"), Some("example:Config")), "{ex}");
+        let base = list.as_array().unwrap().iter().find(|m| m["name"] == "base").unwrap();
+        assert_eq!(base["color"], json!({"start": 0}), "no start given: 0");
+        let (_, cat) = e.get("/v1/catalog").await;
+        let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
+        assert_eq!(ex["color"], json!({"start": 7}));
+        let (_, profiles) = e.get("/v1/profiles").await;
+        let own = profiles.as_array().unwrap().iter().find(|p| p["name"] == "base:self").unwrap();
+        assert_eq!(own["assign"], "data", "{own}");
+    });
+}
+
+/// The server's checker refuses a module with two subtypes of the settings or the configuration.
+#[test]
+fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
+    for (base, id) in [("base:PersonSettings", "settings.multiple"), ("base:ModuleConfig", "config.multiple")] {
+        let p = catalog_variant(&format!("two-{id}"), |cat| {
+            let types = cat["types"].as_array_mut().unwrap();
+            let mut t = types.iter().find(|t| t["name"] == "example:Note").unwrap().clone();
+            t["name"] = json!("example:Second");
+            t["local"] = json!("Second");
+            t["extends"] = json!(base);
+            t["attributes"] = json!([]);
+            types.push(t);
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(id), "{base}: {e}");
+    }
+}
+
+/// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
+fn v10_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success());
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.10.0".len()).any(|w| w == b"i3cm:module/host@0.10.0"), "built against 0.10.0");
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.10.0.
+async fn v10_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v10-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v10_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Module code reads the settings of the person who asks with `person-settings` (0.10.0), for its
+/// own module: version 0 and `{}` before the first write, what the person wrote after it. A
+/// carrier after `impersonate` and a drone get `settings.not_person`.
+#[test]
+fn module_code_reads_the_settings_of_the_person_who_asks() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v10_env().await;
+        e.activate().await;
+        let n = rand_u128();
+        let (_, t1) = person(&e, &format!("code-a-{n}"), &["example:writer"]).await;
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let s = &v["settings"];
+        assert_eq!((s["module"].as_str(), s["type"].as_str(), s["version"].as_i64(), s["id"].is_null()), (Some("example"), Some("example:Settings"), Some(0), true), "{v}");
+        assert_eq!(s["values"], json!({}), "{v}");
+        assert!(s.get("room").is_none(), "{v}");
+        assert_eq!(v["asSystem"], "settings.not_person", "the module's carrier: {v}");
+        let (code, v) = call(&e, Method::PUT, &t1, "/v1/settings/example", Some(json!({"values": {"notify": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (id, version) = (v["id"].clone(), v["version"].clone());
+        let (code, v) = call(&e, Method::POST, &t1, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["settings"]["id"], &v["settings"]["version"], &v["settings"]["values"]["notify"]), (&id, &version, &json!(true)), "{v}");
+        let (code, d) = e.post("/v1/drones", json!({"name": format!("code-drone-{n}"), "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (code, v) = call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+    });
+}
+
+/// Components built against WIT `i3cm:module@0.10.0` render QR codes (the same SVG as
+/// `POST /v1/qr`, the same errors) and pass a fallback room to `may`: an id, or the path of a
+/// room of the module.
+#[test]
+fn modules_built_against_wit_0_10_render_qr_codes_and_pass_a_fallback_to_may() {
+    rt().block_on(async {
+        let e = v10_env().await;
+        e.activate().await;
+        let giro = json!({"girocode": {"name": "Red Cross of Belgium", "iban": "BE72000000001616", "bic": "BPOTBEB1", "amount": "1.00", "purpose": "CHAR", "remittance": "Urgency fund"}});
+        let (code, v) = e.op("qr", giro.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let expected = i3cm_core::qr::render(&serde_json::from_value(giro).unwrap()).unwrap().svg;
+        assert_eq!(v["svg"].as_str(), Some(expected.as_str()), "{v}");
+        let (code, v) = e.op("qr", json!({"girocode": {"name": "X", "iban": "BE72000000001617"}})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_iban"), "{code} {v}");
+        let (code, v) = e.op("qr", json!({"text": "hello", "ecLevel": "Z"})).await;
+        assert!(code >= 400 && v.to_string().contains("qr.bad_ec_level"), "{code} {v}");
+        let (code, v) = e.op("addNote", json!({"title": "model"})).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "beside the model: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "example"})).await;
+        assert_eq!((code, v["may"].as_bool()), (200, Some(true)), "a room of the module as fallback: {v}");
+        let (code, v) = e.op("may", json!({"id": id, "art": "create@example:Note", "fallback": "no/such/room"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        // the search of 0.9 is still there
+        let (code, v) = e.op("search", json!({"q": "model"})).await;
+        assert_eq!(code, 200, "{v}");
     });
 }
 
@@ -5643,4 +6565,296 @@ fn a_package_with_conditions_is_left_out_at_start() {
     assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
     assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
     assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
+}
+
+/// Frozen objects and module code: an object created with an `@autoFreeze` type is frozen at
+/// the end of the creating order (here the templates the activation sets up), still writable
+/// within it; an `upgrade` hook writing a frozen object does not fail, the write is left out
+/// and the sync reports it per type as `frozenSkipped`; a `freeze` hook in the phase `commit`
+/// refuses on the end state of the order. A new version of a module lists the parts whose
+/// whole's rights now reach them (`partsWidened`).
+#[test]
+fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("autofreeze", |cat| {
+            for t in cat["types"].as_array_mut().unwrap() {
+                if t["name"] == "example:Template" {
+                    t["autoFreeze"] = json!(true);
+                }
+            }
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.retain(|h| !(h["type"] == "example:Note" && h["phase"] == "commit"));
+            hooks.push(json!({"type": "example:Note", "on": "freeze", "phase": "commit", "op": "checkAtEnd"}));
+            // a before hook of the update the upgrade hook leaves out: undone with it
+            hooks.push(json!({"type": "example:Template", "on": "update", "phase": "before", "op": "echo"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let template = |purpose: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/types/example:Template/objects?attr=purpose&eq={purpose}")).await;
+                assert_eq!(code, 200, "{v}");
+                let id = v[0]["id"].as_str().unwrap().to_string();
+                let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+                o
+            }
+        };
+        let log = template("setup-log").await;
+        assert_eq!(log["frozen"], json!(true), "frozen at the end of the activation: {log}");
+        let log_title = |o: &Value| o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Template").map(|p| p["attributes"]["title"].clone()).unwrap_or(Value::Null);
+        assert_eq!(log_title(&log), json!("activate - -> 1.1.0"));
+        // written within the creating order, frozen after it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "t", "types": {"example:Template": {"purpose": "mine", "title": "a"}}}, {"op": "update", "id": "t", "types": {"example:Template": {"title": "b"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let mine = v["created"]["t"].as_str().unwrap().to_string();
+        let (_, o) = e.get(&format!("/v1/objects/{mine}")).await;
+        assert_eq!((o["frozen"].clone(), log_title(&o)), (json!(true), json!("b")), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": mine, "types": {"example:Template": {"title": "c"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.frozen")), "{v}");
+
+        // an upgrade: the hook's write of the frozen log is left out and counted, with its
+        // before hook (whose run leaves no line in the audit trail)
+        let c = e.store.client().await.unwrap();
+        let echoes = || {
+            let c = &c;
+            let t = e.tenant;
+            async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND module='example' AND function='echo'", &[&t]).await.unwrap().get::<_, i64>(0) }
+        };
+        let echoes_before = echoes().await;
+        assert!(echoes_before > 0, "the before hook ran for the update in the order above");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.frozen_skipped.get("example:Template"), Some(&1), "{s:?}");
+        assert_eq!(log_title(&template("setup-log").await), json!("activate - -> 1.1.0"), "the frozen object kept its data");
+        assert_eq!(echoes().await, echoes_before, "the before hook of the skipped update left nothing");
+        assert!(s.parts_widened.iter().any(|p| p == &json!({"part": "example:Doc", "end": "note", "whole": "example:Note", "reference": "example:Doc.note"})), "{s:?}");
+        // in any other order it stays the error (above); a sync without a new version lists nothing
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.frozen_skipped.is_empty() && s.parts_widened.is_empty(), "{s:?}");
+
+        // a freeze hook in the phase commit refuses on the end state
+        let note = |title: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.post("/v1/objects", json!({"types": {"example:Note": {"title": title, "status": "open"}}})).await;
+                assert_eq!(code, 200, "{v}");
+                v["created"]["new"].as_str().unwrap().to_string()
+            }
+        };
+        let veto = note("veto").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": veto}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "{v}");
+        let fine = note("fine").await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}, {"op": "update", "id": fine, "types": {"example:Note": {"title": "now a veto"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "written after the freeze, seen by the commit hook: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(false), "{o}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "freeze", "id": fine}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
+        assert_eq!(o["frozen"], json!(true), "{o}");
+    });
+}
+
+/// The public ed25519 key of i3cm-org built into the server.
+const I3CM_ORG_KEY: &str = "5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0";
+
+/// The built-in key file holds exactly the key of i3cm-org, a valid ed25519 public key.
+#[test]
+fn built_in_key_is_the_key_of_i3cm_org() {
+    use i3cm_server::install::Trust;
+    assert_eq!(Trust::builtin(), vec![I3CM_ORG_KEY.to_string()]);
+    let bytes: [u8; 32] = hex::decode(I3CM_ORG_KEY).unwrap().try_into().unwrap();
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&bytes).is_ok(), "a valid ed25519 point");
+    // operator keys (command line, list, file) add to it, never replace it
+    let shipped = std::fs::read_to_string(root().join("deploy/keys/i3cm-org.pub")).unwrap();
+    let own = "11".repeat(32);
+    for t in [Trust::build(&shipped, std::slice::from_ref(&own), "", None, false), Trust::build(&shipped, &[], &own, None, false), Trust::build(&shipped, &[], "", Some(&format!("{own}\n")), false)] {
+        assert_eq!(t.keys.len(), 2, "{:?}", t.keys);
+        assert!(t.keys.contains(&I3CM_ORG_KEY.to_string()) && t.keys.contains(&own));
+    }
+}
+
+/// `I3CM_ALLOW_DEVELOPMENT` allows development tenants only; unsigned packages also need
+/// `I3CM_ALLOW_UNSIGNED_PACKAGES`, which alone stops every command (the start included).
+#[test]
+fn unsigned_packages_need_both_switches() {
+    use i3cm_server::install::unsigned_switches;
+    assert!(!unsigned_switches(false, false).unwrap());
+    assert!(!unsigned_switches(true, false).unwrap(), "development alone: no unsigned packages");
+    assert!(unsigned_switches(true, true).unwrap());
+    let e = unsigned_switches(false, true).unwrap_err();
+    assert!(format!("{e:#}").contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{e:#}");
+    let (_, _, _, unsigned) = worker_packages().clone();
+    let unsigned = unsigned.to_str().unwrap().to_string();
+    let mods = std::env::temp_dir().join(format!("i3cm-switches-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mods).unwrap();
+    let run = |envs: &[(&str, &str)], args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_i3cm-server"))
+            .args(args)
+            .env_remove("I3CM_ALLOW_DEVELOPMENT")
+            .env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES")
+            .env_remove("I3CM_TRUSTED_KEYS")
+            .env_remove("I3CM_TRUSTED_KEYS_FILE")
+            .env("I3CM_MODULES_DIR", &mods)
+            // never reached: the package is refused before the database is opened
+            .env("I3CM_DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none")
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let stderr = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).to_string();
+    let dev = [("I3CM_ALLOW_DEVELOPMENT", "true")];
+    let both = [("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")];
+    // the second switch alone: the start stops with a message, as does any other command
+    for args in [&["serve"][..], &["worker", "install", &unsigned][..]] {
+        let o = run(&[("I3CM_ALLOW_UNSIGNED_PACKAGES", "true")], args);
+        assert!(!o.status.success(), "{o:?}");
+        assert!(stderr(&o).contains("needs I3CM_ALLOW_DEVELOPMENT=true"), "{}", stderr(&o));
+    }
+    // a malformed value of the second switch stops it too
+    let o = run(&[("I3CM_ALLOW_DEVELOPMENT", "true"), ("I3CM_ALLOW_UNSIGNED_PACKAGES", "maybe")], &["serve"]);
+    assert!(!o.status.success() && stderr(&o).contains("not a yes/no value"), "{}", stderr(&o));
+    // development alone: an unsigned worker package is refused, the message names the switch
+    let o = run(&dev, &["worker", "install", &unsigned]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    assert!(!mods.join("workers/mdplain").exists());
+    // development alone: an unsigned module package (no .sig beside it) is refused as well
+    let fake = mods.join("example-0.1.0.tar.gz");
+    std::fs::write(&fake, b"not even a package").unwrap();
+    let o = run(&dev, &["module", "install", fake.to_str().unwrap()]);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // without any switch: the same
+    let o = run(&[], &["worker", "install", &unsigned]);
+    assert!(!o.status.success() && stderr(&o).contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{}", stderr(&o));
+    // both: the unsigned worker installs, with a warning
+    let o = run(&both, &["worker", "install", &unsigned]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("I3CM_ALLOW_UNSIGNED_PACKAGES"))), "{v}");
+    assert!(mods.join("workers/mdplain").is_dir());
+}
+
+/// The second start takes the module code from the precompile cache (`<modules dir>/.cache`),
+/// a damaged cache file is compiled again and replaced, two runtimes (containers) on one modules
+/// directory share the files.
+#[test]
+fn module_code_is_precompiled_once() {
+    rt().block_on(async {
+        let (cat, src) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-precompile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(src.join("example.wasm"), dir.join("example.wasm")).unwrap();
+        let trust = i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() };
+        let cache = dir.join(".cache");
+        let cwasm = || {
+            let mut v: Vec<String> = std::fs::read_dir(&cache).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".cwasm")).collect()).unwrap_or_default();
+            v.sort();
+            v
+        };
+        let store = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let first = i3cm_server::runtime_with(&store, &dir, &trust).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(first.modules_compiled(), 1, "compiled at the first start");
+        let files = cwasm();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(dir.join("example.wasm")).unwrap()));
+        assert!(files[0].starts_with(&format!("{sha}-")), "named after the code's sha256: {files:?}");
+        // a second container on the same directory and database (another store, same key)
+        let other = Store::connect(&db_url(), i3cm_server::load_catalog(&cat).unwrap(), 4).await.unwrap();
+        let started = std::time::Instant::now();
+        let second = i3cm_server::runtime_with(&other, &dir, &trust).unwrap();
+        let warm = started.elapsed();
+        assert_eq!(second.modules_compiled(), 0, "the second start loads from the cache");
+        eprintln!("module code: compiled {cold:?}, precompiled {warm:?}");
+        assert_eq!(cwasm(), files, "the same file, shared");
+        // a damaged file: compiled again, replaced, then a hit again
+        let f = cache.join(&files[0]);
+        let mut b = std::fs::read(&f).unwrap();
+        let n = b.len();
+        b[n / 2] ^= 0xff;
+        std::fs::write(&f, &b).unwrap();
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 1, "the damaged file is compiled again");
+        assert_eq!(i3cm_server::runtime_with(&store, &dir, &trust).unwrap().modules_compiled(), 0);
+        drop((first, second));
+    });
+}
+
+/// With `I3CM_ALLOW_DEVELOPMENT` alone the operator route refuses a module package without a
+/// trusted signature and names the second switch; with both switches a real module package
+/// without a signature, and one signed by a key nobody trusts, install with a warning.
+#[test]
+fn operator_route_and_module_install_follow_both_switches() {
+    rt().block_on(async {
+        use i3cm_server::install::{install_with, unsigned_switches, Trust};
+        let (_, _) = example();
+        let db = db_named("pkg_switches");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-pkg-switches-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let pack = root.join("tools/typecat/pack.mjs");
+        // a key nobody trusts
+        let out = Command::new("node").arg(&pack).arg("keygen").arg(&work).output().unwrap();
+        assert!(out.status.success());
+        let wasm = root.join("examples/example-module/ops/target/wasm32-wasip2/release/i3cm_example_module.wasm");
+        let build = |out: &str, signed: bool| {
+            let mut c = Command::new("node");
+            c.arg(&pack).arg(root.join("types")).arg(root.join("examples/example-module")).arg("--wasm").arg(&wasm).args(["--version", "0.6.0", "--out"]).arg(work.join(out)).env_remove("I3CM_SIGNING_KEY");
+            if signed {
+                c.arg("--key").arg(work.join("signing.pem"));
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            work.join(out).join("example-0.6.0.tar.gz")
+        };
+        let foreign = build("foreign", true);
+        let unsigned = build("unsigned", false);
+        assert!(!std::path::PathBuf::from(format!("{}.sig", unsigned.display())).exists());
+        let base = i3cm_server::default_catalog();
+        let shipped = std::fs::read_to_string(root.join("deploy/keys/i3cm-org.pub")).unwrap();
+        // the operator route on an instance with the development switch alone
+        let dev_only = Trust::build(&shipped, &[], "", None, unsigned_switches(true, false).unwrap());
+        assert!(!dev_only.allow_unsigned);
+        let entry: Value = serde_json::from_slice(&std::fs::read(work.join("foreign/example-0.6.0.json")).unwrap()).unwrap();
+        let reg = work.join("registry.json");
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": foreign.display().to_string(), "signature": format!("{}.sig", foreign.display())
+        }]}).to_string()).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let store = Store::connect(&db, i3cm_server::load_catalog(&base).unwrap(), 4).await.unwrap();
+        let op = i3cm_server::Operator { token: "x".repeat(40), db_url: db.clone(), catalog: base.clone(), modules_dir: mods.clone(), registry: Some(reg.display().to_string()), trust: dev_only.clone(), reload_trust: false };
+        let (addr, _t) = i3cm_server::serve_full(store, None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new().post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let body = r.text().await.unwrap();
+        assert_ne!(code, 200, "{body}");
+        assert!(body.contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{body}");
+        assert!(!mods.join("example.wasm").exists());
+        // the command line's way, development alone: both refused, the switch named
+        for pkg in [&foreign, &unsigned] {
+            let e = install_with(&db, &base, &mods, pkg, &dev_only).await.unwrap_err();
+            assert!(format!("{e:#}").contains("I3CM_ALLOW_UNSIGNED_PACKAGES=true"), "{e:#}");
+        }
+        // both switches: the unsigned package installs, with a warning, and so does the foreign one
+        let both = Trust::build(&shipped, &[], "", None, unsigned_switches(true, true).unwrap());
+        let r = install_with(&db, &base, &mods, &unsigned, &both).await.unwrap();
+        assert_eq!(r.module, "example");
+        assert!(r.warnings.iter().any(|w| w.contains("I3CM_ALLOW_UNSIGNED_PACKAGES")), "{:?}", r.warnings);
+        assert!(mods.join("example.wasm").exists() && mods.join("example.json").exists());
+        let mods2 = work.join("modules2");
+        std::fs::create_dir_all(&mods2).unwrap();
+        let r = install_with(&db_named("pkg_switches2"), &base, &mods2, &foreign, &both).await.unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("does not match any trusted key")), "{:?}", r.warnings);
+    });
 }

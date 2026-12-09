@@ -3,13 +3,24 @@
 ## Tokens from the command line
 
 ```sh
-i3cm-server create-token <tenant> <login> [--ttl <days>]
+i3cm-server create-token <tenant> <login> [--ttl <days>] [--label <label>] [--out <file>] [--json]
 ```
 
-prints a token and its expiry (default 90 days, at most 365). Tenant administrators issue and revoke
+prints a token on stdout and its expiry and id (`id: …`) on stderr (default lifetime 90 days, at
+most 365). `--label` names the token (at most 200 characters, default `command line`). With `--out`
+the token goes into a new file with mode 0600 and the output names only its id, expiry and the
+file; an existing file is never overwritten (exit code 2, `out.exists`). With `--json` the answer is
+one object (`id`, `expiresAt`, `label`, and `token` or `tokenFile`). The command writes a line in
+the tenant's audit trail (`cli.create_token`, never the token); see
+[tenants-and-modules.md](tenants-and-modules.md#commands-for-scripts-and-controllers) for exit codes. A token from the command line also opens the operator routes for
+a person holding `base:operator` ([tenants-and-modules.md](tenants-and-modules.md#the-operator-surface-over-http));
+one issued through a browser session never does. Tenant administrators issue and revoke
 tokens over the API ([../tenant-admin/](../tenant-admin/README.md)). Only hashes are stored. A token unused
 for 90 days lapses (`auth.unused_token`); expired and revoked tokens answer `auth.expired_token` and
-`auth.revoked_token`.
+`auth.revoked_token`. Tokens, devices and invitations are objects of their tenant carrying the hash
+of their secret, never the secret: a dump or a backup of the objects holds the hashes, and a tenant
+restored whole under its id lets its tokens in again (the server rebuilds its index of hashes at
+start; `i3cm-server repair token-hash` does so on demand).
 
 ## Backups
 
@@ -24,52 +35,89 @@ unfinished upload sessions and need not be saved; tickets not yet attached may p
 later collector run removes after a restore, so clients upload again. Restore the modules directory and `blobs/` first, then the
 database, then start the server with the same catalog and modules.
 
+People's settings per module are ordinary objects in the database (in rooms recorded in
+`person_room`), with their history and their entries in the full-text index: the kernel shows
+them to nobody but the person, but every dump and anyone with access to the database reads them,
+as everything else. A restore brings them back with their versions. Deleting a person's account
+ends the room and the settings at the API but keeps their versions in the database until you
+purge the account (`purge-object` on the account removes its personal room and everything that
+ever lay there), and in every backup taken before.
+
+Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
+word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken
+after it. Anyone who can read backups or the database reads those inputs. A password or token
+typed into a pane lies there: treat it as disclosed and rotate it; it leaves the backups only by
+restoring without it. A snapshot (`pane.show`) records who looked, not what they saw.
+
+The full-text index (table `search_doc`) is derived from the objects. A dump may leave it out
+(`pg_dump --exclude-table-data=search_doc`); after a restore without it run
+`i3cm-server reindex-search` once (or let the server rebuild it in the background: start it after
+deleting the rows of `search_state` as well). Comparisons of a restored database table by table
+leave `search_doc` and `search_state` out.
+
 Back up and restore the database and the modules volume together, from the same point in time. A
 modules volume restored apart from the database still loads packages the database records as
 installed at some point (their signatures checked under the current trust); a package the restored
 database never saw installed stays out (`module.untrusted`) until it is installed again.
+A development tenant stays one in a restored database (the flag is part of the tenant), with the
+modules that are active there by themselves; do not restore a development instance's database
+into a production instance.
 
 The database holds the instance's secrets (table `instance_secret`), among them the key that
-signs precompiled workers on the modules volume (`workers/.cache`). Every database dump contains
+signs precompiled workers and module code on the modules volume (`workers/.cache`, `.cache`).
+Every database dump contains
 it: whoever has a dump and write access to the modules volume can make cache files the server
 loads as native code. Keep dumps as protected as the server itself. If the key is missing after a
 restore (a dump without it, a new database), the server creates a new one at the start; every cache
-file then fails its check, is removed and its worker compiled again once.
-`I3CM_WORKER_CACHE=off` runs without the cache.
+file then fails its check, is removed and its worker or module compiled again once.
+`I3CM_WASM_CACHE=off` runs without the caches (`I3CM_WORKER_CACHE=off`: without the workers' only).
 
 ## Application backup
 
 Beside the dump of the whole instance, a backup reader copies the tenants one by one, as rows and
 contents, while the instance runs. It reads what changed since its last run and can restore a single
 tenant, also into another instance, also up to an earlier transaction. The reader is a drone account
-with the profile `base:backupReader`; the API it uses is described in
+of the operator tenant with the profile `base:backupReader`; the API it uses is described in
 [the API reference](../developer/api.md#backup-readers).
 
 ### Setting up a reader
 
-1. A tenant administrator creates a drone account with the profile and a token of at most 90 days:
-   `POST /v1/drones` with `{"name": "shipper", "profiles": ["base:backupReader"], "ttl": 90}`. The
-   profile is refused for any account that is not a drone (`grant.reserved`) and for a drone with a
-   token that lives longer (`token.ttl_required`). Rotate the token before it expires.
-2. The operator sets the reader's scope, the tenants it reads:
+1. A person with `base:operator` creates a drone account in the operator tenant and gives it the
+   profile at the root: `POST /v1/drones` with `{"name": "shipper", "profiles":
+   ["base:backupReader"], "ttl": 90}`, or `POST /v1/assignments` for a drone that exists (a
+   drone of a deployment, whose tokens then come through the bridge). The profile is refused
+   (`grant.reserved`, `params.reason`) in any other tenant (`tenant`), away from the root
+   (`root`), from anyone without `base:operator` (`operator`) and for an account that is no drone
+   (`holder`); and for a drone with a token that lives longer than 90 days
+   (`token.ttl_required`). Every new token of such an account expires within 90 days. A drone
+   may hold other profiles beside it (`f:writer`, say); `backup` counts only at the backup routes.
+2. The operator sets the reader's scope, the tenants it reads, with the operator secret or as a
+   person with `base:operator`:
 
    ```sh
-   i3cm-server backup-scope <tenant of the drone> <drone id> --tenants <id>,<id>
-   i3cm-server backup-scope <tenant of the drone> <drone id> --all-tenants
-   i3cm-server backup-scope <tenant of the drone> <drone id>            # show
-   i3cm-server backup-scope <tenant of the drone> <drone id> --end
+   curl -X PUT -H "Authorization: Bearer $I3CM_OPERATOR_TOKEN" \
+        -d '{"tenants": ["<tenant id>", "<tenant id>"]}' $URL/v1/operator/backup-scopes/<drone id>
+   curl -X PUT ... -d '{"allTenants": true}' $URL/v1/operator/backup-scopes/<drone id>
+   curl ... $URL/v1/operator/backup-scopes/<drone id>              # show
+   curl ... $URL/v1/operator/backup-scopes                         # every scope
+   curl -X DELETE ... $URL/v1/operator/backup-scopes/<drone id>    # end
    ```
 
-   or over HTTP with the operator token: `GET`, `PUT` (`{"tenants": [...], "allTenants": false}`)
-   and `DELETE /v1/operator/backup-scopes/{drone}?tenant=<name>`. Each change is audited in the
-   drone's tenant and in every tenant it adds or removes. A tenant id the instance does not have is
-   refused (`backup.tenant_unknown`); an audit line that cannot be written is a warning in the
-   answer, the scope is changed.
+   The scope is an object `base:BackupScope` of the operator tenant, written only through these
+   routes (`base.managed` for orders). `allTenants` takes in tenants made later, each with an audit
+   line. Each change is audited in the operator tenant and in every tenant the drone gains or
+   loses. A tenant id the instance does not have is refused (`backup.tenant_unknown`), a body
+   with neither or both of `tenants` and `allTenants` too (`backup.bad_scope`), an account that is
+   no drone of the operator tenant too (`backup.not_a_drone`); an audit line that cannot be
+   written in a tenant is a warning in the answer, the scope is changed. An ended scope stays as
+   an object without tenants; setting a new one changes it.
 
 A reader in scope reads every row and every content of its tenants, also of objects nobody else may
 read, and the history up to the last transaction. Treat its token and what it writes like a dump of
-those tenants: keep both as protected as the server. Revoke the token, deactivate the drone or end
-the scope to stop it; the next request is refused.
+those tenants: keep both as protected as the server. Revoke the token, deactivate the drone, end
+its assignment or end the scope to stop it: the next request is refused, and a download or a
+`changes` answer that is running breaks off within 60 seconds (it checks the reader again at that
+interval).
 
 ### What a backup holds and what it does not
 
@@ -85,8 +133,10 @@ blobs/<aa>/<bb>/<sha256>             contents, by the first two pairs of hex dig
 It holds every transaction with its audit lines, every object, every version of attributes, types,
 placements, references, contents and texts, assignments of profiles, the tenant's module records,
 and its tokens, devices and invitations (as hashes of their secrets, as the instance stores them).
-It does not hold profiles (the module sync writes them again), generators, leases, uploads in
-flight and the instance's own secrets. Keep the directory as protected as the server: with it, a
+It does not hold profiles (the module sync writes them again), what the instance derives (the index
+of token hashes, the grants of assignments, own rooms, hidden objects: a restore derives them
+again; the reason given for hiding is lost), leases, uploads in flight and the instance's own
+secrets. Keep the directory as protected as the server: with it, a
 restore under the same id brings back working tokens.
 
 ### Restoring
@@ -105,8 +155,9 @@ object id and version; `--report <file>` writes the full report, with the hash o
 content, to a file readable by its owner only (mode 0600): keep it like the directory. The report
 is printed first; a report file that cannot be written does not undo the restore. Exit codes: 0
 when every tenant was restored and no content was lost; 1 when a tenant failed (a tenant whose
-module sync or contents run failed after its rows were written counts as failed); 3 when every
-tenant was restored but contents were lost; 4 when the `--report` file could not be written.
+module sync or contents run failed after its rows were written counts as failed); 7 when every
+tenant was restored but contents were lost; 8 when the `--report` file could not be written (2,
+5 and 6 as for every command: usage, database, refused).
 Options of another phase are refused (`restore.option_invalid`): `--complete` and `--export-id`
 belong to `--phase contents`, `--until` to `rows` and `all`.
 
@@ -125,16 +176,18 @@ belong to `--phase contents`, `--until` to `rows` and `all`.
 - **A restore to a state before a redaction brings the redacted values back.** Redactions up to
   `--until` are applied; one after it is listed in the report, not applied. Redact again after
   such a restore, or restore up to a transaction after the redaction.
-- Tokens, devices and invitations are restored with the rows. Under the same id they work as
-  before, with two exceptions. The tokens of backup readers (accounts with
-  `base:backupReader`) are revoked on every restore, and the readers' scopes come back ended: set
-  them again with `backup-scope` and issue new tokens. Every token and open invitation of the
+- Tokens, devices and invitations are restored with the rows, as objects; the restore rebuilds
+  their index of hashes (`tokens.hashes` in the report), as `i3cm-server repair token-hash` does.
+  Under the same id they work as before, with two exceptions. The tokens of backup readers
+  (accounts with `base:backupReader`, found only in the operator tenant) are revoked on every
+  restore; their scopes come back with the objects. Issue new tokens (through the bridge for a
+  deployment's drone). The operator tenant comes back as such only into an instance without one
+  (`operator` in the report). Every token and open invitation of the
   restored tenant is revoked with `--as` (the copy's get new ids and unusable secrets, so the
   original's keep working), with `--until`, and when the directory ends before the backup did
   (its last transaction is below the tenant's `seq` in `tenants.json`, or that `seq` is missing).
-  This happens in a transaction of its own with audit lines (`restore.tokens_revoked`,
-  `restore.scopes_ended`); the report counts them (`tokens.revoked`,
-  `tokens.invitationsRevoked`, `tokens.reason`, `scopesEnded`).
+  This happens in a transaction of its own with an audit line (`restore.tokens_revoked`); the
+  report counts them (`tokens.revoked`, `tokens.invitationsRevoked`, `tokens.reason`).
 - Rows that meet rows of the instance (ids or token secrets that exist already) refuse the tenant
   (`restore.rows_conflict`); nothing is written for it. A tenant removed for good and restored
   under the same id is listed as living again.

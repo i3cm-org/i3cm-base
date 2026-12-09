@@ -85,6 +85,10 @@ impl Api {
         Self::send(self.req(reqwest::Method::POST, path).json(body))?.json().map_err(|e| e.to_string())
     }
 
+    pub fn delete_json(&self, path: &str) -> Result<Value, String> {
+        Self::send(self.req(reqwest::Method::DELETE, path))?.json().map_err(|e| e.to_string())
+    }
+
     pub fn get_bytes(&self, path: &str, q: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         Ok(Self::send(self.req(reqwest::Method::GET, path).query(q))?.bytes().map_err(|e| e.to_string())?.to_vec())
     }

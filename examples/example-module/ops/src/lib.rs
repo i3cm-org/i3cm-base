@@ -1,11 +1,20 @@
 //! Example module code for i3cm: one component, operations dispatched by name.
 
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
-// the kernel tests that such components keep running
-#[cfg(not(feature = "v06"))]
+// the kernel tests that such components keep running. `--features v09` builds it against
+// `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
+// `qr` and `may` with a fallback room; `--features v11` against `i3cm:module@0.11.0`, with the
+// agent accounts of the module as well.
+#[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
+#[cfg(all(feature = "v09", not(feature = "v10")))]
+wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
+#[cfg(all(feature = "v10", not(feature = "v11")))]
+wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
+#[cfg(feature = "v11")]
+wit_bindgen::generate!({ path: "../wit-0.11", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -35,6 +44,18 @@ impl Guest for Example {
                 let sys = conn.impersonate("example:system")?;
                 let id = note(&sys, args["title"].as_str().unwrap_or("stamped"))?;
                 Ok(json!({ "id": id, "as": sys.me(), "caller": conn.me() }).to_string())
+            }
+            // a hook handler (tests): runs the order in the written value `hookOps` in the identity
+            // of the order, and the one in `hookOpsSystem` as the module's carrier
+            "scriptHook" => {
+                let values = args["op"]["types"].as_object().and_then(|t| t.values().find(|v| v.get("hookOps").is_some() || v.get("hookOpsSystem").is_some())).cloned().unwrap_or(Value::Null);
+                if let Some(ops) = values["hookOps"].as_str() {
+                    conn.order(ops)?;
+                }
+                if let Some(ops) = values["hookOpsSystem"].as_str() {
+                    conn.impersonate("system")?.order(ops)?;
+                }
+                Ok("{}".into())
             }
             // a hook handler acting as the carrier its operation lists (named without namespace)
             "stampHook" => {
@@ -70,7 +91,18 @@ impl Guest for Example {
                 let s = |v: &Value| v.as_str().map(str::to_string);
                 let inputs: Vec<WorkerInput> = args["inputs"]
                     .as_array()
-                    .map(|a| a.iter().map(|i| WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: s(&i["upload"]), media_type: s(&i["mediaType"]) }).collect())
+                    .map(|a| {
+                        a.iter()
+                            .map(|i| {
+                                let ticket = s(&i["upload"]).or_else(|| s(&i["ticket"]));
+                                #[cfg(not(any(feature = "v09", feature = "v10")))]
+                                let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), upload: ticket, media_type: s(&i["mediaType"]) };
+                                #[cfg(any(feature = "v09", feature = "v10"))]
+                                let w = WorkerInput { name: s(&i["name"]).unwrap_or_default(), object: s(&i["object"]), ticket, media_type: s(&i["mediaType"]) };
+                                w
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let run: Value = serde_json::from_str(&conn.run_worker(args["worker"].as_str().unwrap_or("mdplain"), &args["task"].to_string(), &inputs)?).map_err(|e| e.to_string())?;
                 let mut ops = vec![json!({ "op": "create", "ref": "d", "room": "example", "types": { "example:Doc": { "name": "generated" } } })];
@@ -83,6 +115,56 @@ impl Guest for Example {
                 let created: Value = serde_json::from_str(&conn.order(&Value::Array(ops).to_string())?).map_err(|e| e.to_string())?;
                 Ok(json!({ "doc": created["d"], "run": run }).to_string())
             }
+            // 0.9: a note written in this order, then a search for its title: the index holds
+            // committed writes only, so the order does not find its own note
+            #[cfg(any(feature = "v09", feature = "v10"))]
+            "searchAfterWrite" => {
+                let title = args["title"].as_str().unwrap_or("untitled");
+                let id = note(conn, title)?;
+                let found: Value = serde_json::from_str(&conn.search(&json!({ "q": title, "types": ["example:Note"] }).to_string())?).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id, "found": found }).to_string())
+            }
+            // 0.9: a search with the rights of the handle
+            #[cfg(any(feature = "v09", feature = "v10"))]
+            "search" => conn.search(&args.to_string()),
+            // an object by id; as a hook: refuse, saying whether the object could be read
+            "peekSettings" => {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                let read = conn.get(&id);
+                if args["phase"].is_string() {
+                    return Err(json!({ "error_id": "example.hook_ran", "description": "a hook ran", "params": { "id": id, "read": read.is_ok() } }).to_string());
+                }
+                read
+            }
+            // before linking the configuration's color scheme: only a label will do
+            "checkScheme" => {
+                let other = args["other"].as_str().unwrap_or_default();
+                let ok = conn.get(other).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).is_some_and(|v| {
+                    v["types"].as_array().is_some_and(|ts| ts.iter().any(|t| t["type"] == "example:Label"))
+                });
+                if !ok {
+                    return Err(json!({ "error_id": "example.bad_scheme", "description": "the color scheme must be a label", "params": { "other": other } }).to_string());
+                }
+                Ok("{}".into())
+            }
+            // 0.10: the settings of the person who asks, and what the module's carrier gets
+            #[cfg(feature = "v10")]
+            "mySettings" => {
+                let settings = conn.person_settings().map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));
+                let carrier = conn.impersonate("system")?.person_settings();
+                let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
+                Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
+            }
+            // 0.11: the agent accounts of the module, as its carrier `system` (`carrier: false`:
+            // on the caller's own handle)
+            #[cfg(feature = "v11")]
+            "agent" | "agentCode" | "agentData" => agent(conn, &args),
+            // 0.11: a hook or a schedule asks for an agent account (no person asked: refused)
+            #[cfg(feature = "v11")]
+            "agentHook" | "agentTick" => Ok(json!({ "account": conn.impersonate("system")?.create_agent_account("unasked", "crew/agents")? }).to_string()),
+            // 0.10: a QR code as SVG (the request passed on as it came)
+            #[cfg(feature = "v10")]
+            "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),
             // 0.7: the data of an aspect node
             #[cfg(not(feature = "v06"))]
             "aspectData" => conn.aspect_data(args["aspect"].as_str().unwrap_or_default(), args["node"].as_str().unwrap_or_default()),
@@ -179,6 +261,19 @@ impl Guest for Example {
                     None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
                 }
                 conn.order(&Value::Array(ops).to_string())?;
+                // in sections: a template with purpose `sections` asks for as many calls as its
+                // title says; each call notes its section and hands the next one on in `state`
+                let sections = find("sections")?.first().and_then(|t| {
+                    t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str()?.parse::<u64>().ok()
+                });
+                if let Some(n) = sections {
+                    let state = args["state"].as_u64().unwrap_or(0);
+                    let note = json!([{ "op": "create", "types": { "example:Template": { "purpose": "section-log", "title": format!("section {state} of {n}") } } }]);
+                    conn.order(&note.to_string())?;
+                    if state + 1 < n {
+                        return Ok(json!({ "more": true, "state": state + 1 }).to_string());
+                    }
+                }
                 Ok("{}".into())
             }
             "stampDenied" => {
@@ -188,12 +283,66 @@ impl Guest for Example {
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
             "echo" => Ok(json!({ "params": args, "me": conn.me() }).to_string()),
             "callAny" => conn.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // as the module's carrier, calls the operation it is given (`op`, `params`)
+            "callAsSystem" => conn.impersonate("system")?.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // a pane provider (kernel tests, module `panes`): a snapshot and the input it got
+            "paneShow" => Ok(json!({ "text": format!("pane of {}", args["agent"].as_str().unwrap_or_default()), "object": args["object"], "me": conn.me() }).to_string()),
+            "paneKeys" => Ok(json!({ "sent": args["keys"], "enter": args["enter"], "agent": args["agent"], "object": args["object"], "me": conn.me() }).to_string()),
             // data source: reading works; with `write: true` it tries to write and is refused
             "noteData" => {
                 if args["write"].as_bool() == Some(true) {
                     note(conn, "written by a data source")?;
                 }
                 Ok(json!({ "me": conn.me(), "read": true }).to_string())
+            }
+            // the view provider of example:Note (a data source): for a page of notes, the title of
+            // the note above each and the number of notes below it, read with the rights of whoever
+            // looks; a note above that the caller may not read stays out. Titles with "provider
+            // spins", "provider writes", "provider refuses" or "provider leaks" make it misbehave
+            // (kernel tests).
+            "describeNote" => {
+                let objects = args["objects"].as_array().cloned().unwrap_or_default();
+                let titles: Vec<String> = objects.iter().filter_map(|o| o["values"]["title"].as_str().map(str::to_string)).collect();
+                let asked = |what: &str| titles.iter().any(|t| t.contains(what));
+                if asked("provider spins") {
+                    #[allow(clippy::empty_loop)]
+                    loop {}
+                }
+                if asked("provider writes") {
+                    note(conn, "written by a view provider")?;
+                }
+                if asked("provider refuses") {
+                    return Err(json!({ "error_id": "example.provider_refused", "description": "asked to refuse", "params": {} }).to_string());
+                }
+                let title_of = |v: &Value| v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).map(str::to_string);
+                // each note above is read once per page
+                let mut above: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+                let mut out = serde_json::Map::new();
+                for o in &objects {
+                    let id = o["id"].as_str().unwrap_or_default();
+                    let Ok(raw) = conn.get(id) else { continue };
+                    let me: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let parent = me["references"]["parent"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string);
+                    let parent_title = parent.and_then(|p| {
+                        above.entry(p.clone()).or_insert_with(|| conn.get(&p).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).and_then(|v| title_of(&v))).clone()
+                    });
+                    let children = me["references"]["children"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let mut values = json!({ "hasParent": if parent_title.is_some() { "yes" } else { "no" }, "children": children });
+                    let mut fields = vec![];
+                    if let Some(t) = &parent_title {
+                        values["parentTitle"] = json!(t);
+                        fields.push(json!({ "key": "parent", "value": t }));
+                    }
+                    fields.push(json!({ "key": "children", "value": children }));
+                    out.insert(id.to_string(), json!({ "values": values, "fields": fields }));
+                }
+                // an object it was not given (the note above): the kernel refuses the whole answer
+                if asked("provider leaks") {
+                    for v in above.keys() {
+                        out.insert(v.clone(), json!({ "values": { "title": "leaked" } }));
+                    }
+                }
+                Ok(json!({ "objects": out }).to_string())
             }
             // a data source calling a writing operation: the callee inherits the read-only handle
             "sourceCallsWriter" => conn.call("example:addNote", &json!({ "title": "via a data source" }).to_string()),
@@ -232,6 +381,14 @@ impl Guest for Example {
             }
             // runs "order" as the module's carrier
             "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
+            // the ids of the notes the carrier finds (one page)
+            "queryAsSystem" => {
+                let sys = conn.impersonate("system")?;
+                let f = json!({ "where": args["where"].as_str().unwrap_or("title != ''"), "limit": 500 });
+                let page: Value = serde_json::from_str(&sys.query("example:Note", &f.to_string())?).map_err(|e| e.to_string())?;
+                let ids: Vec<Value> = page["items"].as_array().cloned().unwrap_or_default().iter().map(|o| o["id"].clone()).collect();
+                Ok(json!({ "ids": ids }).to_string())
+            }
             // runs "order" and goes on when it fails: the kernel still aborts the whole order
             "orderIgnore" => {
                 if args["first"].is_array() {
@@ -396,7 +553,11 @@ impl Guest for Example {
             }
             // may this identity do `art` on object `id`?
             "may" => {
+                #[cfg(not(feature = "v10"))]
                 let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"))?;
+                // 0.10: with the fallback room of create@ns:Type on a model object
+                #[cfg(feature = "v10")]
+                let ok = conn.may(args["id"].as_str().unwrap_or_default(), args["art"].as_str().unwrap_or("read"), args["fallback"].as_str())?;
                 Ok(json!({ "may": ok }).to_string())
             }
             // reading and writing bytes from module code: content, text, upload by handle, a new
@@ -429,6 +590,48 @@ impl Guest for Example {
             }
             other => Err(format!("unknown operation {other}")),
         }
+    }
+}
+
+/// One action on the agent accounts of the module (0.11): `create` (`name`, `room`), `code`
+/// (`account`, `ttl`), `switch` (`account`, `active`), `revoke`, `info`, `sponsor` (`account`),
+/// `setSponsor` (`account`, `sponsor`); as the carrier `system` unless `carrier` is false.
+#[cfg(feature = "v11")]
+fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
+    let sys;
+    let h: &Connection = if args["carrier"].as_bool() == Some(false) {
+        conn
+    } else {
+        sys = conn.impersonate("system")?;
+        &sys
+    };
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    match args["action"].as_str().unwrap_or_default() {
+        "create" => {
+            Ok(json!({ "account": h.create_agent_account(&s("name"), &s("room"))? }).to_string())
+        }
+        "code" => h.issue_redeem_code(&s("account"), args["ttl"].as_u64().unwrap_or(60) as u32),
+        "switch" => {
+            if args["active"].as_bool() == Some(true) {
+                h.activate_account(&s("account"))?;
+            } else {
+                h.deactivate_account(&s("account"))?;
+            }
+            Ok("{}".into())
+        }
+        "revoke" => Ok(json!({ "revoked": h.revoke_tokens(&s("account"))? }).to_string()),
+        "info" => h.account_info(&s("account")),
+        "sponsor" => Ok(json!({ "sponsor": h.sponsor_of(&s("account"))? }).to_string()),
+        "setSponsor" => {
+            h.set_sponsor(&s("account"), &s("sponsor"))?;
+            Ok("{}".into())
+        }
+        // a failed call, caught: the order is aborted all the same
+        "createCaught" => {
+            let first = h.create_agent_account("", &s("room")).err();
+            Ok(json!({ "caught": first }).to_string())
+        }
+        other => Err(format!("unknown agent action {other}")),
     }
 }
 

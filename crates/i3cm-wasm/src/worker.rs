@@ -176,8 +176,9 @@ fn same_minor(a: &str, b: &str) -> bool {
     matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// `verify(package, signature hex)`: the trusted key (hex) that made the signature, if any.
-pub type VerifyFn = dyn Fn(&[u8], &str) -> Option<String> + Send + Sync;
+/// `verify(worker name, package, signature hex)`: the key (hex) trusted for this worker that made
+/// the signature, if any.
+pub type VerifyFn = dyn Fn(&str, &[u8], &str) -> Option<String> + Send + Sync;
 
 /// The keys a worker package is checked against at load: `verify(package, signature hex)`
 /// answers the trusted key (hex) that made the signature, if any; `allow_untrusted` (development
@@ -230,7 +231,7 @@ fn from_package(pkg: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
 #[serde(rename_all = "camelCase")]
 pub struct InstallRecord {
     /// Signed by a trusted key (false: accepted unsigned, or with a signature of an untrusted
-    /// key, on a development instance).
+    /// key, on an instance that allows unsigned packages).
     pub signed: bool,
     /// The trusted key that signed it (hex).
     pub key: Option<String>,
@@ -412,7 +413,7 @@ impl Workers {
         let linker = linker(&engine)?;
         let mut loaded = BTreeMap::new();
         let mut broken = BTreeMap::new();
-        let cache = Cache::new(dir, &engine, trust.cache_key);
+        let cache = crate::cache::Cache::new(dir.join(".cache"), &engine, trust.cache_key, "", "worker");
         let mut compiled = 0u64;
         // cache files of the workers that load (others go: untrusted packages at once, unused ones
         // of this wasmtime after an hour, other wasmtimes after 30 days)
@@ -453,13 +454,13 @@ impl Workers {
                 // the signature first: nothing of an untrusted package is unpacked or compiled
                 let sig = sig.map(|b| String::from_utf8_lossy(&b).trim().to_string());
                 // trust as of now: a key removed from the trust list no longer vouches for it
-                let key = sig.as_deref().and_then(|s| (trust.verify)(&pkg, s));
+                let key = sig.as_deref().and_then(|s| (trust.verify)(&name, &pkg, s));
                 if key.is_none() && !trust.allow_untrusted {
                     revoked.push(record.sha256.clone());
                     return Err(if sig.is_some() {
                         "the signature was not made by a key this instance trusts (was the key removed from the trust list?); install a package signed by a trusted key".into()
                     } else {
-                        "unsigned; this instance runs only workers signed by a trusted key".into()
+                        "unsigned; this instance runs only workers signed by a trusted key (unsigned ones only on a development instance with I3CM_ALLOW_DEVELOPMENT=true and I3CM_ALLOW_UNSIGNED_PACKAGES=true)".into()
                     });
                 }
                 // what runs and what is listed come from the package the signature covers: the
@@ -722,297 +723,6 @@ impl Drop for Workers {
     }
 }
 
-/// Precompiled workers (`<workers dir>/.cache/<package sha256>-<engine hash>.cwasm`). The engine
-/// hash stands for the wasmtime version and its settings: another one compiles again. Native
-/// code is loaded from here, so a file only counts when it carries a valid HMAC-SHA256 under the
-/// instance's secret (`instance_secret` in the database): a file is the 32-byte tag followed by the
-/// precompiled code. The directory is opened once and checked on its descriptor; every file step
-/// (open, stat, unlink, rename, listing) is relative to that descriptor. A file is read once,
-/// through a descriptor opened without following links, its owner and mode checked on that
-/// descriptor, the tag checked over the bytes read, and the code deserialized from those same
-/// bytes (no second open). A file with a bad tag is removed and the worker compiled again.
-struct Cache {
-    dir: PathBuf,
-    engine: Engine,
-    hash: String,
-    /// The HMAC key; `None`: no cache (every start compiles).
-    key: Option<[u8; 32]>,
-}
-
-/// The cache directory: missing, the server's own (opened, its descriptor), or anything else.
-#[cfg(unix)]
-enum DirState {
-    Missing,
-    Ok(rustix::fd::OwnedFd),
-    Bad,
-}
-
-/// Bytes of a cache file read at most.
-const MAX_CACHE_FILE: u64 = 1 << 30;
-/// Temporary files of the cache older than this are removed.
-const CACHE_TMP_AGE: Duration = Duration::from_secs(3600);
-/// This engine's cache files no worker of this process uses are removed after this age: another
-/// live process of the same engine on the volume may still use them.
-const CACHE_UNUSED_AGE: Duration = Duration::from_secs(3600);
-/// Cache files of other engines (wasmtime versions) are removed after this long unchanged.
-const CACHE_FOREIGN_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// Domain marker of the tag of a cache file (version 1 of the format).
-const CACHE_MAC_DOMAIN: &[u8] = b"i3cm-cwasm-v2";
-
-/// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
-    use sha2::Digest;
-    let mut k = [0u8; 64];
-    k[..32].copy_from_slice(key);
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let inner = sha2::Sha256::new().chain_update(&ipad).chain_update(data).finalize();
-    sha2::Sha256::new().chain_update(&opad).chain_update(inner).finalize().into()
-}
-
-/// Equal without an early exit.
-fn same_tag(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-impl Cache {
-    fn new(workers: &Path, engine: &Engine, key: Option<[u8; 32]>) -> Cache {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        engine.precompile_compatibility_hash().hash(&mut h);
-        Cache { dir: workers.join(".cache"), engine: engine.clone(), hash: format!("{:016x}", h.finish()), key }
-    }
-
-    fn file_name(&self, sha: &str) -> String {
-        format!("{sha}-{}.cwasm", self.hash)
-    }
-
-    /// The tag of a cache file: HMAC over a domain marker, the package's sha256 and the engine
-    /// hash (each with its length) and the code, so that a file is valid only for the package
-    /// and engine it was made for (a valid file of package A renamed to B's name is refused).
-    fn mac(&self, key: &[u8; 32], sha: &str, code: &[u8]) -> [u8; 32] {
-        let mut m = Vec::with_capacity(code.len() + 128);
-        for part in [CACHE_MAC_DOMAIN, sha.as_bytes(), self.hash.as_bytes()] {
-            m.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            m.extend_from_slice(part);
-        }
-        m.extend_from_slice(code);
-        hmac_sha256(key, &m)
-    }
-
-    /// The cache directory, opened once and checked on its descriptor: a real directory (the last
-    /// path step is not followed if it is a link), of this process's user, not writable by group
-    /// or others. Every later step works relative to this descriptor, so swapping the path
-    /// afterwards changes nothing. `create`: a missing directory is made with mode 0700.
-    #[cfg(unix)]
-    fn open_dir(&self, create: bool) -> DirState {
-        use rustix::fs::{fstat, mkdirat, openat, FileType, Mode, OFlags, CWD};
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match openat(CWD, &self.dir, flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) if create => {
-                match mkdirat(CWD, &self.dir, Mode::from_raw_mode(0o700)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                    Err(_) => return DirState::Bad,
-                }
-                match openat(CWD, &self.dir, flags, Mode::empty()) {
-                    Ok(fd) => fd,
-                    Err(_) => return DirState::Bad,
-                }
-            }
-            Err(rustix::io::Errno::NOENT) => return DirState::Missing,
-            Err(_) => return DirState::Bad,
-        };
-        let Ok(st) = fstat(&fd) else { return DirState::Bad };
-        let uid = unsafe { libc::geteuid() };
-        if FileType::from_raw_mode(st.st_mode) == FileType::Directory && st.st_uid == uid && st.st_mode & 0o022 == 0 {
-            DirState::Ok(fd)
-        } else {
-            DirState::Bad
-        }
-    }
-
-    /// The component of a package: from the cache, or compiled (and kept). `true`: compiled.
-    fn component(&self, sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
-        #[cfg(unix)]
-        if let Some(key) = &self.key {
-            return self.component_cached(key, sha, wasm);
-        }
-        Ok((Component::new(&self.engine, wasm)?, true))
-    }
-
-    #[cfg(unix)]
-    fn component_cached(&self, key: &[u8; 32], sha: &str, wasm: &[u8]) -> wasmtime::Result<(Component, bool)> {
-        let name = self.file_name(sha);
-        let dir = match self.open_dir(false) {
-            DirState::Bad => {
-                // not our own directory (a link, another owner, writable by others): neither read
-                // nor write anything there
-                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own; compiling without the cache");
-                return Ok((Component::new(&self.engine, wasm)?, true));
-            }
-            DirState::Missing => None,
-            DirState::Ok(fd) => Some(fd),
-        };
-        if let Some(fd) = &dir
-            && let Some((bytes, file)) = Self::read_at(fd, &name)
-        {
-            let (tag, code) = bytes.split_at(bytes.len().min(32));
-            if tag.len() == 32 && same_tag(tag, &self.mac(key, sha, code)) {
-                // SAFETY: the bytes carry the instance's HMAC over this package's sha256, this
-                // engine's hash and the code: this server made them with `precompile_component`
-                // for this package and engine
-                match unsafe { Component::deserialize(&self.engine, code) } {
-                    Ok(c) => {
-                        // a hit marks the file as used (best effort): other processes of this
-                        // engine prune only files unchanged for an hour
-                        let _ = file.set_modified(std::time::SystemTime::now());
-                        return Ok((c, false));
-                    }
-                    Err(e) => tracing::warn!(file = %name, "precompiled worker not usable, compiling again: {e:#}"),
-                }
-            } else {
-                tracing::warn!(file = %name, "precompiled worker without a valid signature of this instance (or too short); removed, compiling again");
-            }
-            let _ = rustix::fs::unlinkat(fd, name.as_str(), rustix::fs::AtFlags::empty());
-        }
-        let code = self.engine.precompile_component(wasm)?;
-        // SAFETY: just made by this engine
-        let comp = unsafe { Component::deserialize(&self.engine, &code)? };
-        let mut file = self.mac(key, sha, &code).to_vec();
-        file.extend_from_slice(&code);
-        let stored = match dir {
-            Some(fd) => Self::store_at(&fd, &name, &file),
-            None => match self.open_dir(true) {
-                DirState::Ok(fd) => Self::store_at(&fd, &name, &file),
-                _ => Err(std::io::Error::other("the cache directory is not the server's own")),
-            },
-        };
-        if let Err(e) = stored {
-            tracing::warn!(file = %name, "precompiled worker not kept: {e}");
-        }
-        Ok((comp, true))
-    }
-
-    /// The bytes of a cache file in the directory `dir`, read through one descriptor: not a link,
-    /// a regular file of this process's user that nobody else may write. `None`: not there or not
-    /// acceptable (removed, logged).
-    #[cfg(unix)]
-    fn read_at(dir: &rustix::fd::OwnedFd, name: &str) -> Option<(Vec<u8>, std::fs::File)> {
-        use rustix::fs::{openat, AtFlags, Mode, OFlags};
-        use std::io::Read;
-        use std::os::unix::fs::MetadataExt;
-        let uid = unsafe { libc::geteuid() };
-        let fd = match openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return None,
-            Err(e) => {
-                tracing::warn!(file = %name, "precompiled worker not opened (a link?), compiling again: {e}");
-                let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
-                return None;
-            }
-        };
-        let mut f = std::fs::File::from(fd);
-        let m = f.metadata().ok()?;
-        if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.len() > MAX_CACHE_FILE {
-            tracing::warn!(file = %name, "precompiled worker not of this server or writable by others; removed, compiling again");
-            let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
-            return None;
-        }
-        let mut b = Vec::with_capacity(m.len() as usize);
-        f.by_ref().take(MAX_CACHE_FILE).read_to_end(&mut b).ok()?;
-        Some((b, f))
-    }
-
-    /// Write a cache file in `dir`: a new temporary file (mode 0600, never an existing one or a
-    /// link), then renamed in the same directory.
-    #[cfg(unix)]
-    fn store_at(dir: &rustix::fd::OwnedFd, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        use rustix::fs::{openat, renameat, Mode, OFlags};
-        use std::io::Write;
-        let tmp = format!(".tmp-{}", uuid::Uuid::new_v4().simple());
-        let fd = openat(dir, tmp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))?;
-        let mut f = std::fs::File::from(fd);
-        let written = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| renameat(dir, tmp.as_str(), dir, name).map_err(std::io::Error::from));
-        if written.is_err() {
-            // a failed write leaves no temporary file behind
-            let _ = rustix::fs::unlinkat(dir, tmp.as_str(), rustix::fs::AtFlags::empty());
-        }
-        written
-    }
-
-    /// The names in the cache directory with their age (not following links), for cleanup; only
-    /// in the server's own directory, otherwise nothing (logged).
-    #[cfg(unix)]
-    fn entries(&self) -> Option<(rustix::fd::OwnedFd, Vec<(String, Duration)>)> {
-        let fd = match self.open_dir(false) {
-            DirState::Ok(fd) => fd,
-            DirState::Missing => return None,
-            DirState::Bad => {
-                tracing::warn!(dir = %self.dir.display(), "cache directory of precompiled workers is not the server's own (a link, another owner or writable by others); not cleaned up");
-                return None;
-            }
-        };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-        let mut out = vec![];
-        for e in rustix::fs::Dir::read_from(&fd).ok()?.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n == "." || n == ".." {
-                continue;
-            }
-            let age = rustix::fs::statat(&fd, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map(|st| Duration::from_secs((now - i64::from(st.st_mtime)).max(0) as u64)).unwrap_or_default();
-            out.push((n, age));
-        }
-        Some((fd, out))
-    }
-
-    /// Remove the cache files of a package (every engine) at once: its signature check failed or
-    /// it is no longer trusted. A file a worker of this process loaded (`keep`) stays.
-    fn drop_package(&self, sha: &str, keep: &std::collections::BTreeSet<String>) {
-        #[cfg(unix)]
-        {
-            let Some((fd, names)) = self.entries() else { return };
-            let prefix = format!("{sha}-");
-            for (n, _) in names {
-                if n.starts_with(&prefix) && n.ends_with(".cwasm") && !keep.contains(&n) {
-                    tracing::info!(file = %n, "precompiled worker of a package no longer trusted removed");
-                    let _ = rustix::fs::unlinkat(&fd, n.as_str(), rustix::fs::AtFlags::empty());
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (sha, keep);
-    }
-
-    /// Remove what nobody uses any more: this engine's cache files not named in `keep` once they
-    /// are unchanged for an hour (another live process of the same engine on the volume may still
-    /// use a younger one; a hit refreshes the time), temporary files older than an hour, and files
-    /// of other engines unchanged for 30 days (a rolling deploy keeps the other version's cache).
-    fn prune(&self, keep: &std::collections::BTreeSet<String>) {
-        #[cfg(unix)]
-        {
-            let Some((fd, names)) = self.entries() else { return };
-            let ours = format!("-{}.cwasm", self.hash);
-            for (n, age) in names {
-                let remove = if n.starts_with(".tmp-") {
-                    age > CACHE_TMP_AGE
-                } else if n.ends_with(&ours) {
-                    !keep.contains(&n) && age > CACHE_UNUSED_AGE
-                } else if n.ends_with(".cwasm") {
-                    age > CACHE_FOREIGN_AGE
-                } else {
-                    false
-                };
-                if remove {
-                    let _ = rustix::fs::unlinkat(&fd, n.as_str(), rustix::fs::AtFlags::empty());
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = keep;
-    }
-}
-
 fn verdict_name(v: Verdict) -> &'static str {
     match v {
         Verdict::Ok => "ok",
@@ -1056,15 +766,6 @@ pub fn check_inputs(inputs: &[Input]) -> IResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// RFC 4231, test case 1: key 0x0b × 20 (zero-padded to 32 bytes, which HMAC does anyway up
-    /// to the block size), data "Hi There".
-    #[test]
-    fn hmac_sha256_known_answer() {
-        let mut key = [0u8; 32];
-        key[..20].fill(0x0b);
-        assert_eq!(hex::encode(hmac_sha256(&key, b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
-    }
 
     #[test]
     fn manifests_are_checked() {

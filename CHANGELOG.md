@@ -4,8 +4,604 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.1 (unreleased)
+## 0.12.4 (unreleased)
 
+- **Application backup:** backup readers read a tenant's transactions as rows
+  (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents
+  (`GET /v1/objects/{id}/content?tenant=`). A backup reader is a drone account of the operator
+  tenant with the profile `base:backupReader`, assigned at the root by a holder of
+  `base:operator` (`grant.reserved` otherwise), whose tokens expire within 90 days
+  (`token.ttl_required`); the right `backup` counts only at these three routes, and `*` does not
+  include it. Which tenants it reads is a `base:BackupScope` object in the operator tenant, set
+  through `GET`/`PUT`/`DELETE /v1/operator/backup-scopes/{drone}` (`tenants` or `allTenants`,
+  `backup.bad_scope`, `backup.tenant_unknown`, `backup.not_a_drone`), with audit lines in the
+  operator tenant and in each tenant gained or lost. A running answer checks the caller again
+  every 60 seconds and breaks off once the right or the tenant is gone. The reader's tokens
+  renew through the bridge like any drone's. Rows of kind `txn` carry `onBehalfOf`.
+  `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`),
+  up to a transaction (`--until`) and in two phases (`--phase rows|contents|all`); it rebuilds
+  `token_hash`, the grants, the own rooms and the hidden objects, and revokes the tokens of
+  backup readers (all tokens under `--as`, `--until` or a directory that ends early); exit codes
+  7 (contents lost) and 8 (the report could not be written). Rows written before they named
+  their transaction are stamped at every start. New errors `content.not_restored` (503),
+  `content.lost` (404), `backup.*`, `restore.*`, `grant.reserved`, `token.ttl_required`; new
+  setting `I3CM_BACKUP_DOWNLOADS`
+  ([0042](docs/decisions/0042-backup-reads-transactions-restore-in-two-phases.md)).
+- **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
+  `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
+  without it are left out, and with none left the answer is 404 `rights.denied` with
+  `params.art: "history"`. A role without `history` loses the version list and `?at=` (the
+  **Versions** tab shows the error). The current state stays readable. `base:admin` and profiles
+  with `*` hold it; `write` does not include it. Modules give `history` in their own profiles
+  where their users need versions. The version an object was frozen in is read without it, with
+  the rooms and placements of now. Rights for an earlier version are those of now, where the
+  object lies now ([0034](docs/decisions/0034-earlier-states-need-history-and-frozen-objects-pin-what-they-point-to.md)).
+  While a caller lacks `history` on a part it reads, link changes in the version list show as
+  `hidden`.
+- **Content and texts at a version:** `GET /v1/objects/{id}/content` and
+  `GET /v1/objects/{id}/texts/{textType}` take `?at=` (with `history`) and `?at=&via=&end=`; a
+  derived text always comes as it is now.
+- **Reading through a frozen object:** `GET /v1/objects/{id}/ends/{end}?at=<version>` lists a
+  datum end as it was then (`ends.at_unsupported`, 400, for a lookup end; `version.unknown` for a
+  version that is not one of the object's). **Changed:** a datum end of a frozen object now lists
+  its objects in their state when it was frozen, each entry with `"at": <frozenVersion>`.
+  `GET /v1/objects/{id}?at=<v>&via=<F>&end=<end>` reads such an object in that state without
+  `history` on it, one step only, for F's `frozenVersion` (other versions of F need `history` on
+  F and on the object); the state is the object's last version committed no later than `v`, its
+  rooms and placements those of now. Errors: `object.not_found` (also for an object that did not
+  hang at F), `rights.denied` (`params.art: "history"`), `version.unknown`, `via.incomplete`.
+- **Pinned entries in views:** below a frozen object an aspect shows the objects at its datum ends
+  as nodes `p:<F>:<id>` with `"pinned": true`, `at`, `via` and `end`, in their state when it was
+  frozen, without children, files or their last change. Objects over lookup ends show as they
+  are now.
+- **Frozen objects and module updates:** in the order of an `activate` or `upgrade` hook an
+  operation that would fail with `object.frozen` is left out with its `before` hooks and counted;
+  the module sync and the activation report `frozenSkipped`. Imprinting at activation skips
+  frozen objects.
+- **Changed:** `purge-object` refuses a frozen object, and an object with a frozen part, with 409
+  `object.frozen`.
+- **`partsWidened`:** typecat marks a `@partOf` without `@inheritsRights` as
+  `"rightsWidened": true` in the catalog; the module sync lists those references
+  (`{"part", "end", "whole", "reference"}`) when a new version of the module reaches a tenant
+  (not at its first activation).
+- **Rust client:** `get_object_via`, `ends_at`, `get_content_at` and `get_text_at`; `Summary.at`.
+- **Agent accounts a module makes (WIT `i3cm:module@0.11.0`):** module code acting as its
+  carrier makes an agent account for the person who asks (`create-agent-account`; `origin`
+  `module:<module>`, the person its `sponsor`, in a room of the module's tree), hands that person a
+  redemption code (`issue-redeem-code`, 1–60 minutes, a token of 90 days), switches the account off
+  and on, revokes its tokens, reads its state (`account-info`, `sponsor-of`) and passes it to another
+  sponsor in a request of the guardian role (`set-sponsor`). Such an account never grants, has no
+  guardian role, and gets nothing from profiles that administer, grant, place, remove or block;
+  only the module's carrier and its sponsor make its assignments and memberships
+  (`grant.agent_reserved`), also through a group. Only a person's own request with a token (not
+  the browser session: `agent.token_required`) makes one; a person sponsors at most 20 per module
+  (`agent.module_limit`). Deactivating or deleting the sponsor deactivates it; the kernel records
+  who switched it off (`deactivatedBy`), the module switches on only what it switched off, and an
+  administrator switches on the rest, never while the sponsor is inactive
+  (`agent.sponsor_inactive`). Only the kernel sets `origin` and `deactivatedBy`. A failing writing
+  function aborts the order. Components built against 0.10.0 keep running
+  (`wit/compat/module-0.10.0.wit`); a component built against 0.11.0 needs this kernel.
+  `GET /v1/version` lists `module-agents`. See
+  [0040](docs/decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md).
+- **`secretResult` on module operations:** the answer of an operation marked so is never kept; a
+  repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`, and a generator or
+  schedule run keeps only a marker. The answer goes out with `Cache-Control: no-store`, also through
+  a pane. typecat and the server refuse `secretResult` on a data source, an operation for hooks only
+  and an operation behind a pane (`typecat.secret_result`).
+- **Tests for filters over a list end and placement rules on foreign types:** a filter such as
+  `children.empty()` works in queries, named filters and locks by filter (no events: it is a path),
+  and a placement rule may file objects of a module it requires into a room of its own; both were
+  already possible and are now covered by tests.
+- **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
+  development tenants only. Module packages (command line, operator routes, loading at the start),
+  worker packages and catalog entries of the source `dev` without a trusted signature are accepted
+  only when `I3CM_ALLOW_UNSIGNED_PACKAGES=true` is set as well, with a warning. On an existing
+  development instance, unsigned (or foreign-signed) modules and workers that are already installed
+  stay out from the first start after the upgrade (`module.untrusted` in `GET /v1/modules`,
+  `loadError` in `GET /v1/workers`, their browser files no longer served), and new unsigned
+  packages are refused, until the second switch is set; every refusal names both switches.
+  `I3CM_ALLOW_UNSIGNED_PACKAGES` without `I3CM_ALLOW_DEVELOPMENT` stops the start and every
+  command. See [upgrades](docs/operator/README.md#upgrades) and
+  [0037](docs/decisions/0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md).
+- **Development mode later, per tenant, one way:** an existing tenant can be switched to a
+  development tenant with `i3cm-server set-development <tenant> --confirm <tenant>` or
+  `PUT /v1/operator/tenants/{id}/development` (`{"development": true, "confirm": "<name>"}`), only on
+  an instance with `I3CM_ALLOW_DEVELOPMENT=true` and never for the operator tenant. It never goes
+  back: `--off`, `"development": false` and `DELETE` answer `tenant.development_one_way`, because
+  data written under development mode cannot be trusted as production data. The switch is audited
+  (`tenant.development_on`, in the tenant and, through the route, in the operator tenant), syncs the
+  modules mandatory in development tenants at once, and shows as `development` and
+  `developmentSince` in `GET /v1/operator/tenants` and in `_tenant` of `GET /v1/me`. Unsigned
+  packages still need `I3CM_ALLOW_UNSIGNED_PACKAGES` as well. See
+  [development tenants](docs/operator/tenants-and-modules.md#development-tenants) and
+  [0039](docs/decisions/0039-development-mode-later-per-tenant-and-one-way.md).
+- **Built-in key of i3cm-org:** `deploy/keys/i3cm-org.pub` now holds the public ed25519 key of
+  i3cm-org, `5a83cb3b5329d7769b722e2c5e60c1b462a4cc4b3fa53591cd30431c05fc57d0`, trusted on every
+  instance; operator keys add to it.
+- **Precompiled module code:** module code is compiled once and kept in `<modules dir>/.cache`
+  (named after the code's SHA-256, the wasmtime version and the kernel version; signed with the
+  instance's secret like the worker cache, shared by containers of the same user on one volume),
+  so later starts skip the compilation (`module loaded` with `precompiled=true`). A damaged file is
+  compiled again, never a start error. `I3CM_WASM_CACHE=off` turns off the caches of module code
+  and workers (nothing is read, written or cleaned up). `I3CM_WASM_CACHE_MAX_MB` (default 2048)
+  bounds each cache directory in all; above it, the oldest files unused for an hour go at the
+  start, files in use stay even above the bound. The cache files now take a stable name and a key
+  of their own, so every module and worker compiles once more after the upgrade.
+- **Upgrade note, trusted key file:** check `I3CM_TRUSTED_KEYS_FILE` before upgrading. A line that
+  is not a key (a stray word, a key of the wrong length) now stops the server start and the
+  commands, and so does a file whose last line has no newline. A line `<key> <word>` without `#`,
+  which earlier gave an unusable key, is now read as a key bound to the prefix `<word>`: turn such
+  words into comments (`<key> # word`). Replace the file by renaming a complete copy over it.
+- **Command line for scripts and controllers:** `init-tenant`, `create-token`, `invite`, `module
+  install` and `worker install` each write an audit line (`function` `cli`, tool `cli:<user>`, never
+  the secret; installations in the operator tenant). `init-tenant` and `create-token` take
+  `--label`; a label, also one given to `POST /v1/tokens`, has at most 200 characters and no
+  control characters (`token.bad_label`). `init-tenant` names the start token's id (`token_id`).
+  `--json` answers with one JSON object, errors included, also for a call that cannot be parsed
+  (`usage`); `upload-key` and `health` answer JSON with it too. An installation whose audit line
+  cannot be written stays done and says so (`auditFailed`). Exit codes are fixed: 2 wrong call or input, 3 exists already
+  (`init-tenant` of an existing tenant changes nothing), 4 not found, 5 database not configured or
+  not reachable, 6 refused (untrusted package, a package that is both a module and a worker
+  package, development not allowed), 1 anything else. Scripts
+  that treated every non-zero code alike are not affected; `create-token` without `--out` now also
+  prints `id: …` on stderr. Features `cli-audit`, `cli-json`
+  ([0038](docs/decisions/0038-command-line-and-controller-contract.md)).
+- **`I3CM_DATABASE_URL_FILE`** (`--db-file`): the database URL from a file, so the password is not
+  in the container's environment; both set stops the command (exit code 5). Feature `db-url-file`.
+- **Transactions name their token:** every transaction of an order, of the operator routes and of a
+  host's controller records the token's id and label (`txn.token_id`, `txn.token_label`, new
+  columns filled from the next start). Feature `audit-token`.
+- **Long poll for controllers:** `GET /v1/operator/hosts/me/events?after=<generation>&wait=60`
+  answers as soon as the desired state changes, or with `changed: false` after the wait. Feature
+  `events`.
+- **Host reports audited for changes of trust:** a report naming other trusted lists, or another
+  kind of runtime, mode or development flag than the previous one, writes `host.trust_changed` or
+  `host.runtime_changed` in the operator tenant. Feature `host-trust-audit`.
+- **Trusted keys bound to a name prefix:** a line `<key> <prefix>` in `I3CM_TRUSTED_KEYS_FILE`
+  trusts the key only for module and worker packages whose name is the prefix or continues it after
+  a separator (`acme` covers `acme-x`, never `acmeevil`; refused otherwise as `package.untrusted`; an
+  instance that allows unsigned packages accepts it with a warning). A malformed line in the file now stops the
+  command instead of being taken as a key. The file is read at every check, so installations
+  through the operator surface use a changed file without a restart (a file that cannot be read
+  there answers 500 `operator.trust_unreadable`); a removed key stops nothing already loaded until
+  the next start. Features `keys-by-prefix`, `keys-reload`.
+- **Tokens and invitations are objects:** every token (bearer token, device, operator session,
+  provisional token of the bridge or of a controller's renewal) is a `base:Token`, every invitation
+  (device invitation, agent invitation, claim) a `base:Invitation`, in the park room of `base`.
+  Issuing, revoking, redeeming and acknowledging write versions with a commit number; an order that
+  writes one answers `base.managed`; `base:admin` reads them through the object API. Each object
+  carries the hash of its secret (`hash`), never the secret; the kernel's index of hashes
+  (`token_hash`) is derived from the objects, rebuilt at every start and with
+  `i3cm-server repair token-hash`, so a tenant restored whole under its id lets its tokens in
+  again. The last use and the attempts after an agent invitation was used are not versions
+  (`token_use`, `invitation_attempt`). Routes and answers are unchanged, except that issuing,
+  revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
+  `409 order.retry`. Existing rows move at the first start; no rolling update across this change
+  ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
+
+## 0.12.3 (2026-12-08)
+
+- **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
+  `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
+  (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
+  and HTML to Markdown are its acceptance set (`crates/i3cm-text/tests/acceptance.rs`).
+- **`pack.foreign_dependency`:** `pack.mjs` warns about every git source of a module's code
+  (the `Cargo.toml` files and cargo configurations under `ops/`, the repo's workspace manifest)
+  that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag (file and line
+  on stderr, `warnings` in the result); it still packs. typecat now depends on `smol-toml`
+  ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
+- **Catalog and installs through objects:** the controller of a host writes the catalog of each
+  source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
+  older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as
+  `base:RegistryEntry` objects in the operator tenant; a person with `base:operator` offers entries
+  (`PATCH /v1/operator/registry/{source}/{name}/{version}`, or all at once with
+  `I3CM_REGISTRY_OFFER_DEFAULT=all`) and resets a source (`DELETE /v1/operator/registry/{source}`);
+  every tenant reads what is offered (`GET /v1/registry`, `nothing_offered` when empty). Tenant
+  administrators and accounts holding the new profile `base:installer` at the root (assigned only
+  by an administrator) request modules (`POST`, `GET`, `DELETE /v1/installs`), as `base:Install`
+  objects the kernel checks (`install.not_offered`, `install.withdrawn`, `install.exists`,
+  `install.version_conflict`, `install.requires`, `install.not_installable`). Without a version the
+  one on the instance, else the newest release; never a pre-release unless named. A package
+  already on the instance is active at once; for a new one the controller fetches at any time, and
+  the restart happens only within the host's restart window or within 24 hours after the
+  operator's `confirmRestart` (`install.window_closed`), at most 3 new packages per tenant a day
+  (`install.rate`), one fetch and one restart for all tenants that asked; the module sync activates
+  it after the restart. The host's desired state lists these installs with a `restartAllowed` per
+  install; the first host that moves an install serves it (`install.other_host`).
+  `GET /v1/operator/installs` lists every tenant's installs for the operator. Active and mandatory
+  installs are not taken back (`install.active`, `install.mandatory`). Feature `install-objects`
+  ([0033](docs/decisions/0033-catalog-and-installs-through-objects.md)).
+- **`i3cm` mount:** `/_registry/<name>/` (a file per offered version and `latest`) and
+  `/_installed/<name>`; `mv _registry/<m> _installed/<m>[@<version>]` installs, `rm
+  _installed/<m>` takes an install back, refusals go to `/.i3cm-errors`.
+- **Operator tenant and `base:operator`:** `i3cm-server init-tenant <name> --operator` creates the
+  one operator tenant of an instance (a second one: `operator.exists`); its first person holds
+  `base:admin` and `base:operator`. The profile is assigned only there, at the root, to person
+  accounts, by a holder (`grant.reserved`), and its last assignment does not end
+  (`operator.last`). It gives no rights on objects. Existing instances get the new columns at the
+  next start and have no operator tenant until the operator creates one; do not run older servers
+  beside the new ones once it exists
+  ([0028](docs/decisions/0028-one-operator-tenant-and-operator-sessions.md)). A tenant whose
+  creation fails half-way is removed again.
+- **Operator routes for people:** `POST` and `DELETE /v1/operator/session`, `GET` and
+  `POST /v1/operator/tenants`, `POST /v1/operator/tenants/{id}/claim` and
+  `GET /v1/operator/ui/pages` take a person holding `base:operator` with their own token or an
+  operator session, and the operator secret where it is set; they work without
+  `I3CM_OPERATOR_TOKEN`. A session lasts 30 minutes, never longer than the token it was opened
+  with, ends when that token is revoked, and counts only at these routes (401
+  `auth.operator_session` elsewhere); at most five are open per person. The device cookie, and
+  tokens issued through it, are refused with 401 `operator.session_required`. Opening and ending a
+  session, creating a tenant, a new claim and listing the tenants are audited in the operator
+  tenant, and in the tenant acted in (`operator:<login>`).
+- **Changed:** a tenant token at `GET /v1/operator/ui/pages` now answers 404 `rights.denied`
+  instead of 401, and the route exists without `I3CM_OPERATOR_TOKEN`.
+- **Tenants with a claim:** `POST /v1/operator/tenants` (`{"name", "adminLogin", "adminClaim",
+  "timeZone"?}`) creates a tenant without any secret passing through the operator; the future
+  administrator makes the secret with `i3cm claim new --out FILE` and redeems it with
+  `POST /v1/invitations/redeem` once within 7 days. Failures answer 409 `claim.invalid`; a bad or
+  reused hash 400 `claim.bad_hash`. A tenant nobody claimed gets a new claim with
+  `POST /v1/operator/tenants/{id}/claim` or `i3cm-server new-claim <tenant> <hash>`
+  (`claim.redeemed` once claimed).
+- **Changed:** redeeming a secret that is not an invitation (`inv_…`) answers 409 `claim.invalid`
+  instead of 401 `invitation.unknown`.
+- **Single-user installation over local HTTP:** with `I3CM_PUBLIC_URL=http://localhost[:port]` (or
+  `http://127.0.0.1`) the device cookie goes without `Secure` in every tenant, and a sign-in by the
+  cookie, and every redeem, counts only with a local `Host` header and from an allowed peer
+  (`I3CM_SOLO_PEERS`; without it loopback outside a container, nothing inside one), else 403
+  `signin.not_local`. Token requests are unaffected; the server warns at start that it does not
+  bind to loopback itself, and in a container without `I3CM_SOLO_PEERS` that browser sign-in is
+  refused.
+- **Command line:** `--out FILE` on `init-tenant`, `create-token` and `invite` writes the secret to a
+  new file with mode 0600 (through a temporary file beside it) and prints none of it; an existing
+  file is never overwritten, and a failed command leaves nothing behind. `module install` and
+  `worker install` of the same package (same bytes, signature and version name) with all files in
+  place end with 0 and say `unchanged` (`"unchanged": true`).
+
+- **Hosts and deployments:** the operator tenant holds `base:Host` (a machine running drones, with
+  its controller's agent account) and `base:Deployment` (one drone of one tenant on one host), in the
+  park room of `base`, written only through `/v1/operator/hosts…` and `/v1/operator/deployments…`
+  (409 `base.managed` for orders); every change is audited and raises the generation of the
+  desired state. Activating a module with drone forms requests a deployment per form, with a drone
+  account `drone:<module>:<form>` in the tenant; only a person with `base:operator` approves it
+  (`approved`, `stopped`; `running` after the first acknowledged token). The controller's account
+  reads its host's desired state (`GET /v1/operator/hosts/me/desired`, format 1), holds its lock
+  (`PUT …/me/lock`, 409 `host.locked`), reports (`POST …/me/report`) and renews its own token once
+  a day (`POST …/me/token/renew`; the old one ends at the first use of the new one); no profile,
+  group or token can be given to it by others (404 `grant.reserved`), and it is not deleted (409
+  `host.active`). Each controller step checks under the host's lock that its token and account are
+  still current. An approved or running deployment keeps its drone account and tenant, and its drone
+  gets no new token from the tenant (409 `deployment.active`); a deployment not running whose drone
+  account was deleted gets a new one when approved
+  ([0029](docs/decisions/0029-hosts-deployments-and-a-bridge-with-acknowledgement.md)).
+- **Bridge for drone tokens:** `POST /v1/operator/hosts/me/deployments/{id}/token` with a reason
+  (`start`, `due`, `replace`, `recover`) that must fit the state the kernel keeps (409
+  `bridge.reason_mismatch`) issues a provisional token in the drone's tenant; the drone's old tokens
+  stay valid until the new one is acknowledged (`…/token/ack` or the drone's first sign-in with it).
+  A repeat with the same reason while it is provisional replaces it (at most 5 times, 429
+  `bridge.retry_limit`); it lapses unacknowledged after 10 minutes; at most 6 acknowledged tokens per
+  deployment in 24 hours (429 `bridge.cap`, `I3CM_BRIDGE_TOKENS_PER_DAY`), and at most twice as many
+  issued. Audited on both sides in one transaction, the token
+  in neither. `POST /v1/operator/hosts/{id}/account` replaces a host's controller account and ends
+  the tokens of its drones.
+- **Drone forms of modules:** a package may carry `drones.json` (drone manifest schema, format 2),
+  the same section in `module.json` under `drones`; `pack.mjs` takes it from `i3cm/drones.json`. The
+  kernel checks it at install and load (`module.drones_invalid`).
+- **Features:** `GET /v1/version` names `features` (`agent-invitations`, `agent-panes`, `cli-out`,
+  `host-objects`, `install-objects`, `operator-tenant`, `solo-http`, `ui-pages`).
+- **View providers for default views:** `@defaultView({ …, provider: "op" })` names a data-source
+  operation of the type's module that assembles display values and fields from other attributes
+  and linked objects. The kernel calls it once per type with the objects of a request that are not
+  cached (`POST /v1/objects/default-views`, `GET /v1/objects/{id}/default-views`, the search hits),
+  in the caller's identity and read only, within 2 s for the whole request, at most a quarter of
+  the database pool at once, with 64 MiB of memory. Its values fill the name and description
+  messages (masked like attributes); its fields come as `fields: [{"key", "label", "value"}]`,
+  labelled by `<ns>-<Type>--field-<key>`. When it fails, writes, answers badly or runs out of
+  time, the entry is the declared view and `provider.state` says `failed` or `timeout`, with the
+  kernel's `error` and, for the module's own error, `moduleError`. Answers are reused per caller
+  and rights for at most 60 s (failures 30 s) while nothing is committed in the tenant.
+  `views=declared` skips the providers (`skipped`). typecat and the server refuse a provider that
+  is no data source of the module (`defaultView.provider_unknown`,
+  `defaultView.provider_not_data_source`). No new WIT function; the example module's
+  `example:Note` shows the title of the note above it and the number of notes below it
+  ([0031](docs/decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+- **Changed:** every entry of the default views carries `fields` (`[]` without a provider) and
+  `provider` (`null` without one).
+- **Changed:** every order with `hide` or `unhide` now takes a number of its tenant's sequence,
+  also when it changes nothing (hiding a hidden object, showing a visible one). The number is the
+  order's `txn`; it is no version of the object (`_version` and `ETag` stay), so versions written
+  afterwards may skip it. Answers kept while the tenant is unchanged (view providers) start
+  afresh.
+- **Changed:** module code that computes without calling the host gives its thread back at every
+  10 ms tick until its deadline, instead of holding it until the deadline traps.
+
+- **Operations only a request starts:** an operation declared `directOnly: true` runs only when an
+  account starts it with a request of its own (`POST /v1/modules/{m}/ops/{op}`, a function at a
+  node); module code calling it (also its own module, also after
+  `impersonate`), hooks, schedules and generators get 409 `operation.direct_only`.
+  `humanOnly: true` also needs a person: agent accounts, drones and module carriers get 409
+  `operation.human_only`. The device cookie and tokens made in a browser session count as the
+  person here. typecat refuses such an operation as `hookOnly`, as a hook's or a schedule's operation
+  (`typecat.direct_only_hook`, `typecat.direct_only_schedule`); the server checks the same at load
+  (`operation.direct_only`)
+  ([0030](docs/decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
+- **Panes of agents:** a module declares `export const pane = { type, show, keys }` (a type of
+  its own with exactly one reference to `base:AgentAccount`, two `directOnly` or `humanOnly`
+  operations; typecat `pane.bad_type`, `pane.agent_ref`, `pane.unknown_operation`,
+  `pane.not_direct`). The agent registers its pane: only a link the agent account wrote itself
+  counts. `GET /v1/agents/{a}/pane` runs `show` with `read` on the agent's pane object,
+  `POST /v1/agents/{a}/pane/keys` (`{"keys", "enter"?}`, at most 1,024 characters,
+  `pane.keys_too_long`) runs `keys` with `write` on it, both in the caller's identity and with
+  the object looked up again inside the operation's order. Typing refuses the device cookie and
+  tokens made in a browser session (403 `pane.token_required`). The two operations run only from
+  these routes (409 `operation.pane_only` elsewhere). Every input stands word for word in the
+  audit trail (`pane.keys`); a snapshot leaves a line without content (`pane.show`), written
+  before it is taken, at most one a minute per caller and agent. Without a readable pane object
+  `pane.no_provider` (404), with several `pane.ambiguous` (409). Command line:
+  `i3cm showpane <agent-account-id>`, `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`
+  (`-` reads standard input).
+- **Agents a person invites:** a person holding the new profile `base:agentInviter` invites agents
+  of their own with `POST /v1/agent-invitations` (`label`, `mode` `own` or `read`, `ttlMinutes`
+  1–60, `tokenDays` 1–365, `invitation.ttl` otherwise) and redeems the secret once with
+  `POST /v1/invitations/redeem` for a bearer token. The agent gets a copy of the person's rights at
+  that moment (`base:Assignment` with `origin` `agentCopy`), never `grant`, a guardian role,
+  `base:admin`, `base:operator`, `base:installer`, `base:agentInviter`, `base:backupReader` or a
+  profile that carries `grant`; blocks on the person act on it. Read mode puts `mask: "read"` on
+  the assignments and allows only data sources. The person lists, shortens, adds to, renews,
+  revokes and reactivates (`GET /v1/agent-invitations`, `/{id}/assignments`, `/{id}/renew`,
+  `DELETE /{id}`, `/{id}/reactivate`); a tenant administrator lists a person's agents with
+  `GET /v1/agent-invitations?person=<id>`; `copyWider` says when the agent holds more than the
+  person does now. At most 20 agents per person that are not revoked (`agent.limit`). Delegated
+  accounts are refused at every route under tokens, devices, invitations, assignments, drones,
+  workers, installations, generators, settings, operator, hosts, deployments and backup, at
+  registry writes, module activation and typing into a pane; they never join a group, never break
+  someone else's lock, take a lock only with the right it protects, and module code acting for
+  them creates no assignment, membership or token. Deactivating or deleting the person deactivates their
+  agents (deleting also ends their copied assignments; the record says `personDeleted`).
+  New: `base:AgentAccount.sponsor`, the kernel-written `base:Delegation`, `base:Assignment.mask`
+  and `.origin`, `read_only` in `room_grant`; the module sync warns about agents whose copied profile gained `grant`; the frame lists the page
+  `invite-agent` for holders of the profile. typecat warns with `operation.grants_without_human`
+  about an operation that impersonates a granting carrier without `humanOnly`. New errors:
+  `agent.bad_label`, `agent.bad_mode`, `assignment.bad_mask`, `agent.read_only`,
+  `agent.token_expired`, `agent.inactive`, `agent.sponsor_inactive`, `agent.limit`,
+  `invitation.inactive` for agents
+  ([0032](docs/decisions/0032-agents-a-person-invites-get-a-copy-of-their-rights.md)).
+- **Changed:** an assignment created in an order of module code (also a hook inside a plain
+  request's order) carries `origin` `module:<m>`; `origin` is set only by the kernel
+  (`base.managed`).
+- **Changed:** `POST /v1/assignments` takes `"mask": "read"`, and `GET /v1/assignments` names
+  `mask` and `origin`. An assignment of an agent a person invited is made or ended only by that
+  person, a tenant administrator or the kernel; anyone else gets `rights.denied`.
+- **Changed:** `txn` and `txn_audit` get the column `on_behalf_of` (the person an invited agent
+  acts for); a backup that copies `txn` rows should carry it, and a restore must accept rows
+  without it.
+- **Changed:** an administrator's `GET /v1/invitations` also lists agent invitations.
+- **Changed:** deleting a person keeps `base:AgentAccount.sponsor` and `base:Delegation.person`
+  pointing at the deleted account.
+
+## 0.12.2 (2026-12-08)
+
+- **Hidden objects:** the right kind `hide` (on types and rooms like `freeze`) lets a caller hide
+  an object with the order operation `{"op": "hide", "id", "reason"?}` and show it again with
+  `{"op": "unhide", "id"}`, also in the order that creates it, also on frozen objects and as a
+  carrier with `impersonate`. Hiding makes no version: `_version` and the `ETag` stay as they
+  are. The object carries `hidden: {at, by, onBehalfOf, reason}` and each change writes an audit
+  line. Parts take the hidden state of their whole (computed, so also parts added later, up to
+  sixteen levels down); showing such a part alone is 409 `hide.inherited`. A caller who may not
+  hide the object meets it as if it could not read it, on the read and write paths of the API
+  and module code (objects, content, texts, versions, lists, queries, named filters, counts,
+  ends, rooms, search, default views, views and FUSE, `grep`, locks, writes in orders, events,
+  `may`). A caller who may hide it reads it by id (also by its path in a view) and in lists only
+  with `?hidden=true`; `_hidden` is a query attribute for callers with `hide`. Showing an object
+  again writes `enter` events; hiding writes no `leave`. Hooks `on: "hide"` and `on: "unhide"`.
+  New errors `hide.structural`, `hide.inherited`, `query.hidden_needs_right`,
+  `path.hidden_in_catalog`. Tenants without hidden objects pay no extra query; the schema gets
+  the table `object_hidden`.
+- **Behaviour change: `*` includes `hide`.** Existing profiles with `*` (and `base:admin`) gain
+  `hide`, so their holders may hide objects and see hidden ones by id and with `?hidden=true`.
+
+- **Settings per person and module:** a module declares one subtype of `base:PersonSettings`; each
+  person's settings are an object of it in the person's personal room, a room outside the tree
+  made by the first `PUT /v1/settings/{module}`, where the kernel assigns `base:self`.
+  `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` are shorthands (`PUT` updates the named
+  values, `null` clears one, in one transaction that leaves nothing behind when refused; writes of
+  one person take turns); the object API, lists, views and the mount work as for any object, for
+  tenant administrators too. Nobody else reaches the room: not the tenant administrator, the
+  guardian role, rights at the root or the park routes; a block at the root does not cover it.
+  Module code sees a person's settings only of its own module, and hooks of a module do not run
+  on other modules' settings. Only settings lie there, one per module
+  (`personal.type_not_allowed`, `settings.exists`); assignments there are reserved; nothing is
+  placed or linked as a part across its boundary (`room.park_boundary`); others writing there get
+  `rights.denied`. A module profile or carrier does not hold `base:self` (`profile.reserved`).
+  Agents and drones have none (`settings.not_person`). The room and the settings end with the
+  account, also when it goes as a part of another object; `purge-object` on the account removes
+  them for good.
+- **Deleting an object whose part is an account** ends that account's assignments as well (they
+  were left without their holder).
+- **Configuration of a module:** a module declares one subtype of `base:ModuleConfig`; the tenant
+  holds at most one live object of it (`config.exists`, also for two orders at once), read with
+  `GET /v1/modules/{module}/config`. `colorScheme` links the chosen color scheme; deleting the
+  target ends the link. typecat and the server refuse a second subtype in one module
+  (`settings.multiple`, `config.multiple`). Where a tenant already holds two configurations of a
+  type, the server starts, does not enforce one per tenant for that type, and warns at every start
+  with the tenant and the type until all but one are deleted.
+- **Start color:** `export const color = { start: 7 }` in `module.ts` (an integer from 0,
+  `color.bad_start`); the catalog carries it, `GET /v1/modules` reports `color.start` (0 when not
+  given) with `settingsType` and `configType`.
+- **Profiles say who they are for:** `assign` (`person` by default, `account`, `data`) in
+  `module.ts`, checked (`profile.bad_assign`), reported by `GET /v1/profiles`.
+- **Example module:** a settings type, a configuration type with a hook on its color scheme, the
+  profile `configurator`, `color.start` 7 and the operations `peekSettings` and `mySettings` (0.10
+  build).
+- **Placement rules and assurances:** a module declares `placements` (put objects into rooms, or
+  hang a room under another one, while an attribute has given values or a data end is linked) and
+  `assurances` (`requires`: a room end lies inside the object's room; `profile` with `excludes`:
+  nobody who holds the profile in the object's room or below it holds a profile of the module at
+  the excluded room, below it or above it up to the module's room) in `module.ts`. A module with
+  rules needs a carrier. The kernel evaluates the rules at the end of every order, as the module's
+  first carrier, after the hooks and before the `commit` hooks, and re-evaluates the objects
+  reaching a far object whose second end (`end.end2`) the order changed; then it checks the
+  assurances of what the order touched, under the tenant's room tree lock. Errors
+  `placement.denied`, `placement.no_target`, `placement.last_room`, `placement.owned` (`remove` on
+  a rule's placement), `assurance.violated`; they leave out ids the caller may not read. The
+  object view names a rule's placement with `origin` `rule`; `sameRoomsAs` does not copy it. The
+  order's result counts placements of rules and parts in `movements`; `GET /v1/metrics` in
+  `placementMovements`.
+- **Room ends belong to the module:** the ends a rule or assurance reads rooms from are linked,
+  unlinked, or their room deleted, only by the declaring module's code acting as its carrier
+  (`impersonate`); everyone else, a tenant administrator and a token of the carrier's account
+  included, gets `placement.end_reserved`. `POST /v1/tokens` issues no token for a module's
+  carrier (`token.carrier_account`). Operators repair a wrong end with
+  `i3cm-server repair room-end` (an order with `function` `repair` and an audit line; it checks
+  the room, the park boundary and the room tree itself).
+- **Changed rules are applied to the stock:** each tenant records a hash of the rules, assurances
+  and rooms it applied (`base:Module.rulesHash`, written only by a completed rules run). On activation, and in the module sync after an update (also one that drops
+  all rules), the kernel runs a module's rules over the tenant's objects in batches of 1,000 (each
+  its own order, each under the sync lock): placements of old rules first, then the new ones, then
+  the assurances. Until then the module's operations and writers of its types and of the types its
+  rules look at answer `module.upgrade_pending`, and the tenant's sync record stays incomplete, so
+  an interrupted run starts over at the next start or retry; while a tenant's stock breaks an
+  assurance, the module stays held there (`module.assurance_failed`) without holding up other
+  tenants.
+- **Lifecycle hooks in sections:** an `activate` or `upgrade` hook may answer
+  `{"more": true, "state": …}`; the kernel commits and calls it again in an order of its own with
+  `state` (at most 1 MiB) and `section` (1 for the second call), until it ends (at most 10,000
+  calls). A restart continues from the last state; a hook no longer declared fails with
+  `module.section_hook_gone`, a newer version starts its hooks afresh.
+- **typecat** checks placement rules and assurances (`placement.bad_name`,
+  `placement.trigger_not_datum`, `placement.bad_target`, `placement.no_fallback`,
+  `assurance.bad_reference`, `assurance.broken_by_profile`, `assurance.broken_by_rule`) and warns
+  about `placement.into_block`, `placement.no_carrier_right` and `profile.user_moves`.
+- **Operators:** a module version that adds or changes rules runs them over each tenant's stock at
+  its first sync; until then the module answers `module.upgrade_pending` in that tenant. Schema:
+  a new column `sections` on `module_version`, migrated at start.
+- **QR codes:** `POST /v1/qr` answers a QR code as SVG for a text (`{"text", "ecLevel"?}`) or a
+  SEPA credit transfer (`{"girocode": {...}}`, the payload of the EPC guidelines EPC069-12
+  version 002, known as EPC QR code or GiroCode): IBAN and RF creditor reference with checked check digits, amount
+  in euros with at most two decimals, at most 331 bytes, level M; bad fields answer `qr.bad_iban`,
+  `qr.bad_amount`, `qr.bad_reference`, … Any signed-in account, no side effects. Module code calls
+  `qr(request)` in WIT `i3cm:module@0.10.0`; components built against 0.9.0 and older keep running
+  (`wit/compat/module-0.9.0.wit`). The QR symbol is drawn by the crate `qrcode`
+  ([0027](docs/decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md)).
+- **Create like another object:** `create` (in orders, module code and `POST /v1/objects`) takes
+  `sameRoomsAs` (`"<id>"` or `{"of", "fallback"}`) and `sameWholeAs`: the new object lies in the
+  rooms the model object lies in of its own (`create` checked in each, else the fallback room,
+  else 409 `create.no_rooms`) and becomes a part of its whole (or each whole), with the caller's
+  rights; `sameWholeAs` alone creates where a create without `room` does. Errors never name those
+  rooms or the whole: end-state violations at them are left out and counted in `params.unnamed`.
+  New errors (400) `create.room_and_same_rooms`, `create.no_part_reference`, `create.one_room`.
+- **WIT `i3cm:module@0.10.0`:** `may` takes a third parameter, a fallback room (an id or a room
+  path of the module). Components built against 0.9.0 and older keep running, with the meaning of
+  `may` they were built for.
+- **`person-settings` in WIT `i3cm:module@0.10.0`:** module code reads the settings of the person
+  who made the request, for its own module only (version 0 and `{}` before the first write);
+  `settings.not_person` for agents, drones and carriers after `impersonate`,
+  `settings.not_requested` in schedules and generators.
+- **Changed meaning of `may(id, "create@ns:Type")` in WIT 0.10.0** (also `create@A+B`): on an object
+  that is not a room it answers whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
+  object would succeed: create in each room the object lies in of its own (else the fallback room;
+  without one, `false`), and write on each whole, which is not frozen and stays within the depth
+  limit. Before, it asked whether the type may be created in all rooms the object lies in, those
+  through a whole included. On a room it now also answers when the identity cannot read the room,
+  as an order does. Components built against 0.9.0 and older keep the old meaning; rebuild against
+  0.10.0 for the new one.
+- **Parts of the same type** (a task in a task) nest at most four levels below the topmost whole
+  of that type (the depth to which rights are inherited); a deeper link is refused with 409
+  `partOf.too_deep`. Existing deeper chains stay; only new links are checked.
+- **Named filters with paths from module code:** a `query` whose `where` is one named filter of
+  the catalog alone may follow references as the catalog declares it; other expressions keep the
+  restriction (`query.path_not_allowed`).
+- **Placements in the view:** `GET /v1/objects/{id}` (and `get` in module code) names per readable
+  room the origin of the placement in `placements: [{room, origin}]` (`own` or `whole`); `rooms`
+  stays.
+- **`pathName` in the aspect API:** `children`, `entry` and the index (`_pathName` in the front
+  matter) name the entry as the file system shows it, collisions resolved (`Plan ~2`); an index
+  read without `name` links from that name.
+- **`GET /v1/rooms/{id}/objects`** pages with `I3cm-Next` like the other lists.
+- **Operators:** the server creates the database functions `i3cm_placements` and
+  `i3cm_placements_at` at the start; the older `i3cm_state` functions stay for servers of the
+  previous version.
+
+- **Modules as objects:** every active module (`base` and the mandatory ones included) is an object
+  `base:Module` (`name`, `version`, `packageSha256`, `mandatory`, `rulesHash`, link `park` to its
+  park room), every profile a `base:Profile` (`name`, `guardian`, `includes`, `rights`, link
+  `module`), both in the park room of `base`; the declared rooms and the carriers of a module carry
+  `base:Registered` (`key` `<module>:<path>` or the carrier's name `<module>:<name>`, link
+  `module`; the park room carries none). Activation,
+  tenant setup and the module sync write them in the same transaction as the kernel's own records,
+  which stay what the kernel works from; an upgrade updates the same objects. Only the module sync
+  writes these types (`base.managed`, 409), and only it deletes, places, removes or moves a
+  registered room or carrier. A carrier named like a declared room path (`carrier.name_taken`) and
+  a module type that brings one of these types (`type.brings_managed`) are refused at load.
+  `base:admin` reads them through the object API (a right on the three types in the park room of
+  `base`). Existing tenants get them at the first sync after the upgrade. Modules cannot derive
+  from them.
+- **Activation** assigns the carriers' profiles as the kernel, like the module sync: a carrier
+  profile with rights in the module's park room no longer refuses the activation with
+  `grant.beyond_own`.
+
+- **Modules mandatory in development tenants:** `mandatory: "development"` in `module.ts` makes a
+  module active in every development tenant (from its creation, or after the next module sync for
+  an existing one) and in no other tenant; it needs `developmentOnly: true` as well
+  (`typecat.mandatory`). `typecat` writes the word into the catalog, and `GET /v1/modules` gives
+  `mandatory` as `true`, `false` or `"development"`. Kernels before 0.12.2 refuse to install such a
+  package.
+- **Smallest kernel version:** `minKernel: "0.12.2"` in `module.ts` names the oldest kernel a module
+  runs on (`typecat.min_kernel` unless `MAJOR.MINOR.PATCH`). An older kernel refuses to install the
+  package (`module.kernel_too_old`) and leaves the module out at start, with the modules that
+  require it, instead of stopping. A module part the kernel can parse but not read
+  (`module.bad_part`, for instance one made for a later kernel) is left out the same way; a damaged
+  file still stops the start. Before going back to an earlier kernel, remove modules with
+  `mandatory: "development"` from the modules directory.
+- **Bundled modules from published packages:** `deploy/modules.lock.json` names published packages
+  with version, SHA-256 and URL; the image build fetches them, checks them and unpacks them next to
+  the modules still kept in `deploy/modules` (`tasks`, `dms` and `office` until they have published
+  packages; the lock is empty for now). A wrong checksum stops the build. `pack` writes the
+  package's version into `module.json` when `module.ts` declares none.
+- **A bundled module replaces a lower version the operator installed:** at start, a module the
+  operator installed is replaced by the image's when the image brings a higher version (semantic
+  versioning, `0.3.1` < `0.4.0-pre.2` < `0.4.0`); the log warns with both versions. The same or a
+  higher version stays; a lower one cannot be kept against the image. Bundling and installing take
+  a lock on the modules directory (`.lock`). `GET /v1/modules` gives a module loaded from the image the version it
+  declares, not that of a package installed earlier.
+- **Source checks at the same time:** at most 2 checks (`POST /v1/catalog/check`) run at once per
+  tenant and 4 per instance; one more is answered with `429 check.busy`.
+- **`@i3cm/ui` for tool pages:** module code imports `packages`, `fromCheckApi`, `positionOf`,
+  `modeOf`, `languageOf` and `referenceSnippet` from `@i3cm/ui`, and the declarations type the
+  frame's `<base-code-editor>`, `<base-diagram>` and `<base-issue-list>`. The editor's background is
+  the CSS variable `--ce-bg`, part of its contract.
+
+- **Default views:** a type declares how its objects show in mixed lists: `@defaultView({ icon,
+  iconRule?, views? })` and `@iconWeight(n)` in the type, the description as the Markdown message
+  `<ns>-<Type>--view-description`, icons as SVG files in `i3cm/ui/icons/` (checked by `typecat`
+  against an allowlist: `icon.*`; carried in the catalog and the package; served without a token
+  under `/v1/ui/modules/<ns>/icons/`). An aspect may give its own icon per type (`icons`) and its
+  own description. `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (at
+  most 200 ids) return per readable type an entry with icon, display name, description (attribute
+  values masked, so only the message carries mark-up) and the views that would show the object;
+  `all=true` adds the other readable types in the general view. The number of queries does not grow
+  with the number of objects. The base brings default views for rooms, persons, companies, groups,
+  accounts and memberships. `i3cm default-views` and `i3cm search` on the command line;
+  `renderDescription` in the UI library.
+- **Behaviour change of `GET /v1/search`:** without `all=true` the search counts only the index
+  rows of types with a default view (or of their supertype parts carried by such a type). A word
+  found only in a type without a default view is no longer found, `total` drops accordingly, and
+  `types=` naming only types without one finds nothing, with the warning
+  `search.no_default_view`. Pass `all=true` for the earlier behaviour. Module code (`search` in the
+  host interface) keeps it: there `all` defaults to `true`. Module authors: give every type whose
+  content should be found a default view. Hits now carry `defaultViews`.
+- **SVG files of the modules' UI** are served with `Content-Security-Policy: default-src 'none';
+  sandbox`; icons only from the catalog, checked by the server too, with an `ETag`.
+
+## 0.12.1 (2026-12-08)
+
+- **Published image:** a release tag builds the server image and publishes it as
+  `ghcr.io/i3cm-org/i3cm-base:<version>`, signed with cosign (`cosign.pub` in the repository),
+  with a GitHub release.
+- **Generators no longer rest over passing conflicts:** a run that meets `lock.held`,
+  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is logged as `conflict` and
+  does not count toward the three failures that put a generator to rest. Occurrences of a module that
+  is not installed or not active in the tenant are logged as `skipped` instead of failed (no
+  notice), and the module's schedules are kept until it is back.
 - **`i3cm studio load`** creates new source files in the module's room instead of the root room, so
   a developer with rights only in the room `studio` can load new files.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
@@ -14,10 +610,52 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the modules' operator pages. The frame does not use the list yet. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
+- **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
+  `@searchable` and the texts (not those marked `@noSearch`) of every object the caller may read,
+  ranked, with snippets, a filter on one type (`where`, only where the caller may read that type
+  part), a room filter (the room and the rooms below) and paging (`I3cm-Next`). Counts include only
+  what the caller may read. Queries are limited to 1 KiB and 32 words (`where` to 4 KiB). The index
+  is written with each order and rebuilt in the background at the first start (`"complete": false`
+  until then; `"rebuilding": true` during later rebuilds). A rebuild whose batches fail waits and
+  retries without holding up the others. Configuration names PostgreSQL does not know are left out
+  with the warning `config.unknown` instead of failing writes.
+  Configurations per tenant (`PUT /v1/tenant/search-configs`, default `I3CM_SEARCH_CONFIGS`,
+  `simple,german_compound`); `german_compound` needs a German Hunspell dictionary on the database
+  server, without it `german` stands in with the warning `config.fallback`.
+  `i3cm-server reindex-search` rebuilds the index.
+- **Operators:** the search needs the PostgreSQL extension `btree_gin` (created at the start).
+  `deploy/compose.yaml` builds the database from `deploy/postgres/Dockerfile` (postgres:17 with
+  the dictionary). Dumps may leave out the data of `search_doc`; run `reindex-search` after a
+  restore without it.
+- **`grep -w`** with one word takes its files from the full-text index (it splits words wherever
+  `-w` sees a boundary, `m²` included); the answer of `POST /v1/tools/grep` names the prefilter
+  taken (`prefilter`).
+- **WIT `i3cm:module@0.9.0`:** `search` for module code, with the rights of the handle; components
+  built against 0.8.0 and older keep running.
+- **Assignments are objects** (`base:Assignment`, linked to its holder, lying in its room): created
+  and deleted through orders, so a module's carrier assigns profiles with `impersonate`;
+  `POST`/`DELETE /v1/assignments` remain as shorthands. Granting is limited to rights the actor
+  holds (`grant.beyond_own`); guardian profiles, `profileRooms` and profiles with `place`,
+  `remove`, `grant` or a block are reserved (`grant.reserved`); an assignment never changes
+  (`assignment.fixed`). Groups and memberships need `grant`; adding a member to a group or taking
+  one out is held to the same limits for every assignment of the group and of the groups above it,
+  and group and member of a membership never change (`membership.fixed`). Modules cannot derive
+  from `base:Assignment`. Deleting a room, group or account ends the groups, memberships and
+  assignments that depend on it. `GET /v1/assignments` reports `room` and `profileRooms`.
+  Existing assignments are converted at the first start: stop every server first, and there is
+  no way back without the backup (operator upgrade notes).
+- **Rights without a fixed room** act only where their profile is assigned.
+- **Room paths:** `rooms` in `module.ts` declares paths (`desk/archive`); `rooms()` in module code
+  resolves them by path (`rooms.bad_path` for an undeclared parent).
+- **Park rooms:** every module has a room outside the tree, written only by the module
+  (`park.write_reserved`, `park.type_not_allowed`, `room.park_boundary`), with types declared in
+  `park.types` (`park.bad_type`); neither the guardian role nor rights at the root reach it.
+  Tenant administrators read it through `GET /v1/park/{module}/objects`, recorded and limited
+  (`park.rate`, 429, counted per server process).
 
 ## 0.12.0 (2026-12-07)
 
-Breaking. Details in the documentation and in decisions 0014 to 0021 and 0026.
+Breaking. Details in the documentation and in decisions 0014 to 0021.
 
 - **Rooms and placements:** rights act at rooms; an object lies in one or more equal rooms
   (`place`, `remove`, `move`). Rights with conditions or minus signs are refused when a catalog is
@@ -38,17 +676,6 @@ Breaking. Details in the documentation and in decisions 0014 to 0021 and 0026.
   guardians and whoever could write studio source files at the root).
 - **Security:** stored contents, texts, view files and view indexes are served with `nosniff` and a
   `sandbox` content security policy.
-- **Application backup:** backup readers (drone accounts with `base:backupReader` and a scope the
-  operator sets with `backup-scope`) read a tenant's transactions as rows
-  (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents;
-  `i3cm-server restore` restores tenants from such a directory, also under a new name (`--as`), up
-  to a transaction (`--until`) and in two phases (`--phase rows|contents|all`). Removing an object
-  for good, issuing and revoking tokens and devices, inviting and revoking invitations are now
-  numbered transactions; tokens, devices and invitations are part of the backup. A restore
-  revokes the tokens of backup readers and ends their scopes; rows, tokens and invitations
-  written before they named their transaction are stamped at every start. New errors `content.not_restored` (503), `content.lost` (404, before an internal error), `backup.*`,
-  `restore.*`, `grant.reserved`, `token.ttl_required`; new setting `I3CM_BACKUP_DOWNLOADS`.
-  Decision 0026.
 - **Drones' client (`i3cm-core-client`):** a token swapped in from the token file is held as
   pending until `confirm_token` (new, returns `TokenCheck`: `Confirmed`, `RolledBack`,
   `Superseded`) had a good answer; a token the core refuses sends the client back to the previous

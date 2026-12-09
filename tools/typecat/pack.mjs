@@ -3,8 +3,11 @@
 //
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
-//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog), module.wasm,
+//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names the
+//                                   version module.ts declares, else <version>; with
+//                                   i3cm/drones.json its section under `drones`), drones.json, module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
+//                                   ui/<name>/icons/*.svg (the checked icons of i3cm/ui/icons/),
 //                                   src/ (the sources under i3cm/), SHA256SUMS
 //   <out>/<name>-<version>.tar.gz.sig   ed25519 signature over the SHA-256 of the package (hex)
 //   <out>/<name>-<version>.json     registry entry: name, version, requires, sha256, file
@@ -27,6 +30,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { buildCatalog, moduleRoot } from "./typecat.mjs";
 import { compileUi } from "./ui.mjs";
+import { readIcons } from "./icons.mjs";
+import { parse as parseToml } from "smol-toml";
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -69,12 +74,136 @@ export function modulePart(catalog, name) {
   };
 }
 
+// Git dependencies of a module's code (ops/): only the kernel repository, pinned to a commit or a
+// tag. Anything else may not build on someone else's build host (a private repository over SSH, a
+// moving branch), so `pack` warns with pack.foreign_dependency; it still packs.
+export const KERNEL_GIT = "https://github.com/i3cm-org/i3cm-base";
+const DEP_KINDS = ["dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"];
+
+const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// [where, name, spec] for every dependency a manifest or cargo configuration declares: the
+// dependency tables at the top, under [workspace] and [target.<cfg>], [patch.<source>],
+// [replace], and the sources of a cargo configuration ([source.<name>] with `git`)
+function declared(doc) {
+  const out = [];
+  const table = (where, t) => { if (isTable(t)) for (const [name, spec] of Object.entries(t)) out.push([where, name, spec]); };
+  const level = (obj, prefix) => { if (isTable(obj)) for (const k of DEP_KINDS) table(prefix + k, obj[k]); };
+  level(doc, "");
+  level(doc.workspace, "workspace.");
+  if (isTable(doc.target)) for (const [cfg, t] of Object.entries(doc.target)) level(t, `target.${cfg}.`);
+  if (isTable(doc.patch)) for (const [src, t] of Object.entries(doc.patch)) table(`patch.${src}`, t);
+  table("replace", doc.replace);
+  if (isTable(doc.source)) for (const [name, spec] of Object.entries(doc.source)) out.push(["source", name, spec]);
+  return out;
+}
+
+/**
+ * The pack.foreign_dependency warnings for one Cargo.toml or cargo configuration (its text; `file`
+ * names it). Read with a TOML parser; the line is where the git URL is written (null if not found).
+ */
+export function foreignDependencies(text, file = "ops/Cargo.toml") {
+  const warn = (line, description, params) => ({
+    severity: "warning", source: "pack", error_id: "pack.foreign_dependency", description: `${file}${line ? `:${line}` : ""}: ${description}`,
+    hint: `depend on other repositories only through published crates; from ${KERNEL_GIT} pin a commit (rev = "<commit id>") or a tag (tag = "<tag>")`,
+    file, line, params,
+  });
+  let doc;
+  try { doc = parseToml(text); } catch (e) {
+    return [warn(e.line ?? null, `not read as TOML, its dependencies are not checked: ${String(e.message ?? e).split("\n")[0]}`, {})];
+  }
+  const lines = text.split(/\r?\n/);
+  const used = new Set();
+  const lineOf = (name, git) => {
+    const hits = lines.flatMap((l, i) => (l.includes(git) ? [i] : []));
+    const i = hits.find((i) => !used.has(i) && lines[i].includes(name)) ?? hits.find((i) => !used.has(i)) ?? hits[0];
+    if (i === undefined) return null;
+    used.add(i);
+    return i + 1;
+  };
+  const norm = (u) => u.trim().replace(/\/+$/, "").replace(/\.git$/, "").toLowerCase();
+  const warnings = [];
+  for (const [where, name, spec] of declared(doc)) {
+    if (!isTable(spec) || typeof spec.git !== "string") continue;
+    const kernel = norm(spec.git) === KERNEL_GIT.toLowerCase();
+    const pinned = (typeof spec.rev === "string" && /^[0-9a-f]{7,64}$/i.test(spec.rev)) || (typeof spec.tag === "string" && spec.tag !== "");
+    if (kernel && pinned) continue;
+    const why = !kernel
+      ? `git ${spec.git} is not ${KERNEL_GIT}`
+      : typeof spec.branch === "string" ? `follows the branch ${spec.branch}, not a fixed rev or tag`
+      : typeof spec.rev === "string" ? `rev ${spec.rev} is no commit id`
+      : "names no fixed rev or tag";
+    const what = where === "source" ? `source ${name}` : `dependency ${name}`;
+    warnings.push(warn(lineOf(name, spec.git), `${what}: ${why}`, { dependency: name, table: where, git: spec.git }));
+  }
+  return warnings;
+}
+
+/**
+ * The pack.foreign_dependency warnings for a module repo: every Cargo.toml under <repo>/ops and the
+ * cargo configurations there (.cargo/config.toml, .cargo/config), directories named target or
+ * node_modules and other hidden directories skipped; the repo's own Cargo.toml if it declares a
+ * workspace, and <repo>/.cargo/config(.toml). Symbolic links are followed only within the repo.
+ */
+export function opsDependencyWarnings(repo) {
+  const root = fs.realpathSync(path.resolve(repo));
+  const ops = path.join(root, "ops");
+  const warnings = [];
+  const seen = new Set();
+  const inside = (p) => { try { const r = fs.realpathSync(p); return r === root || r.startsWith(root + path.sep) ? r : null; } catch { return null; } };
+  const scan = (p) => {
+    const r = inside(p);
+    if (!r || seen.has(r) || !fs.statSync(r).isFile()) return;
+    seen.add(r);
+    warnings.push(...foreignDependencies(fs.readFileSync(r, "utf8"), path.relative(root, p).split(path.sep).join("/")));
+  };
+  const configs = (dir) => { for (const f of ["config.toml", "config"]) if (fs.existsSync(path.join(dir, ".cargo", f))) scan(path.join(dir, ".cargo", f)); };
+  const walk = (d) => {
+    const r = inside(d);
+    if (!r || seen.has(r)) return;
+    seen.add(r);
+    configs(d);
+    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (e.name.startsWith(".") || e.name === "target" || e.name === "node_modules") continue;
+      const p = path.join(d, e.name);
+      const dir = e.isDirectory() || (e.isSymbolicLink() && inside(p) && fs.statSync(p).isDirectory());
+      if (dir) walk(p);
+      else if (e.name === "Cargo.toml") scan(p);
+    }
+  };
+  if (fs.existsSync(ops) && fs.statSync(ops).isDirectory()) walk(ops);
+  const top = path.join(root, "Cargo.toml");
+  if (fs.existsSync(top)) {
+    let doc = null;
+    try { doc = parseToml(fs.readFileSync(top, "utf8")); } catch { /* not a workspace we can read */ }
+    if (doc && isTable(doc.workspace)) scan(top);
+  }
+  configs(root);
+  return warnings;
+}
+
 export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem }) {
   const root = moduleRoot(repo);
+  // warnings go with the result, never into the registry entry
+  const warnings = fs.existsSync(repo) && fs.statSync(repo).isDirectory() ? opsDependencyWarnings(repo) : [];
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
   const name = /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(path.join(root, "module.ts"), "utf8"))[1];
   const part = modulePart(cat, name);
+  // module.json names a version: the one module.ts declares, else the package's (the kernel
+  // compares bundled and installed versions by it)
+  const declared = part.modules[0].version;
+  version ??= declared ?? "0.0.0";
+  if (declared == null) part.modules[0] = { ...part.modules[0], version };
+  // drone forms (i3cm/drones.json): carried as the package's drones.json and, the same section,
+  // in module.json under `drones`; the kernel checks both against the drone manifest schema
+  const dronesFile = path.join(root, "drones.json");
+  let drones = null;
+  if (fs.existsSync(dronesFile)) {
+    drones = fs.readFileSync(dronesFile);
+    part.modules[0] = { ...part.modules[0], drones: JSON.parse(drones.toString("utf8")) };
+  }
   const entries = [["module.json", Buffer.from(JSON.stringify(part, null, 1))]];
+  if (drones) entries.push(["drones.json", drones]);
   if (wasm) entries.push(["module.wasm", fs.readFileSync(wasm)]);
   const i18n = path.join(root, "i18n");
   if (fs.existsSync(i18n)) for (const f of fs.readdirSync(i18n).sort()) entries.push([`i18n/${f}`, fs.readFileSync(path.join(i18n, f))]);
@@ -88,6 +217,11 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
     const { files, issues } = compileUi(name, ui);
     if (issues.length) throw new Error(`pack: ${issues.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
     for (const [rel, data] of files) entries.push([`ui/${name}/${rel}`, data]);
+    // icons: ui/icons/*.svg as checked, served under /v1/ui/modules/<name>/icons/; nothing else there
+    const icons = readIcons(ui);
+    const bad = icons.issues.filter((i) => i.severity === "error");
+    if (bad.length) throw new Error(`pack: ${bad.map((i) => `${i.file}:${i.line}: ${i.error_id}: ${i.description}`).join("; ")}`);
+    for (const [f, text] of Object.entries(icons.icons)) entries.push([`ui/${name}/icons/${f}`, Buffer.from(text, "utf8")]);
   }
   // the module's sources (i3cm/), so that tools can check modules that depend on it (studio)
   const walk = (d, rel) => {
@@ -110,7 +244,7 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   }
   const entry = { name, version, requires: part.modules[0].requires, sha256: digest, file };
   fs.writeFileSync(path.join(out, `${name}-${version}.json`), JSON.stringify(entry, null, 1) + "\n");
-  return entry;
+  return { ...entry, warnings };
 }
 
 function writePackage(out, file, entries, keyPem) {
@@ -224,7 +358,12 @@ if (process.argv[1]?.endsWith("pack.mjs")) {
     const keyPem = keyFile ? fs.readFileSync(keyFile, "utf8") : process.env.I3CM_SIGNING_KEY;
     const known = new Set(["--wasm", "--version", "--out", "--module", "--key"]);
     for (let i = 2; i < a.length; i += 2) if (!known.has(a[i])) { console.error(`pack: unknown option ${a[i]}`); process.exit(2); }
-    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? "0.0.0", out: opt("--out") ?? ".", modules, keyPem });
+    const e = pack({ typesDir: a[0], repo: a[1], wasm: opt("--wasm"), version: opt("--version") ?? undefined, out: opt("--out") ?? ".", modules, keyPem });
+    for (const w of e.warnings) {
+      console.error(`pack: warning ${w.error_id}: ${w.description} (${w.hint})`);
+      // in a GitHub workflow also as an annotation (on stderr: stdout stays the result)
+      if (process.env.GITHUB_ACTIONS === "true") console.error(`::warning file=${w.file}${w.line ? `,line=${w.line}` : ""}::${w.error_id}: ${w.description}`);
+    }
     console.log(JSON.stringify(e));
   }
 }

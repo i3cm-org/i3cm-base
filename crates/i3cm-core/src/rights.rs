@@ -33,25 +33,40 @@ impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
         // write includes read for a granted right only: a block names exactly what it stops (a
         // sealed object stays readable under `block write`)
-        let art_ok = self.arts.contains(&art) || self.arts.contains(&Art::All) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
+        let art_ok = self.arts.contains(&art) || (self.arts.contains(&Art::All) && art != Art::Backup) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
     }
 }
 
-/// Types that shape rights and rooms. Modules cannot derive from these types (checker): only the
-/// base defines what a room, a group, a membership or an account is.
+/// Types that shape rights and rooms, and the types the kernel keeps about its modules. Modules
+/// cannot derive from these types (checker): only the base defines what a room, a group, a
+/// membership, an assignment, an account or a module record is.
 pub const STRUCTURAL: &[&str] = &[
     "base:Room",
     "base:Group",
     "base:GroupMembership",
+    "base:Assignment",
     "base:Carrier",
     "base:Account",
     "base:PersonAccount",
     "base:AgentAccount",
     "base:DroneAccount",
     "base:DroneConfig",
+    "base:Module",
+    "base:Profile",
+    "base:Registered",
+    "base:Host",
+    "base:Deployment", "base:RegistryEntry", "base:Install",
+    "base:Token", "base:Invitation", "base:BackupScope",
 ];
+
+/// Types only the module sync, or the kernel, writes (their content comes from the module packages;
+/// hosts, deployments, catalog entries and installs from their routes; the record of an invited
+/// agent from the invitation route; tokens and invitations from their routes; the scopes of backup
+/// readers from the operator routes): any other write is
+/// `base.managed`.
+pub const MANAGED: &[&str] = &["base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation", "base:Token", "base:Invitation", "base:BackupScope"];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
 /// order. A room lies in its parent; a root (the tenant's root room) lies nowhere, so its list
@@ -82,6 +97,12 @@ pub struct Subject {
     pub guardian: bool,
     /// A drone account: never holds the right to grant rights.
     pub drone: bool,
+    /// The tenant's root room. Park rooms lie outside it: neither the guardian role nor rights at
+    /// the root reach them, a block at the root does. Nil: no such distinction (the kernel).
+    pub root: Uuid,
+    /// The person's own room (outside the tree, like a park room), where the kernel assigned
+    /// `base:self`; nil when there is none. Unlike park rooms, a block at the root does not reach it.
+    pub personal: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +122,9 @@ impl Decision {
 /// of its placements has an ancestor in `grant` and none has an ancestor in `block`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomSets {
-    /// Everything (guardian): `grant` and `block` are empty then.
+    /// Everything under the root (guardian): `block` is empty then, and `grant` holds only the
+    /// rooms outside the root where a right of the guardian acts (a park room, the person's own
+    /// room).
     pub all: bool,
     pub grant: Vec<Uuid>,
     pub block: Vec<Uuid>,
@@ -117,14 +140,18 @@ impl Subject {
     /// Decide whether `me` may perform `art` on the type part `type_name` of an object that lies
     /// at `places`. Use `*` as type for place/remove/delete of whole objects.
     pub fn decide(&self, art: Art, type_name: &str, places: &Places) -> Decision {
-        if self.guardian {
+        if self.guardian && self.reaches_as_guardian(places) {
             let room = places.first().and_then(|p| p.first()).copied().unwrap_or_default();
             return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
+        // a block at the root also covers the park rooms, which lie outside it, but not the
+        // person's own room
+        let personal = !self.personal.is_nil() && !places.is_empty() && places.iter().all(|p| p.contains(&self.personal));
+        let blocked_at = |room: &Uuid| lies_below(room) || (!self.root.is_nil() && *room == self.root && !personal);
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
-                if r.sign == Sign::Block && lies_below(&r.room) && r.covers(art, type_name) {
+                if r.sign == Sign::Block && blocked_at(&r.room) && r.covers(art, type_name) {
                     return Decision::Blocked { carrier: *c, profile: r.profile.clone(), room: r.room };
                 }
             }
@@ -139,6 +166,53 @@ impl Subject {
         Decision::Denied
     }
 
+    /// The guardian role reaches what lies under the root (or nowhere yet), never a park room;
+    /// the kernel (no account, or no root known) reaches everything.
+    pub fn reaches_as_guardian(&self, places: &Places) -> bool {
+        self.account.is_nil() || self.root.is_nil() || places.is_empty() || places.iter().any(|p| p.contains(&self.root))
+    }
+
+    /// The subject as module code of `module` acts with it: the person's own profile covers
+    /// only that module's settings, never those of other modules.
+    pub fn for_module(&self, module: &str) -> Subject {
+        let mut s = self.clone();
+        for rights in s.rights.values_mut() {
+            for r in rights.iter_mut().filter(|r| r.profile == crate::catalog::SELF_PROFILE) {
+                r.types.retain(|t| crate::catalog::Model::module_of(t) == module);
+            }
+            rights.retain(|r| r.profile != crate::catalog::SELF_PROFILE || !r.types.is_empty());
+        }
+        s
+    }
+
+    /// The kernel itself (module sync, tenant setup): a guardian without an account.
+    pub fn kernel(&self) -> bool {
+        self.guardian && self.account.is_nil()
+    }
+
+    /// Whether `me` holds `art` anywhere at all, on any type (the guardian role holds every art).
+    pub fn holds_anywhere(&self, art: Art) -> bool {
+        self.guardian || self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()).any(|r| r.sign == Sign::Plus && (r.arts.contains(&art) || r.arts.contains(&Art::All)))
+    }
+
+    /// The types named by plus rights of `me` that cover `art` (`*` among them for a right on
+    /// every type), each once.
+    pub fn types_with(&self, art: Art) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+            if r.sign != Sign::Plus || !(r.arts.contains(&art) || r.arts.contains(&Art::All)) {
+                continue;
+            }
+            for t in &r.types {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn may(&self, art: Art, type_name: &str, places: &Places) -> bool {
         self.decide(art, type_name, places).allowed()
     }
@@ -146,7 +220,19 @@ impl Subject {
     /// The rooms at which `art` on `type_name` is granted and blocked (see [`RoomSets`]).
     pub fn room_sets(&self, art: Art, type_name: &str) -> RoomSets {
         if self.guardian {
-            return RoomSets { all: true, ..Default::default() };
+            // the guardian role reaches everything under the root; rights at rooms outside it (the
+            // park room of `base`, which `base:admin` reads) are kept for queries over types that
+            // can lie in a park room
+            let mut grant: Vec<Uuid> = vec![];
+            if !self.root.is_nil() {
+                for r in self.carriers.iter().flat_map(|c| self.rights.get(c).into_iter().flatten()) {
+                    if r.sign == Sign::Plus && r.room != self.root && !r.room.is_nil() && r.covers(art, type_name) && !grant.contains(&r.room) {
+                        grant.push(r.room);
+                    }
+                }
+                grant.sort();
+            }
+            return RoomSets { all: true, grant, ..Default::default() };
         }
         let mut out = RoomSets::default();
         for c in &self.carriers {
@@ -253,6 +339,21 @@ mod tests {
         assert!(!rs.all);
         s.guardian = true;
         assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, ..Default::default() });
+        // with a root known, the guardian's rights outside it are kept
+        s.root = f.root;
+        s.rights.insert(f.b, vec![r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
+        assert_eq!(s.room_sets(Art::Read, "x:T"), RoomSets { all: true, grant: want, ..Default::default() });
+    }
+
+    #[test]
+    fn a_block_at_the_root_does_not_reach_the_own_room() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, personal: f.sub, ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.sub), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(s.may(Art::Read, "x:S", &one(&[f.sub])), "the own room lies outside the root");
+        // a park room (any other room outside the tree) is covered by the block
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.other), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
+        assert!(!s.may(Art::Read, "x:S", &one(&[f.other])));
     }
 
     #[test]

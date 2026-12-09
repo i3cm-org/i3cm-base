@@ -30,11 +30,10 @@ pub enum ErrorKind {
     Internal,
     /// Not answerable yet, repeat later (503 with `Retry-After`): a tenant still syncing.
     Unavailable,
-    /// Known caller without the right this route needs (403); used where hiding the route
-    /// would not help, such as the backup routes.
-    Forbidden,
-    /// A limit of concurrent requests is reached; repeat later (429).
+    /// Too many requests of one account in a short time (429).
     TooMany,
+    /// Refused for where the request comes from, whoever sends it (403).
+    Forbidden,
 }
 
 impl BaseError {

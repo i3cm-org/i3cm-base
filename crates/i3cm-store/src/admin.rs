@@ -2,6 +2,7 @@
 //! that can grant rights at the root room.
 
 use crate::context::db;
+use crate::credentials::TOKENS;
 use crate::schema::{ref_table, type_table};
 use crate::Store;
 use i3cm_core::catalog::{Art, ANY};
@@ -9,8 +10,10 @@ use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-/// A token or device that still lets its account in.
-pub(crate) const VALID_TOKEN: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
+/// A token or device that still lets its account in (an operator session does not: it opens only
+/// operator routes).
+/// On [`crate::credentials::TOKENS`].
+pub(crate) const VALID_TOKEN: &str = "kind <> 'operator' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND coalesce(last_used, created_at) >= now() - interval '90 days'";
 
 /// The error for an order that would remove the last administrator.
 pub fn last_admin_error() -> BaseError {
@@ -40,7 +43,7 @@ impl Store {
         if admins.is_empty() {
             return Ok(false);
         }
-        Ok(c.query_opt(&format!("SELECT 1 FROM token WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
+        Ok(c.query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND account = ANY($2) AND {VALID_TOKEN} LIMIT 1"), &[&tenant, &admins]).await.map_err(db)?.is_some())
     }
 
     /// The active person accounts (no agent or drone) that may grant rights on all types at the
@@ -73,7 +76,7 @@ impl Store {
             "WITH RECURSIVE p(name) AS (SELECT name FROM profile WHERE tenant_id=$1 AND guardian UNION \
              SELECT profile FROM profile_right WHERE tenant_id=$1 AND sign='+' AND 'grant' = ANY(arts) UNION \
              SELECT i.profile FROM profile_include i JOIN p ON i.includes=p.name WHERE i.tenant_id=$1), \
-             c(id) AS (SELECT carrier FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL AND profile IN (SELECT name FROM p) UNION \
+             c(id) AS (SELECT holder FROM room_grant WHERE tenant_id=$1 AND profile IN (SELECT name FROM p) UNION \
              SELECT mm.b_id FROM c JOIN {group} g ON g.tenant_id=$1 AND g.b_id=c.id AND g.valid_to IS NULL \
              JOIN {member} mm ON mm.tenant_id=$1 AND mm.a_id=g.a_id AND mm.valid_to IS NULL \
              JOIN object_state s ON s.tenant_id=$1 AND s.object_id=g.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL) \

@@ -49,6 +49,16 @@ pub(crate) async fn idem_run<F>(s: Store, ctx: Ctx, idem: Idem, work: F) -> R<Re
 where
     F: std::future::Future<Output = R<Value>> + Send + 'static,
 {
+    idem_run_secret(s, ctx, idem, false, work).await
+}
+
+/// As [`idem_run`]; `secret`: the answer carries a secret (an operation marked `secretResult`), so
+/// only a marker is recorded, a repeat answers `idempotency.secret_result`, and the answer goes out
+/// with `Cache-Control: no-store`.
+pub(crate) async fn idem_run_secret<F>(s: Store, ctx: Ctx, idem: Idem, secret: bool, work: F) -> R<Response>
+where
+    F: std::future::Future<Output = R<Value>> + Send + 'static,
+{
     if let Idem::Replay(r) = idem {
         return Ok(r);
     }
@@ -56,7 +66,8 @@ where
         let res = work.await;
         match (idem, res) {
             (Idem::Key(k), Ok(v)) => {
-                s.idem_finish(&ctx, &k, 200, &v).await.map_err(ApiError::from)?;
+                let kept = if secret { i3cm_store::uploads::secret_result_answer() } else { v.clone() };
+                s.idem_finish(&ctx, &k, 200, &kept).await.map_err(ApiError::from)?;
                 Ok(v)
             }
             (Idem::Key(k), Err(e)) => {
@@ -72,7 +83,11 @@ where
         }
     });
     let v = task.await.map_err(|e| BaseError::internal(format!("request task: {e}")))??;
-    Ok(Json(v).into_response())
+    let mut r = Json(v).into_response();
+    if secret {
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(r)
 }
 
 fn chunks(body: Body) -> Chunks<'static> {
@@ -301,14 +316,8 @@ pub(crate) fn untrusted(hs: &mut HeaderMap) {
     hs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
 }
 
-/// Unicode format characters (general category Cf): bidi controls, zero-width characters,
-/// the byte order mark, tags.
-fn is_format(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
-        | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-}
+use i3cm_core::is_format;
+
 
 /// `Content-Disposition` for a file name: an ASCII stand-in in `filename` and, for names outside
 /// ASCII, the exact name in `filename*` (RFC 5987/6266, UTF-8, percent-encoded).

@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildCatalog, copyUi, checkUi, checkSelfService, serverCheck } from "../typecat.mjs";
-import { pack, packWit } from "../pack.mjs";
+import { pack, packWit, foreignDependencies } from "../pack.mjs";
+import { spawnSync } from "node:child_process";
 import zlib from "node:zlib";
 import { untar } from "../deps.mjs";
 
@@ -122,6 +123,23 @@ test("text types are searched by grep unless named in @noGrep", () => {
   const hidden = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts } from "../../lib";\n@ns("x") @texts("a:text/plain:noGrep")\nexport class A { t!: string; }\n` });
   assert.throws(() => buildCatalog(hidden), (e) => e.id === "typecat.bad_text");
   const unknown = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts, noGrep } from "../../lib";\n@ns("x") @noGrep("b") @texts("a:text/plain")\nexport class A { t!: string; }\n` });
+  assert.throws(() => buildCatalog(unknown), (e) => e.id === "typecat.unknown_text");
+});
+
+test("@searchable marks attributes with a weight, @noSearch leaves text types out of the search", () => {
+  const dir = tmpTypes({
+    "modules/x/module.ts": mod("x"),
+    "modules/x/types.ts": `import { ns, texts, noSearch, searchable, Int } from "../../lib";\n@ns("x") @noSearch("ocr") @texts("body:text/markdown", "ocr:text/plain")\nexport class Page { @searchable("A") title!: string; @searchable customer?: string; n?: Int; }\n`,
+  });
+  const cat = buildCatalog(dir);
+  const page = cat.types.find((t) => t.name === "x:Page");
+  assert.deepEqual(page.attributes.map((a) => [a.name, a.searchable]), [["title", "A"], ["customer", "B"], ["n", undefined]]);
+  assert.deepEqual(cat.textTypes.map((t) => [t.name, t.search, t.grep]), [["x:body", undefined, true], ["x:ocr", false, true]]);
+  const number = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, searchable, Int } from "../../lib";\n@ns("x")\nexport class A { @searchable n!: Int; }\n` });
+  assert.throws(() => buildCatalog(number), (e) => e.id === "typecat.bad_searchable");
+  const weight = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, searchable } from "../../lib";\n@ns("x")\nexport class A { @searchable("E" as any) t!: string; }\n` });
+  assert.throws(() => buildCatalog(weight), (e) => e.id === "typecat.bad_searchable");
+  const unknown = tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, texts, noSearch } from "../../lib";\n@ns("x") @noSearch("b") @texts("a:text/plain")\nexport class A { t!: string; }\n` });
   assert.throws(() => buildCatalog(unknown), (e) => e.id === "typecat.unknown_text");
 });
 
@@ -347,6 +365,25 @@ test("lifecycle hooks need a semantic version of the module", () => {
   assert.throws(() => buildCatalog(base("")), (e) => e.id === "typecat.lifecycle_version", "no version");
 });
 
+test("mandatory: \"development\" goes into the catalog as the word, with developmentOnly; minKernel as given", () => {
+  const cat = (fields) => buildCatalog(tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${fields} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+  })).modules.find((m) => m.name === "m");
+  const dev = cat(`, mandatory: "development", developmentOnly: true, minKernel: "0.12.1"`);
+  assert.equal(dev.mandatory, "development");
+  assert.equal(dev.developmentOnly, true);
+  assert.equal(dev.minKernel, "0.12.1");
+  assert.equal(cat(`, mandatory: true`).mandatory, true);
+  assert.equal(cat(`, mandatory: false`).mandatory, false);
+  const plain = cat("");
+  assert.equal(plain.mandatory, false);
+  assert.ok(!("minKernel" in plain), "no minKernel unless the module names one");
+  assert.throws(() => cat(`, mandatory: "development"`), (e) => e.id === "typecat.mandatory", "needs developmentOnly");
+  assert.throws(() => cat(`, mandatory: "always", developmentOnly: true`), (e) => e.id === "typecat.mandatory");
+  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-rc.1"`, `12`])
+    assert.throws(() => cat(`, minKernel: ${bad}`), (e) => e.id === "typecat.min_kernel", bad);
+});
+
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
   const base = (hooks, attr = "@uniqueIn(\"room\") s?: string;") => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const hooks = ${hooks};\n`,
@@ -494,6 +531,41 @@ test("operations for hooks only: kept in the catalog, need a hook, never schedul
   assert.throws(() => buildCatalog(base(`[{ name: "h", hookOnly: true, dataSource: true }]`, `[{ type: "m:A", on: "update", op: "h" }]`)), (e) => e.id === "typecat.hook_only_data_source");
 });
 
+test("operations only a request starts: kept in the catalog, never hooks or schedules; panes need them and one reference to an agent", () => {
+  const base = (ops, { hooks = "[]", schedules = "[]", pane = "", attr = `agent?: Ref<AgentAccount, "panes">;` } = {}) => tmpTypes({
+    "base/module.ts": mod("base"),
+    "base/t.ts": `import { ns } from "../lib";\n@ns("base") export class Account { login?: string; }\n@ns("base") export class AgentAccount extends Account {}\n@ns("base") export class DroneAccount extends AgentAccount {}\n`,
+    "modules/m/module.ts": `export const module = { name: "m", requires: ["base"] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = ${ops};\nexport const hooks = ${hooks};\nexport const schedules = ${schedules};\n${pane}`,
+    "modules/m/t.ts": `import { ns, Ref } from "../../lib";\nimport { AgentAccount, DroneAccount } from "../../base/t";\n@ns("m") export class P { ${attr} }\n@ns("m") export class Other { s?: string; }\n`,
+  });
+  const ops = `[{ name: "s", directOnly: true }, { name: "k", humanOnly: true }, { name: "plain" }]`;
+  const pane = (p) => `export const pane = ${p};\n`;
+  const cat = buildCatalog(base(ops, { pane: pane(`{ type: "P", show: "s", keys: "k" }`) }));
+  const m = cat.modules.find((x) => x.name === "m");
+  assert.deepEqual(m.operations.map((o) => [o.name, o.directOnly ?? false, o.humanOnly ?? false]), [["s", true, false], ["k", false, true], ["plain", false, false]]);
+  const secret = buildCatalog(base(`[{ name: "code", secretResult: true }, { name: "plain", secretResult: false }]`)).modules.find((x) => x.name === "m");
+  assert.deepEqual(secret.operations.map((o) => [o.name, o.secretResult ?? false]), [["code", true], ["plain", false]]);
+  assert.ok(!("secretResult" in secret.operations[1]), "secretResult only when set");
+  // an answer never kept answers a request: no data source, no hook-only operation, no pane operation
+  assert.throws(() => buildCatalog(base(`[{ name: "code", secretResult: true, dataSource: true }]`)), (e) => e.id === "typecat.secret_result");
+  assert.throws(() => buildCatalog(base(`[{ name: "code", secretResult: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "code" }]` })), (e) => e.id === "typecat.secret_result");
+  assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true }, { name: "k", directOnly: true, secretResult: true }]`, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`) })), (e) => e.id === "typecat.secret_result");
+  assert.deepEqual(m.pane, { type: "m:P", show: "s", keys: "k" });
+  assert.ok(!("pane" in buildCatalog(base(ops)).modules.find((x) => x.name === "m")), "no pane unless declared");
+  assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "s" }]` })), (e) => e.id === "typecat.direct_only_hook");
+  assert.throws(() => buildCatalog(base(ops, { hooks: `[{ type: "m:P", on: "update", op: "k" }]` })), (e) => e.id === "typecat.direct_only_hook");
+  assert.throws(() => buildCatalog(base(ops, { schedules: `[{ op: "s", rrule: "FREQ=DAILY" }]` })), (e) => e.id === "typecat.direct_only_schedule");
+  // the operations behind a pane are directOnly
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "plain" }`) })), (e) => e.id === "pane.not_direct");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "nope" }`) })), (e) => e.id === "pane.unknown_operation");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "base:AgentAccount", show: "s", keys: "k" }`) })), (e) => e.id === "pane.bad_type");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s" }`) })), (e) => e.id === "pane.bad_type");
+  // exactly one reference to an agent account (a subtype counts)
+  assert.ok(buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`), attr: `drone?: Ref<DroneAccount, "dronePanes">;` })));
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:Other", show: "s", keys: "k" }`) })), (e) => e.id === "pane.agent_ref");
+  assert.throws(() => buildCatalog(base(ops, { pane: pane(`{ type: "m:P", show: "s", keys: "k" }`), attr: `a?: Ref<AgentAccount, "panesA">; b?: Ref<DroneAccount, "panesB">;` })), (e) => e.id === "pane.agent_ref");
+});
+
 test("a module a run depends on is read from its package or registry entry, checked against its checksums", () => {
   const sampleRepo = path.resolve(here, "../../../tests/modules/sample");
   const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pkg-"));
@@ -615,6 +687,8 @@ test("parts always take the rights of their whole; chains deeper than four level
   const issues = [];
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   for (const r of ["x:P.w", "x:Q.w", "x:Sub.parent"]) assert.equal(cat.references.find((x) => x.name === r).inheritRights, true, r);
+  // the parts the widening reaches are marked for the module sync's `partsWidened`
+  assert.deepEqual(cat.references.filter((x) => x.rightsWidened).map((x) => x.name).sort(), ["x:P.w", "x:Sub.parent"]);
   assert.ok(issues.some((i) => i.severity === "warning" && i.error_id === "partOf.rights_widened" && i.params.type === "x:P"));
   assert.ok(issues.some((i) => i.severity === "info" && i.error_id === "inheritsRights.redundant" && i.params.type === "x:Q"));
   assert.ok(!issues.some((i) => i.severity === "error"), "a type that is a part of itself is no chain too deep: " + JSON.stringify(issues));
@@ -636,7 +710,7 @@ test("a part of any object takes no rights", () => {
   const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
   const r = cat.references.find((x) => x.name === "x:Note.about");
   assert.equal(r.partOf, true);
-  assert.ok(!r.inheritRights, "no type of a whole to take rights from: " + JSON.stringify(r));
+  assert.ok(!r.inheritRights && !r.rightsWidened, "no type of a whole to take rights from: " + JSON.stringify(r));
   assert.ok(!issues.some((i) => i.error_id === "partOf.rights_widened"), JSON.stringify(issues));
 });
 
@@ -646,6 +720,52 @@ test("hooks on freeze run before or at commit", () => {
   const types = `import { ns } from "../../lib";\n@ns("x") export class Doc {}\n`;
   for (const phase of ["before", "commit"]) buildCatalog(tmpTypes({ "modules/x/module.ts": m(phase), "modules/x/types.ts": types }));
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+});
+
+test("hooks on hide and unhide name a type, in any phase", () => {
+  const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
+  for (const on of ["hide", "unhide"])
+    for (const phase of ["before", "after", "commit"]) {
+      const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
+      const h = cat.modules.find((x) => x.name === "x").hooks[0];
+      assert.equal(h.on, on);
+      assert.equal(h.phase, phase);
+    }
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("hide", "after", ', textType: "x:note"'), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+});
+
+test("the right kind hide: in profiles, and pages may require it", () => {
+  const head = `import type { ProfileDef } from "../../lib";\nexport const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles: ProfileDef[] = [{ name: "spamReviewer", rights: [{ sign: "+", art: ["read", "hide"], types: ["x:Doc"], room: "root" }] }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t!: string; }\n`;
+  const html = `<template data-page="x">main</template>\n`;
+  const cat = buildCatalog(tmpTypes({
+    "modules/x/module.ts": head + `export const pages = [{ name: "main", level: "work", title: "Review", requires: { may: { art: "hide", type: "x:Doc", room: "xroom" } } }];\n`,
+    "modules/x/types.ts": types, "modules/x/ui/x.html": html,
+  }));
+  const m = cat.modules.find((x) => x.name === "x");
+  assert.deepEqual(m.profiles[0].rights[0].art, ["read", "hide"]);
+  assert.equal(m.pages[0].requires.may.art, "hide");
+});
+
+test("room paths need a declared parent; park.types names own or required types", () => {
+  const mkRepo = (moduleTs) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-park-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"), moduleTs);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("boss") export class A { x!: string; }\n`);
+    return repo;
+  };
+  const head = (requires) => `export const module = { name: "boss", requires: ${JSON.stringify(requires)} };\nexport const profiles = [];\n`;
+  const ok = buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms = ["desk", "desk/old", "park/drafts"];\nexport const park = { types: ["boss:A", "base:Person"] };\n`)] });
+  const boss = ok.modules.find((m) => m.name === "boss");
+  assert.deepEqual(boss.rooms, ["desk", "desk/old", "park/drafts"]);
+  assert.deepEqual(boss.park, { types: ["boss:A", "base:Person"] });
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms = ["desk/old"];\n`)] }), (e) => e.id === "rooms.bad_path" && e.params.room === "desk/old");
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head([]) + `export const rooms: string[] = [];\nexport const park = { types: ["base:Person"] };\n`)] }), (e) => e.id === "park.bad_type" && e.params.type === "base:Person");
+  assert.throws(() => buildCatalog(typesDir, { modules: [mkRepo(head(["base"]) + `export const rooms: string[] = [];\nexport const park = { types: ["boss:Nope"] };\n`)] }), (e) => e.id === "park.bad_type");
 });
 
 test("pages: declared in module.ts, checked, with their templates", () => {
@@ -700,4 +820,463 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
   assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
+});
+
+test("settings, configuration, color start and profile assign", () => {
+  const head = (extra = "") => `export const module = { name: "x", requires: ["base"] as string[] };\nexport const rooms: string[] = ["xroom"];\n` +
+    `export const profiles = [{ name: "clerk", assign: "person", rights: [] }, { name: "bot", assign: "account", rights: [] }];\n` + extra;
+  const types = `import { ns, Ref } from "../../lib";\nimport { PersonSettings, ModuleConfig } from "../../base";\n` +
+    `@ns("x") export class Settings extends PersonSettings { notify?: boolean; }\n@ns("x") export class Config extends ModuleConfig { greeting?: string; }\n`;
+  const build = (moduleTs, typesTs = types) => buildCatalog(tmpTypes({
+    "base/module.ts": fs.readFileSync(path.join(typesDir, "base/module.ts"), "utf8"),
+    "base/index.ts": fs.readFileSync(path.join(typesDir, "base/index.ts"), "utf8"),
+    "base/parties.ts": fs.readFileSync(path.join(typesDir, "base/parties.ts"), "utf8"),
+    "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
+    "base/rights.ts": fs.readFileSync(path.join(typesDir, "base/rights.ts"), "utf8"),
+    "base/settings.ts": fs.readFileSync(path.join(typesDir, "base/settings.ts"), "utf8"),
+    "base/registry.ts": fs.readFileSync(path.join(typesDir, "base/registry.ts"), "utf8"),
+    "base/hosts.ts": fs.readFileSync(path.join(typesDir, "base/hosts.ts"), "utf8"),
+    "base/credentials.ts": fs.readFileSync(path.join(typesDir, "base/credentials.ts"), "utf8"),
+    "base/backup.ts": fs.readFileSync(path.join(typesDir, "base/backup.ts"), "utf8"),
+    "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
+    // the base's types name its icons
+    ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
+  }));
+  const cat = build(head(`export const color = { start: 7 };\n`));
+  const x = cat.modules.find((m) => m.name === "x");
+  assert.deepEqual(x.color, { start: 7 });
+  assert.deepEqual(x.profiles.map((p) => [p.name, p.assign]), [["x:clerk", "person"], ["x:bot", "account"]]);
+  const base = cat.modules.find((m) => m.name === "base");
+  assert.equal(base.color, undefined, "no color: no key (the start is 0)");
+  assert.equal(base.profiles.find((p) => p.name === "base:self").assign, "data");
+  for (const n of ["base:PersonSettings", "base:ModuleConfig"]) {
+    const t = cat.types.find((t) => t.name === n);
+    assert.equal(t.abstract, true, n);
+    assert.equal(t.noFreeze, true, n);
+  }
+  const scheme = cat.references.find((r) => r.name === "base:ModuleConfig.colorScheme");
+  assert.deepEqual([scheme.target.type, scheme.holder.max], ["*", 1]);
+  assert.equal(cat.references.find((r) => r.name === "base:PersonSettings.person").target.type, "base:PersonAccount");
+  const fails = (moduleTs, id, typesTs) => assert.throws(() => build(moduleTs, typesTs), (e) => e.id === id, id);
+  for (const c of [`{ start: 1.5 }`, `{ start: "7" }`, `{ begin: 7 }`, `{ start: 7, end: 9 }`, `[7]`])
+    fails(head(`export const color = ${c};\n`), "color.bad_start");
+  // a negative number is no literal to typecat
+  fails(head(`export const color = { start: -1 };\n`), "typecat.literal_expected");
+  fails(head().replace(`assign: "account"`, `assign: "robot"`), "profile.bad_assign");
+  fails(head().replace(`assign: "account", rights: []`, `assign: "account", rights: [], includes: ["base:self"]`), "profile.reserved");
+  fails(head(`export const carriers = [{ name: "system", profiles: ["base:self"] }];\n`), "profile.reserved");
+  fails(head(), "settings.multiple", types + `@ns("x") export class More extends Settings { more?: string; }\n`);
+  fails(head(), "settings.multiple", types + `@ns("x") export class Other extends PersonSettings { other?: string; }\n`);
+  fails(head(), "config.multiple", types + `@ns("x") export class Config2 extends ModuleConfig { other?: string; }\n`);
+});
+
+test("placement rules and assurances: data ends on rooms, one step, a fallback", async () => {
+  const { checkPlacementWarnings } = await import("../typecat.mjs");
+  const mkRepo = (rules) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-rules-"));
+    fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+      `export const module = { name: "pr", requires: ["base"] };\nexport const rooms = ["pr", "pr/archive"];\n` +
+      `export const profiles = [{ name: "guest", rights: [{ sign: "+", art: ["read"], types: ["pr:Doc", "pr:Project"] }] }, { name: "worker", rights: [{ sign: "+", art: ["place"], types: ["pr:Project"], room: "pr" }] }];\n` +
+      `export const carriers = [{ name: "pr-carrier", profiles: ["worker"] }];\n` + rules);
+    fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"),
+      `import { ns, Ref } from "@i3cm/lib";\nimport { Room } from "@i3cm/base";\n` +
+      `@ns("pr") export class Project { status?: string; room?: Ref<Room, "prProjects">; contracts?: Ref<Room, "prContracts">; parent?: Ref<Project, "children">; }\n` +
+      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n`);
+    return repo;
+  };
+  const build = (p, a = []) => buildCatalog(typesDir, { modules: [mkRepo(`export const placements = ${JSON.stringify(p)};\nexport const assurances = ${JSON.stringify(a)};\n`)] });
+  const fails = (p, a, id, field) => assert.throws(() => build(p, a), (e) => e.id === id && (field === undefined || e.params.field === field), `${id} ${JSON.stringify(p)} ${JSON.stringify(a)}`);
+  const cat = build(
+    [{ name: "archive", type: "pr:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@pr/archive", fallback: "@pr" },
+     { name: "docs", type: "pr:Doc", on: "project", action: "place", target: "project.room", fallback: "@pr" }],
+    [{ name: "inside", per: "pr:Project", room: "room", requires: "contracts" }]);
+  const m = cat.modules.find((x) => x.name === "pr");
+  assert.equal(m.placements.length, 2);
+  assert.equal(m.assurances.length, 1);
+  assert.equal(buildCatalog(typesDir).modules.find((x) => x.name === "base").placements, undefined, "a module without rules carries no key");
+  // a lookup end (the room's side, the project's children) in target, room and leave
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "children", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "reparent", room: "children", target: "@pr/archive", fallback: "@pr" }], [], "placement.bad_target", "room");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room", leave: "children", fallback: "@pr" }], [], "placement.bad_target", "leave");
+  fails([{ name: "x", type: "pr:Doc", on: "project", action: "place", target: "project.parent.room", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "@park", fallback: "@pr" }], [], "placement.bad_target");
+  fails([{ name: "x", type: "pr:Project", on: "children", action: "place", target: "room", fallback: "@pr" }], [], "placement.trigger_not_datum");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room" }], [], "placement.no_fallback");
+  fails([], [{ name: "a", per: "pr:Project", room: "children", requires: "contracts" }], "assurance.bad_reference");
+  fails([], [{ name: "a", per: "pr:Project", room: "room", profile: "worker", excludes: "contracts" }], "assurance.broken_by_profile");
+  fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "contracts", fallback: "@pr" }], [{ name: "a", per: "pr:Project", room: "room", profile: "guest", excludes: "contracts" }], "assurance.broken_by_rule");
+  // warnings: no carrier may place documents
+  const w = checkPlacementWarnings(cat);
+  assert.ok(w.some((i) => i.error_id === "placement.no_carrier_right" && i.params.rule === "pr:docs"), JSON.stringify(w));
+});
+
+// ---- bundling published packages into the image (deploy/modules.lock.json) ----
+import { bundle, readLock } from "../bundle.mjs";
+
+test("bundle: the locked package is checked and unpacked into the layout the server loads", async () => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bcache-"));
+  pack({ typesDir, repo: uiRepo, version: "0.1.0", out: cache });
+  const gz = fs.readFileSync(path.join(cache, "test-0.1.0.tar.gz"));
+  const sha = (await import("node:crypto")).createHash("sha256").update(gz).digest("hex");
+  const lockFile = path.join(cache, "lock.json");
+  const write = (entries) => fs.writeFileSync(lockFile, JSON.stringify(entries));
+  write([{ name: "test", version: "0.1.0", sha256: sha, url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  assert.deepEqual(await bundle(lockFile, out, cache), ["test 0.1.0"]);
+  const files = (d, rel = "") => fs.readdirSync(path.join(d, rel), { withFileTypes: true }).flatMap((e) => e.isDirectory() ? files(d, `${rel}${e.name}/`) : [`${rel}${e.name}`]).sort();
+  const got = files(out);
+  for (const f of ["test.json", "ui/test.html", "ui/test/test.js", "ui/test/hello.js", "src/test/i3cm/module.ts"]) assert.ok(got.includes(f), `${f} in ${got}`);
+  assert.ok(!got.some((f) => f.startsWith("i18n/") || f === "SHA256SUMS"), `${got}`);
+  const part = JSON.parse(fs.readFileSync(path.join(out, "test.json"), "utf8"));
+  assert.deepEqual(part.modules.map((m) => m.name), ["test"]);
+  assert.equal(part.modules[0].version, "0.1.0", "pack names the package's version in module.json");
+  // the same lock gives the same files
+  const again = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  await bundle(lockFile, again, cache);
+  for (const f of got) assert.deepEqual(fs.readFileSync(path.join(again, f)), fs.readFileSync(path.join(out, f)), f);
+  // a module of the same name already in the output directory (kept in the repository) stops it
+  await assert.rejects(bundle(lockFile, out, cache), /already in the output directory/);
+  // a wrong checksum stops it, and nothing is written
+  write([{ name: "test", version: "0.1.0", sha256: "0".repeat(64), url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  const none = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
+  await assert.rejects(bundle(lockFile, none, cache), /SHA-256/);
+  assert.deepEqual(fs.readdirSync(none), []);
+  // a package under another module's name
+  fs.copyFileSync(path.join(cache, "test-0.1.0.tar.gz"), path.join(cache, "other-0.1.0.tar.gz"));
+  write([{ name: "other", version: "0.1.0", sha256: sha, url: "https://example.invalid/other-0.1.0.tar.gz" }]);
+  await assert.rejects(bundle(lockFile, none, cache), /holds the module test, not other/);
+  // an empty lock bundles nothing
+  write([]);
+  assert.deepEqual(await bundle(lockFile, none, cache), []);
+});
+
+test("bundle: the lock file names each module once with version, SHA-256 and an https URL", () => {
+  const ok = { name: "dms", version: "0.4.3", sha256: "a".repeat(64), url: "https://github.com/o/r/releases/download/v0.4.3/dms-0.4.3.tar.gz" };
+  assert.deepEqual(readLock(JSON.stringify([ok])), [ok]);
+  for (const [bad, why] of [
+    [{}, /array/],
+    [[{ ...ok, name: "base" }], /never base/],
+    [[{ ...ok, version: "1.0" }], /version/],
+    [[{ ...ok, sha256: "A".repeat(64) }], /sha256/],
+    [[{ ...ok, url: "http://x/y.tar.gz" }], /https/],
+    [[{ ...ok, extra: 1 }], /unknown fields/],
+    [[ok, ok], /named twice/],
+  ]) assert.throws(() => readLock(JSON.stringify(bad)), why);
+});
+
+test("module browser code: the tool page helpers and the frame's editor, diagram and issue list are typed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uitool-"));
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { I3cmElement, el, packages, fromCheckApi, positionOf, modeOf, languageOf, referenceSnippet } from "@i3cm/ui";
+import type { Issue, Package } from "@i3cm/ui";
+class TestBench extends I3cmElement {
+  override update(): void {
+    const editor = document.createElement("base-code-editor");
+    const path = "aspects/list.ts";
+    editor.setAttribute("mode", modeOf(path));
+    editor.setAttribute("language", languageOf(path));
+    editor.style.setProperty("--ce-bg", "lightyellow");
+    editor.value = "export class A {}";
+    editor.markers = [{ line: 1, severity: "error", message: "x" }];
+    if (editor.dirty) editor.markSaved();
+    editor.reveal(1, 2);
+    editor.insert(referenceSnippet("Target", "owner", "items"));
+    const at: { line: number; column: number } = editor.caret();
+    const diagram = document.createElement("base-diagram");
+    diagram.catalog = { modules: [], types: [] };
+    diagram.show("test:A");
+    diagram.expand("test:A", "referenced");
+    void diagram.pick().then((name: string | null) => name && diagram.hide(name));
+    const list = document.createElement("base-issue-list");
+    const issues: Issue[] = [fromCheckApi({ severity: "error", error_id: "x.y", file: "test:i3cm/types/a.ts", line: 3 }, "test")];
+    list.issues = issues;
+    list.note = "";
+    const p = positionOf({ "type:test:A": { file: "test:i3cm/types/a.ts", line: 3 } }, "type", "test:A", "test");
+    const mods: Package[] = packages({ modules: [], types: [] }, "test");
+    this.replaceChildren(el("div", {}, editor, diagram, list), String(at.line + (p?.line ?? 0) + mods.length));
+  }
+}
+customElements.define("test-bench", TestBench);
+`);
+  const { issues } = compileUi("test", dir);
+  assert.deepEqual(issues, []);
+  // a wrong use is reported
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { modeOf } from "@i3cm/ui";\nconst m: "view" = modeOf("ui/x.ts");\ndocument.createElement("base-code-editor").markers = [{ line: "1" }];\nexport { m };\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+});
+
+test("pack: module.json names the version module.ts declares, else the package's", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pver-"));
+  fs.cpSync(uiRepo, repo, { recursive: true });
+  const ts = path.join(repo, "i3cm/module.ts");
+  fs.writeFileSync(ts, fs.readFileSync(ts, "utf8").replace('name: "test",', 'name: "test", version: "0.2.0",'));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pverout-"));
+  pack({ typesDir, repo, out });
+  assert.ok(fs.existsSync(path.join(out, "test-0.2.0.tar.gz")), "without --version the declared one");
+});
+
+// ---- default views and icons ----
+import { checkSvg, readIcons } from "../icons.mjs";
+const SVG = (body = '<path d="M1 1h2"/>') => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor">${body}</svg>\n`;
+const dvModule = (n, extra = "") => `export const module = { name: "${n}", requires: [] as string[] ${extra} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`;
+// a module m with a type A (enum status), its subtype B, icons a.svg and b.svg, an aspect m:list over A
+function dvTypes({ deco = `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] })`, en = "m-A-name = { $title }\nm-A--view-description = **{ $title }**\n", de = null, files = {}, aspect = "" } = {}) {
+  return tmpTypes({
+    "modules/m/module.ts": dvModule("m"),
+    "modules/m/t.ts": `import { ns, defaultView, iconWeight, aspect, Enum } from "../../lib";\n` +
+      `${deco}\n@ns("m") export class A { title!: string; status?: Enum<"open" | "done">; count?: string; }\n` +
+      `@ns("m") export class B extends A {}\n` +
+      `export const list = aspect("list", { entry: { type: "m:A" }, nodes: {}${aspect} });\n`,
+    "modules/m/i18n/en.ftl": en,
+    ...(de ? { "modules/m/i18n/de.ftl": de } : {}),
+    "modules/m/ui/icons/a.svg": SVG(),
+    "modules/m/ui/icons/b.svg": SVG(),
+    ...files,
+  });
+}
+const issuesOf = (dir) => { const issues = []; buildCatalog(dir, { issues }); return issues.filter((i) => i.source === "typecat"); };
+const ids = (dir) => issuesOf(dir).filter((i) => i.severity === "error").map((i) => i.error_id);
+
+test("@defaultView and @iconWeight go into the catalog; the module's icons with it; subtypes carry no copy", () => {
+  const dir = dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] }) @iconWeight(700)`, aspect: `, icons: { "m:B": "b.svg" }` });
+  const cat = buildCatalog(dir);
+  const a = cat.types.find((t) => t.name === "m:A");
+  assert.deepEqual(a.defaultView, { icon: "a.svg", iconRule: { attr: "status", map: { open: "b.svg" } }, views: ["m:list"] });
+  assert.equal(a.iconWeight, 700);
+  const b = cat.types.find((t) => t.name === "m:B");
+  assert.equal(b.defaultView, undefined, "inherited at run time, not copied");
+  const m = cat.modules.find((x) => x.name === "m");
+  assert.deepEqual(Object.keys(m.icons), ["a.svg", "b.svg"]);
+  assert.ok(m.icons["a.svg"].startsWith("<svg"));
+  assert.deepEqual(m.aspects[0].icons, { "m:B": "b.svg" });
+  // the shipped base: its listed types carry default views and icons, DroneConfig none
+  const base = buildCatalog(typesDir);
+  for (const t of ["base:Room", "base:Person", "base:Company", "base:Group", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:GroupMembership"])
+    assert.ok(base.types.find((x) => x.name === t).defaultView, t);
+  assert.equal(base.types.find((x) => x.name === "base:DroneConfig").defaultView, undefined);
+  assert.ok(Object.keys(base.modules.find((x) => x.name === "base").icons).includes("person.svg"));
+});
+
+test("icons: a missing file, script, handlers, outside references and foreign files are refused; colours warn", () => {
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "nope.svg" })` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ views: [] } as any)` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { done: "gone.svg" } } })` })), ["icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ aspect: `, icons: { "m:A": "gone.svg" }` })), ["icon.missing"]);
+  // a file with an error is left out of the catalog, and the type naming it misses its icon
+  assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<script>alert(1)</script>') } })), ["icon.element", "icon.missing"]);
+  assert.deepEqual(ids(dvTypes({ files: { "modules/m/ui/icons/c.svg": SVG('<foreignObject/>'), "modules/m/ui/icons/notes.txt": "x" } })).sort(), ["icon.element", "icon.not_svg"]);
+  // a link in ui/icons/ is refused, even to a valid icon
+  {
+    const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "icon-link-")), "x.svg");
+    fs.writeFileSync(outside, SVG());
+    const { icons, issues } = readIcons(null);
+    assert.deepEqual([icons, issues], [{}, []]);
+    const ui = fs.mkdtempSync(path.join(os.tmpdir(), "icon-ui-"));
+    fs.mkdirSync(path.join(ui, "icons"));
+    fs.symlinkSync(outside, path.join(ui, "icons", "x.svg"));
+    const r = readIcons(ui);
+    assert.deepEqual([Object.keys(r.icons), r.issues.map((i) => i.error_id)], [[], ["icon.not_svg"]]);
+  }
+  const one = (body) => checkSvg(SVG(body)).map((i) => [i.severity, i.error_id]);
+  assert.deepEqual(one('<path onload="x()" d="M0 0"/>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<path style="fill:red" d="M0 0"/>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<use href="https://example.org/a.svg#x"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<rect fill="url(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<use href="#x"/><rect fill="url(#g)" width="1" height="1"/>'), []);
+  // entities are decoded before the check: a hidden url() is refused, in any attribute
+  assert.deepEqual(one('<rect fill="u&#114;l(https://example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<rect mask="&#x75;rl(//example.org/x)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<use href="&#x23;x"/><title>A &amp; B</title>'), []);
+  assert.deepEqual(one('<rect fill="&nbsp;" width="1" height="1"/>'), [["error", "icon.element"]]);
+  assert.deepEqual(checkSvg('<svg xmlns="http://www.w3.org/1999/xhtml"/>').map((i) => i.error_id), ["icon.external"]);
+  assert.deepEqual(one('<rect fill="#ff0000" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
+  assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<html><svg/></html>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<svg><g></svg>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg(`<svg>${"<!-- x -->".repeat(4000)}</svg>`).map((i) => i.error_id), ["icon.too_large"]);
+  assert.deepEqual(checkSvg('<?xml version="1.0"?>\n<!-- icon -->\n<svg xmlns="http://www.w3.org/2000/svg"><title>A</title></svg>'), []);
+  // in check mode a colour is a warning, the build goes on
+  const warned = issuesOf(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<rect fill="red" width="1" height="1"/>') } }));
+  assert.deepEqual(warned.map((i) => [i.severity, i.error_id]), [["warning", "icon.color"]]);
+});
+
+test("default views against the build: iconRule, views, texts and weight are checked", () => {
+  assert.deepEqual(ids(dvTypes()), []);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "title", map: {} } })` })), ["defaultView.icon_rule"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", iconRule: { attr: "status", map: { closed: "b.svg" } } })` })), ["defaultView.icon_rule"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: ["m:nope"] })` })), ["defaultView.view_unknown"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: ["m:list", "m:list"] })` })), ["defaultView.view_duplicate"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: [] }) @iconWeight(1001)` })), ["defaultView.icon_weight"]);
+  assert.deepEqual(ids(dvTypes({ deco: `@defaultView({ icon: "a.svg", views: [] }) @iconWeight(-1)` })), ["defaultView.icon_weight"]);
+  // the description is missing where the language names the type
+  assert.deepEqual(ids(dvTypes({ en: "m-A-name = { $title }\n" })), ["defaultView.text_missing"]);
+  assert.deepEqual(ids(dvTypes({ de: "m-A-name = { $title }\n" })), ["defaultView.text_missing"]);
+  // a subtype naming itself in a language finds the description of its supertype there
+  assert.deepEqual(ids(dvTypes({ en: "m-A-name = { $title }\nm-B-name = B\nm-A--view-description = A\n" })), []);
+  // a view of another module: only of a module in requires, and only over the type or a supertype
+  const two = (requires, entry) => tmpTypes({
+    "modules/o/module.ts": dvModule("o"),
+    "modules/o/t.ts": `import { ns, aspect } from "../../lib";\n@ns("o") export class X {}\nexport const other = aspect("other", { entry: { type: "${entry}" }, nodes: {} });\n`,
+    "modules/m/module.ts": `export const module = { name: "m", requires: ${JSON.stringify(requires)} };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+    "modules/m/t.ts": `import { ns, defaultView } from "../../lib";\n@defaultView({ icon: "a.svg", views: ["o:other"] })\n@ns("m") export class A {}\n`,
+    "modules/m/ui/icons/a.svg": SVG(),
+  });
+  assert.deepEqual(ids(two([], "m:A")), ["defaultView.view_unknown"]);
+  assert.deepEqual(ids(two(["o"], "m:A")), []);
+  assert.deepEqual(ids(two(["o"], "o:X")), ["defaultView.view_type"]);
+});
+
+test("a view provider is a data-source operation of the module that declares the type", () => {
+  const withOps = (deco, ops) => tmpTypes({
+    "modules/m/module.ts": dvModule("m") + `export const operations = ${ops};\n`,
+    "modules/m/t.ts": `import { ns, defaultView } from "../../lib";\n${deco}\n@ns("m") export class A { title!: string; }\n@ns("m") export class B extends A {}\n`,
+    "modules/m/i18n/en.ftl": "m-A-name = { $title }\nm-A--view-description = *{ $title }*\n",
+    "modules/m/ui/icons/a.svg": SVG(),
+  });
+  const source = `[{ name: "describe", dataSource: true }, { name: "write" }]`;
+  const dir = withOps(`@defaultView({ icon: "a.svg", provider: "describe" })`, source);
+  assert.deepEqual(ids(dir), []);
+  const cat = buildCatalog(dir);
+  assert.equal(cat.types.find((x) => x.name === "m:A").defaultView.provider, "m:describe", "kept qualified");
+  assert.equal(cat.types.find((x) => x.name === "m:B").defaultView, undefined, "inherited at run time");
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "m:describe" })`, source)), []);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "nope" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "o:describe" })`, source)), ["defaultView.provider_unknown"]);
+  assert.deepEqual(ids(withOps(`@defaultView({ icon: "a.svg", provider: "write" })`, source)), ["defaultView.provider_not_data_source"]);
+  assert.throws(() => buildCatalog(withOps(`@defaultView({ icon: "a.svg", provider: 7 } as any)`, source)), /defaultView.bad_definition|provider/);
+});
+
+test("pack carries the checked icons under ui/<name>/icons/ and refuses other files there", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-iconpack-"));
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); fs.writeFileSync(path.join(repo, rel), text); };
+  put("i3cm/module.ts", `export const module = { name: "ic", requires: ["base"] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`);
+  put("i3cm/types/t.ts", `import { ns, defaultView } from "@i3cm/lib";\n@defaultView({ icon: "ic.svg" })\n@ns("ic") export class T { title!: string; }\n`);
+  put("i3cm/i18n/en.ftl", "ic-T-name = { $title }\nic-T--view-description = *{ $title }*\n");
+  put("i3cm/ui/icons/ic.svg", SVG());
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-iconpack-out-"));
+  pack({ typesDir, repo, version: "0.1.0", out });
+  const files = new Map(untar(zlib.gunzipSync(fs.readFileSync(path.join(out, "ic-0.1.0.tar.gz")))));
+  const names = [...files.keys()];
+  assert.ok(names.includes("ui/ic/icons/ic.svg"), names.join(" "));
+  const part = JSON.parse(files.get("module.json").toString());
+  assert.ok(part.modules[0].icons["ic.svg"].startsWith("<svg"));
+  put("i3cm/ui/icons/readme.md", "x");
+  assert.throws(() => pack({ typesDir, repo, version: "0.1.1", out }), (e) => e.id === "icon.not_svg");
+});
+
+test("pack.foreign_dependency: git dependencies other than the kernel repository, pinned, are named", () => {
+  const ids = (toml) => foreignDependencies(toml).map((w) => `${w.params.dependency}:${w.line}`);
+  const K = "https://github.com/i3cm-org/i3cm-base";
+  // pinned to a commit or a tag, with or without .git: nothing to say; registry and path dependencies neither
+  assert.deepEqual(ids(`[package]\nname = "x"\n\n[dependencies]\nserde = "1"\nlocal = { path = "../l" }\na = { git = "${K}", rev = "1f2d77c4738bd562c55932a87b058c06fe97f3ff" }\nb = { git = "${K}.git", tag = "v0.12.2", features = ["html"] }\nc = { git = "${K}/", rev = "1f2d77c" }\n`), []);
+  // another host or repository, SSH, a branch, nothing pinned, a rev that is no commit id
+  const bad = ids([
+    "[dependencies]",
+    `mdplain = { git = "ssh://git@github.com/someone/private.git", rev = "1f2d77c" }  # private`,
+    `other = { git = "https://github.com/i3cm-org/i3cm-mail", tag = "v1" }`,
+    `branch = { git = "${K}", branch = "main" }`,
+    `bare = { git = "${K}" }`,
+    `named = { git = "${K}", rev = "main" }`,
+    `scp = { git = "git@github.com:i3cm-org/i3cm-base.git", rev = "1f2d77c" }`,
+  ].join("\n"));
+  assert.deepEqual(bad, ["mdplain:2", "other:3", "branch:4", "bare:5", "named:6", "scp:7"]);
+  const why = foreignDependencies(`[dependencies]\nbranch = { git = "${K}", branch = "main" }\n`, "ops/logic/Cargo.toml")[0];
+  assert.equal(why.error_id, "pack.foreign_dependency");
+  assert.equal(why.severity, "warning");
+  assert.match(why.description, /^ops\/logic\/Cargo\.toml:2: dependency branch: follows the branch main/);
+  assert.ok(why.hint.includes(K));
+  // every table that takes dependencies, in every spelling TOML allows
+  const forms = ids([
+    "[dev-dependencies]",
+    `d1 = { git = "https://x.org/a" }`,
+    "[build-dependencies]",
+    `d2 = { git = 'https://x.org/b' }`,
+    "[workspace.dependencies]",
+    `d3 = { git = "https://x.org/c", rev = "abcdef1" }`,
+    `[target.'cfg(target_os = "wasi")'.dependencies]`,
+    `d4 = { "git" = "https://x.org/d" }`,
+    "[target.wasm32-wasip2.dev-dependencies]",
+    `d5.git = "https://x.org/e"`,
+    "[dependencies.d6]",
+    `rev = "abcdef1"`,
+    `git = "https://x.org/f"  # a table of its own`,
+    `[patch."${K}"]`,
+    `d7 = { git = "https://x.org/g" }`,
+    `["replace"]`,
+    `"d8:1.0.0" = { git = "https://x.org/h" }`,
+    "[[bin]]",
+    `name = "x"`,
+    `git = "https://x.org/not-a-dependency"`,
+    "[package.metadata.x]",
+    `y = { git = "https://x.org/not-a-dependency-either" }`,
+    `z = """`,
+    `[dependencies]`,
+    `w = { git = "https://x.org/in-a-string" }`,
+    `"""`,
+  ].join("\n"));
+  assert.deepEqual(forms.sort(), ["d1:2", "d2:4", "d3:6", "d4:8", "d5:10", "d6:13", "d7:15", "d8:1.0.0:17"]);
+  // dotted and inline forms at the top
+  assert.deepEqual(ids(`dependencies.a.git = "https://x.org/a"\npatch.crates-io.b.git = "https://x.org/b"\n[package]\nname = "p"\n`), ["a:1", "b:2"]);
+  assert.deepEqual(ids(`dependencies = { c = { git = "https://x.org/c" } }\n`), ["c:1"]);
+  // braces, brackets and # in strings and arrays do not hide what follows
+  assert.deepEqual(ids(`[package]\ndescription = "uses { and #"\n[package.metadata.m]\nx = [\n  ["a", "b"],\n]\n[dependencies]\n# old = { git = "https://x.org/old" }\nz = { git = "https://x.org/z#b" }\n`), ["z:9"]);
+  // a cargo configuration: patches and git sources
+  assert.deepEqual(ids(`[patch.crates-io]\nm = { git = "ssh://git@github.com/someone/private.git" }\n[source.mine]\ngit = "https://x.org/s"\n[source.vendored]\ndirectory = "vendor"\n`), ["m:2", "mine:4"]);
+  // a file that is no TOML says so
+  const broken = foreignDependencies(`[dependencies\na = 1\n`);
+  assert.equal(broken.length, 1);
+  assert.match(broken[0].description, /not read as TOML/);
+});
+
+test("pack warns about foreign git dependencies of ops/ and packs all the same", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-ops-"));
+  fs.cpSync(path.resolve(here, "../../../tests/modules/sample"), repo, { recursive: true });
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); fs.writeFileSync(path.join(repo, rel), text); };
+  put("ops/Cargo.toml", `[workspace]\nmembers = ["logic", "component"]\n\n[workspace.dependencies]\ni3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", tag = "v0.12.2" }\n`);
+  put("ops/component/Cargo.toml", `[package]\nname = "c"\n\n[dependencies]\ni3cm-text = { workspace = true }\n`);
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-ops-out-"));
+  assert.deepEqual(pack({ typesDir, repo, version: "0.1.0", out }).warnings, []);
+  // a member that reaches a private repository; the build output of ops/ is not read
+  put("ops/logic/Cargo.toml", `[package]\nname = "l"\n\n[dependencies]\nmdplain = { git = "ssh://git@github.com/someone/private.git" }\n`);
+  put("ops/target/release/build/x/Cargo.toml", `[dependencies]\ny = { git = "https://x.org/y" }\n`);
+  const e = pack({ typesDir, repo, version: "0.1.1", out });
+  assert.deepEqual(e.warnings.map((w) => [w.error_id, w.file, w.line, w.params.dependency]), [["pack.foreign_dependency", "ops/logic/Cargo.toml", 5, "mdplain"]]);
+  assert.ok(fs.existsSync(path.join(out, e.file)), "packed all the same");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(out, "sample-0.1.1.json"), "utf8")).warnings, undefined, "not in the registry entry");
+  // the command line: the warning on stderr, the result (with its warnings) on stdout, exit 0
+  const r = spawnSync(process.execPath, [path.resolve(here, "../pack.mjs"), typesDir, repo, "--version", "0.1.2", "--out", out], { encoding: "utf8", env: { ...process.env, I3CM_SIGNING_KEY: "", GITHUB_ACTIONS: "" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /pack: warning pack\.foreign_dependency: ops\/logic\/Cargo\.toml:5: dependency mdplain: git ssh:\/\/git@github\.com\/someone\/private\.git is not https:\/\/github\.com\/i3cm-org\/i3cm-base/);
+  assert.equal(JSON.parse(r.stdout).warnings.length, 1);
+  // also read: cargo configurations under ops/ and at the top, the repo's own workspace manifest,
+  // a Cargo.toml linked from within the repo; not a link that leaves it
+  fs.rmSync(path.join(repo, "ops/logic/Cargo.toml"));
+  put("ops/.cargo/config.toml", `[patch.crates-io]\np = { git = "https://x.org/p" }\n`);
+  put(".cargo/config.toml", `[source.s]\ngit = "https://x.org/s"\n`);
+  put("Cargo.toml", `[workspace]\nmembers = ["ops/component"]\n[workspace.dependencies]\nw = { git = "https://x.org/w" }\n`);
+  put("shared/Cargo.toml", `[dependencies]\nl = { git = "https://x.org/l" }\n`);
+  fs.mkdirSync(path.join(repo, "ops/linked"));
+  fs.symlinkSync(path.join(repo, "shared/Cargo.toml"), path.join(repo, "ops/linked/Cargo.toml"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-ops-outside-"));
+  fs.writeFileSync(path.join(outside, "Cargo.toml"), `[dependencies]\no = { git = "https://x.org/o" }\n`);
+  fs.symlinkSync(outside, path.join(repo, "ops/elsewhere"));
+  const all = pack({ typesDir, repo, version: "0.1.3", out }).warnings.map((w) => `${w.file}:${w.params.dependency}`).sort();
+  assert.deepEqual(all, [".cargo/config.toml:s", "Cargo.toml:w", "ops/.cargo/config.toml:p", "ops/linked/Cargo.toml:l"]);
+});
+
+test("an operation that acts as a granting carrier and is not humanOnly is warned about", async () => {
+  const { checkGrantsWithoutHuman } = await import("../typecat.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-grants-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+    `export const module = { name: "gr", requires: ["base"] };\n` +
+    `export const profiles = [{ name: "granter", rights: [{ sign: "+", art: ["grant"], types: ["base:Assignment"] }] }, { name: "deputy", includes: ["gr:granter"], rights: [] }, { name: "plain", rights: [{ sign: "+", art: ["read"], types: ["gr:Doc"] }] }];\n` +
+    `export const carriers = [{ name: "boss", profiles: ["deputy"] }, { name: "clerk", profiles: ["plain"] }];\n` +
+    `export const operations = [{ name: "promote", impersonates: ["boss"] }, { name: "safe", impersonates: ["boss"], humanOnly: true }, { name: "file", impersonates: ["clerk"] }, { name: "own" }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("gr") export class Doc { title?: string; }\n`);
+  const cat = buildCatalog(typesDir, { modules: [repo] });
+  const w = checkGrantsWithoutHuman(cat);
+  assert.deepEqual(w.map((i) => [i.error_id, i.severity, i.params.operation]), [["operation.grants_without_human", "warning", "promote"]], JSON.stringify(w));
+  assert.deepEqual(checkGrantsWithoutHuman(buildCatalog(typesDir)), [], "base and the bundled types are clean");
 });

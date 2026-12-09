@@ -179,6 +179,20 @@ impl Order {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
         self
     }
+    /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
+    pub fn hide(&mut self, id: impl IdRef, reason: Option<&str>) -> &mut Self {
+        let mut op = json!({"op": "hide", "id": id.id_ref()});
+        if let Some(r) = reason {
+            op["reason"] = json!(r);
+        }
+        self.ops.push(op);
+        self
+    }
+    /// Show a hidden object again.
+    pub fn unhide(&mut self, id: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unhide", "id": id.id_ref()}));
+        self
+    }
     /// Put the object into one more room.
     pub fn place(&mut self, id: impl IdRef, room: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "place", "id": id.id_ref(), "room": room.id_ref()}));
@@ -214,6 +228,13 @@ pub struct Part {
     pub attributes: Map<String, Value>,
 }
 
+/// A room an object lies in and the origin of that placement (`own` or `whole`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Placement {
+    pub room: Uuid,
+    pub origin: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
@@ -223,6 +244,9 @@ pub struct ObjectView {
     /// Every room the object lies in that the reader may read (0.12).
     #[serde(default)]
     pub rooms: Vec<Uuid>,
+    /// Per readable room, why the object lies there: `own` or `whole` (0.12.2).
+    #[serde(default)]
+    pub placements: Vec<Placement>,
     pub deleted: bool,
     pub created_by: Option<Uuid>,
     pub created_at: String,
@@ -237,6 +261,10 @@ pub struct ObjectView {
     pub frozen: bool,
     #[serde(rename = "frozenVersion", default)]
     pub frozen_version: Option<i64>,
+    /// Hidden: `{at, by, onBehalfOf, reason}`, `inheritedFrom` for a part hidden through its
+    /// whole (0.12.2; only a reader with the right `hide` sees a hidden object).
+    #[serde(default)]
+    pub hidden: Option<Value>,
 }
 
 impl ObjectView {
@@ -260,6 +288,10 @@ pub struct Summary {
     pub types: Vec<String>,
     pub link: Option<Uuid>,
     pub value: Option<Value>,
+    /// The version the entry shows the object in (a datum end of a frozen object, or an end
+    /// read at a version).
+    #[serde(default)]
+    pub at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -320,11 +352,54 @@ pub struct AspectNode {
     /// Name in paths by the aspect's fallback rule, used when names collide.
     #[serde(rename = "fallbackName", default)]
     pub fallback_name: Option<String>,
+    /// Name in paths with collisions resolved as FUSE shows the entry (`Plan ~2`; 0.12.2).
+    #[serde(rename = "pathName", default)]
+    pub path_name: Option<String>,
     /// Bytes of the file; for a node: of its index.
     pub size: Option<u64>,
     #[serde(rename = "changedAt")]
     pub changed_at: Option<String>,
     pub ino: Option<u64>,
+}
+
+/// A full-text search (`GET /v1/search`); only `q` is needed.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SearchQuery {
+    pub q: String,
+    /// Types, comma separated (supertypes stand for their subtypes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<String>,
+    /// Only objects placed in this room or below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<Uuid>,
+    /// A filter over the attributes of the one type in `types`.
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_: Option<String>,
+    /// One configuration instead of all of the tenant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    /// The marker of the next page from the previous answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The last word matches as a word start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefix: bool,
+    /// Also types without a default view (they do not count otherwise).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// `declared`: the hits' default views without view providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub views: Option<String>,
+}
+
+/// The answer of a search: the JSON body (`hits`, `total` or `totalAtLeast`, `ranked`,
+/// `complete`, …) and the marker of the next page (`I3cm-Next`).
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub body: Value,
+    pub next: Option<String>,
 }
 
 /// An issued token (the secret is shown once).
@@ -434,6 +509,29 @@ impl Client {
         Ok(Self::check(self.req(reqwest::Method::POST, path).json(body).send_retry().await?).await?.json().await?)
     }
 
+    /// Full-text search over the objects the caller may read, best first.
+    pub async fn search(&self, q: &SearchQuery) -> Result<SearchPage> {
+        let resp = Self::check(self.req(reqwest::Method::GET, "/search").query(q).send_retry().await?).await?;
+        let next = resp.headers().get("i3cm-next").and_then(|v| v.to_str().ok()).map(str::to_string);
+        Ok(SearchPage { body: resp.json().await?, next })
+    }
+
+    /// The default views of objects (at most 200), in the order asked: `{"objects": [{"id",
+    /// "entries"}], "missing": [ids]}`; `all` adds the types without a default view, `aspect`
+    /// takes the texts and icons of that view.
+    pub async fn default_views(&self, ids: &[Uuid], all: bool, aspect: Option<&str>) -> Result<Value> {
+        let mut body = serde_json::json!({ "ids": ids, "all": all });
+        if let Some(a) = aspect {
+            body["aspect"] = Value::String(a.to_string());
+        }
+        self.post("/objects/default-views", &body).await
+    }
+
+    /// Set the search configurations of the tenant (tenant administrators); the index is rebuilt.
+    pub async fn set_search_configs(&self, configs: &[&str]) -> Result<Value> {
+        Ok(Self::check(self.req(reqwest::Method::PUT, "/tenant/search-configs").json(&serde_json::json!({ "configs": configs })).send_retry().await?).await?.json().await?)
+    }
+
     /// Send an order with a fresh `Idempotency-Key` (a retry after a network error does not
     /// write twice when it reuses the key: see `order_with_key`).
     pub async fn order(&self, o: &Order) -> Result<OrderResult> {
@@ -524,6 +622,27 @@ impl Client {
             Some(v) => self.get_q(&format!("/objects/{id}"), &[("at", v)]).await,
             None => self.get(&format!("/objects/{id}")).await,
         }
+    }
+
+    /// An object as it was when it hung at the datum end `end` of the frozen object `via`, in
+    /// version `at` of that object (the `at` of the entry of the end).
+    pub async fn get_object_via(&self, id: Uuid, at: i64, via: Uuid, end: &str) -> Result<ObjectView> {
+        self.get_q(&format!("/objects/{id}"), &[("at", at.to_string()), ("via", via.to_string()), ("end", end.to_string())]).await
+    }
+
+    /// The objects at a datum end of an object in its version `at`, each in its state then.
+    pub async fn ends_at(&self, id: Uuid, end: &str, at: i64) -> Result<Vec<Summary>> {
+        self.get_q(&format!("/objects/{id}/ends/{end}"), &[("at", at)]).await
+    }
+
+    /// The content of an object at version `at`.
+    pub async fn get_content_at(&self, id: Uuid, at: i64) -> Result<Vec<u8>> {
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).query(&[("at", at)]).send_retry().await?).await?.bytes().await?.to_vec())
+    }
+
+    /// A text of an object at version `at` (a derived text as it is now).
+    pub async fn get_text_at(&self, id: Uuid, text_type: &str, at: i64) -> Result<String> {
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).query(&[("at", at)]).send_retry().await?).await?.text().await?)
     }
 
     pub async fn versions(&self, id: Uuid) -> Result<Vec<Version>> {

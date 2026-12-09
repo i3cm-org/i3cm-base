@@ -36,9 +36,29 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
+| terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
+| length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
+| objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
+| time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
+| view providers running at once per process (`provider_slots`) | a quarter of the database pool, at least 1 | a call holds a connection beside the request's; lists must not drain the pool | — (`timeout`, `provider.error` `defaultView.provider_busy`) |
+| linear memory of a view provider's frame (`PROVIDER_MEMORY`) | 64 MiB | a provider must not take the server's memory | — (`failed`, `module.trap`) |
+| input of a view provider: one attribute value / one call (`MAX_PROVIDER_INPUT_VALUE`, `MAX_PROVIDER_INPUT`) | 4 KiB of JSON (larger values are left out) / 1 MiB | long texts are not copied into every call | — (`failed`, `defaultView.provider_input_too_large`) |
+| reuse of a view provider's answer (`PROVIDER_CACHE_AGE`, `PROVIDER_FAILURE_AGE`, `PROVIDER_CACHE_ENTRIES`) | 60 s, failures and timeouts 30 s, only while the number of the tenant's sequence and the caller's rights are the same; at most 50,000 objects and 64 MiB per process (`PROVIDER_CACHE_BYTES`), the oldest go first | repeated lists cost no module call | — |
+| values / fields per object from a view provider (`MAX_PROVIDER_VALUES`, `MAX_PROVIDER_FIELDS`), their names, text of one (`MAX_PROVIDER_TEXT`), answer of one call (`MAX_PROVIDER_ANSWER`) | 50 / 20, names of at most 64 characters, 1000 characters, 1 MiB | one entry stays small | — (the declared view, `provider.error` `defaultView.provider_bad_answer`) |
+| module error id in `provider.moduleError` (`MAX_MODULE_ERROR_ID`) | 64 characters of letters, digits and `_.:-` | a module's text must not pose as a kernel error or carry mark-up | — (`invalid`) |
+| size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
+| matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
+| hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
+| text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
+| request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | 413 `request.too_large` (`POST /v1/qr`), `qr.too_large` (module code) |
+| payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
+| wait of a host controller's long poll `GET /v1/operator/hosts/me/events` (`MAX_EVENTS_WAIT_SECS`) | 60 s; a larger `wait` counts as 60 | the request ends before proxies cut it | — (`changed: false`) |
+| label of a token (`MAX_LABEL_CHARS`), command line and `POST /v1/tokens` | 200 characters, no control characters | it is copied into every transaction written with the token | `token.bad_label` (400; exit code 2) |
+| host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
+| characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
-| wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server) |
-| wait for tenant-wide setup (module sync, tenant creation, profile assignment) held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
+| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device or invitation write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
@@ -69,11 +89,21 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
 | events per answer (`EVENT_BATCH`) | 500 | | — (`next` continues) |
 | content module code reads or hands over (`content`, `text`, `upload`, `put-upload`, `content-ticket`) (`MAX_MODULE_CONTENT`) | 16 MiB | memory of an order in module code; larger files go through upload tokens of a client | `module.content_too_large` |
+| tools of a drone form, all counts added up (`MAX_TOOLS`); fixed outbound targets of a form (`drones::MAX_EGRESS`) | 4; 10 | the drone manifest schema | `module.drones_invalid` |
+| approved outbound targets of a deployment (`hosts::MAX_EGRESS`) | 30 | the controller's limit | `deployment.bad_egress` |
+| replacements of a provisional bridge token (`MAX_REPLACEMENTS`); its life without acknowledgement (`PROVISIONAL_MINUTES`) | 5; 10 minutes | a lost answer is repeated, not collected | 429 `bridge.retry_limit`; 401 `auth.expired_token` |
+| renewals of a controller's own token per host in 24 hours (`RENEWALS_PER_DAY`) | 1 | the old token ends at the first use of the new one | 429 `host.renew_limit` |
+| entries in one list of a catalog source (`MAX_ENTRIES`) | 5000 | the controller writes one list per source | 400 `registry.bad_request` |
+| installs of a new package per tenant in 24 hours (`NEW_PACKAGES_PER_DAY`) | 3 | taken back and failed installs count; a package already on the instance does not | 429 `install.rate` |
+| hours an operator's confirmation of a restart holds (`CONFIRM_HOURS`) | 24 | it also ends when the install fails | 409 `install.window_closed` |
+| acknowledged bridge tokens per deployment in 24 hours (`TOKENS_PER_DAY`, `I3CM_BRIDGE_TOKENS_PER_DAY`); issued ones, acknowledged or not (`ISSUES_PER_CAP` times that) | 6; 12 | bounds what a taken-over controller collects | 429 `bridge.cap` |
+| report of a host (`MAX_REPORT`); lock of a host (`LOCK_SECS`) | 256 KiB; 5 minutes | | 400 `report.too_large`; 409 `host.locked` |
 | uploads module code creates in one order (`MAX_ORDER_PUT_UPLOADS`) | 200 (each answers a ticket) | | `module.too_many_uploads` |
 | outputs of a worker run from module code (`MAX_MODULE_OUTPUT_BYTES`), workers at the same time per process (`WORKER_SLOTS`, `I3CM_WORKER_SLOTS`) | 16 MiB; 4 (previews and module code together), one per order | each file becomes an upload module code assigns | `worker.too_large`, `worker.busy` |
 | objects per batch read (`MAX_BATCH_READ`) | 200 | size of the answer | `objects.too_many` |
 | objects per batch read with `references` (`MAX_BATCH_READ_REFS`) | 50 | references are read per end of each object | `objects.too_many` |
 | versions per page of the version list (`MAX_VERSIONS_PAGE`) | 1000 | details are judged per version of the page | next page with `?after=` (`I3cm-Next`) |
+| entries of a directory up to which `pathName` is given (`MAX_PATH_NAMED`) | 10 000 | collisions are resolved over the complete listing | — (`pathName` absent) |
 | hooks in phase `commit` | like other hooks: depth 16, within the time of the order | stops loops | `module.depth`, `module.timeout` |
 | errors kept per drone account (`DRONE_ERRORS_KEPT`) | the last 20, at most 7 days | control panel | — |
 | wait for a database connection (`POOL_WAIT_SECS`) | 30 s | a request fails instead of waiting forever | 500 `pool` error |
@@ -86,7 +116,10 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | start token of `init-tenant` (`INIT_TOKEN_TTL_DAYS`) | 1 day | only for issuing lasting tokens | `auth.expired_token` |
 | unused token | lapses after 90 days | | `auth.unused_token` |
 | source check of a development tenant (`MAX_MODULES`, `MAX_FILES`, `MAX_BYTES`) | 16 modules, 400 files, 4 MiB | | `check.too_large` |
+| source checks running at the same time (`MAX_CHECKS_PER_TENANT`, `MAX_CHECKS_PER_INSTANCE`) | 2 per tenant, 4 per instance | | 429 `check.busy` |
 | operator secret | at least 32 characters | | the server does not start |
+| operator session (`SESSION_MINUTES`, `MAX_SESSIONS`) | 30 minutes, never longer than the token it was opened with, only at the operator routes for people; at most 5 open per person (a sixth ends the oldest) | a session in a page's memory ends soon | `auth.expired_token`, `auth.revoked_token` |
+| claim of a tenant created by the operator (`CLAIM_DAYS`) | redeemed once within 7 days | | `claim.invalid` |
 | interval of tenant and user generators (`MIN_INTERVAL_SECS`) | at most one run per hour; module generators exempt | load of the instance | `generator.too_frequent` |
 | generators per user (`MAX_PER_USER`) | 20 | | `generator.too_many` |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`, operator: `I3CM_GENERATORS_PER_TENANT`) | 500; module generators not counted | | `generator.tenant_limit` |
@@ -114,7 +147,8 @@ written; the server repeats such an order once by itself, clients may repeat it 
 same `Idempotency-Key`. Linking can end the same way, also for the object at a lookup end (see
 [References](#references-rights-and-deletion)). Versions therefore form a clean chain per object, and each committed
 writing transaction gets the next number of its tenant's sequence, taken right before the commit
-(gap-free, in commit order; read-only orders and refused orders take none). A dry run reports
+(gap-free, in commit order; read-only orders and refused orders take none; orders with `hide` or
+`unhide` take one though they write no version, see [Hiding](#hiding)). A dry run reports
 the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
 
@@ -203,6 +237,30 @@ belongs together goes into one order.
 ]}
 ```
 
+**Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
+`"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
+object id or the `ref` of an object created earlier in the order. The new object lies in every room
+the model object lies in of its own (not those it has through a whole or by a placement rule), and
+needs `create` in each of them; the copies are ordinary placements of the new object (a placement
+rule that holds for it places it again on its own). A model object with no room of its own gives the `fallback` room, without one 409
+`create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
+of the model object (`@partOf`), over the same reference, or over the one part reference that fits
+the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
+`link`; a model object without a whole gives a new object without one. `sameWholeAs` goes with
+`sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
+(the root room), and lies in its whole's rooms as every part does. Both need read on the model
+object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
+`create.room_and_same_rooms`; a room or an assignment lies in one room, so a model object with
+several rooms of its own gives 400 `create.one_room`. Errors never name the rooms or the whole taken
+from the model object: a violation of the end state at one of them (say, the whole already holds
+the most parts its end allows) is left out of `params.violations` and counted in `params.unnamed`.
+A whole the caller cannot read answers `object.not_found` without an id. `_written` names what the
+caller can read, as for any write. `POST /v1/objects` takes `sameRoomsAs` and `sameWholeAs` as well.
+
+```json
+{"op": "create", "ref": "next", "sameRoomsAs": {"of": "<task id>", "fallback": "<room id>"}, "sameWholeAs": "<task id>", "types": {"tasks:Task": {"subject": "Next step"}}}
+```
+
 `content` and `text` write the content and a text of an object in the same order as the structure,
 so that both are stored or neither; content and text hooks of modules run for them. A `text`
 operation with `"content": null` ends the text (no current version afterwards, the history keeps
@@ -240,7 +298,8 @@ event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers gro
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
 objects it may read (a leave of a deleted object: if it may read objects of the type where the
-object lay). Two ways to receive them:
+object lay). A hidden object's events are left out unless the subscriber may hide it and asks
+with `?hidden=true` (see [Hiding](#hiding)). Two ways to receive them:
 
 * Long poll: `?after=<seq>&wait=<s>` answers `{"events": [...], "next": <seq>}` as soon as there is
   something, at the latest after `wait` seconds (at most 60). Without `after` the answer starts at
@@ -325,7 +384,7 @@ A worker is a WebAssembly component of the world `i3cm:worker` (`wit/worker/work
 | Request | Who | Answer |
 |---|---|---|
 | `POST /v1/workers/{name}/preview` | tenant administrators | body `{"task": {…}, "inputs": [{"name": "md", "object": "<id>"}, {"name": "scan", "ticket": "tk_…", "mediaType": "application/pdf"}]}`; runs the worker without tools and stores nothing: `verdict`, `texts` (by text type), `blobs` (`name`, `mediaType`, `size`, `sha256`, `base64`), `metrics`, `note`, `toolVersion`, `log`, `durationMs` |
-| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; a development instance also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
+| `GET /v1/workers/{name}/package` | drones of the tenant, tenant administrators | the installed package (`application/gzip`) with `I3cm-Signature` (hex ed25519 signature, when the package came with one), `I3cm-Signature-Trusted` (`true` when a key this instance trusts made it; an instance that allows unsigned packages, with both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES`, also takes and keeps a signature of another key, marked `false`) and `I3cm-Worker-Version`; the drone verifies it against its own keys |
 
 Inputs are object ids (read with the caller's rights: `404` otherwise) or pickup tickets
 (not used up by a preview), never checksums or bytes (`worker.bad_input`). When the worker declares its
@@ -388,10 +447,16 @@ templates, in the identity it was made for, with that identity's rights at the t
   generators), updated by later failures; after three failures in a row it rests until `POST
   /v1/generators/{id}/resume` (rule, target and identity unchanged). A generator whose account is
   deactivated or deleted rests at its next run: user generators without a notice, the others with
-  one for the tenant administrators.
+  one for the tenant administrators. A run that meets a passing conflict (`lock.held`,
+  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) is logged with the result
+  `conflict` and does not count toward rest; the next occurrence tries again. Occurrences of a
+  module that is not installed or not active in the tenant are logged as `skipped` (not run, not
+  counted, no notice) until it is back; a user generator whose module went missing therefore
+  stays silent: its log shows it.
 * The `schedules` of a module are module generators (name `schedule:<op>`, running as the module's
   first carrier); they follow the module's catalog on every scheduler pass (new ones created,
-  removed ones deleted, changed rules taken over, a resting state kept).
+  removed ones deleted, changed rules taken over, a resting state kept); while the module is
+  missing from the catalog or inactive in the tenant they are kept as they are.
 
 ## Objects: bodies and answers
 
@@ -410,22 +475,31 @@ The single-operation shortcuts take the same fields as the operations of an orde
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
 ```json
-{"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
+{"id": "<id>", "room": "<room id>", "rooms": ["<room id>"], "placements": [{"room": "<room id>", "origin": "own"}, {"room": "<room id>", "origin": "whole"}], "deleted": false, "created_by": "<account>", "created_at": "2026-11-29T09:00:00Z",
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null}
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
-[Freezing](#freezing)); read with `?at=`, both describe the object at that version.
+[Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
+object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)).
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
-rooms, `rooms` is empty and `room` is `null`.
+rooms, `rooms` is empty and `room` is `null`. `placements` names, for the same readable rooms, why
+the object lies there: `origin` `own` (a placement of its own: created, placed or moved there, also
+a fallback room a placement rule chose), `whole` (it lies there because its whole does, see
+[Parts](#parts)) or `rule` (a module's placement rule put it there, see
+[Placement rules and assurances](#placement-rules-and-assurances); it ends with the rule).
+A room with both appears twice (in no particular order); `rooms` stays as it is.
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
 names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
 `GET /v1/rooms/{id}/objects`) answer an array of summaries
-`[{"id", "displayName", "types": ["ns:Type"]}]`, with `value` when listed by `attr`; read an object
+`[{"id", "displayName", "types": ["ns:Type"]}]`, with `value` when listed by `attr`.
+`GET /v1/rooms/{id}/objects` pages with `limit` (1 to 1000, default 100) and `offset`; the header
+`I3cm-Next` carries the offset of the next page and is absent at the real end (unreadable objects
+are left out after paging, so a short page is not the end, as for ends). Read an object
 for its attributes, or several at once with `POST /v1/objects/batch`. `GET /v1/types` names the
 types of the active modules with their required attributes; `GET /v1/types/{type}` gives one type
 in full (value types, enum values, content, texts, the references that end at it).
@@ -433,7 +507,8 @@ in full (value types, enum values, content, texts, the references that end at it
 ## Uploads
 
 Bytes go to the server first and are attached afterwards. An account asks for an upload token
-(`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
+(an agent a person invited only when it may write or create somewhere, never in read mode:
+`rights.denied`) (`POST /v1/upload-tokens`, answer `token`, `url`, `expires`, `maxPartSize`, `maxSize`) and sends
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
@@ -507,14 +582,16 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
 
 ## Idempotent requests
 
-`POST /v1/orders` and `POST /v1/modules/{name}/ops/{op}` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
 UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
 while the first request still runs is `409 idempotency.in_progress`. Only successful answers are
 stored: after an error (4xx or 5xx) the key is free again. The client library and the tools send a
-fresh key with every order.
+fresh key with every order. A module operation marked `secretResult` (its answer carries a secret, such
+as a redemption code) keeps only a marker: a repeat with its key answers
+`409 idempotency.secret_result`; send a new key to get a new answer.
 
 ## Endpoints
 
@@ -524,39 +601,47 @@ fresh key with every order.
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
-| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for history |
+| `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for an earlier state (needs `history`, see [Earlier versions](#earlier-versions)); `?at=&via=&end=` for an object reached through a frozen object |
+| `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
+| `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
-| `GET /v1/objects/{id}/versions` | every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are) |
-| `GET /v1/objects/{id}/content` | binary content, streamed; `?at=<version>` the content of that version (needs the right `history`); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
+| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
+| `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`; `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
-| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
+| `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
-| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, timeZone, effectiveTimeZone}` (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
+| `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
 | `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
+| `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
+| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
+| `POST /v1/qr` | a QR code as SVG for a text or a SEPA credit transfer (EPC QR code, GiroCode), see [QR codes](#qr-codes) |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
-| `GET /v1/rooms` | module rooms by name and `root` |
+| `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
+| `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
-| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles |
-| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>"}` |
-| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments (`?carrier=` filters), end one |
-| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token; see Tokens |
+| `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
+| `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
+| `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>", "mask"?: "read"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)); with `mask` `read` only the profile's `read` acts, required for an agent invited read only (`agent.read_only`) |
+| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null) and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) (`?carrier=` filters), end one (an order deleting it) |
+| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`); see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
-| `GET /v1/metrics` | requests served by this server process |
+| `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version and source revision, no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
+| `GET /v1/agents/{a}/pane`, `POST /v1/agents/{a}/pane/keys` | a snapshot of an agent's pane, and typing into it, through the module that offers it, see [Panes of agents](#panes-of-agents) |
 | `POST /v1/aspects/{aspect}/locate` | where objects stand in the view: `{"ids": [...]}`, see [Locating objects](#locating-objects) |
 | `GET /v1/aspects/{aspect}/data?node=o:<id>` | the data of an object node as raw values, with the rights of the view: `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node", "id", "cells": {key: [values]}}]}}`, keys as the aspect names its attributes, tabs and columns; rows the caller cannot read are absent; a group node is `aspect.bad_node` |
 | `GET /v1/aspects/{aspect}/file?node=&name=` | a file of a node |
@@ -619,6 +704,12 @@ Every entry also carries `name` (the display name without `/`, used in paths), `
 **index**. `ino` is derived from what the bytes are: the content and the texts of an object
 have the same number in every view, the index of an object is the same within one aspect.
 An object of an aspect whose name rule has a fallback (below) also carries `fallbackName`.
+`pathName` is the entry's name in paths with collisions resolved as below, exactly as the file
+system and the tools show it (`Plan ~2`): in `children` (also page by page) and in `entry` (the name
+in the listing of the node's parent; for the top of a view it is absent). It needs the complete
+listing of the directory, so it is absent there when the directory holds more than 10,000 entries;
+the index then links from `name`, as before. A page other than a complete first one reads the
+directory's listing (up to that limit) once more for the names.
 
 **Equal names.** `name` need not be unique within a listing; clients that need unique names
 (FUSE, tools) resolve collisions over the complete listing: an entry whose `name` occurs more
@@ -627,11 +718,12 @@ and get ` ~2`, ` ~3`, … in node id order. The result does not depend on the or
 so a name always means the same object (`i3cm_tools::project`). An index shown under such a
 name links relative to that name and has its own `ino`.
 
-The **index** of an object node is a Markdown file: front matter with `_id`, `_type`, `_room`
-and the readable attributes, then the display name, the description and the references as
-`[[target|label]]` links. Targets below the node (its sub nodes and folders) are relative to the
-directory name given as `name` (default: the node's `name`) and name exactly the entry a listing
-shows (collisions resolved as above), everything else is `/_id/<id>`.
+The **index** of an object node is a Markdown file: front matter with `_id`, `_type`, `_room`,
+`_version`, `_pathName` and the readable attributes, then the display name, the description and the
+references as `[[target|label]]` links. Targets below the node (its sub nodes and folders) are
+relative to the directory name given as `name` (default: the node's `pathName`, else its `name`)
+and name exactly the entry a listing shows (collisions resolved as above), everything else is
+`/_id/<id>`. `_pathName` is that directory name; writing the index back ignores it.
 The index of a group or folder is its name as a heading. `GET /v1/aspects` reports `size` and
 `ino` of the index of each aspect's entry.
 
@@ -684,6 +776,10 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
+* `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
+  only in queries of a caller who holds `hide` somewhere (others get 400
+  `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
+  useful only together with `?hidden=true` (see [Hiding](#hiding));
 * the object itself: `_id = %me` (the object is the caller's account or one of its groups),
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
@@ -700,13 +796,255 @@ hooks. It translates into SQL; what does not translate is refused when the catal
 assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or
 takes a right. A **query** over the API or from module code (`where` of `query`) may follow one
 reference to `%me` but no longer paths (`query.path_not_allowed`), also not inside a named filter it
-refers to: paths in queries could reveal objects the caller cannot read. For the same reason values of
+combines with other terms: paths in queries could reveal objects the caller cannot read. A `where`
+that is one named filter alone (`@ns:name`, or `@name` of the type's module) is checked as the
+catalog declares it and may follow references: the catalog is signed and reviewed. For the same reason values of
 other type parts of the object (supertype, host and attached types, their texts) count in a query, and
 in the attribute filter of `find`, only where the caller may read that part; elsewhere they are
 absent. Module code can ask `query` for the references of each result with `"references": true`.
 
 Lists check rights on the placements of each object and the ancestors of those rooms, and page by
 key, so every page costs the same.
+
+## Full-text search
+
+`GET /v1/search?q=invoice` searches the current state of the objects the caller may read, best
+first. The index holds, per object and type part, the display name (weight A), the attributes
+marked `@searchable` (weight B, or the weight they name; an enumeration by its display label),
+the texts of the type (C) and its derived texts (D). Text types marked `@noSearch` and attributes
+without `@searchable` are not in it, nor are the names of referenced objects. Writes are indexed
+in the transaction of their order: what is committed is found, what an open order wrote is not
+(module code that writes and then searches finds the new state only after the commit).
+
+| Parameter | Meaning |
+|---|---|
+| `q` | the words, in web search syntax: `rechnung mai`, `"exact phrase"`, `-excluded`, `a or b`; at most 32 words, counted as the index splits them (punctuation separates words: `a/b/c` is three, a phrase counts each word; `search.too_many_terms`), at most 1 KiB (`search.query_too_long`); empty is `search.missing_query` |
+| `types` | comma separated; a supertype stands for its subtypes; default: all types of the active modules |
+| `room` | only objects placed in this room or a room below it |
+| `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). It holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
+| `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
+| `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
+| `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
+| `limit` | 1 to 100, default 20 (`value.out_of_range`) |
+| `after` | the marker of the next page, from the header `I3cm-Next` of the previous answer |
+| `views` | `declared`: the hits' default views without running [view providers](#default-views) (`provider.state` `skipped`) |
+
+The answer:
+
+```json
+{"hits": [{"id": "…", "types": ["wiki:Page"], "rank": 0.42, "displayName": "Garden",
+           "snippet": "The **zucchini** grows fast.", "truncated": false,
+           "defaultViews": [{"type": "wiki:Page", "icon": "/v1/ui/modules/wiki/icons/page.svg", "…": "…"}]}],
+ "total": 1, "ranked": "full", "complete": true}
+```
+
+* `defaultViews`: the entries of the hit as `POST /v1/objects/default-views` gives them (with
+  `all=true` also those in the general view), for the whole page at once.
+* `snippet` shows up to two passages of a text or searchable attribute of the type part that
+  matched best, matches between `**`; only from type parts the caller may read.
+* `total` counts the objects the caller may read that match. Ranking looks at the first 10,000
+  matching index rows per configuration; beyond that the answer has `totalAtLeast` instead of
+  `total` and `"ranked": "partial"`: narrow the query.
+* `truncated`: the object's text was longer than one index row holds (about 1 MiB of words and
+  positions); words of its end may not be found.
+* `complete` is `false` while the first build of the tenant's index runs, with `progress` in
+  percent; until then hits may be missing.
+* `rebuilding: true` (else absent) while another rebuild of the tenant's index is open: after a
+  module was activated, upgraded or synced, or the configurations changed. Objects it has not
+  reached yet may be found as they were indexed before, or not at all.
+* `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
+  stands in (`german_compound` without its dictionary: `german`); `config.unknown` when PostgreSQL
+  does not know a configuration of the list: it is left out (`simple` stands in when none is
+  left); `search.no_default_view` (with `types`) when `types` names only types without a default
+  view and `all` is not set: their rows do not count, so there are no hits.
+* The marker in `I3cm-Next` belongs to its query: with other parameters it is
+  `search.bad_cursor`. Paging has no snapshot: objects written between pages may move.
+
+Rights are those of a list: a hit needs read on the type part it was found in (a part through its
+whole, a block stops it), in one of the rooms the object lies in. Deleted objects are not found.
+
+**Configurations.** Each tenant searches with a list of PostgreSQL text search configurations;
+the server's default is `simple,german_compound` (`I3CM_SEARCH_CONFIGS`). `simple` finds exact
+words (lower case), a language configuration finds stems: `german_compound` also splits compound
+words (`Rechnung` finds `Eingangsrechnung`) and needs a dictionary on the database server (see
+the operator documentation); without it `german` stands in with the warning `config.fallback`.
+Exact words rank before stems. `PUT /v1/tenant/search-configs` sets a tenant's list (one to four
+names PostgreSQL knows, `search.bad_configs`, `search.unknown_config`; `null`: the server's
+default); the index of the tenant is rebuilt in the background, `complete` stays `true` and
+`rebuilding` is `true` meanwhile.
+
+Without the PostgreSQL extension `btree_gin` the route answers `503 search.unavailable`.
+
+## QR codes
+
+`POST /v1/qr` answers a QR code as SVG (`image/svg+xml`). Any signed-in account (bearer token or
+device cookie) may ask; nothing is read or written, and no right is needed. The body names exactly
+one of `text` and `girocode`, and is at most 16 KiB (a larger body is refused with 413
+`request.too_large` before it is read):
+
+```json
+{"text": "https://example.org/invoice/4711", "ecLevel": "Q"}
+```
+
+`text` is encoded as it is, line breaks included, at the error correction level `ecLevel` (`L`,
+`M`, `Q` or `H`, also in lower case; default `M`). It is at most 2048 bytes (UTF-8); at `Q` at most
+1663 and at `H` at most 1273 bytes of arbitrary text fit (texts of digits only or of upper case
+letters and digits fit more). A text over the limit of its level is `qr.too_large` with `ecLevel`
+and `maxBytes`.
+
+```json
+{"girocode": {"name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "bic": "BHBLDEHHXXX",
+              "amount": "12.30", "purpose": "GDDS", "reference": "RF18 5390 0754 7034"}}
+```
+
+`girocode` is a SEPA credit transfer as the European Payments Council's guidelines EPC069-12
+describe it (known as EPC QR code or GiroCode): version 002, character set UTF-8, identification
+SCT, error correction level M; banking apps read it and fill in a transfer. The kernel writes the
+payload and checks every field:
+
+| Field | Meaning | Error |
+|---|---|---|
+| `name` | beneficiary, 1 to 70 characters | `qr.bad_name` |
+| `iban` | IBAN of the beneficiary; spaces are dropped, letters made upper case; shape and check digits are checked (not the length per country) | `qr.bad_iban` |
+| `bic` | optional: BIC of the bank, 8 or 11 characters. Version 002 needs it only for a beneficiary outside the EEA; the kernel does not check where the account is | `qr.bad_bic` |
+| `amount` | optional: euros as a string or number with at most two decimals, 0.01 to 999999999.99; without it the app asks | `qr.bad_amount` |
+| `purpose` | optional: purpose code, four upper case letters (ISO 20022: `GDDS`, `CHAR`, …) | `qr.bad_purpose` |
+| `reference` | optional: an RF creditor reference (ISO 11649), check digits checked. Other structured references are not taken: send them as `remittance` | `qr.bad_reference` |
+| `remittance` | optional: unstructured remittance information, at most 140 characters; not together with `reference` | `qr.bad_remittance` |
+| `info` | optional: a note to the payer, at most 70 characters | `qr.bad_info` |
+
+`name`, `remittance` and `info` are one line each: a line break, another control character or an
+invisible format character (a bidi override such as U+202E, a zero-width character) is refused
+with the field's error. Leading and trailing spaces are dropped from every field. The whole
+payload is at most 331 bytes (`qr.too_large`): long names and remittance texts with characters
+beyond ASCII can pass this limit although each field keeps its own. `ecLevel` other than `M` with
+`girocode` is `qr.bad_ec_level`; a body that is not such JSON, carries other fields or has an empty
+`text` is `qr.bad_request`. The SVG holds only the squares of the code with the quiet zone around
+them, is at least 200 × 200 px (`width`, `height`), scales freely (`viewBox`) and comes with
+`X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. Module code asks the
+same with `qr(request)` ([modules](modules.md)). See
+[0027](../decisions/0027-qr-codes-from-a-library-with-our-own-epc-payload.md).
+
+## Default views
+
+How objects show in a mixed list (search hits, the header of a viewer, any list of ids): per
+readable type with a [default view](types.md#default-views) one entry with icon, display name,
+description and the views to open the object in.
+
+`GET /v1/objects/{id}/default-views?all=&aspect=&views=` for one object; `404 object.not_found` when the
+caller may read none of its types (or it is deleted or unknown).
+
+```json
+{"id": "…", "entries": [
+  {"type": "mail:Mail", "implied": false, "general": false,
+   "icon": "/v1/ui/modules/mail/icons/mail-open.svg", "iconWeight": 500,
+   "displayName": "Invoice March", "description": "From **Billing department**, received …",
+   "views": [{"aspect": "mail:threads", "label": "Threads", "node": "o:<id>", "href": "#a=mail:threads&n=o:<id>"}],
+   "fields": [{"key": "sender", "label": "Sender", "value": "Billing department"}],
+   "provider": {"op": "mail:describeMail", "state": "ok", "cached": false}}
+]}
+```
+
+`POST /v1/objects/default-views` with `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect", "views"?: "declared"}` for at
+most 200 objects (`objects.too_many`): `{"objects": [{"id", "entries"}], "missing": [ids]}` in the
+order asked, each id once. The route only reads: no `Idempotency-Key` (it is marked `x-read-only` in
+`openapi.json`).
+
+* One entry per **carried** type (not per supertype; types brought by `@brings` or `@imprintsOn`
+  have `implied: true`), only for types whose own part the caller may read, highest `iconWeight`
+  first, then by type name. A type the caller may not read has no entry, also with `all`: the
+  answer does not tell that the object carries it. Where the caller may read only a supertype's
+  part, the entry is the supertype's (its default view, `implied: false`), once per supertype.
+* `missing` lists ids of objects the caller may read no type of, deleted and unknown ones alike. A
+  readable object without a type with a default view has `entries: []`.
+* `all=true` adds the other readable types in the **general view** (`general: true`): `icon: null`
+  (the frame shows its own), the display name (else `<ns:Type> <first 8 hex digits of the id>`),
+  empty description, no views, no attributes.
+* `icon`: the address of the icon (no token needed). `description`: Markdown, values masked (see
+  [types](types.md#default-views)); render it in the frame's mode "description" ([ui.md](ui.md)).
+* `views`: only views that would show the object to the caller (module active, entry type carried,
+  `entry.where` holds, readable, not deleted), with the view's display name as `label`; `href` is the
+  frame's link, `aspect` and `node` the same for agents. The stable link `#a=_id&n=o:<id>` is not
+  listed: any object has it.
+* `aspect` gives a view as context: its texts (`<ns>-<aspect>--<ns>-<Type>-name`,
+  `<ns>-<aspect>--<ns>-<Type>--view-description`) and its icon for a type apply; an unknown aspect or one of
+  an inactive module is `404 aspect.unknown`.
+* The language follows `Accept-Language` (as `displayName`); a message missing in it comes in
+  English. `Content-Language` names the language picked.
+* Types and views of modules that are not active in the tenant do not exist here, not even with
+  `all`. Frozen objects show as others.
+* The number of queries does not depend on the number of objects: one for the types, one per type
+  part and one per view named, so it grows with the kinds of objects in the list. Nothing is
+  written. Module code runs only for types whose default view names a view provider (below).
+* `fields` and `provider` come from the **view provider** of the type's default view
+  ([types](types.md#view-providers)): without one, `fields` is `[]` and `provider` is `null`. The
+  kernel calls each provider once per type for all objects of the request that are not cached, in
+  the caller's identity and read only; its values fill the name and the description, its fields
+  come as `{"key", "label", "value"}` in plain text (render them as text, never as mark-up). `ok`
+  with `fields: []` is possible: the provider left the object out or gave no fields.
+* `provider` is `{"op": "ns:op", "state", "cached", "error"?, "moduleError"?}`. `state` is `ok`,
+  `failed`, `timeout` or `skipped`; `cached` is `true` when the outcome was reused (an answer for
+  60 s, a failure or timeout for 30 s); `error`, a kernel error id, comes only with `failed` and
+  `timeout`. `timeout` comes with `module.timeout` (the provider ran out of time),
+  `defaultView.provider_budget` (the request's 2 s were used up before it ran) or
+  `defaultView.provider_busy` (no free slot in time); every other error is `failed`:
+  `module.read_only` (it tried to write), `module.trap`, `defaultView.provider_bad_answer` (its
+  answer named an object it was not given or broke a limit),
+  `defaultView.provider_input_too_large`, `module.no_runtime`, `module.inactive`, or
+  `defaultView.provider_failed` when the module returned an error itself; its id then comes in
+  `moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`). With any of
+  them the entry is the declared one: name and description from the attributes alone, no fields.
+  The request itself answers 200. `error` and `moduleError` are for logs and tooltips, not texts
+  for the user.
+* `views=declared` (query parameter, or `"views": "declared"` in the body; also on
+  `GET /v1/search`) gives the declared views without running any provider: `provider.state`
+  `skipped`, `fields: []`. A client can show the list at once and ask again for the full views;
+  any other value of `views` is `400 value.out_of_range`.
+* A provider reads what the caller may read and nothing more: a linked object the caller may not
+  read does not exist for it; a hidden one exists only for a caller who may hide it, and in its
+  lists (reference ends, queries) only when the request asked with `?hidden=true`. Answers are
+  reused per caller and the caller's rights as loaded for the request (carriers, profiles, rooms,
+  inactive modules, hiding settings), whether the person made the request itself (as for
+  `person-settings`, [modules](modules.md)), language, aspect and `hidden`, for at most 60 s, and
+  only while nothing was committed in the tenant since (any write, an assignment, hiding or showing
+  an object, a module activated or deactivated). What is not committed in the tenant (the clock,
+  other tenants, the outside world) is seen once the answer has aged out.
+* The icons answer with a strong `ETag` (`If-None-Match` gives 304) and a
+  `Content-Security-Policy` of `default-src 'none'; sandbox`, as does every SVG file of the
+  modules' UI.
+
+The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints the answer,
+`i3cm search <words>… [--all] [--limit N]` the hits with their entries.
+
+## Assignments
+
+An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`,
+`mask`, `origin`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
+the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
+never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
+link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
+needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
+(`grant.beyond_own`), and for reserved profiles more (`grant.reserved`, see
+[profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects)). Creating,
+changing and deleting groups and memberships needs `grant` too; adding or taking out a member
+also needs the two limits above for every assignment of the group and of the groups above it.
+`group` and `member` of a membership never change after it is created (`membership.fixed` for
+linking or unlinking them later). The module records `base:Module`, `base:Profile` and
+`base:Registered` ([types](types.md#module-records)) are written by the module sync only: creating,
+updating, attaching, detaching, deleting, linking or unlinking them in an order is
+`409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
+placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
+carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
+reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
+the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
+`park.write_reserved`.
+
+`mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
+rights acts. `origin` says where an assignment comes from: empty (made by a person),
+`agentCopy` (the copy of an invited agent), `module:<m>` (made in an order of module code; the
+kernel sets it) or `rule:<m>:<r>`; only the kernel sets it (`base.managed`). `base:Delegation` is
+written by the kernel only, like the module records; see [agents a person
+invites](#agents-a-person-invites).
 
 ## Rooms and placements
 
@@ -722,7 +1060,8 @@ room. Rooms lie in their parent and form a tree under the root room.
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
   that room for each explicit type. The last placement is never removed (`object.last_room`), and
-  neither is one the object has through its whole (`placement.owned`). A room the object does not
+  neither is one the object has through its whole or through a placement rule of a module
+  (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
 * `{"op": "move", "id": "<id>", "room": "<room id>", "from": "<room id>"}` is `place`, then
   `remove` from `from`. `from` may be left out when the object has exactly one placement of its
@@ -737,6 +1076,32 @@ room. Rooms lie in their parent and form a tree under the root room.
   is refused the same way (a membership lies in the room of its group). `base:Room` (or a subtype)
   is neither attached to an existing object nor detached from one (`object.fixed_room`): an object
   is a room from its creation to its deletion.
+
+### Placement rules and assurances
+
+Modules may declare placement rules and assurances
+([modules](modules.md#placement-rules)). At the end of an order the kernel evaluates the rules for
+what the order wrote and checks the assurances; both are part of the order:
+
+* The answer counts in `movements` the placements the kernel wrote or ended for the order: by
+  placement rules, and parts following their wholes (left out when none). `GET /v1/metrics`
+  counts them since the start as `placementMovements`.
+* A rule that cannot do its work fails the order (409): `placement.denied` (the module's carrier
+  lacks a right: `rule`, `art`, `room`), `placement.no_target` (the rule holds but names no room:
+  `rule`, `id`), `placement.last_room` (the rule's placement would be the object's last one,
+  without a fallback: `rule`, `id`). A `room` or `id` the caller may not read is left out.
+* `assurance.violated` (409; `assurance`, `room`, `id`, `reason` `requires` or `excludes`): the
+  order breaks an assurance of a module, also when it only changes an assignment, a membership or
+  a room's parent. A `room` or `id` the caller may not read is left out.
+* `placement.end_reserved` (409; `rule` or `assurance`, `end`): the order links or unlinks a room
+  end of a rule or assurance, or deletes the room one points at. Only the declaring module sets
+  these ends, through its own operations; nobody else does, an administrator included, also not
+  with a token of the module's carrier account (`POST /v1/tokens` issues none for a carrier:
+  `token.carrier_account`, 400).
+* `module.upgrade_pending` (409; `module`): the module does not take part in this tenant yet: its
+  changed rules are being applied, its stock breaks an assurance, its last sync failed, or its
+  lifecycle hooks have not run (or still have sections left). Its operations, and writes of
+  objects of its types and of the types its rules look at, are refused until then; reads go on.
 
 ### Moving a room
 
@@ -776,12 +1141,18 @@ They keep their own placements in addition.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
   detached or its link to the whole is ended: place it in a room of its own first.
 * A part takes every right the caller has on its whole for the arts checked at an object: `read`,
-  `write`, `delete`, `freeze`, `derive`, `history`. It does so through the placements it has from
+  `write`, `delete`, `freeze`, `hide`, `derive`, `history`. It does so through the placements it has from
   the whole: a right on the whole's type in such a room acts on the part as well, over up to four
   levels of parts (a part of a part of …); deeper parts need rights of their own. `create`,
   `place`, `remove` and `grant` do not pass to parts. A block on the part's type still stops the
   action, and a placement of the part's own counts only with rights on the part's type there.
   Lists, batches, ends and views decide exactly as a single read does.
+* Parts of the same type as their whole (a task in a task, over a reference from a type to
+  itself) nest at most four levels below the topmost whole of that type (the depth to which
+  rights are inherited): a link that would put a part (or the parts below it) deeper is refused
+  with 409 `partOf.too_deep` (`params.reference`, `max`). Parts of other types below them do not
+  count. The check counts links, whoever may read them. Existing chains that are already deeper
+  stay; only new links are checked.
 
 ### Rights
 
@@ -855,7 +1226,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   `content`, `delete`; `text` for a text type that is content (`params.textType`); `link` and
   `unlink` at a datum end the object holds (so also new and removed parts, and `@mutual` links);
   `delete` of an object a frozen object points to through a datum end, and of a whole with a
-  frozen part; `purge-object` of such a target alike.
+  frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
+  an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
   frozen object gets no version), `place`, `remove` and locks.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
@@ -866,6 +1238,127 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * What freezing takes along is checked again at the end of the order: a type marked `@noFreeze`
   attached in the same order, a part created or linked before or after the `freeze`, a block on
   `freeze` at a part.
+* In the order of a module's `activate` or `upgrade` hook (and when an activation imprints types
+  on existing objects), what would fail with `object.frozen` is left out instead: the operation
+  is undone with its `before` hooks (what they wrote, their lines in the audit trail) and
+  counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
+  (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
+  by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
+  the activation reports it as well; imprinting
+  leaves frozen objects without the new type. New required attributes do not reach frozen
+  objects. In every other order it stays the error.
+* Reading through a frozen object: see [Earlier versions](#earlier-versions).
+
+### Earlier versions
+
+* **The right `history`.** `GET /v1/objects/{id}/versions` and `?at=<version>` on an object, its
+  content and its texts need `history` on the part read, besides reading it now (the rights of
+  now, where the object lies now). A part without it is left out; without `history` on any part
+  readable now the answer is `rights.denied` with `params.art: "history"`. The current state with
+  `_version` stays readable without it. `write` does not include `history`; `*` does, and so does
+  `base:admin`. Modules give it in their own profiles. A person reads the earlier states of the
+  login parts of its own account without it, as it reads them now.
+* **The version an object was frozen in** is read with `?at=<frozenVersion>` without `history`:
+  it is the same as the object's current state apart from `_version`. Rooms and placements are
+  shown as they are now (placements stay free on a frozen object; where it lay then is history),
+  derived texts as they are now.
+* **Ends at a version.** `GET /v1/objects/{F}/ends/{end}?at=<version>` lists a datum end of F as
+  it was in that version, each object in its state then; a lookup end answers 400
+  `ends.at_unsupported`. At F's `frozenVersion` the caller needs no `history`. At any other
+  version they need `history` on the part of F that declares the end (else `rights.denied`), and
+  objects at the end on which they lack `history` are left out. A version that is not one of
+  F's answers 400 `version.unknown`. An object deleted since is left out (at a frozen F this
+  cannot happen: what it points to cannot be deleted).
+* **A frozen object pins what it points to.** `ends` of a frozen object F lists the objects at
+  its datum ends as they were when F was frozen; each entry carries `"at": <frozenVersion>`.
+  Lookup ends list their objects as they are now, without `at`.
+* **`via`, one step.** `GET /v1/objects/{X}?at=<v>&via=<F>&end=<end>` reads X in that state
+  without `history` on X, when the caller reads F and the part of F declaring `end` now, `v` is
+  F's `frozenVersion`, X hung at the datum end `end` of F in version `v`, and the caller reads X
+  now. Another version of F needs `history` on that part of F and on X: `via` is then no detour
+  around the right on X. Only the parts of X the caller reads now are shown; attributes, datum
+  ends, content and content texts come in the state then, derived texts, rooms and placements as
+  they are now. The state of X is its last version committed no later than `v` (by the tenant's
+  commit sequence, so an order that began before the freeze and committed after it is not part
+  of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
+  Errors: an X that did not hang at F, and an F or X the caller cannot read now, answer
+  `object.not_found` alike (the answer does not tell whether an object hung there); another
+  version of F, or a second step, without `history` `rights.denied` (`params.art: "history"`);
+  a number that is not a version of F 400 `version.unknown`; `via` without `at` or `end` 400
+  `via.incomplete`. Content and texts take the same parameters.
+* **Views.** Below the node of a frozen object (`o:<F>`, also in its folders) an aspect shows the
+  objects at F's datum ends pinned: node `p:<F>:<X>`, with `"pinned": true`, `at`, `via` and
+  `end`, display name and plain attributes in their state when F was frozen; attribute paths
+  over links follow the links of now, and `_changedBy`, `_changedAt` and `changedAt` are left
+  out. A pinned node has no children, no files, no tabs and no functions; read it through the
+  object API with `via`. `GET /v1/aspects/{aspect}/node` and `…/data` take such node ids. Objects
+  reached over lookup ends show as they are now.
+
+### Hiding
+
+`{"op": "hide", "id": "<id>", "reason"?: "<text>"}` hides an object, `{"op": "unhide", "id":
+"<id>"}` shows it again. Both also work in the order that creates the object (by its local name).
+Hiding is meant for objects that should be out of sight without being deleted, such as spam.
+Hiding is an order operation only; there is no single-object shortcut yet. Not to be confused
+with `hidden` in `_written` and in the kinds of versions, which count what the caller cannot
+read.
+
+* Hiding and showing again need read on the object (otherwise `object.not_found`) and `hide` on
+  one of its types (or a supertype) in one of its rooms, or on `*`; for parts the right on the
+  whole suffices, as for `freeze`. Without it: `rights.denied`, also for a structural object.
+  With it, structural objects (rooms, groups, memberships, assignments, accounts and carriers,
+  module records) are refused with 409 `hide.structural`. A write lock someone else holds on the
+  object stops hiding with `lock.held` until it ends.
+* Hiding makes no version and changes no attribute, so a frozen object can be hidden and shown
+  again. `_version` and the `ETag` stay as they are, so `expectVersions` and `If-Match` do not
+  notice a hide, and the versions list shows nothing of it; the audit trail records it: each
+  change writes an audit line (`hide` or `unhide`) with the identity that acted. Placements stay
+  as they are. Hiding a hidden object again changes nothing, its reason included (to change the
+  reason, show it and hide it again); showing a visible object changes nothing either. Every order
+  with `hide` or `unhide`, even one that changes nothing, takes the next number of the tenant's
+  sequence as its `txn` (it is no version of the object, so versions written afterwards may skip
+  it), so answers kept while the tenant is unchanged, such as those of view providers, start
+  afresh.
+* The object then carries `"hidden": {"at", "by", "onBehalfOf", "reason"}`: when, `by` the
+  account that hid it (the carrier when module code hid it with `impersonate`), `onBehalfOf` the
+  caller of that module operation (otherwise `null`), and why.
+* **Parts take the hidden state of their whole**, over every `@partOf` reference and up to
+  sixteen levels down (four times as far as rights pass to parts; a part further down is not
+  hidden through that whole). This is computed, so it also covers parts added later. Such a part
+  carries `hidden` with `inheritedFrom`, the whole, named only to a caller who may read the whole.
+  A caller sees such a part when it may hide the part, which a right on the whole gives over four
+  levels. Showing a part again while its whole is hidden answers 409 `hide.inherited`
+  (`params.whole` when the caller may read the whole); the part's own state is kept and counts
+  once the whole is shown.
+* **A caller who may not hide the object** (no `hide` on one of its types in one of its rooms,
+  nor through its whole) **meets a hidden object as if it could not read it**: `GET
+  /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
+  queries and named filters, counts (`groups`), ends of other objects, the objects of a room and
+  of a park room, search and default views, views and their files (FUSE and wiki), `grep`, locks,
+  WOPI, every write in an order (update, content, texts, delete, freeze, a link to it or a part
+  under it: `object.not_found`), events of named filters, and `may` (`false` for every art). A
+  caller who holds `hide` on other types or in other rooms only is such a caller too.
+* **A caller who may hide the object** reads it by id always: object, content, texts, versions,
+  default views, the batch read, and an object reached in a view by its path. Lists, queries,
+  counts, ends, room listings, search and events leave it out unless the request carries
+  `?hidden=true` (or `hidden=1`); then they take in the hidden objects the caller may hide. List
+  entries do not say which of them are hidden: query with `_hidden = true` (together with
+  `?hidden=true`), or read the object by id, where it carries `hidden`.
+* `?hidden=true` acts on any request, module operations included. A module's carrier reached
+  with `impersonate` lists hidden objects only when the caller holds `hide` and asked for them,
+  and then only of the types the caller may hide; to read a hidden object at all, the carrier
+  needs `hide` itself.
+* Module hooks `{ type, on: "hide" | "unhide", phase?, op }` run for the operation, for the object
+  it names (not for its parts), also when the object was hidden already (see
+  [modules](modules.md)).
+* Events: hiding writes no `leave`, since a subscriber who may not see the hidden object would
+  not get it; its events are left out from then on. Showing an object again writes an `enter`
+  for it and for each part that becomes visible with it, in every event-carrying filter it
+  belongs to, so event-driven workers see it again.
+* A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
+  is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
+  of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
+  row.
 
 ### Derived texts
 
@@ -898,18 +1391,37 @@ the server as one order over all files.
 
 ## Tokens
 
-A token belongs to an account; the server stores only its hash. Without `account`, a caller
+A token belongs to an account; the server stores only its hash. Tokens and invitations are objects
+(`base:Token`, `base:Invitation`, [types](types.md#tokens-and-invitations)) that only the kernel
+writes, through its routes; each carries the hash of its secret, never the secret, so a tenant
+restored whole under its id lets its tokens in again. An order that creates or changes one answers
+`409 base.managed`. Issuing, revoking and redeeming tokens, devices and invitations wait for the
+tenant's write turn like orders and can answer `409 tenant.busy` or `409 order.retry`; repeat the
+request. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
-request. A token for another account needs the right to grant rights. `ttl` is in days
+request. A token for another account needs the right to grant rights; a module's carrier account
+gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days
 (default 90, at most 365). Tokens created on the command line expire as well:
-`i3cm-server create-token <tenant> <login> [--ttl <days>]` (default 90, at most 365); the first
+`i3cm-server create-token <tenant> <login> [--ttl <days>] [--label <label>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the
 tenant with the right to grant rights (`?account=` filters). The list holds the device tokens of
 signed-in people too: `kind` is `bearer` for a token and `device` for a browser's cookie (label: the
-device name). `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
+device name), and `operator` for an operator session ([operator tenant](#operator-tenant-and-operator-sessions)). A token issued by a request
+signed in through the device cookie, or by a token that was, never opens an operator route; otherwise
+it is an ordinary token. Tokens issued before 0.12.3 carry no such mark and count as the person's
+own. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
 reactivation they work again.
+
+**Every transaction names its token.** A writing order (and every audit line the operator routes
+and the controller of a host write) records the token the request came with in its transaction:
+`txn.token_id` and `txn.token_label`, the label as it was then; an audit line in `txn_audit` names
+them through its transaction (`txn_audit.txn`). The kernel's own work (schedules, module syncs,
+generators) and the command line name none (the command line writes its own audit lines with the
+tool `cli:<user>`, see the operator documentation). So a step taken with a controller's start
+token is told apart from one the same person took in the browser. Transactions written before
+0.12.4 name no token.
 
 **The last administrator is protected.** An order, or the end of an assignment, that would leave the
 tenant without an active account able to grant rights at the root room is refused with 409
@@ -934,10 +1446,19 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   revokes an open one.
 - `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
   `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
-  `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A browser that is
+  `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A claim (a secret
+  of `i3cm claim new` for a tenant the operator created, or any secret that does not begin with
+  `inv_`) fails with 409 `claim.invalid` alike, whatever the reason. A browser that is
   signed in already gets 409 `invitation.session_active` until the request says `"replace": true`
   (no silent switch to another account). The answer sets the cookie `i3cm_device` (`HttpOnly`,
   `SameSite=Strict`, `Path=/v1`, `Secure`) and names account and device; the token is never in the body.
+  On a single-user installation over local HTTP (`I3CM_PUBLIC_URL=http://localhost…`, feature
+  `solo-http`) the cookie goes without `Secure`, and a sign-in by the cookie (and redeeming) counts
+  only from this machine: `Host` must be `localhost`, `127.0.0.1` or `[::1]`, and the peer must be
+  allowed (in `I3CM_SOLO_PEERS` when set; without it loopback outside a container and nothing inside
+  one), else 403 `signin.not_local`. Redeeming is checked whatever else the request carries; other
+  requests with a token do not depend on `Host`
+  ([operator documentation](../operator/README.md#single-user-installation)).
 - With the cookie, a request that changes something (sign-out included) must carry `X-I3cm-Request: 1`
   (`auth.request_header_missing` otherwise); reading requests and requests with a bearer token need no
   such header. The server sets no CORS headers: the cookie works on the server's own origin only.
@@ -955,6 +1476,133 @@ administrator (no drone) would hold a valid token or device: not revoked, not ex
 days. An expired token or one of a deactivated account does not count, nor one of an account that is
 no person or cannot grant rights on all types at the root room. Setting up the first administrator, or
 one who lost every device, is always possible from the command line (`i3cm-server invite`).
+
+## Agents a person invites
+
+A person can invite agents of their own (a coding agent, an assistant) and hand them a **copy of
+their own rights**. This is the person's own route; an agent that works for a team gets an account
+and assignments from a tenant administrator instead, and none of the person's rights.
+
+Inviting needs the profile `base:agentInviter` (assigned at the root, to person accounts only;
+`grant.reserved` for any other holder or room). The invitation creates, in one order of the person:
+an agent account (`base:AgentAccount`, login `agent:<random>`, `purpose` the label, `sponsor` the
+person), its record `base:Delegation` (`mode`, `state`, `label`, `person`, `agent`), and the copy.
+Account and record lie in the park room of `base`; only the kernel writes them (`base.managed`). An
+agent account with such a record, in any state, is a **delegated account**.
+
+**The copy** is taken at the moment of the invitation and does not follow the person afterwards: one
+direct `base:Assignment` (`origin` `agentCopy`, author the person) for each pair (profile, room) that
+acts for the person, through their own assignments and through groups and nested groups; the same
+pair once (`profileRooms` when one source has it). Never copied: memberships, assignments in park
+rooms and in the person's own room (also through a profile's fixed rooms), profiles meant for
+people (`assign: "person"` declared on the profile or one it includes), assignments module code or
+a rule made (`origin` `module:<m>` or `rule:<m>:<r>`, or older ones made in an order of module
+code), and the exclusions below. In mode `read` every copied assignment carries the mask `read`;
+in mode `own` everything else goes over, also `delete`, `freeze`, `place` and `remove`. A person
+has at most 20 agents that are not revoked; an open invitation counts (`agent.limit`).
+
+**Exclusions**, in both modes and for good, wherever an assignment came from: a delegated account never
+acts with `grant`, the guardian role, `base:admin`, `base:operator`, `base:installer`,
+`base:agentInviter`, `base:backupReader`, or any profile that carries `grant` itself or through a
+profile it includes (such an assignment gives nothing at all). A block that acts for the person,
+through their own assignments or a group, acts for their agents as well. Nobody adds a delegated
+account to a group (`grant.reserved`). The module sync names, among its warnings, each agent whose
+assignment gives nothing because its profile gained `grant` or became a guardian profile.
+
+**Read mode.** The mask `read` on an assignment keeps of its profile's plus rights only `read`
+(blocks stay). An agent invited read only runs only operations declared as data sources
+(`rights.denied` otherwise, `reason: readOnlyAgent`), and an assignment for it needs the mask
+(`409 agent.read_only`, also for a tenant administrator).
+
+**What the agent does** with its token is an ordinary request, checked against its own rights; its
+orders and their audit lines record the person (the column `on_behalf_of` of `txn` and
+`txn_audit`; no route shows it yet). It never breaks a lock of someone else, takes a lock only
+with the right the lock protects (`delete` for a delete lock, `write` otherwise; an agent invited
+read only takes none), and gets an upload token only with a right to write or create somewhere
+(never in read mode). Module code acting for it as a carrier
+(`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
+marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
+`rights.denied` (`reason: delegated`), whatever its rights, at every route under these paths:
+tokens, devices, invitations (redeeming excepted), agent invitations, assignments, drones, workers,
+installations, generators, settings, the operator, hosts, deployments and backup (also routes
+added there later), and every write to the registry; and at module activation (`POST /v1/modules/{m}/activate`) and typing
+into a pane (`POST /v1/agents/{a}/pane/keys`).
+
+| Request | Who | What |
+|---|---|---|
+| `POST /v1/agent-invitations {"label", "mode", "ttlMinutes"?, "tokenDays"?}` | holder of `base:agentInviter` | invites an agent; `mode` `own` or `read`; the invitation lives `ttlMinutes` (1–60, default 60), the agent's token `tokenDays` (1–365, default 90). The answer carries `id`, `account`, `secret` (once), `tenant`, `tenantId`, `expires`, `mode`, `label` and `url` (the instance, `I3CM_PUBLIC_URL` or the request's host; never the secret); `Cache-Control: no-store`; an `Idempotency-Key` is not honoured |
+| `POST /v1/invitations/redeem {"secret"}` | the agent (no token, `X-I3cm-Request: 1`) | once: `{account, token, expires}` in the body (no cookie); the same answers as any invitation, and `invitation.inactive` while the person or the agent is deactivated |
+| `GET /v1/agent-invitations?person=<id>`? | the person; with `person` a tenant administrator | their invitations (a tenant administrator names a person: theirs, `copyWider` measured against that person): `id`, `account`, `person`, `label`, `mode`, `state` (`open`, `redeemed`, `expired`, `revoked`), `delegation` (`active`, `revoked`, `personDeleted`), `createdAt`, `expires`, `redeemedAt`, `revokedAt`, `attemptsAfterUse` (redeem attempts after it was used), `lastUsed`, `tokenExpires`, `active`, `copyWider` and `wider` |
+| `GET /v1/agent-invitations/{id}/assignments` | the person | `agent`, `mode`, `assignments` (`id`, `profile`, `room`, `profileRooms`, `origin`, `mask`), `wider` |
+| `POST /v1/agent-invitations/{id}/assignments {"profile", "room"?, "profileRooms"?, "mask"?}` | the person, with `base:agentInviter` | adds a pair the person holds now with the same `profileRooms` (`rights.denied` otherwise), minus the exclusions and what is never copied (profiles for people, park rooms, the person's own room) and `profileRooms` away from the root: `grant.reserved`; no `grant` of their own needed |
+| `DELETE /v1/agent-invitations/{id}/assignments/{a}` | the person | ends any assignment of the agent, also one an administrator made |
+| `POST /v1/agent-invitations/{id}/renew {"tokenDays"?}` | the person, with `base:agentInviter` | every valid token of the agent ends at the latest current end plus `tokenDays` (default 90), at most 365 days from now; without a valid token (expired, revoked, or the invitation not yet redeemed) `409 agent.token_expired`: invite anew |
+| `DELETE /v1/agent-invitations/{id}` | the person or a tenant administrator | revokes in one order: the invitation ends, the account is deactivated, its tokens are revoked, all its assignments end, the record says `revoked` |
+| `POST /v1/agent-invitations/{id}/reactivate` | the person (with `base:agentInviter`) or a tenant administrator | switches a deactivated agent on again while the person is active and the record not revoked (`agent.sponsor_inactive`, `agent.inactive`) |
+
+**`copyWider`** is true when the agent may do something the person may not do today (after the blocks
+of both): the person lost a right after the invitation. `wider` lists the agent's assignments that
+cause it; the person shortens the copy or leaves it. A new right of the person never reaches the
+agent.
+
+**The person's account.** Deactivating the person deactivates their agents (their assignments stay;
+reactivating the person does not reactivate them). Deleting the person leaves the agents
+deactivated, ends their `agentCopy` assignments and sets the record to `personDeleted`; the record
+and the agent keep naming the person. A person who loses `base:agentInviter` keeps their agents
+working, but can no longer invite, renew or add (`rights.denied`); shortening and revoking stay.
+
+**Assignments of a delegated account** are made and ended by its person (above), a tenant
+administrator (`POST /v1/assignments`, with `"mask"` for a read agent; `DELETE /v1/assignments/{id}`)
+and the kernel; anyone else, even with `grant`, gets `rights.denied`.
+
+**The secret** is answered once and kept only as a hash. It never goes into an audit line, the
+idempotency store, a URL or a log.
+
+| Error | Status | When |
+|---|---|---|
+| `invitation.ttl` | 400 | `ttlMinutes` outside 1–60 or `tokenDays` outside 1–365 |
+| `agent.bad_label` | 400 | a label empty or longer than 100 characters |
+| `agent.bad_mode` | 400 | a mode other than `own` or `read` |
+| `assignment.bad_mask` | 400 | a mask other than `read` |
+| `agent.read_only` | 409 | an assignment without the mask for an agent invited read only |
+| `agent.token_expired` | 409 | renewing an agent without a valid token |
+| `agent.inactive` | 409 | the agent is deactivated (renew), or its record is revoked or `personDeleted` (add, reactivate) |
+| `agent.sponsor_inactive` | 409 | reactivating while the person is deactivated or deleted (reactivating the person does not reactivate the agent) |
+| `agent.limit` | 409 | inviting a 21st agent that is not revoked |
+| `operation.human_only` | 409 | an agent account starts an operation marked `humanOnly` |
+| `assignment.not_found` | 404 | ending an assignment the agent does not hold |
+| `profile.unknown` | 400 | adding an unknown profile |
+| `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
+| `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
+| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
+| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
+
+### Agent accounts of a module
+
+A module can make agent accounts itself, for the person who asks, through its carrier
+([module code](modules.md#agent-accounts-of-a-module),
+[0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)). Such an
+account carries `origin` `module:<module>`, is no delegated account and has no
+`base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are
+`base:Invitation` objects (kind `agent`, mode `module`) and are redeemed like an agent invitation at
+`POST /v1/invitations/redeem` (a bearer token of 90 days), but do not show in or count for
+`/v1/agent-invitations`. Answers that carry a code go out with `Cache-Control: no-store`.
+Deactivating or deleting the sponsor deactivates the sponsor's module agents. The kernel records
+who switched such an account off (`deactivatedBy`: `module`, `sponsor` or `admin`; only the kernel
+writes it): the module switches on only what it switched off, in a request of the sponsor; an
+administrator switches on the rest with an ordinary update (`"deactivated": false`), but never while
+the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
+administers, grants, places, removes or blocks gives it nothing, also through a group. A person
+sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
+module's carrier and its sponsor:
+
+| Error | Status | When |
+|---|---|---|
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
+| `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
+| `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
+| `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
 ## Online office (WOPI)
 
@@ -1028,12 +1676,14 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false on a development instance for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
-| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
-| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module without one carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
+| `GET /v1/modules` | Installed modules: requires, mandatory, developmentOnly, active in the tenant, operations; `ui` (entry of the browser code, `<ns>.js`) and, with it, `i18n` (the module's texts); `template` (true when the module brings a template file `modules/<name>.html`; the web interface asks for the file only then); `loaded` and `trusted` (false, on an instance that allows unsigned packages, for a module whose package is not signed by a trusted key). A module installed but not loaded is listed with `"loaded": false` and `loadError` (`error_id`: `profile.guardian_not_allowed`, `module.untrusted`, `module.bad_part`, `module.kernel_too_old`; `hint` for tenant administrators only). `stale` is `{error_id: "module.stale", description, hint}` when the container answering runs an older module state than a live container started later: it serves the tenant as that one left it and changes no profiles (during a rolling deploy), else null |
+| `GET /v1/ui/modules/{path}` | Files of the installed modules' UI, without a token: templates `<ns>.html`, browser code `<ns>/….js` (from the packages), icons `<ns>/icons/<file>.svg` (from the catalog, the base's too, with a `Content-Security-Policy` that lets nothing run), of loaded modules only and, for a module loaded from a checked package or bundle, only while the file is unchanged; 404 `ui.not_found` otherwise |
+| `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)) |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
+| `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
+| `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
 With module code loaded (`--modules-dir`), every write runs the hooks of the modules around each
@@ -1044,6 +1694,68 @@ through views) run the hooks `on: "content"` and `on: "text"`; filter hooks run 
 order (see [modules](modules.md)). Errors from module code come back with the module's error id and
 the status it set (400, 404, 409 or 422; 400 otherwise); kernel errors module code passes on keep
 their status.
+
+### Settings of a person
+
+A module may declare settings each person makes for themselves: one subtype of
+`base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
+ordinary object of that type, one per module, in the person's personal room: a room outside the
+tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
+assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
+module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+`GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
+order creates settings only in a personal room that exists already (its id is `room` in
+`GET /v1/settings`).
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/settings` | the caller's settings of every active module that declares some: `[{"module", "type", "id", "version", "values", "room"?}]`; before the first write `id` is null, `version` 0 and `values` the defaults of the type (types declare none: `{}`); `room` once the caller's personal room exists |
+| `GET /v1/settings/{module}` | one of them |
+| `PUT /v1/settings/{module}` | `{"values": {…}, "expectVersion"?: n}`: one order of the caller, with the module's hooks, in one transaction. It makes the personal room and the object when they are missing, or updates the object; answers like `GET`. `values` are checked like an `update` against the type: attributes not named keep their values, `null` clears one. There is no delete: the object lasts as long as the account. `expectVersion` is the `version` read (0 before the first write) |
+
+A refused `PUT` leaves nothing behind, a personal room it would have made included. The writes of
+one person's settings take turns: of two first writes at once, the second updates the object the
+first made, or answers `version.changed` when it gave `expectVersion: 0`.
+
+Errors: `settings.no_type` (404: the module is unknown, not active or declares no settings),
+`settings.not_person` (409: the caller is an agent or a drone; they have no settings),
+`version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
+not fit the type, a hook refusing). In orders of the person: a second object of the same type in
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
+nothing about the room.
+
+Nobody else reaches the settings through the kernel: not another person, not the tenant
+administrator or the guardian role, not a right at the root, not the look into park rooms
+(`GET /v1/park/{module}/objects`), not module code acting as its carrier. Nor does a block at the
+root take them from the person: unlike park rooms, the personal room is not covered by it. Module
+code sees a person's settings only of its own module: a handle of module code reads the settings
+of the person whose order it runs in for its own module only, and hooks of a module do not run on
+the settings of other modules (neither type hooks nor filter hooks).
+
+Values follow the limits of any attribute of the type; there is one settings object per person
+and module. The settings end with the account: deleting it (also as a part of another object)
+deletes the personal room and the settings; purging the account removes them for good (see the
+[operator](../operator/tokens-backup-fuse.md#backups)). When a module is deactivated or drops its
+type, the objects stay. The operator reads them in the database; secrets do not belong in
+settings.
+
+### Configuration of a module
+
+A module may declare its configuration in the tenant: one subtype of `base:ModuleConfig`. The
+tenant holds at most one live object of it: a second one is `config.exists` (409), also when two
+orders create one at the same time (one of them gets through). The module decides where the object
+lies (a room it declares under the root, not its park room); it is created by the module (an
+`activate` hook) or at the first write, never by the kernel. As it lies in the tree, tenant
+administrators (the guardian role) and rights at the root reach it as well; the module's profiles
+add who else reads or writes it. `colorScheme` links the color scheme chosen for the module; the
+kernel does not check what it points to (a module checks it in a hook), and deleting the target
+ends the link.
+
+`GET /v1/modules/{module}/config` answers the object (as `GET /v1/objects/{id}`) for a caller who
+may read it, `404 object.not_found` for everyone else and when there is none, and
+`404 config.no_type` for a module that is unknown, not active or declares no configuration.
 
 ### Pages of the user interface
 
@@ -1064,7 +1776,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
   frame's pages first, then by module, a module's pages in the order it declares them.
 * `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
   is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
-* The frame's pages: `devices` (`self`, every account but drones), `modules` and `drones`
+* The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
+  `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
@@ -1078,17 +1791,84 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * Errors: `401` without a token or device cookie; `503 tenant.syncing` while the tenant's modules
   are synced, as for every request ([a tenant still syncing](#a-tenant-still-syncing)).
 
-The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret,
-[operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
+The operator lists the modules' operator pages with `GET /v1/operator/ui/pages` (operator secret
+or operator session, [operator surface](#operator-surface)): `module`, `moduleTitle`, `name`, `title` (and `titleKey`),
 sorted by module, a module's pages in the order it declares them, of every loaded module (a
 module left out at the start lists none). The pages are declared and listed only; no module code is
 loaded for them.
+
+### Panes of agents
+
+A module that runs agents declares itself the provider of their panes
+([modules](modules.md#panes-of-agents)): a type whose objects point to an agent account, and two
+operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/agents/{a}/pane` | a snapshot: the provider's operation `show` with `{"agent", "object"}`; its answer as it is |
+| `POST /v1/agents/{a}/pane/keys` | `{"keys": "...", "enter"?: false}`: typing into the pane: the operation `keys` with `{"agent", "object", "keys", "enter"}`; its answer as it is |
+
+* `{a}` is the id of the agent account, not its login; there is no lookup by login. Tenant
+  administrators find the ids with `GET /v1/types/base:AgentAccount/objects`, drone accounts also
+  in `GET /v1/drones`.
+* **The agent registers its pane.** The kernel looks, in every active module that offers panes,
+  for objects of the provider's type that are linked to the account, and counts a link only when
+  the agent account wrote it itself (its own order, with its own token). A link anybody else made
+  to the agent is ignored: it can neither take the pane over nor make it ambiguous. Of those
+  objects, only the ones the caller reads count.
+* The kernel passes the agent and the object it resolved; nothing the caller sends besides `keys`
+  and `enter` reaches the operation. The operation runs in the caller's identity. Inside its order
+  the kernel looks the object up again and, for input, asks `write` again, so a right withdrawn
+  in the meantime stops the input.
+* Looking needs `read` on that object, typing also `write`. Rights come from the object's rooms as
+  always; the module gives whoever started an agent `write` on its object.
+* **Typing takes a token of the caller's own:** the device cookie, and a token made in a browser
+  session, get 403 `pane.token_required` at `POST …/pane/keys`, because page code of any module
+  runs in the same origin and could send them. The snapshot takes them. Agents and drones type
+  with their tokens like people.
+* The two operations run only from these routes: through `POST /v1/modules/{m}/ops/{op}`, a
+  function at a node or anywhere else they answer 409 `operation.pane_only` (a call from module
+  code: `operation.direct_only`).
+* **Audit.** Every input stands word for word in the audit trail: a line `pane.keys` with the
+  caller as identity and `{"agent", "keys", "enter"}` as target, written in the operation's own
+  order (an input whose operation fails, or that is refused before, leaves no line). Each part of a
+  split input is a line of its own. A snapshot leaves a line `pane.show` with `{"agent"}` and no
+  content, written before the snapshot is taken, at most one a minute per caller and agent,
+  counted per server process. Inputs reach every backup: type no secrets into a pane.
+* `POST …/pane/keys` takes an `Idempotency-Key` like an operation; the answer is stored in the
+  operation's order. The kernel checks the pane object and `write` before it looks at the key, so
+  a repeat after the right was withdrawn answers `rights.denied`, not the stored answer.
+* Errors:
+  * `pane.no_provider` (404): no active module offers a pane for the account, the agent registered
+    none, or the caller reads none of them (the same answer for all three);
+  * `rights.denied` (404): input without `write`;
+  * `pane.token_required` (403): input with the device cookie or a token made in a browser session;
+  * `pane.keys_too_long` (400): above 1,024 characters (not bytes), with `max` and `length`;
+  * `pane.ambiguous` (409, with `objects`, the ids found): the caller reads more than one pane
+    object the agent registered;
+  * `operation.human_only` (409): the provider marked its operation `humanOnly` and the caller is no
+    person;
+  * `module.upgrade_pending` (409) and the operation's own errors come back as from
+    `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
+* Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
+  JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
+  from standard input (it then stays out of the process list and the shell history).
 
 ## Development tenants and source checks (studio)
 
 The operator allows development tenants per instance with `I3CM_ALLOW_DEVELOPMENT=true`; then
 `i3cm-server init-tenant <name> --development` creates one. A module that declares
-`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`).
+`developmentOnly: true` in `module.ts` can only be activated there (`module.development_only`); one
+that declares `mandatory: "development"` is active in every development tenant without activation
+and never elsewhere. `GET /v1/modules` gives `mandatory` as `true`, `false` or `"development"`
+(a string, so a client that only tests it for truth reads it as mandatory everywhere).
+
+An existing tenant can be switched to development mode later, for good (`i3cm-server
+set-development <tenant> --confirm <tenant>`, or `PUT /v1/operator/tenants/{id}/development`
+below); it never goes back (409 `tenant.development_one_way`). `_tenant.development` of
+`GET /v1/me` turns `true` with the next request, and `developmentSince` says when; modules mandatory
+in development tenants are active right after the switch. What the mode unlocks and why it is one
+way: [the operator documentation](../operator/tenants-and-modules.md#development-tenants).
 
 `POST /v1/catalog/check` (development tenants only, for any signed-in account there) checks module sources that are not installed yet:
 
@@ -1110,32 +1890,44 @@ checker. The answer lists every issue, not only the first:
 ```
 
 `catalog` is null when there is an error. File names are `<module>:<path>`; kernel types appear as
-`kernel:<path>`. The server needs `node` and typecat: `I3CM_NODE` (default `node`), `I3CM_TYPECAT`
-(typecat.mjs), `I3CM_TYPES_DIR` (kernel type sources); the image sets them.
+`kernel:<path>`. Each check runs a Node process: at most 2 checks run at the same time per tenant
+and 4 per instance; one more is answered with 429 `check.busy` (`params.scope`: `tenant` or
+`instance`). Repeat it when a running check has ended. The server needs `node` and typecat:
+`I3CM_NODE` (default `node`), `I3CM_TYPECAT` (typecat.mjs), `I3CM_TYPES_DIR` (kernel type sources);
+the image sets them.
 
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database
 (exit 1 on an error).
 
 ## Backup readers
 
-A backup reader is a drone account with the profile `base:backupReader`. The profile carries the
-right `backup` on the root room; the right gives nothing else (no `read`, no `write`). Which tenants
-a reader reads is its scope: a list of tenant ids, or all tenants. The operator sets it
-([tokens-backup-fuse.md](../operator/tokens-backup-fuse.md#application-backup)); without a scope a
-reader reads nothing. Every request checks the right and the scope again, so a revoked token, a
-deactivated drone or an ended scope stops the next request. The profile is assigned only to drone
-accounts (`grant.reserved` for any other carrier), and only while every token of the drone expires
-within 90 days (`token.ttl_required`); a token issued later for it must do the same.
+A backup reader is a drone account of the operator tenant with the profile `base:backupReader`.
+The profile carries the right `backup` on the root room of the operator tenant; the right counts
+only at the three routes below and gives nothing else (no `read`, no `write`). The joker `*` does
+not include it, and the operator secret is refused at these routes like any caller without it
+(`403 backup.right_required`). A drone may hold other profiles beside it; they act as usual.
+
+The profile is assigned only in the operator tenant, at its root, by a person who holds
+`base:operator`, to a drone account (`404 grant.reserved`, `params.reason`: `tenant`, `root`,
+`operator`, `holder`), and only while every token of the drone expires within 90 days
+(`409 token.ttl_required`); every token issued for it later must do the same, the bridge's
+included (its tokens live 90 days), so a deployment's drone renews like any other.
+
+Which tenants a reader reads is its scope: an object `base:BackupScope` of the operator tenant
+with the drone, a list of tenant ids or `allTenants`. The operator sets it through
+`/v1/operator/backup-scopes` ([Operator surface](#operator-surface),
+[tokens-backup-fuse.md](../operator/tokens-backup-fuse.md#application-backup)); without a scope a
+reader reads nothing. Every request checks the token, the right and the scope again, so a revoked
+token, a deactivated drone, an ended assignment or an ended scope stops the next request. A
+running answer (the rows of `changes`, a content) checks the same every 60 seconds and breaks
+off once one of them no longer holds (`changes` then lacks its end line).
 
 | Call | Answer |
 |---|---|
-| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}`, once each, and not while a tenant restored under the same id lives |
+| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "developmentSince", "operator", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}`, once each, and not while a tenant restored under the same id lives |
 | `GET /v1/backup/tenants/{id}/changes?after=&maxRows=` | the rows of the transactions after `after` (default 0), as NDJSON (`application/x-ndjson`), followed by an end line |
 | `GET /v1/objects/{id}/content?tenant={tenant}&at={version}` | a content the rows name, also of a deleted object not yet removed for good |
 
-The overview `GET /v1/backup/tenants` is checked by its own function, which today asks for the
-right `backup` and is meant to admit operators as well later; rows and contents always require
-`backup`.
 
 Errors: `403 backup.right_required` without the right, `404 backup.tenant_unknown` for a tenant
 outside the scope, `400 backup.after_invalid` for an `after` that is no number or lies beyond the
@@ -1151,16 +1943,17 @@ transaction); the server streams it and never holds more than a small chunk of i
 last line is `{"end": true, "seq": <last seq in the answer, or after>, "more": <true when more follow>}`;
 continue with `after` set to that `seq`. A line without `end` belongs to one transaction:
 
-- **head**, first line of a transaction: `{"seq": 7, "txn": {"id", "seq", "at", "account", "module", "function", "tool", "audit": [...]}}`.
-  `audit` holds the audit lines of the transaction.
+- **head**, first line of a transaction: `{"seq": 7, "txn": {"id", "seq", "at", "account", "onBehalfOf", "module", "function", "tool", "audit": [...]}}`.
+  `onBehalfOf` names the person an agent acted for (null otherwise). `audit` holds the audit
+  lines of the transaction, each with its `onBehalfOf` as well.
 - **row**: `{"seq": 7, "table": "t_f_file", "op": "opened", "row": {...}}`, with `op`:
   - `object`: the object was created (`table` is `object`);
   - `opened`: a version row begins (`validFrom` is this transaction); also index rows such as
     `object_change`;
   - `closed`: a version row ends (`validTo` is this transaction); `row` holds only its key;
   - `state`: the row as it is now, in the transaction that wrote it last: the tenant's module
-    records (`module_*`), tokens (`token`, without the secret: `hash` is a one-way hash) and
-    invitations (`invitation`). A row that a later transaction writes again moves to that
+    records (`module_*`). Tokens and invitations are objects (`base:Token`, `base:Invitation`,
+    with `hash`, a one-way hash of the secret) and come as their versions. A row that a later transaction writes again moves to that
     transaction, so reading the same range again can give other `state` rows or none; a restore
     keeps the last one of each key;
   - `purged`: an object or tenant was removed for good (`table` is `purge_log`); its rows are no
@@ -1175,7 +1968,7 @@ continue with `after` set to that `seq`. A line without `end` belongs to one tra
 Examples, one per kind (shortened):
 
 ```json
-{"seq": 7, "txn": {"id": 1042, "seq": 7, "at": "2026-12-07T10:00:00Z", "account": "…", "module": null, "function": null, "tool": null, "audit": []}}
+{"seq": 7, "txn": {"id": 1042, "seq": 7, "at": "2026-12-07T10:00:00Z", "account": "…", "onBehalfOf": null, "module": null, "function": null, "tool": null, "audit": []}}
 {"seq": 7, "table": "object", "op": "object", "row": {"id": "…", "createdBy": "…", "createdAt": "…", "createdTxn": 1042}}
 {"seq": 7, "table": "t_f_file", "op": "opened", "row": {"objectId": "…", "title": "second", "validFrom": 1042, "validTo": null}}
 {"seq": 7, "table": "t_f_file", "op": "closed", "row": {"objectId": "…", "validFrom": 1017}}
@@ -1215,6 +2008,366 @@ authenticated with that secret: the registry's entries and installing from it
 blobs, the modules' operator pages (`GET /v1/operator/ui/pages`) and the scope of backup readers. The table of all calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
+
+### Operator tenant and operator sessions
+
+An instance has at most one operator tenant (`i3cm-server init-tenant <name> --operator`); its
+people may hold the profile `base:operator`. It is assigned only there, at the root, to person
+accounts, by a person who holds it (404 `grant.reserved` otherwise); its last assignment to an
+active person does not end (409 `operator.last`). It gives no rights on objects of any tenant.
+
+These routes take a person holding `base:operator`, and the operator secret where it is set
+("routes for people"; the other operator routes take only the secret):
+
+| Route | Meaning |
+|---|---|
+| `POST /v1/operator/session` | with the person's own token (not the secret): `{"token", "id", "expiresAt"}`, an operator session |
+| `DELETE /v1/operator/session` | with the session itself: it ends; `{"ended": "<id>"}` |
+| `GET /v1/operator/tenants` | the tenants of the instance: `id`, `name`, `createdAt`, `operator`, `development`, and `developmentSince` for development tenants |
+| `POST /v1/operator/tenants` | `{"name", "adminLogin", "adminClaim", "timeZone"?}`: a tenant whose administrator redeems the claim; answers `id`, `name`, `rootRoom`, `adminAccount`, `claimExpiresAt`, never a secret |
+| `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
+| `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
+| `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
+| `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
+| `GET /v1/operator/backup-scopes` | the scopes of the backup readers: `[{"id", "drone", "tenants", "allTenants"}]` ([Backup readers](#backup-readers)) |
+| `GET /v1/operator/backup-scopes/{drone}` | one scope (404 `backup.no_scope` without one) |
+| `PUT /v1/operator/backup-scopes/{drone}` | `{"tenants": [<tenant id>, …]}` or `{"allTenants": true}`: set the scope of a drone account of the operator tenant; answers `id`, `drone`, `scope`, `granted`, `ended` (the tenants gained and lost), `warnings`? (an audit line a tenant could not take). 400 `backup.bad_scope`, 400 `backup.not_a_drone`, 404 `backup.tenant_unknown` |
+| `DELETE /v1/operator/backup-scopes/{drone}` | end the scope (the object stays, without tenants); 404 `backup.no_scope` when there is none |
+
+* **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
+  issued on the command line or by a request made with such a token. The device cookie is never
+  accepted, nor a token made through it: 401 `operator.session_required`. Code of a module page
+  runs in the person's origin and has the cookie; it reaches no operator route. Anyone else, an
+  agent, a module's carrier or a person without the profile, gets 404 `rights.denied`.
+* **Sessions.** Valid 30 minutes, never longer than the token they were opened with, and ended when
+  that token is revoked or expires (401 `auth.revoked_token`). They count only at the routes for
+  people (401 `auth.operator_session` elsewhere) and open no other session. At most five are open
+  per person; opening a sixth ends the oldest. They are no way in for the protection of the last
+  administrator.
+* **Claims.** `adminClaim` is the SHA-256 (64 hexadecimal digits) of a secret the future
+  administrator made with `i3cm claim new`; a malformed hash, or one given before (also by a
+  concurrent call), is 400 `claim.bad_hash`. Tenant, claim and audit stand or fall together: when
+  one fails, the tenant is removed again. The administrator redeems the secret with
+  `POST /v1/invitations/redeem`, once and within 7 days; every failure is 409 `claim.invalid`.
+* **Development mode.** `PUT /v1/operator/tenants/{id}/development` needs an instance that allows
+  development tenants (409 `tenant.development_not_allowed`) and the tenant's name in `confirm`
+  (400 `tenant.development_not_confirmed`); the operator tenant is 409
+  `tenant.development_operator`, an unknown id 404 `tenant.not_found`, a body without `development`
+  400 `operator.bad_request`. `"development": false` and `DELETE` are always 409
+  `tenant.development_one_way`. A development tenant answers `"unchanged": true` without a
+  confirmation (and runs the module sync again), as long as the instance still allows development
+  tenants. After the switch the modules mandatory in development tenants are synced into the
+  tenant; what failed is listed in `warnings` and repeated at the next start.
+* **Audit.** Opening and ending a session, creating a tenant, a new claim, switching a tenant to
+  development mode (`tenant.development_on`, also when unchanged) and listing the tenants
+  write a line in `txn_audit` of the operator tenant (`function` `operator`, the person as identity);
+  creating a tenant, a new claim and the switch write one in that tenant as well (the switch in the
+  same transaction as the change, with the target `<id> <name>`), otherwise with the target
+  `operator:<login>` (the transaction's `tool` names it too). Listing the operator pages writes
+  nothing. With the operator secret the actor is `operator:secret`, from the host `operator:host`.
+
+### Hosts, deployments and the bridge for drone tokens
+
+The operator tenant also holds the machines that run drones and what runs on them. `base:Host` is a
+machine driven by its controller (`i3cm-start`); `base:Deployment` is one drone of one tenant on one
+host. Both lie in the park room of `base` in the operator tenant, carry no freeze, and are written
+only through the routes below (409 `base.managed` for every order; the operator tenant's
+administrators read them through the object API). Each change writes a line in `txn_audit` of the
+operator tenant (`function` `operator`, the person or the controller's account as identity) and
+raises the generation of the desired state: one number for the whole instance, which never falls
+and may rise without any change for a given host. Without an operator tenant every route answers 409
+`operator.no_tenant`.
+
+**Deployments come from modules.** A module whose package brings drone forms (the `drones` section,
+[modules.md](modules.md#drone-forms)) requests one deployment per form when it is activated in a
+tenant, mandatory modules at the tenant's setup and at the module sync: state `requested`, the
+form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
+drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
+administrator gives it what it needs). Without an operator tenant the activation answers with a
+warning instead. Only a person with `base:operator` approves. A deployment that does not run and
+whose drone account was deleted gets a new account when it is approved, at the module sync or at
+the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
+`deployment.drone_renewed` in both tenants).
+
+Routes for people (as above: a person holding `base:operator` with an operator session or their own
+token, or the operator secret):
+
+| Route | Meaning |
+|---|---|
+| `GET /v1/operator/hosts` | the hosts: `id`, `name`, `account`, `restartWindow`, `confirmGeneration`, budgets, `lock` (`holder`, `until`) while held, `report` and `reportedAt` |
+| `POST /v1/operator/hosts` | `{"name", "restartWindow"?, "confirmGeneration"?, "memoryBudgetMb"?, "diskBudgetMb"?, "maxDeployments"?}`: the host and its controller's agent account; answers `{"host", "token"}`, the account's token once (90 days) |
+| `GET`, `PATCH /v1/operator/hosts/{id}` | one host; `restartWindow` (when a new module package may restart the server on this host: `"always"`, `"HH:MM-HH:MM"` in UTC, or `null` for only after an operator confirms the install), `confirmGeneration` (the generation of the desired state an operator confirmed for a controller that stopped to wait for one; the controller goes on up to it), the budgets; a host keeps its name |
+| `POST /v1/operator/hosts/{id}/account` | a new controller account (the machine or its controller was replaced): the old account is deactivated and its tokens revoked, as are the tokens of the drone accounts of the host's deployments, which get a booked host change; answers `{"host", "token"}` |
+| `GET /v1/operator/deployments` | the deployments: `id`, `host`, `tenant`, `tenantName`, `drone`, `module`, `form`, `state`, `egress`, `hostChange`, `recoverAllowed`, `formTrusted`, `tokenId`, `tokenAcknowledged`, `tokenDue`, `provisional` |
+| `POST /v1/operator/deployments` | `{"tenant", "drone", "module", "form", "host"?}`: a deployment for a drone account the tenant made itself (an active drone account in no other deployment); `requested` |
+| `GET`, `PATCH /v1/operator/deployments/{id}` | one deployment; `state` (`approved` from `requested` or `stopped`, with a host; `stopped` from `approved` or `running`), `host` (books `hostChange`), `egress`, `recoverAllowed` |
+
+* **States.** `requested` → `approved` (an operator) → `running` (the kernel, at the first
+  acknowledged bridge token) → `stopped` (an operator) → `approved` again. Another change is 409
+  `deployment.bad_state`; approving without a host 409 `deployment.no_host`; a change that crosses a
+  bridge step or another change of the same deployment 409 `deployment.bad_state` (read it again).
+  Approving and stopping write a line in the drone's tenant too (`operator:<login>`).
+* **Outbound targets.** `egress` lists `host:port` (at most 30): the form's fixed targets, which the
+  operator may shorten, and names within the form's frame for dynamic targets (`egressDynamic`: at
+  most `max` names per port). Anything else is 409 `deployment.egress_not_requested`. The desired
+  state and the lists show only the approved targets the module's current form still asks for (a
+  newer package may ask for fewer), and `formTrusted` as the package is loaded now
+  (`formTrustedAtRequest`: when the deployment was requested).
+* **Protection.** An approved or running deployment keeps its drone account and its tenant: deleting
+  the account, purging the tenant, or a new token for the drone (`POST /v1/drones/{id}/rotate-token`,
+  **New token** in the browser) is 409 `deployment.active` until an operator stops it; the operator
+  lets the controller fetch a new token instead (`recoverAllowed`). The controller account of a host
+  is not deleted either (409 `host.active`): replace it.
+
+Routes of the controller (`Authorization: Bearer` with the token of the host's account; anything
+else is 404 `rights.denied`, a person included):
+
+| Route | Meaning |
+|---|---|
+| `PUT /v1/operator/hosts/me/lock` | `{"holder"?}`: take or extend the host's lock for 5 minutes; another holder while it lasts is 409 `host.locked` with `params.holder`. Send a `holder` that differs per controller process (a boot id, at most 200 characters): without it the holder is the token, so two processes with one token share the lock. Replacing the host's account ends the lock |
+| `POST /v1/operator/hosts/me/token/renew` | a new token for the controller's account, 90 days: `{"token", "tokenId", "expires", "provisional": true}`, once; the token it was asked with ends at the first use of the new one; once per host in 24 hours (429 `host.renew_limit`) |
+| `GET /v1/operator/hosts/me/desired` | the desired state of this host (below) |
+| `GET /v1/operator/hosts/me/events?after=<generation>&wait=<seconds>` | the long poll: answers `{"host", "generation", "changed": true}` as soon as the generation of the desired state is above `after` (default 0, so at once), or after `wait` seconds (default and at most 60) `{"host", "generation", "changed": false}`; a query that does not parse is 400 `operator.bad_request`. It holds no database connection while it waits; a change in the same container wakes it at once, one in another container within a second. The generation is the instance's: a change for another host wakes it as well, and the controller reads `desired` |
+| `POST /v1/operator/hosts/me/report` | the host's report, a JSON object of at most 256 KiB, kept as the last report; never secrets (a value that looks like a token of this kernel is 400 `report.secret`). Compared with the previous report, a change of the trusted lists (by `name` in `host.lists`: `url`, `registries`, `rootSha256`, `moduleKeys`; not `version`, expiry or state) writes the audit line `host.trust_changed` (target: host id and `added=`, `removed=`, `changed=` with the list names), a change of `host.runtime.kind`, `host.mode` or `host.development` the line `host.runtime_changed` (target: host id and `runtime=old->new` and so on), in the operator tenant with the controller's account as identity; the first report and an unchanged one write none |
+| `POST /v1/operator/hosts/me/deployments/{id}/token` | the bridge: `{"reason": "start" \| "due" \| "replace" \| "recover", "note"?}`; answers once `{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}` |
+| `POST /v1/operator/hosts/me/deployments/{id}/token/ack` | `{"tokenId"}`: acknowledges a provisional token |
+
+The controller's account can do nothing else: no profile, no group membership and no token can be
+given to it by anyone else (404 `grant.reserved`, also for the operator tenant's administrators; its
+tokens come from creating and replacing the host and from its own renewal), and it revokes no token
+but its own (`DELETE /v1/tokens/{id}`; every token may revoke itself). A token it issues itself with
+`POST /v1/tokens` never outlives the one it holds; the renewal above gives a fresh 90 days. Every
+step of the controller checks, under the host's lock, that its token is still valid and its account
+still the host's: a request that waited while the host's account was replaced is refused (401
+`auth.revoked_token`, or 404 `rights.denied`).
+
+**The desired state** (`format` 1; names and limits as the controller reads them, strictly):
+
+```json
+{"format": 1, "generation": 412,
+ "host": {"id": "<uuid>", "restartWindow": "always" | {"from": "22:00", "to": "04:00"} | null, "confirmGeneration": 7},
+ "deployments": [{"id": "<uuid>", "tenant": "<tenant name>", "state": "requested" | "approved" | "running" | "stopped",
+   "form": "<module>:<form>", "formTrusted": true, "tokenId": "<uuid>", "tokenDue": "<time>", "recoverAllowed": false,
+   "hostChange": "<time>", "egress": ["api.example.org:443"], "config": {}}],
+ "installs": [{"name": "crm", "version": "1.2.0", "source": "main", "sha256": "…", "length": 123456, "restartAllowed": false,
+   "installs": [{"id": "<uuid>", "tenant": "acme", "state": "requested", "confirmed": false, "restartAllowed": false}]}]}
+```
+
+`tokenId` (the last acknowledged token), `tokenDue`, `hostChange` and `confirmGeneration` are left
+out when unset. `formTrusted` says whether the module's package is trusted as it is loaded now.
+A deployment whose tenant was purged is left out. `installs` lists the installs of new packages in
+work that no host serves yet or that this host serves, one entry per package
+([Catalog and installs](#catalog-and-installs)).
+
+**The bridge.** The token of a drone lives in the deployment's tenant; the controller holds no right
+there, so the kernel issues it, after these checks:
+
+1. the caller is the controller of the deployment's host (another host's deployment: 404
+   `object.not_found`);
+2. the deployment is `approved` or `running` (409 `deployment.not_approved`);
+3. the reason fits the state the kernel keeps (409 `bridge.reason_mismatch`, `params.why`):
+
+   | Reason | only when |
+   |---|---|
+   | `start` | no token was acknowledged for the deployment yet |
+   | `due` | a token was acknowledged, and no valid token of the drone expires later than 14 days from now (`tokenDue` is set) |
+   | `replace` | a host change is booked later than the last acknowledged token |
+   | `recover` | an operator set `recoverAllowed`; it falls with the acknowledgement |
+
+4. at most 6 acknowledged tokens per deployment in 24 hours (`I3CM_BRIDGE_TOKENS_PER_DAY`; 429
+   `bridge.cap` with `params.limit` 6), and at most twice as many issued, acknowledged or left to
+   lapse (repeats that replace a provisional token not counted; 429 `bridge.cap` with
+   `params.limit` 12).
+
+The new token is valid at once but provisional: it lapses at `provisionalUntil` (10 minutes) unless
+it is acknowledged, by `…/token/ack` or by the drone's first sign-in with it; then it is valid
+until `expires` (90 days), the drone's other tokens are revoked, and it counts against the cap.
+Until then the drone's previous tokens stay valid. Asked again while it is provisional (the answer
+was lost), with the same reason (another one is 409 `bridge.reason_mismatch` with `params.open`),
+the kernel revokes it and issues a new one: no new count, no change of state, at most 5 times per
+provisional token (429 `bridge.retry_limit`). Unacknowledged, a
+provisional token expires after 10 minutes; stopping the deployment or moving it to another host
+ends it at once. Acknowledging a token that is acknowledged already (the drone signed in first, or
+the answer was lost) answers success. Issue and acknowledgement write a line in `txn_audit` of
+the operator tenant (the controller's account; deployment and reason) and one in the drone's tenant
+(tool `bridge:<host>` with the host's name; drone account, reason, token id), in one transaction,
+each numbered in its tenant; in the operator tenant the transaction's tool is `host:<name>`. The token is in no audit line, no log and no idempotency store; an `Idempotency-Key` makes
+no difference (a repeat is judged as above). The answer carries `Cache-Control: no-store`. The
+shipper of backups is a deployment whose tenant is the operator tenant; the same bridge serves it.
+
+Errors of these routes, besides those named above:
+
+| Error | Status | When |
+|---|---|---|
+| `host.exists` | 409 | a host of that name exists |
+| `host.bad_name` | 400 | a name is 1 to 64 letters, digits, `_` and `-` |
+| `host.bad_window`, `host.bad_value` | 400 | a restart window or a number does not fit |
+| `host.bad_holder` | 400 | a lock holder over 200 characters |
+| `host.locked` | 409 | another holder has the host's lock |
+| `host.renew_limit` | 429 | the controller renewed its token within 24 hours |
+| `host.active` | 409 | deleting a host's controller account |
+| `report.too_large`, `report.secret`, `report.bad_request` | 400 | a report over 256 KiB, holding a token, or no JSON object |
+| `deployment.exists` | 409 | the drone account, or the module's form, has a deployment in the tenant |
+| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant |
+| `deployment.no_drone` | 409 | the deployment's drone account is deleted or deactivated (also at the bridge) |
+| `deployment.bad_egress`, `deployment.bad_value`, `deployment.bad_request` | 400 | a malformed field |
+| `bridge.bad_reason` | 400 | a reason other than `start`, `due`, `replace`, `recover` |
+| `bridge.bad_note` | 400 | a note over 200 characters, with control characters or a token |
+| `bridge.not_provisional` | 409 | acknowledging an unknown, replaced or lapsed token, or one of another deployment |
+
+### Catalog and installs
+
+What a tenant may install, and its installs, are objects too. `base:RegistryEntry` objects in the
+park room of `base` in the operator tenant are the catalog (`kind` `package` or `image`, `name`,
+`version`, `sha256` and `length` for a package or `digest` for an image, `roles`, `requires`,
+`source`, `offered`, `withdrawn`). `base:Install` objects in the park room of `base` of a tenant say
+"module X in version Y for this tenant". Both are written only through the routes below
+(`base.managed` for every order). Without an operator tenant every route answers 409
+`operator.no_tenant`.
+
+| Route | Who | What |
+|---|---|---|
+| `PUT /v1/operator/registry/{source}` | the controller of a host | `{"listVersion", "entries"}`: the whole list of a source |
+| `DELETE /v1/operator/registry/{source}` | `base:operator` | reset a source: its list version is forgotten, its entries withdrawn |
+| `PATCH /v1/operator/registry/{source}/{name}/{version}` | `base:operator` | `{"offered": true \| false}` |
+| `GET /v1/registry` | every signed-in caller of every tenant | what is offered |
+| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}` |
+| `GET /v1/installs`, `GET /v1/installs/{id}` | the same | the tenant's installs |
+| `DELETE /v1/installs/{id}` | the same | take an install back |
+| `GET /v1/operator/installs[?state=]` | `base:operator` | every tenant's installs, with `tenant`, `tenantName` and `host` |
+| `PATCH /v1/operator/installs/{id}` | the controller of a host | `{"state", "error"?, "next"?}` |
+| `PATCH /v1/operator/installs/{id}` | `base:operator` | `{"confirmRestart": true}` |
+
+The controller sends `state`, an operator `confirmRestart`; the other combination is refused.
+
+**Writing the catalog.** The controller writes each source in one call from the list it checked
+(the signed list's version as the integer `listVersion`, at most 5000 entries). The call replaces
+the source's entries: new ones are created, changed ones updated, missing ones become `withdrawn`
+(never deleted); a withdrawn entry that a later list names again comes back, with its offer. A
+`listVersion` lower than the stored one is 409 `registry.stale_list`, and so is the same one with
+other entries; the same one with the same entries changes nothing (`"unchanged": true`; the order of
+`roles` and `requires` does not count). The answer counts `created`, `changed` and `withdrawn`. A
+package entry carries `sha256` (64 lowercase hex digits) and `length`, an image entry `digest`
+(`sha256:` and 64 hex digits); the other one is 400 `registry.bad_entry`. An entry keeps its check
+values for good: the same kind, name and version with another `sha256`, `length` or `digest` is 400
+`registry.bad_entry` (`params.field`); another artefact needs another version. Names, versions and
+sources start with a letter or digit and hold letters, digits, `.`, `-`, `_`, `+`, never `..`. No
+other account writes the catalog (404 `rights.denied`). Like every step of the controller, writing
+takes the host's lock and checks that the token is still valid and the account still the host's
+(401 `auth.revoked_token`).
+
+**Resetting a source.** A list version written by mistake (too high) would refuse every later list.
+`DELETE /v1/operator/registry/{source}` forgets the stored version and withdraws the source's
+entries; the next list of any version is taken, and entries it names again keep their offer.
+
+**Offering.** New entries are offered at once only with `I3CM_REGISTRY_OFFER_DEFAULT=all` (the
+single-user installation sets it); with `none`, the default, a person with `base:operator` offers
+each entry. The `PATCH` offers every kind of that name and version from the source (package and
+image) and answers the entries as stored. Writing, offering, taking an offer back and resetting are
+audited in the operator tenant (`registry.written`, `registry.offered`, `registry.unoffered`,
+`registry.reset`). An operator sees the whole catalog, offered or not, as objects of type
+`base:RegistryEntry` in the operator tenant (for example `GET /v1/types/base:RegistryEntry/objects?attr=name&eq=crm` with a token of that tenant).
+
+**Reading.** `GET /v1/registry` answers `{"entries": [...]}` with the offered, not withdrawn
+entries (kind, name, version, source, roles, requires, the check value, and `installable`), sorted
+by name, the newest version of a name first (versions compare part by part, numbers as numbers; a
+pre-release comes before its release; build metadata after `+` does not count). Nothing else of the
+operator tenant is reachable this way. When nothing is offered it says so:
+`{"entries": [], "note": "nothing_offered"}`.
+
+**Installing.** `POST /v1/installs` takes the version named, or else: the version on the instance
+when it is offered, or else the newest offered release. A pre-release (`2.0.0-rc.1`) is never chosen
+unless it is named. In the same transaction the kernel checks: the right (the tenant's
+administrators, and every account to which `base:installer` is assigned itself, not through a group,
+at the root; 404 `rights.denied` otherwise), the offer, the entry's origin (a known source; `dev`
+only on a development instance that allows unsigned packages, `I3CM_ALLOW_DEVELOPMENT` and
+`I3CM_ALLOW_UNSIGNED_PACKAGES`), that the entry is not withdrawn, that the
+tenant has no install of the module yet, the modules the package requires (active in the tenant, or
+being installed there), and that no other version of the package is on the instance or being
+installed for any tenant. The answer is the install:
+
+```json
+{"id": "…", "name": "crm", "version": "1.2.0", "source": "main", "state": "requested",
+ "newPackage": true, "confirmed": false, "requestedBy": "…", "next": "waits for the operator's restart window"}
+```
+
+States: `requested` (made by the kernel), `fetching`, `waiting_restart` and `syncing` (set by the
+controller), `active` (set by the kernel), `failed` (either, with `error` and `next`). A package that
+is on the instance in the requested version (the package the operator installed in that version,
+with the catalog's `sha256`, or a loaded module that names that version) is activated at once: the
+install is `active` in the answer, without a host, a window or a restart. A module loaded without a
+version counts as no version. Otherwise `next` says what the install waits for: "no host carries
+it out", "waits for the operator's restart window", or "waits for the controller of a host".
+Activating a module with drone forms requests its deployments (see above).
+
+**A new package stops every tenant.** In 0.12 a new package needs a restart of the kernel, which
+interrupts the whole instance; no tenant decides that alone. The controller may fetch and check the
+package at any time; only the step that leads to the restart is held:
+
+- the kernel accepts `waiting_restart` only within the `restartWindow` of the host that serves the
+  install, or within 24 hours after a person with `base:operator` confirmed this install
+  (`confirmRestart`); otherwise 409 `install.window_closed`. The kernel enforces this, not only the
+  controller. A confirmation also ends when the install fails;
+- a tenant requests at most 3 installs of a new package in 24 hours (429 `install.rate`; taken back
+  and failed ones count, installs of a package already on the instance do not);
+- installs of the same package by several tenants are one entry of the host's desired state
+  (`installs`: `name`, `version`, `source`, `sha256`, `length`, `restartAllowed`, and the
+  `installs` with `id`, tenant name, state, `confirmed` and their own `restartAllowed`), so the
+  package is fetched once and one restart serves all. `restartAllowed` is per install what the
+  kernel checks (the window is open or the install is confirmed); the package's `restartAllowed`
+  says whether that holds for at least one of them;
+- the first host whose controller moves an install serves it: from then on it appears only in that
+  host's desired state, and another host's controller gets 409 `install.other_host`.
+
+After the restart the module sync carries out every install whose package arrived (`active`, or
+`failed` with the activation's error). The kernel checks the package's signature when it arrives in
+the modules directory, as for every package; the controller checks it against its signed list
+before. The controller's state changes: `fetching` from `requested`, `fetching` or `failed` (not
+when the tenant has asked for the module again meanwhile); `waiting_restart` from `requested`,
+`fetching` or `waiting_restart`; `syncing` from `waiting_restart` or `syncing`; `failed` from any
+state in work or from `failed` (an error id as `error`, `next` up to 500 characters). Anything else
+is 409 `install.bad_state`. Every step takes the host's lock and checks the controller's token, as
+above.
+
+**Taking back.** `DELETE /v1/installs/{id}` removes an install that is not active, a failed one
+included. An active one answers 409 `install.active` (modules cannot be deactivated yet), a
+mandatory module 409 `install.mandatory`.
+
+**Not through objects:** the kernel, the database and the controller. Their entries are in the
+catalog but cannot be installed (409 `install.not_installable`); a person renews them after a
+backup, the controller on its machine.
+
+**Audit.** Every change writes a line in the tenant's audit (`function` `operator`):
+`install.requested` and `install.removed` (the account), `install.<state>` (`host:<name>` for the
+controller, the kernel for `active` and `failed` after the sync), `install.confirmed`
+(`operator:<login>`). The controller's and the operator's lines are also written in the operator
+tenant.
+
+| Error | Status | When |
+|---|---|---|
+| `operator.no_tenant` | 409 | the instance has no operator tenant |
+| `rights.denied` | 404 | no right to install, or no controller or operator for the operator routes |
+| `registry.stale_list` | 409 | an older list, or the same version with other entries |
+| `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
+| `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
+| `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` unless both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` are set; then with `params.source` `dev` and a hint naming both switches); without a version also when only pre-releases are offered; the same answer for all |
+| `install.withdrawn` | 409 | the entry was withdrawn |
+| `install.exists` | 409 | the tenant has an install of the module that has not failed (`params.install` names it) |
+| `install.version_conflict` | 409 | another version of the package is on the instance (`params.present`) or being installed; the operator changes the version for all tenants |
+| `install.requires` | 409 | a required module is neither active nor being installed in the tenant |
+| `install.not_installable` | 409 | the kernel, the database, the controller |
+| `install.active`, `install.mandatory` | 409 | taking back an active install, a mandatory module |
+| `install.rate` | 429 | a fourth install of a new package within 24 hours |
+| `install.window_closed` | 409 | `waiting_restart` outside the window, without a confirmation of the last 24 hours |
+| `install.other_host` | 409 | another host's controller serves the install |
+| `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible (also confirming an install that is not in work); a malformed body |
+| `install.not_found` | 404 | no such install |
+
+`install.version_conflict` names only the version on the instance, never another tenant's install;
+that some tenant installs another version of a module is all it tells.
+
+Accounts of people invited from another tenant (invited agents) are not built yet; when they come,
+they will not install.
 
 ### A tenant still syncing
 

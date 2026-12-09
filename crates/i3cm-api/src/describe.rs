@@ -13,11 +13,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/guide/agents", "Guide for agents (Markdown)"),
     ("get", "/openapi.json", "This description"),
     ("get", "/skill.zip", "The agent guide as a skill"),
-    ("get", "/v1/version", "Version and source revision of the server"),
+    ("get", "/v1/version", "Version, source revision and features of the server"),
     ("get", "/v1/catalog", "Types, references, aspects, profiles"),
     ("post", "/v1/orders", "Run an order (all operations or none)"),
     ("post", "/v1/objects", "Create an object"),
     ("post", "/v1/objects/batch", "Read several objects with their versions (at most 200)"),
+    ("post", "/v1/objects/default-views", "Default views of several objects (at most 200; reads only): {ids, all?, aspect?, views?: declared} -> {objects: [{id, entries}], missing}"),
+    ("get", "/v1/objects/{id}/default-views", "Default views of one object: per readable type icon, display name, description (Markdown), the views that show it, and fields and provider state of a view provider; all=true adds the other types, aspect= the texts and icons of a view, views=declared skips view providers"),
     ("get", "/v1/objects/{id}", "Read an object (readable type parts)"),
     ("patch", "/v1/objects/{id}", "Change attributes"),
     ("delete", "/v1/objects/{id}", "Delete an object"),
@@ -62,6 +64,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/drones/{id}/deactivate", "Switch a drone off: tokens stop, locks go, streams end (administrators)"),
     ("post", "/v1/drones/{id}/activate", "Switch a drone on again (administrators)"),
     ("post", "/v1/drones/{id}/rotate-token", "A new token for a drone, shown once; its other tokens are revoked (administrators)"),
+    ("get", "/v1/registry", "What the operator offers for installing (every signed-in caller)"),
+    ("get", "/v1/installs", "The tenant's installs of modules (administrators, base:installer)"),
+    ("post", "/v1/installs", "Install a module for the tenant from the offered catalog (administrators, base:installer)"),
+    ("get", "/v1/installs/{id}", "One install and its state (administrators, base:installer)"),
+    ("delete", "/v1/installs/{id}", "Take back an install that is not active (administrators, base:installer)"),
     ("get", "/v1/workers", "Installed workers and workers named in drone configurations, with signature and the drones using them (administrators)"),
     ("post", "/v1/workers/{name}/preview", "Run an installed worker without tools on objects or own uploads; nothing is stored (administrators)"),
     ("get", "/v1/workers/{name}/package", "The installed package of a worker with its signature (drones, administrators)"),
@@ -84,12 +91,16 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("delete", "/v1/references/{reference}/{id}", "Unlink"),
     ("get", "/v1/me", "The caller"),
     ("put", "/v1/tenant/time-zone", "The tenant's time zone for today() (tenant administrators)"),
+    ("put", "/v1/tenant/search-configs", "The tenant's text search configurations; the index is rebuilt (tenant administrators)"),
+    ("get", "/v1/search", "Full-text search over the readable objects: q, types, room, where, cfg, prefix, all, limit, after (next page in I3cm-Next); each hit with its defaultViews"),
     ("get", "/v1/me/groups", "The caller's groups"),
     ("get", "/v1/groups/{id}/members", "Members of a group"),
     ("get", "/v1/rooms", "Rooms"),
     ("get", "/v1/rooms/{id}/children", "Sub rooms"),
-    ("get", "/v1/rooms/{id}/objects", "Objects in a room"),
+    ("get", "/v1/rooms/{id}/objects", "Objects in a room: limit, offset (next page in I3cm-Next)"),
     ("get", "/v1/rooms/{id}/path", "Path of a room"),
+    ("get", "/v1/park/{module}/objects", "Objects in a module's park room (tenant administrators; recorded, limited per minute)"),
+    ("get", "/v1/park/{module}/objects/{id}", "One object in a module's park room (tenant administrators; recorded)"),
     ("get", "/v1/types", "Types of the active modules: required attributes and value kinds"),
     ("get", "/v1/types/{t}", "One type in full with the references that end at it"),
     ("get", "/v1/types/{t}/objects", "List objects of a type (paging: after= or offset=)"),
@@ -101,6 +112,14 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/tokens", "Issue a token"),
     ("get", "/v1/tokens", "List tokens"),
     ("delete", "/v1/tokens/{id}", "Revoke a token"),
+    ("post", "/v1/agent-invitations", "Invite an agent of one's own with a copy of one's rights (base:agentInviter): {label, mode own|read, ttlMinutes? 1-60, tokenDays? 1-365}; answers the secret once"),
+    ("get", "/v1/agent-invitations", "The caller's agent invitations and agents: state, token end, copyWider"),
+    ("delete", "/v1/agent-invitations/{id}", "Revoke an invited agent in one order (account, tokens, assignments)"),
+    ("post", "/v1/agent-invitations/{id}/renew", "Extend the agent's token: {tokenDays? (default 90)}, at most 365 days from now"),
+    ("post", "/v1/agent-invitations/{id}/reactivate", "Switch a deactivated invited agent on again"),
+    ("get", "/v1/agent-invitations/{id}/assignments", "The invited agent's assignments and those wider than the person's rights"),
+    ("post", "/v1/agent-invitations/{id}/assignments", "Add a pair the person holds to the agent's copy: {profile, room?, profileRooms?, mask?}"),
+    ("delete", "/v1/agent-invitations/{id}/assignments/{a}", "End an assignment of the invited agent"),
     ("post", "/v1/invitations", "Invite oneself (another device) or, as administrator, a person: {account?, ttl? (hours)}; answers the one-time link"),
     ("get", "/v1/invitations", "Invitations (own, or all for an administrator), without secrets"),
     ("delete", "/v1/invitations/{id}", "Revoke an open invitation"),
@@ -112,9 +131,15 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/ui/pages", "The pages of the user interface the caller may see, per level, with titles in the caller's language (ETag, If-None-Match)"),
     ("post", "/v1/modules/{m}/activate", "Activate an installed module in the tenant (tenant administrator)"),
     ("post", "/v1/modules/{m}/ops/{op}", "Run an operation of a module as one order"),
+    ("get", "/v1/agents/{a}/pane", "A snapshot of an agent's pane from the module that offers it (read on its pane object; audited)"),
+    ("post", "/v1/agents/{a}/pane/keys", "Type into an agent's pane: {keys, enter?}, at most 1,024 characters (write on its pane object; a token not made in a browser session; audited word for word)"),
     ("post", "/v1/modules/{m}/schedules/{op}/run", "Run a schedule of a module once now (development tenants, tenant administrators)"),
     ("get", "/v1/modules/{m}/sources", "Sources of an installed module (i3cm/ files), if its package carries them"),
-    ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js"),
+    ("get", "/v1/modules/{m}/config", "The module's configuration in the tenant (its subtype of base:ModuleConfig), if the caller may read it"),
+    ("get", "/v1/settings", "The caller's own settings of every active module that declares some (people only)"),
+    ("get", "/v1/settings/{m}", "The caller's own settings of one module: id, version (0 before the first write), values"),
+    ("put", "/v1/settings/{m}", "Write the caller's own settings of one module: values, expectVersion"),
+    ("get", "/v1/ui/modules/{*path}", "Files of the installed modules' UI without a token: templates <ns>.html, browser code <ns>/*.js, icons <ns>/icons/<file>.svg"),
     ("post", "/v1/catalog/check", "Development tenant: check module sources with typecat and the catalog checker; all issues with positions"),
     ("get", "/v1/metrics", "Request counter"),
     ("get", "/v1/aspects", "Aspects (views) and built-in views"),
@@ -132,6 +157,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/aspects/{a}/drop", "New file in a folder with dropType: creates an object"),
     ("post", "/v1/aspects/{a}/files", "Several files at once"),
     ("get", "/v1/aspects/{a}/tab", "A tab of a node (json, csv, xlsx)"),
+    ("post", "/v1/qr", "A QR code as SVG: {text, ecLevel?} or {girocode: {name, iban, bic?, amount?, purpose?, reference?, remittance?, info?}} (SEPA credit transfer, EPC069-12); no side effects"),
     ("post", "/v1/tools/exec", "A tool in shell form (argv)"),
     ("post", "/v1/tools/{tool}", "A tool, typed form"),
 ];
@@ -149,6 +175,10 @@ pub fn openapi() -> Value {
         let mut op = json!({"summary": summary, "parameters": params, "responses": {"200": {"description": "OK"}, "default": {"description": "Error: {error_id, description, params}"}}});
         if open {
             op["security"] = json!([]);
+        }
+        // a POST that only reads (a list of ids in the body): no Idempotency-Key needed
+        if matches!((*m, *p), ("post", "/v1/objects/batch") | ("post", "/v1/objects/default-views")) {
+            op["x-read-only"] = json!(true);
         }
         entry[*m] = op;
     }
@@ -179,6 +209,18 @@ pub const GUIDE: &str = r#"# Working with an i3cm base (for agents)
 You need the address of the server and a token. Keep them together; the token goes nowhere
 but to this address and never into a file in a repository.
 
+## 0. If you were given an invitation secret instead of a token
+
+Redeem it once, within its lifetime (at most 60 minutes):
+
+    curl -X POST -H "X-I3cm-Request: 1" -H "Content-Type: application/json" \
+         -d '{"secret": "..."}' $SERVER/v1/invitations/redeem
+
+The answer `{account, token, expires}` holds your bearer token. Store it in a file only you can
+read (`umask 077`), never in a chat or a repository. A second attempt fails and is shown to the
+person who invited you. What you may do is a copy of that person's rights at the invitation; some
+routes (tokens, devices, invitations, assignments, administration) refuse you whatever they are.
+
 ## 1. Check the token
 
     curl -H "Authorization: Bearer $TOKEN" $SERVER/v1/me
@@ -208,12 +250,23 @@ stdin) stores the access; `i3cm links DIR` creates links; with DIR first in PATH
 `ls`, … on paths in a mount (`i3cm mount DIR`) go straight to the server, and `i3cm-grep`
 etc. work on tree paths without a mount (working path: `i3cm-cd PATH` or `I3CM_PWD`).
 
+To find objects by their words across all views, search the index:
+
+    curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/search?q=invoice+march&limit=20"
+
+Hits come best first with `id`, `displayName` and a `snippet`; `types=ns:Type`, `room=<id>`
+(and rooms below) and `where=<filter>` (with one type) narrow it, `I3cm-Next` carries the next
+page (`after=`). `grep -w` with one word uses the same index to choose its files. Only types with
+a default view count, unless `all=true`. Each hit has `defaultViews`: per type an icon, a display
+name, a description in Markdown and the views to open it in (`aspect`, `node`); the same for any
+list of ids with `POST /v1/objects/default-views {"ids": [...]}`.
+
 ## 4. Writing
 
 Every write is one order: rights, required attributes and checks apply, all or nothing.
 
 * Orders: `POST /v1/orders` with operations create, update, attach, detach, delete, move,
-  link, unlink, content and text; objects created in the same order are referenced by their
+  link, unlink, content, text, hide and unhide; objects created in the same order are referenced by their
   `ref`. Send a header `Idempotency-Key` (e.g. a UUID) and reuse it when you retry after a
   network error: the order is then written once.
 * Files: upload first, attach afterwards. `POST /v1/upload-tokens` gives `url` and `token`;

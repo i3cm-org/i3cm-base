@@ -29,7 +29,9 @@ export class JournalLine {
 * Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`,
   `@brings(B)` (every object of this type is also a B), `@imprintsOn(A)` (every A is also of
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
-  types not searched by `grep`, e.g. the OCR layer of a scan), `@uniqueIn("room", "attr")`
+  types not searched by `grep`, e.g. the OCR layer of a scan), `@noSearch("name", ...)` (text types
+  left out of the full-text search; independent of `@noGrep`; a name not declared with `@texts` is
+  `typecat.unknown_text`), `@uniqueIn("room", "attr")`
   (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
   `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
   count, not every document in the room; a second one gives `409 integrity.not_unique`),
@@ -42,8 +44,13 @@ export class JournalLine {
   type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
   not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
   `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
+  `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
+  (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  on the end state of an order), `@searchable` (the value goes into the full-text search with weight
+  B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
+  text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
+  `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
   redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
@@ -59,12 +66,17 @@ export class JournalLine {
   the referenced whole: parts lie in every room the whole lies in (they may have
   rooms of their own in addition) and are deleted with it. A part always takes the rights the
   caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
-  `delete`, `freeze`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
+  `delete`, `freeze`, `hide`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
   chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
-  none), and refuses a declared chain of parts deeper than four levels (`partOf.too_deep`; a type
-  that is a part of itself is fine and inherits to the fourth level).
+  none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
+  it under `partsWidened` when a new version of the module reaches a tenant, not at its first
+  activation), and refuses a declared chain of parts deeper than four levels
+  (`partOf.too_deep`; a type that is a part of itself is fine and inherits to the fourth level). The server holds such data
+  to the same depth: a link that would put a part of the same type as its whole more than four
+  levels below the topmost whole of that type is refused with `partOf.too_deep` (409); chains that
+  are already deeper stay, only new links are checked.
 
 ## Value types
 
@@ -84,6 +96,145 @@ export class JournalLine {
 
 `i18n/<lang>.ftl` holds `<ns>-<Type>-name` and `<ns>-<Type>-description`; variables are the
 attributes of the type and its supertypes. The API picks the language from `Accept-Language`.
+`<ns>-<Type>--view-description` is the description of the default view (Markdown, see
+[Default views](#default-views)). `<ns>-<Type>--field-<key>` labels a field of a
+[view provider](#view-providers).
+
+## Default views
+
+A type can bring a **default view**: how an object of it shows in a mixed list (the hits of the
+search, the header of a viewer, any list of objects): an icon, the display name, a description in
+Markdown and the views it can be opened in. It only shows; what is found is decided by the search.
+
+```ts
+@ns("mail")
+@defaultView({
+  icon: "mail.svg",                                                    // i3cm/ui/icons/mail.svg
+  iconRule: { attr: "status", map: { open: "mail-open.svg", done: "mail-done.svg" } },  // optional
+  views: ["mail:threads", "mail:mailbox"],                             // optional
+  provider: "describeMail",                                            // optional, see below
+})
+@iconWeight(500)
+export class Mail { … }
+```
+
+```ftl
+mail-Mail-name = { $subject }
+mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
+```
+
+* `icon` (required; `icon.missing` without it) names an SVG file of the module's `i3cm/ui/icons/`.
+  Any other field than `icon`, `iconRule`, `views` and `provider`, or one of the wrong shape, is
+  `defaultView.bad_definition`. `iconRule` picks another file by the value of a single-valued
+  enumeration of the type or a supertype (not of a part, a reference target or a list); every key
+  of `map` is a value of that enumeration (`defaultView.icon_rule` otherwise); a value without an
+  entry in `map` shows `icon`. The server serves the files without a token under
+  `/v1/ui/modules/{path}` as `<ns>/icons/<file>.svg` (the base's under `base`), only those in the
+  catalog, after checking them against the same allowlist once more.
+* `typecat` checks every file of `ui/icons/` against an allowlist and refuses it otherwise: only
+  `.svg` files with names of letters, digits, `-`, `_` and `.`, no directories or links
+  (`icon.not_svg`), at most 32 KiB (`MAX_ICON_BYTES`, `icon.too_large`), well-formed SVG with
+  `svg` as its root and the elements of plain vector icons (`svg`, `g`, `path`, `circle`,
+  `ellipse`, `line`, `polyline`, `polygon`, `rect`, `title`, `desc`, `defs`, `symbol`, `use`,
+  `clipPath`, `mask`, gradients and `stop`; no `script`, `style`, `image`, `foreignObject`, `a`,
+  animations, text outside `title`/`desc`, DOCTYPE or CDATA: `icon.element`), presentation and
+  geometry attributes only (no `style`, no event handlers: `icon.attribute`), references only
+  inside the file (`#id`, `url(#id)`, checked after character references are decoded; `xmlns`
+  only the SVG and XLink namespaces: `icon.external`). A colour other than `currentColor`, `none`,
+  `inherit`, `transparent` or `url(#id)` is the warning `icon.color`: the frame decides the colour
+  (see [ui.md](ui.md)). A file named in `icon`, `iconRule` or an aspect's `icons` that is not a
+  checked file of the module is `icon.missing`. The checked files travel in the catalog (`icons`
+  of the module).
+* `@iconWeight(n)`, 0 to 1000 (default 0, else `defaultView.icon_weight`), orders the entries of
+  an object (and with them its icons), highest first, then by type name.
+* `views` names aspects of the module or of a module in its `requires` (`defaultView.view_unknown`)
+  whose entry type is the type or a supertype (`defaultView.view_type`), each once
+  (`defaultView.view_duplicate`). An entry offers a view only where the view would show the object
+  to the caller: the module of the view is active, the object carries the entry type (or a
+  subtype), matches `entry.where`, is readable and not deleted. Its label is the display name of
+  the view (`<aspect>--label-_name`).
+* The name is the display name (`<ns>-<Type>-name`). The description is the message
+  `<ns>-<Type>--view-description` with the attributes of the type and its supertypes as variables
+  (as `-name`), else that of the nearest supertype, else empty; `-description` stays plain text
+  for trees and type lists. It is Markdown (paragraphs, lists, emphasis, code; no images, tables,
+  HTML or links to objects). Every placeable comes out as text: a backslash goes before each ASCII
+  punctuation character of its output and any run of white space (line breaks included) becomes
+  one space, so a value cannot emphasise, link or start a block; the mark-up comes from the message
+  alone. Functions (`TIME($receivedAt)`) and selectors (`{ $status -> [in_progress] … }`) see the
+  value as it is; only what they put out is masked. A language that names the type needs the
+  description too (`defaultView.text_missing`). An aspect overrides it as the name:
+  `<ns>-<aspect>--<ns>-<Type>--view-description`. The description is looked up in the language
+  asked, first for the type, then for each supertype (nearest first), with an aspect's override
+  before each; only if none is found there, the same in English; else it is empty. A placeable
+  that may be empty does not belong inside emphasis (`**{ $a } { $b }**` shows the asterisks when
+  `$a` is empty): emphasise each value on its own.
+* An aspect may give its own icon per type (`icons`, see [Aspects](#aspects-views)). Asked in that
+  aspect, it replaces the type's icon and `iconRule`, for the type and its subtypes; each type
+  keeps one icon, the icons of an object's types stand side by side.
+* A subtype without its own `@defaultView` has the one of its nearest supertype; its own replaces
+  it completely (icon, `iconRule`, `views`). `@iconWeight` is inherited on its own: a subtype
+  without one has the weight of its nearest supertype that names one, else 0. Types brought along
+  (`@brings`, `@imprintsOn`) have entries of their own.
+* Types without a default view are left out of the lists and do not count in the search unless the
+  caller asks for `all=true` (they then show in the general view: no icon, the name, no
+  description, no views). A type whose content should be found needs a default view.
+* The base brings default views for `base:Room`, `base:Person`, `base:Company`, `base:Group`,
+  `base:PersonAccount`, `base:AgentAccount`, `base:DroneAccount` and `base:GroupMembership`
+  (names and assignments only, no secrets); `base:DroneConfig` has none.
+
+The API: `GET /v1/objects/{id}/default-views` and `POST /v1/objects/default-views` (see the API
+reference).
+
+### View providers
+
+The declaration fills a default view from the object's own attributes. To show values of other
+objects (the sender's name instead of its id) or computed ones (a count, a sum), a default view
+names a **view provider**: an operation of the module's code that assembles display values and
+fields for a page of objects (see [0031](../decisions/0031-view-providers-assemble-default-views-with-the-callers-rights.md)).
+
+```ts
+@defaultView({ icon: "mail.svg", provider: "describeMail" })
+export class Mail { … }
+// module.ts
+export const operations: OperationDef[] = [ { name: "describeMail", dataSource: true } ];
+```
+
+```ftl
+mail-Mail--view-description = { $hasSender ->
+        [yes] From **{ $senderName }**
+       *[other] An e-mail
+    }{ $attachments ->
+        [0] {""}
+        [one] , one attachment
+       *[other] , { $attachments } attachments
+    }
+mail-Mail--field-sender = Sender
+```
+
+* `provider` names an operation of the module that declares the type (`op` or `ns:op`; the catalog
+  keeps `ns:op`), marked `dataSource: true` and not `hookOnly`: `defaultView.provider_unknown` for
+  any other name, `defaultView.provider_not_data_source` for an operation without `dataSource: true` or with
+  `hookOnly`. The server
+  checks the same when it loads the catalog. A subtype without its own `@defaultView` inherits the
+  provider with the rest; it is then called with the subtype's name as `type`.
+* The kernel calls it once per provider and type with the objects of a request whose answer is
+  not cached (of a page of the search, of up to 200 ids of `POST /v1/objects/default-views`;
+  possibly fewer than the page), in the **caller's identity**, read only, and rolls its
+  transaction back. What it reads goes through the host functions and their rights: a linked
+  object the caller may not read does not exist for it, nor does a hidden one in a list (see
+  [modules.md](modules.md#view-providers), also for how to write one).
+* Its `values` become variables of the name and description messages (next to the attributes,
+  overriding one of the same name) and are masked in the Markdown like any placeable. Its `fields`
+  are display fields `{key, label, value}` in plain text; the label is the message
+  `<ns>-<Type>--field-<key>` of the type or its nearest supertype (an aspect overrides it as
+  `<ns>-<aspect>--<ns>-<Type>--field-<key>`), in the language asked, else in English, else the key.
+* Without an answer (the provider fails, writes, answers what it was not asked, or runs out of
+  time) the entry is the declared default view, and its `provider` says why. Write the messages so
+  that they read well without the provider's values: a variable the provider did not set shows as
+  `{$name}` in a placeable, while a selector on it falls back to its default variant
+  (`{ $hasSender -> [yes] … *[other] … }`, as above).
+* The example module's `example:Note` names `describeNote`: the title of the note above it and
+  the number of notes below it.
 
 ## Profiles
 
@@ -95,12 +246,121 @@ export const profiles: ProfileDef[] = [
 ```
 
 `sign`: `+` or `block`. `art`: read, write (includes read), create, place, remove, delete, grant,
-freeze, derive, history (see [profiles and rights](../tenant-admin/profiles-and-rights.md)).
-`types`: type names or `*`. `room`: `root` or a room of the module. `includes` lists profiles that
+freeze, derive, history, hide (see [profiles and rights](../tenant-admin/profiles-and-rights.md));
+`*` names every art, `hide` among them.
+`types`: type names or `*`. `room`: `root`, a room path of the module, `park` (or a path under it),
+or a room of a module in `requires`; without `room` the right acts only where the profile is
+assigned (see [modules](modules.md#rooms-the-park-room-and-profiles)). `includes` lists profiles that
 a profile contains. A right acts at its room and on everything that lies below it. Rights carry no
 conditions: a right with `when` or with the sign `-` refuses the module at load
 (`module.conditions_unsupported`). Write on rooms does not include `place` and `remove`; a profile
-that moves rooms names them on `base:Room`.
+that moves rooms names them on `base:Room`. `assign` (`"person"` by default, `"account"` or
+`"data"`) says who the profile is meant for, a hint for user interfaces the kernel does not check
+when the profile is assigned; `GET /v1/profiles` reports it.
+
+## Settings and configuration
+
+The base brings two abstract types (`@noFreeze`) for modules to derive from, each at most once per
+module (`settings.multiple`, `config.multiple`):
+
+```ts
+import { ns, Text } from "@i3cm/lib";
+import { PersonSettings, ModuleConfig } from "@i3cm/base";
+
+/** What each person sets for the module: one object per person, in the person's personal room. */
+@ns("demo")
+export class Settings extends PersonSettings {
+  signature?: Text<"MD">;
+  notify?: boolean;
+}
+
+/** The module's configuration: one live object per tenant. */
+@ns("demo")
+export class Config extends ModuleConfig {
+  greeting?: string;
+}
+```
+
+* `base:PersonSettings` has no attributes of its own and the reference `person`
+  (`Ref<PersonAccount, "settings">`), which `PUT /v1/settings/{module}` links. Its objects lie in
+  the person's personal room; only the person reaches them, and module code only those of its own
+  module ([API](api.md#settings-of-a-person)).
+* `base:ModuleConfig` has the reference `colorScheme` (`Ref<AnyObject, "colorSchemeOf">`, at most
+  one target): the color scheme chosen for the module. The kernel does not check what it points
+  to; a module checks it in a hook ([modules](modules.md#settings-configuration-and-color)). The
+  tenant holds at most one live object of each subtype (`config.exists`). A profile that writes
+  the configuration names the subtype and `base:ModuleConfig`.
+* A person's choice of a color scheme is a reference in the settings of the color scheme module;
+  the kernel knows it as nothing more.
+* Types declare no default values: settings before the first write are `{}`.
+
+Placement rules (`placements`) and assurances (`assurances`) in `module.ts` let the kernel place
+objects and check rooms and rights at the end of every order; see
+[modules](modules.md#placement-rules). The ends they read rooms from are room ends: declare them
+as data ends on `base:Room` (`room?: Ref<Room, "projects">`), and only the module's carrier sets
+them.
+
+## Module records
+
+The base keeps what it knows about the modules of a tenant as objects of three types. The module
+sync writes them from the installed packages: on activation, at the setup of a tenant and with
+every sync (an upgrade updates them in place, with a new version). Any other write, in any order
+and by anyone, is `409 base.managed`; modules cannot derive types from them
+(`type.structural_subtype`).
+
+| Type | Attributes and references | Where |
+|---|---|---|
+| `base:Module` | `name` (`@unique`), `version` (the version whose lifecycle hooks ran in the tenant), `packageSha256` (of the installed package; none for a module of the server's own catalog), `mandatory`, `rulesHash`; `park: Ref<Room, "parkOf", "0..1">` (the module's park room) | park room of `base` |
+| `base:Profile` | `name` (`@unique`), `guardian`, `includes: string[]`, `rights: Struct<{sign, arts, types, room?}>[]` (arts and types comma-separated, `room` as the module declares it); `module: Ref<Module, "profiles">` | park room of `base` |
+| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier; `module: Ref<Module, "registered">` | attached to the room or the carrier account (not to the park room: `base:Module.park` names it) |
+
+There is one `base:Module` per active module, `base` and the mandatory modules included. Profiles a
+module no longer defines keep their `base:Profile`, as they keep their rights, and stay linked to
+the module: only a comparison with the package tells them apart. A room path two modules declare is
+one room, registered by the module that created it. A carrier named like a declared room path would
+share its key and is refused (`carrier.name_taken`). A module type may `@requires` one of these
+types, but not `@brings` it (`type.brings_managed`). Besides the types themselves, placing,
+removing, moving and deleting a registered room or carrier is `base.managed`. `rulesHash` is the hash of
+the placement rules, assurances and rooms the tenant applied (written only when a rules run
+completes; empty for a module without rules).
+The profile `base:admin` reads the three types in the park room of `base` through the object API.
+
+## Tokens and invitations
+
+Every token and every invitation of a tenant is an object in the park room of `base`, written only
+by the kernel ([api](api.md#tokens)). Any other write is `409 base.managed`; modules cannot derive
+types from them. Account and token ids are id-valued text attributes. `hash` is the SHA-256 of the
+secret, never the secret: a sign-in hashes the secret it is shown and never accepts a hash. The
+kernel derives its index of hashes from the objects, so a tenant restored whole under its id lets
+its tokens in again. When a token was last used, and how often a used agent invitation was tried
+again, are not versions.
+
+| Type | Attributes |
+|---|---|
+| `base:Token` | `hash` (`@unique`), `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
+| `base:Invitation` | `hash` (`@unique`), `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked; mode `module` for a redemption code a module issued for one of its agent accounts) |
+
+Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
+both types in the park room of `base` through the object API, with accounts, labels, times and
+hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
+too.
+
+## Backup scopes
+
+Which tenants a backup reader reads is an object `base:BackupScope` in the park room of `base` of
+the operator tenant, written only through `/v1/operator/backup-scopes`
+([api](api.md#backup-readers)); any other write is `409 base.managed`, and modules cannot derive
+types from it. `drone` (`@unique`, an id-valued text attribute like `base:Token.account`) is the
+drone account; `tenants` the tenant ids it reads, or `allTenants: true` for every tenant, those
+made later included. An ended scope keeps its object without tenants. The type has no frozen
+versions (`@noFreeze`).
+
+`base:AgentAccount` carries `origin`: `module:<name>` for an account a module made through its
+carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
+sets it, and it never changes (`409 base.managed`). Such an account also carries
+`deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
+deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
+(`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 ## Aspects (views)
 
@@ -130,6 +390,12 @@ export const mailbox = aspect("mailbox", {
   },
 });
 ```
+
+`icons: { "ns:Type": "file.svg" }` (top level of the aspect, beside `entry` and `nodes`) gives a
+type, also one of another module, its own icon in this aspect, for its subtypes too (see
+[Default views](#default-views)): the file is one of the aspect's module's `ui/icons/`
+(`icon.missing`), the key a type of the build (`typecat.unknown_type`); anything else than such
+an object is `aspect.bad_icons`.
 
 A function names exactly one of `url` and `op`. With `url` it opens a page of the module. With
 `op: "ns:op"` the kernel runs an operation of the aspect's own module on the node
@@ -172,8 +438,8 @@ A file may name a list of sources, `"mail.md": ["_texts.md", "_texts.txt"]`: the
 is read; writing the file always writes the first source, never a fallback (a missing first source is
 created; content takes its media type from the file name).
 
-Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description` override the
-global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
+Display texts within an aspect: `<ns>-<aspect>--<ns>-<Type>-name`/`-description`/
+`--view-description`/`--field-<key>` override the global texts; `<ns>-<aspect>--label-<key>` names attributes, folders, tabs, columns and functions.
 Folders keep their key as their name in paths (FUSE, tools, links in Markdown), whatever the
 language; the translated label is only their display name.
 A name rule may carry a fallback as the Fluent attribute `.fallback`; it applies when names in one

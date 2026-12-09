@@ -5,9 +5,13 @@
 pub const REVISION: &str = env!("I3CM_REV");
 
 pub mod backup;
+mod agents;
 pub mod describe;
 pub mod dev;
+mod icons;
 mod files;
+pub mod operator;
+mod pane;
 pub mod pages;
 pub mod session;
 pub mod wopi;
@@ -47,8 +51,8 @@ impl IntoResponse for ApiError {
             ErrorKind::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            ErrorKind::Forbidden => StatusCode::FORBIDDEN,
             ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::Forbidden => StatusCode::FORBIDDEN,
         };
         let mut e = self.0;
         // every error names the next step: the kernel's table fills what the code left open
@@ -92,7 +96,17 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
         None => session::cookie_token(h).ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "bearer token or device cookie required"))?,
     };
     let auth = s.authenticate(&token).await?;
-    let ctx = s.ctx(auth.tenant, auth.account).await?;
+    // an operator session counts only at the operator routes
+    if auth.kind == i3cm_store::operator::SESSION_KIND {
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "auth.operator_session", "an operator session is valid only at the operator routes (/v1/operator/…)").into());
+    }
+    let mut ctx = s.ctx(auth.tenant, auth.account).await?;
+    ctx.show_hidden = h.contains_key(SHOW_HIDDEN);
+    // the account asks itself (not module code in its name)
+    ctx.requested = true;
+    ctx.session = auth.taints();
+    // what the order writes names the token (id and label)
+    ctx.token = Some(auth.token);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Req { ctx, lang, auth })
 }
@@ -103,9 +117,23 @@ struct DryRun {
     dry_run: bool,
 }
 
+/// A read at an earlier version: `at`, and with `via` and `end` through a frozen object.
 #[derive(Deserialize, Default)]
 struct At {
     at: Option<i64>,
+    via: Option<Uuid>,
+    end: Option<String>,
+}
+
+impl At {
+    /// `via` with its end (both or neither).
+    fn via(&self) -> Result<Option<(Uuid, &str)>, BaseError> {
+        match (self.via, self.end.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(f), Some(e)) => Ok(Some((f, e))),
+            _ => Err(BaseError::invalid("via.incomplete", "`via` and `end` come together, with `at`").hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -132,6 +160,10 @@ struct GroupQuery {
 struct CreateBody {
     room: Option<String>,
     types: BTreeMap<String, Map<String, Value>>,
+    #[serde(rename = "sameRoomsAs", default)]
+    same_rooms_as: Option<i3cm_store::order::SameRooms>,
+    #[serde(rename = "sameWholeAs", default)]
+    same_whole_as: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +193,9 @@ struct AssignBody {
     /// The room the profile acts from (default: the root).
     #[serde(default)]
     room: Option<Uuid>,
+    /// `read`: of the profile's rights only `read` acts.
+    #[serde(default)]
+    mask: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -199,16 +234,61 @@ struct Mods {
     rt: Option<i3cm_wasm::Runtime>,
 }
 
+/// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
+/// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
+/// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
+/// (the catalog and installs through objects), `operator-tenant` (operator tenant,
+/// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
+/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
+/// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
+/// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
+/// controller's long poll `GET /v1/operator/hosts/me/events`), `host-trust-audit` (changed trusted
+/// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
+/// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
+/// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
+/// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
+/// operations marked `secretResult`).
+pub const FEATURES: &[&str] = &[
+    "agent-invitations",
+    "agent-panes",
+    "audit-token",
+    "cli-audit",
+    "cli-json",
+    "cli-out",
+    "db-url-file",
+    "events",
+    "host-objects",
+    "host-trust-audit",
+    "install-objects",
+    "keys-by-prefix",
+    "keys-reload",
+    "module-agents",
+    "operator-tenant",
+    "solo-http",
+    "ui-pages",
+];
+
 /// The API with the WebAssembly runtime for module operations and hooks.
 pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
+    router_full(store, rt, None)
+}
+
+/// The API with module code and the operator routes a person reaches; `operator_secret`: the
+/// operator secret (`I3CM_OPERATOR_TOKEN`), accepted there too.
+pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret: Option<String>) -> Router {
     let mods = Router::new()
         .route("/v1/orders", post(mod_order))
         .route("/v1/modules", get(modules))
         .route("/v1/modules/{m}/activate", post(activate))
         .route("/v1/modules/{m}/ops/{op}", post(module_op))
         .route("/v1/aspects/{a}/function", post(aspect_function))
+        .route("/v1/agents/{a}/pane", get(pane::show))
+        .route("/v1/agents/{a}/pane/keys", post(pane::keys))
         .route("/v1/modules/{m}/schedules/{op}/run", post(schedule_run))
         .route("/v1/modules/{m}/sources", get(module_sources))
+        .route("/v1/modules/{m}/config", get(module_config))
+        .route("/v1/settings", get(settings_all))
+        .route("/v1/settings/{m}", get(settings_one).put(put_settings))
         .route("/v1/catalog/check", post(catalog_check))
         .route("/v1/workers/{name}/preview", post(worker_preview))
         .route("/v1/workers/{name}/package", get(worker_package))
@@ -220,12 +300,35 @@ pub fn router_with(store: Store, rt: Option<i3cm_wasm::Runtime>) -> Router {
         .with_state(store.clone())
         .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
         .layer(axum::middleware::from_fn(wopi::refuse_too_large));
-    base_router(store)
+    let bk = backup::router(store.clone(), operator_secret.clone());
+    let ops = operator::router(store.clone(), operator_secret);
+    base_router(store.clone())
         .merge(mods)
+        .merge(bk)
         .merge(wopi_files)
+        .merge(ops)
+        .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
         .layer(axum::middleware::from_fn(session::require_request_header))
+        .layer(axum::middleware::from_fn(session::solo_guard))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
+        .layer(axum::middleware::from_fn(hidden_param))
+}
+
+/// Internal header that carries `hidden=true` of the query string to the context of the
+/// request (lists, searches and counts take in the hidden objects the caller may see); never
+/// taken from the client.
+const SHOW_HIDDEN: &str = "x-i3cm-internal-show-hidden";
+
+/// `?hidden=true` on any request: lists, searches, counts and events of it take in hidden
+/// objects for a caller with the right `hide`.
+async fn hidden_param(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    req.headers_mut().remove(SHOW_HIDDEN);
+    let asked = axum::http::Uri::query(req.uri()).is_some_and(|q| q.split('&').any(|kv| kv == "hidden=true" || kv == "hidden=1"));
+    if asked {
+        req.headers_mut().insert(SHOW_HIDDEN, header::HeaderValue::from_static("1"));
+    }
+    next.run(req).await
 }
 
 /// Hints in the caller's language (`Accept-Language`): an error whose hint is the kernel's
@@ -339,10 +442,12 @@ fn base_router(store: Store) -> Router {
         .route("/skill.zip", get(|| async { ([(header::CONTENT_TYPE, "application/zip")], describe::skill_zip()) }))
         .route("/v1/ui/modules/{*path}", get(module_ui_file))
         .route("/v1/ui/pages", get(ui_pages))
-        .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV")})) }))
+        .route("/v1/version", get(|| async { Json(json!({"version": env!("CARGO_PKG_VERSION"), "revision": env!("I3CM_REV"), "features": FEATURES})) }))
         .route("/v1/catalog", get(catalog))
         .route("/v1/objects", post(create))
         .route("/v1/objects/batch", post(objects_batch))
+        .route("/v1/objects/default-views", post(default_views_batch))
+        .route("/v1/objects/{id}/default-views", get(default_views_one))
         .route("/v1/objects/{id}", get(object).patch(update).delete(remove))
         .route("/v1/objects/{id}/types/{t}", post(attach).delete(detach))
         .route("/v1/objects/{id}/move", post(move_object))
@@ -350,8 +455,6 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/versions", get(versions))
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
-        .route("/v1/backup/tenants", get(backup::tenants))
-        .route("/v1/backup/tenants/{id}/changes", get(backup::changes))
         .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
         .route("/v1/office", get(wopi::office_info))
         .route("/v1/objects/{id}/locks", get(object_locks))
@@ -373,6 +476,9 @@ fn base_router(store: Store) -> Router {
         .route("/v1/drones/{id}/deactivate", post(drone_deactivate))
         .route("/v1/drones/{id}/activate", post(drone_activate))
         .route("/v1/drones/{id}/rotate-token", post(drone_rotate))
+        .route("/v1/registry", get(registry_offered))
+        .route("/v1/installs", get(installs).post(install_create))
+        .route("/v1/installs/{id}", get(install_get).delete(install_delete))
         .route("/v1/workers", get(workers))
         .route("/v1/generators", post(create_generator).get(generators))
         .route("/v1/generators/notices", get(generator_notices))
@@ -390,12 +496,16 @@ fn base_router(store: Store) -> Router {
         .route("/v1/references/{reference}/{id}", delete(unlink))
         .route("/v1/me", get(me))
         .route("/v1/tenant/time-zone", axum::routing::put(set_time_zone))
+        .route("/v1/tenant/search-configs", axum::routing::put(set_search_configs))
+        .route("/v1/search", get(search))
         .route("/v1/me/groups", get(my_groups))
         .route("/v1/groups/{id}/members", get(members))
         .route("/v1/rooms", get(rooms))
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/park/{module}/objects", get(park_objects))
+        .route("/v1/park/{module}/objects/{id}", get(park_object))
         .route("/v1/types", get(types))
         .route("/v1/types/{t}", get(type_info))
         .route("/v1/types/{t}/objects", get(list))
@@ -405,6 +515,12 @@ fn base_router(store: Store) -> Router {
         .route("/v1/assignments/{id}", delete(unassign))
         .route("/v1/tokens", post(token).get(tokens))
         .route("/v1/tokens/{id}", delete(revoke))
+        .route("/v1/agent-invitations", post(agents::create).get(agents::list))
+        .route("/v1/agent-invitations/{id}", delete(agents::revoke))
+        .route("/v1/agent-invitations/{id}/renew", post(agents::renew))
+        .route("/v1/agent-invitations/{id}/reactivate", post(agents::reactivate))
+        .route("/v1/agent-invitations/{id}/assignments", get(agents::assignments).post(agents::add))
+        .route("/v1/agent-invitations/{id}/assignments/{a}", delete(agents::remove))
         .route("/v1/invitations", post(session::invite).get(session::invitations))
         .route("/v1/invitations/redeem", post(session::redeem))
         .route("/v1/invitations/{id}", delete(session::revoke_invitation))
@@ -413,12 +529,14 @@ fn base_router(store: Store) -> Router {
         .route("/v1/session/signout", post(session::signout))
         .route("/v1/metrics", get(move |State(s): State<Store>, h: HeaderMap| async move {
             auth(&s, &h).await?;
-            Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed)})))
+            Ok::<_, ApiError>(Json(json!({"requests": m.requests.load(Ordering::Relaxed), "placementMovements": i3cm_store::order::movements_total()})))
         }))
         .route("/v1/aspects/{a}/entry", get(aspect_entry))
         .route("/v1/aspects/{a}/index", get(aspect_index).put(put_aspect_index))
         .route("/v1/aspects/{a}/drop", post(aspect_drop))
         .route("/v1/aspects/{a}/files", post(aspect_files))
+        // a QR request is small: a larger body is refused (413) before it is read
+        .route("/v1/qr", post(qr).layer(axum::extract::DefaultBodyLimit::max(i3cm_core::qr::MAX_QR_REQUEST_BYTES)))
         .route("/v1/tools/exec", post(tool_exec))
         .route("/v1/tools/{tool}", post(tool_call))
         .route("/v1/aspects", get(aspects))
@@ -438,7 +556,7 @@ fn base_router(store: Store) -> Router {
 /// A file of the installed modules' UI (`<modules dir>/ui/…`): templates (`<ns>.html`) and browser
 /// code (`<ns>/….js`). Public like the packages they come from; the frame loads them before it has
 /// a token (`import()` sends no Authorization header).
-async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) -> Response {
+async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>, h: HeaderMap) -> Response {
     let ok = !path.is_empty()
         && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch)));
     let ctype = match path.rsplit('.').next() {
@@ -453,6 +571,28 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
     if !ok || ctype.is_empty() {
         return not_found();
     }
+    // icons (`<ns>/icons/<file>.svg`) only from the catalog of the loaded modules (the base's
+    // too), checked once more here; never from the disk. A strong ETag over the content.
+    if let [module, "icons", file] = path.split('/').collect::<Vec<_>>()[..] {
+        let Some(svg) = store.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.icons.get(file)).filter(|svg| icons::icon_is_safe(svg)) else {
+            return not_found();
+        };
+        let etag = {
+            use sha2::Digest;
+            let d = sha2::Sha256::digest(svg.as_bytes());
+            format!("\"{}\"", d.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|x| x.trim() == etag || x.trim() == "*")) {
+            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+        }
+        let mut resp = (
+            [(header::CONTENT_TYPE, "image/svg+xml".to_string()), (header::CACHE_CONTROL, "no-cache".to_string()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()), (header::ETAG, etag)],
+            svg.clone(),
+        )
+            .into_response();
+        svg_policy(&mut resp);
+        return resp;
+    }
     // the resolved file must stay inside the UI directory (no link pointing out of it)
     let base = dev::modules_dir().join("ui");
     let (Ok(root), Ok(file)) = (tokio::fs::canonicalize(&base).await, tokio::fs::canonicalize(base.join(&path)).await) else { return not_found() };
@@ -460,9 +600,21 @@ async fn module_ui_file(State(store): State<Store>, Path(path): Path<String>) ->
         return not_found();
     }
     match tokio::fs::read(&file).await {
-        Ok(data) if ui_file_allowed(&store.model, &path, &data) => ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response(),
+        Ok(data) if ui_file_allowed(&store.model, &path, &data) => {
+            let mut resp = ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], data).into_response();
+            // an SVG never runs anything, also when opened on its own
+            if ctype == "image/svg+xml" {
+                svg_policy(&mut resp);
+            }
+            resp
+        }
         _ => not_found(),
     }
+}
+
+/// The policy of every SVG served: nothing loads, nothing runs (sandbox).
+fn svg_policy(resp: &mut Response) {
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static("default-src 'none'; sandbox"));
 }
 
 /// `GET /v1/ui/pages`: the pages of the user interface the caller may see, with a strong `ETag`
@@ -728,6 +880,9 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                     .unwrap_or_default();
                 Some((version, sha))
             }
+            // the image's bundle (also one that replaced a package installed earlier): the
+            // version the module declares
+            None if m.store.model.bundled.iter().any(|b| b == name) => None,
             None => installed.get(name).cloned(),
         }
     };
@@ -745,7 +900,12 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 Value::Null
             };
             json!({
-                "name": x.name, "requires": x.requires, "mandatory": x.mandatory || x.name == "base", "developmentOnly": x.development_only,
+                "name": x.name, "requires": x.requires, "mandatory": if x.name == "base" { i3cm_core::catalog::Mandatory::Yes } else { x.mandatory }, "developmentOnly": x.development_only,
+                // the module's start number in the color scheme (0 when it names none)
+                "color": { "start": x.color.unwrap_or_default().start },
+                // the types of its settings per person and of its configuration in the tenant
+                "settingsType": m.store.model.settings_type(&x.name),
+                "configType": m.store.model.config_type(&x.name),
                 "active": !r.ctx.inactive.contains(&x.name),
                 // operations a caller may start (those for hooks only are not)
                 "operations": x.operations.iter().filter(|o| !o.hook_only).map(|o| o.name.clone()).collect::<Vec<_>>(),
@@ -784,6 +944,48 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(json!(list)))
 }
 
+/// `GET /v1/settings`: the caller's settings of every active module that declares some.
+async fn settings_all(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(Value::Array(m.store.settings_all(&r.ctx, &r.lang).await?)))
+}
+
+/// `GET /v1/settings/{module}`: the caller's settings of one module (`version: 0` before the
+/// first write).
+async fn settings_one(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(m.store.settings_one(&r.ctx, &module, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsBody {
+    #[serde(default)]
+    values: Map<String, Value>,
+    #[serde(rename = "expectVersion", default)]
+    expect_version: Option<i64>,
+}
+
+/// `PUT /v1/settings/{module}`: write the caller's settings of one module, as an order of the
+/// caller (hooks run; the values are checked like an update). Makes the caller's own room and
+/// the settings object at the first write.
+async fn put_settings(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>, Json(b): Json<SettingsBody>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    // an unknown module answers before a room is made
+    m.store.settings_one(&r.ctx, &module, &r.lang).await?;
+    m.store.put_settings(&r.ctx, &module, b.values, b.expect_version).await?;
+    // the rights at a room made just now come with a fresh context
+    let ctx = m.store.ctx(r.ctx.tenant, r.ctx.me()).await?;
+    Ok(Json(m.store.settings_one(&ctx, &module, &r.lang).await?))
+}
+
+/// `GET /v1/modules/{module}/config`: the module's configuration in the tenant, for those who
+/// may read it (404 for everyone else).
+async fn module_config(State(m): State<Mods>, h: HeaderMap, Path(module): Path<String>) -> R<Json<Value>> {
+    let r = auth(&m.store, &h).await?;
+    Ok(Json(serde_json::to_value(m.store.module_config(&r.ctx, &module, &r.lang).await?).unwrap_or_default()))
+}
+
 /// Studio: check uploaded module sources; development tenants only, for guardians
 /// or whoever may write `studio:SourceFile`.
 async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::CheckBody>) -> R<Json<Value>> {
@@ -791,7 +993,9 @@ async fn catalog_check(State(m): State<Mods>, h: HeaderMap, Json(b): Json<dev::C
     if !r.ctx.development {
         return Err(BaseError::invalid("check.not_development", "checking sources is only available in a development tenant").into());
     }
-    // any signed-in account of a development tenant may check sources: the check writes nothing
+    // any signed-in account of a development tenant may check sources: the check writes nothing;
+    // only a few run at the same time (each runs a node process)
+    let _slot = dev::CHECKS.enter(r.ctx.tenant)?;
     let installed: Vec<(String, Vec<String>)> = m.store.model.catalog.modules.iter().map(|x| (x.name.clone(), x.requires.clone())).collect();
     Ok(Json(dev::check(b, &installed).await?))
 }
@@ -842,7 +1046,9 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
     if let files::Idem::Key(k) = &idem {
         ctx.order.idem = Some(k.clone());
     }
-    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+    // an answer with a secret is not kept for a repeat
+    let secret = rt.secret_result(&name, &op);
+    files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
         match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
             other => other,
@@ -853,12 +1059,12 @@ async fn module_op(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Path<(
 }
 
 async fn create(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Json(b): Json<CreateBody>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types }], ..Default::default() }).await
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Create { local: Some("new".into()), room: b.room, types: b.types, same_rooms_as: b.same_rooms_as, same_whole_as: b.same_whole_as }], ..Default::default() }).await
 }
 
 async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.get_object(&r.ctx, id, at.at, &r.lang).await?;
+    let v = s.get_object_at(&r.ctx, id, at.at, at.via()?, &r.lang).await?;
     let etag = format!("\"{}\"", v.version);
     Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
 }
@@ -902,6 +1108,73 @@ async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<Batch
         out.push(o);
     }
     Ok(Json(json!({ "objects": out, "missing": missing })))
+}
+
+/// The language of the texts in an answer (`Content-Language`).
+fn content_language(resp: &mut Response, lang: &str) {
+    if let Ok(v) = axum::http::HeaderValue::from_str(lang) {
+        resp.headers_mut().insert(header::CONTENT_LANGUAGE, v);
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DefaultViewQuery {
+    #[serde(default, deserialize_with = "flag")]
+    all: bool,
+    aspect: Option<String>,
+    views: Option<String>,
+}
+
+/// `views=declared`: the default views as declared, without running view providers; any other
+/// value is refused.
+fn declared_views(v: Option<&str>) -> Result<bool, BaseError> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some("declared") => Ok(true),
+        Some(other) => Err(BaseError::invalid("value.out_of_range", "views is declared or absent").with("views", other.to_string())),
+    }
+}
+
+/// A switch in a query string: `true`/`1` on, `false`/`0` or empty (`all=`) off.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = String::deserialize(d)?;
+    match v.trim() {
+        "true" | "1" => Ok(true),
+        "" | "false" | "0" => Ok(false),
+        other => Err(serde::de::Error::custom(format!("{other} is not true or false"))),
+    }
+}
+
+/// `GET /v1/objects/{id}/default-views?all=&aspect=`: the default views of one object; an object
+/// the caller may not read is `404 object.not_found`.
+async fn default_views_one(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<DefaultViewQuery>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views_as(&r.ctx, &[id], q.all, q.aspect.as_deref(), &r.lang, declared_views(q.views.as_deref())?).await?;
+    let Some(o) = v.objects.into_iter().next() else {
+        return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()).into());
+    };
+    let mut resp = Json(json!({"id": o.id, "entries": o.entries})).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct DefaultViewsBody {
+    ids: Vec<Uuid>,
+    #[serde(default)]
+    all: bool,
+    aspect: Option<String>,
+    views: Option<String>,
+}
+
+/// `POST /v1/objects/default-views {"ids", "all"?, "aspect"?, "views"?}`: the default views of at most 200
+/// objects, in the order asked; reads only.
+async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<DefaultViewsBody>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let v = s.default_views_as(&r.ctx, &b.ids, b.all, b.aspect.as_deref(), &r.lang, declared_views(b.views.as_deref())?).await?;
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    content_language(&mut resp, &r.lang);
+    Ok(resp)
 }
 
 async fn update(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>, Json(b): Json<UpdateBody>) -> R<Json<Value>> {
@@ -958,9 +1231,9 @@ async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Qu
     Ok(resp)
 }
 
-async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>) -> R<Response> {
+async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid, String)>, Query(p): Query<Page>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) = s.ends_page(&r.ctx, id, &end, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end): unreadable targets are left out after paging, so a short page is not the end
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -970,27 +1243,26 @@ async fn ends(State(s): State<Store>, h: HeaderMap, Path((id, end)): Path<(Uuid,
     Ok(resp)
 }
 
+/// `?tenant=` on the content route: the caller's own tenant, or one in the scope of a caller with
+/// the right `backup`.
 #[derive(Deserialize, Default)]
-struct ContentQuery {
-    /// The version (`_version` of the object, or the transaction of a content row).
-    at: Option<i64>,
-    /// A tenant: the caller's own, or one in the scope of a caller with the right `backup`.
+struct TenantQuery {
     tenant: Option<String>,
 }
 
-async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<ContentQuery>) -> R<Response> {
+async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>, Query(tq): Query<TenantQuery>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    if let Some(t) = q.tenant.as_deref() {
+    if let Some(t) = tq.tenant.as_deref() {
         let not_found = || ApiError::from(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         let t = Uuid::parse_str(t).map_err(|_| not_found())?;
-        if let Some(resp) = backup::content(&s, &h, &r.ctx, id, t, q.at).await? {
+        if let Some(resp) = backup::content(&s, &h, &r.ctx, id, t, at.at).await? {
             return Ok(resp);
         }
         if t != r.ctx.tenant {
             return Err(not_found());
         }
     }
-    let info = s.content_info_at(&r.ctx, id, q.at).await?;
+    let info = s.content_info_at(&r.ctx, id, at.at, at.via()?).await?;
     files::stream(&h, info, true).await
 }
 
@@ -1008,9 +1280,9 @@ async fn put_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>,
     Ok(resp)
 }
 
-async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>) -> R<Response> {
+async fn get_text(State(s): State<Store>, h: HeaderMap, Path((id, tt)): Path<(Uuid, String)>, Query(at): Query<At>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (content, media) = s.get_text(&r.ctx, id, &tt).await?;
+    let (content, media) = s.get_text_at(&r.ctx, id, &tt, at.at, at.via()?).await?;
     // a name for saving it: `<id>.<text type>.md`
     let name = format!("{id}.{}.md", tt.replace([':', '/'], "-"));
     let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, format!("{media}; charset=utf-8")), (header::CONTENT_DISPOSITION, files::content_disposition("inline", &name))], content).into_response();
@@ -1222,6 +1494,42 @@ async fn worker_package(State(m): State<Mods>, h: HeaderMap, Path(name): Path<St
 struct RotateBody {
     #[serde(default)]
     ttl: Option<i64>,
+}
+
+/// `GET /v1/registry`: what the operator offers, for every signed-in caller.
+async fn registry_offered(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.registry_offered(&r.ctx).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct InstallBody {
+    name: String,
+    version: Option<String>,
+}
+
+/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
+async fn install_create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InstallBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
+}
+
+/// `GET /v1/installs`: the tenant's installs.
+async fn installs(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.installs(&r.ctx).await?))
+}
+
+/// `GET /v1/installs/{id}`.
+async fn install_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_get(&r.ctx, &id).await?))
+}
+
+/// `DELETE /v1/installs/{id}`: take an install back while it is not active.
+async fn install_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.install_delete(&r.ctx, &id).await?))
 }
 
 async fn drone_rotate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, b: Option<Json<RotateBody>>) -> R<Json<Value>> {
@@ -1494,7 +1802,8 @@ async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let mut v = serde_json::to_value(s.get_object(&r.ctx, r.ctx.me(), None, &r.lang).await?).unwrap_or_default();
     let name = s.tenant_name(r.ctx.tenant).await?;
     if let Some(o) = v.as_object_mut() {
-        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
+        let since = if r.ctx.development { s.development_since(r.ctx.tenant).await? } else { None };
+        o.insert("_tenant".into(), json!({ "id": r.ctx.tenant, "name": name, "development": r.ctx.development, "developmentSince": since, "timeZone": r.ctx.time_zone, "effectiveTimeZone": s.zone_of(&r.ctx).label() }));
     }
     Ok(Json(v))
 }
@@ -1510,6 +1819,84 @@ async fn set_time_zone(State(s): State<Store>, h: HeaderMap, Json(body): Json<Va
     };
     let set = s.set_time_zone(&r.ctx, zone.as_deref()).await?;
     Ok(Json(json!({ "timeZone": set })))
+}
+
+/// `PUT /v1/tenant/search-configs {"configs": ["simple", "german_compound"] | null}`: the text
+/// search configurations of the tenant (tenant administrators only); the index is rebuilt with
+/// them in the background.
+async fn set_search_configs(State(s): State<Store>, h: HeaderMap, Json(body): Json<Value>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let list = match body.get("configs") {
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_str().map(String::from).ok_or(())).collect::<std::result::Result<Vec<_>, ()>>().map_err(|_| BaseError::invalid("search.bad_configs", "configs is a list of names"))?),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(BaseError::invalid("search.bad_configs", "configs is a list of names or null").hint("send {\"configs\": [\"simple\", \"german_compound\"]}").into()),
+    };
+    let set = s.set_search_configs(&r.ctx, list).await?;
+    let (used, warnings) = s.effective_configs(&set);
+    Ok(Json(json!({ "configs": set, "used": used, "warnings": warnings })))
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    types: Option<String>,
+    room: Option<String>,
+    #[serde(rename = "where")]
+    where_: Option<String>,
+    cfg: Option<String>,
+    limit: Option<i64>,
+    after: Option<String>,
+    #[serde(default)]
+    prefix: bool,
+    #[serde(default)]
+    all: bool,
+    /// `declared`: the hits' default views without view providers.
+    views: Option<String>,
+}
+
+/// `GET /v1/search?q=…`: full-text search over the objects the caller may read, best first; the
+/// marker of the next page comes in `I3cm-Next`.
+async fn search(State(s): State<Store>, h: HeaderMap, Query(p): Query<SearchParams>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let room = match p.room.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        None => None,
+        Some(x) => Some(Uuid::parse_str(x).map_err(|_| BaseError::invalid("object.bad_id", "room is not a UUID").with("room", x.to_string()))?),
+    };
+    let q = i3cm_store::search::SearchQuery {
+        q: p.q.unwrap_or_default(),
+        types: p.types.as_deref().map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
+        room,
+        where_: p.where_,
+        cfg: p.cfg,
+        limit: p.limit.unwrap_or(20),
+        after: p.after,
+        prefix: p.prefix,
+        all: p.all,
+        views: true,
+        declared: declared_views(p.views.as_deref())?,
+    };
+    if !(1..=100).contains(&q.limit) {
+        return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 100").with("limit", q.limit).into());
+    }
+    let res = s.search(&r.ctx, &q, &r.lang).await?;
+    let mut resp = Json(res.body).into_response();
+    content_language(&mut resp, &r.lang);
+    if let Some(n) = res.next.and_then(|n| axum::http::HeaderValue::from_str(&n).ok()) {
+        resp.headers_mut().insert("i3cm-next", n);
+    }
+    Ok(resp)
+}
+
+/// A QR code as SVG for a text or a SEPA credit transfer (`{"girocode": {...}}`, EPC069-12).
+/// Any signed-in caller; nothing of the tenant is read or written, so it answers while the
+/// tenant still syncs. The SVG holds only paths drawn by the encoder, never text of the caller.
+async fn qr(State(s): State<Store>, h: HeaderMap, body: Bytes) -> R<Response> {
+    auth_describe(&s, &h).await?;
+    let body = std::str::from_utf8(&body).map_err(|_| BaseError::invalid("qr.bad_request", "the body is not UTF-8"))?;
+    let q = i3cm_core::qr::render(&i3cm_core::qr::parse_request(body)?)?;
+    let mut resp = ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], q.svg).into_response();
+    files::untrusted(resp.headers_mut());
+    Ok(resp)
 }
 
 async fn my_groups(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
@@ -1532,10 +1919,35 @@ async fn room_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
     Ok(Json(serde_json::to_value(s.room_children(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
 }
 
-async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Json<Value>> {
+async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let v = s.room_objects(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
-    Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+    let (v, next) = s.room_objects_page(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
+    // real end), as for the ends of an object
+    let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
+    if let Some(n) = next {
+        resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct ParkQuery {
+    after: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+/// A page of the objects in a module's park room, for a tenant administrator; recorded.
+async fn park_objects(State(s): State<Store>, h: HeaderMap, Path(module): Path<String>, Query(q): Query<ParkQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let page = s.park_objects(&r.ctx, &module, q.after, q.limit.unwrap_or(100).clamp(1, 1000), &r.lang).await?;
+    Ok(Json(serde_json::to_value(page).unwrap_or_default()))
+}
+
+/// One object of a module's park room, for a tenant administrator; recorded.
+async fn park_object(State(s): State<Store>, h: HeaderMap, Path((module, id)): Path<(String, Uuid)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(serde_json::to_value(s.park_object(&r.ctx, &module, id, &r.lang).await?).unwrap_or_default()))
 }
 
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
@@ -1603,7 +2015,7 @@ async fn profiles(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
 
 async fn assign(State(s): State<Store>, h: HeaderMap, Json(b): Json<AssignBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let id = s.assign_in(&r.ctx, &b.profile, b.carrier, b.room).await?;
+    let id = s.assign_masked(&r.ctx, &b.profile, b.carrier, b.room, b.mask.as_deref()).await?;
     Ok(Json(json!({"id": id})))
 }
 
@@ -1747,7 +2159,8 @@ async fn aspect_function(State(m): State<Mods>, h: HeaderMap, Path(a): Path<Stri
         ctx.order.idem = Some(k.clone());
     }
     let (module, name) = (module.to_string(), name.to_string());
-    files::idem_run(m.store.clone(), r.ctx, idem, async move {
+    let secret = rt.secret_result(&module, &name);
+    files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
         match rt.run_op(&ctx, &module, &name, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &module, &name, &params, Some("api")).await,
             other => other,

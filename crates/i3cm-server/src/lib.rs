@@ -71,7 +71,21 @@ impl EmbeddedDb {
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());
         let mut pg = PostgreSQL::new(s);
-        pg.setup().await.context("embedded PostgreSQL setup")?;
+        // The first setup on a machine downloads PostgreSQL through the GitHub API, which
+        // throttles shared addresses now and then (403, 504); a few waits get past that. Only
+        // failed requests (their message names the url) are tried again, at most 150 s in all.
+        let mut wait = std::time::Duration::from_secs(10);
+        for attempt in 1.. {
+            match pg.setup().await {
+                Ok(()) => break,
+                Err(e) if attempt < 5 && e.to_string().contains("for url") => {
+                    tracing::warn!("embedded PostgreSQL download failed (attempt {attempt}), retrying in {}s: {e}", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+                Err(e) => return Err(e).context("embedded PostgreSQL setup"),
+            }
+        }
         pg.start().await.context("embedded PostgreSQL start")?;
         Ok(EmbeddedDb { pg })
     }
@@ -97,7 +111,10 @@ pub async fn connect(url: &str, catalog: &Path, pool: usize) -> Result<Store> {
 /// Connect with the base catalog plus the module parts installed in `modules_dir`.
 pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>, pool: usize) -> Result<Store> {
     let model = install::load_model(catalog, modules_dir)?;
-    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    Store::connect(url, model, pool).await.map_err(|e| {
+        let detail = format!("{:?}", e.params);
+        anyhow::Error::new(e).context(detail)
+    })
 }
 
 /// Connect for serving: the module parts are checked one by one (guardian profiles only from
@@ -109,7 +126,10 @@ pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bund
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
     model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
-    Store::connect(url, model, pool).await.map_err(|e| anyhow::anyhow!("{}: {} {:?}", e.error_id, e.description, e.params))
+    Store::connect(url, model, pool).await.map_err(|e| {
+        let detail = format!("{:?}", e.params);
+        anyhow::Error::new(e).context(detail)
+    })
 }
 
 /// Serve the API; returns the bound address and the server task.
@@ -164,6 +184,16 @@ pub struct Operator {
     pub registry: Option<String>,
     /// Keys and whether unsigned packages are accepted ([`install::Trust::from_env`]).
     pub trust: install::Trust,
+    /// Read the trust from the instance's settings at every installation instead of `trust`: a
+    /// changed `I3CM_TRUSTED_KEYS_FILE` is in force without a restart.
+    pub reload_trust: bool,
+}
+
+impl Operator {
+    /// The trust an installation is checked with now.
+    pub fn trust_now(&self) -> Result<install::Trust> {
+        if self.reload_trust { install::Trust::from_env(&[]) } else { Ok(self.trust.clone()) }
+    }
 }
 
 /// `GET /v1/operator/registry`, `POST /v1/operator/modules/install` (`{"name", "version"?}` from
@@ -175,7 +205,7 @@ pub fn operator_router(op: Operator) -> axum::Router {
     use axum::Json;
     use serde_json::{json, Value};
     fn ok(op: &Operator, h: &HeaderMap) -> bool {
-        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
+        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
             // constant-time comparison of the root secret
             t.len() == op.token.len() && t.bytes().zip(op.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
         })
@@ -205,7 +235,16 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 }
                 let Some(src) = &op.registry else { return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into()) };
                 let Some(name) = b["name"].as_str() else { return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into()) };
-                match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &op.trust).await {
+                // the key file as it is now (changed keys hold without a restart)
+                let trust = match op.trust_now() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // the details (path, line) go to the log, not to the caller
+                        tracing::error!("trusted keys unreadable: {e:#}");
+                        return fail(StatusCode::INTERNAL_SERVER_ERROR, "operator.trust_unreadable", "the trusted keys of this instance cannot be read; see the server log".into());
+                    }
+                };
+                match install::install_from_registry_with(&op.db_url, &op.catalog, &op.modules_dir, src, name, b["version"].as_str(), &trust).await {
                     Ok(r) => {
                         // the note in the caller's language (Accept-Language), English otherwise
                         let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
@@ -228,8 +267,10 @@ pub fn operator_router(op: Operator) -> axum::Router {
 /// parts for good; recorded without content. `POST /v1/operator/gc-blobs`: remove unreferenced
 /// blobs. `POST /v1/operator/modules/sync` (`{"tenant"}` or no body for all tenants): repeat
 /// the module sync, lifecycle hooks included, in the background (`202` with a job id);
-/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result.
-/// `GET /v1/operator/ui/pages` lists the operator pages the loaded modules declare.
+/// `GET /v1/operator/modules/sync/{job}` tells its status and, once done, the result. These take
+/// the operator secret only; the routes a person with `base:operator` reaches as well
+/// (`/v1/operator/session`, `/v1/operator/tenants`, `/v1/operator/ui/pages`) are part of the API
+/// ([`i3cm_api::router_full`]).
 pub fn purge_router(token: String, store: Store) -> axum::Router {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -246,7 +287,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
     /// Jobs kept for their status; the oldest finished ones go first.
     const JOBS_KEPT: usize = 100;
     fn ok(st: &St, h: &HeaderMap) -> bool {
-        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| {
+        h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).is_some_and(|t| {
             t.len() == st.token.len() && t.bytes().zip(st.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
         })
     }
@@ -356,57 +397,6 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             }),
         )
         .route(
-            "/v1/operator/backup-scopes/{drone}",
-            get(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                if !ok(&st, &h) {
-                    return denied();
-                }
-                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
-                match st.store.backup_scope(t, drone).await {
-                    Ok(v) => (StatusCode::OK, Json(json!({"scope": v}))),
-                    Err(e) => fail(e),
-                }
-            })
-            .put(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>, Json(b): Json<Value>| async move {
-                if !ok(&st, &h) {
-                    return denied();
-                }
-                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
-                let all = b["allTenants"].as_bool().unwrap_or(false);
-                let tenants: Option<Vec<uuid::Uuid>> = match &b["tenants"] {
-                    Value::Null => Some(vec![]),
-                    Value::Array(a) => a.iter().map(|x| x.as_str().and_then(|x| uuid::Uuid::parse_str(x).ok())).collect(),
-                    _ => None,
-                };
-                let Some(tenants) = tenants else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenants must be a list of tenant ids")) };
-                match st.store.set_backup_scope(t, drone, Some((tenants, all)), "operator").await {
-                    Ok(v) => (StatusCode::OK, Json(v)),
-                    Err(e) => fail(e),
-                }
-            })
-            .delete(|State(st): State<St>, h: HeaderMap, axum::extract::Path(drone): axum::extract::Path<uuid::Uuid>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                if !ok(&st, &h) {
-                    return denied();
-                }
-                let Some(t) = q.get("tenant") else { return fail(i3cm_core::BaseError::invalid("operator.bad_request", "tenant (name of the drone's tenant) required")) };
-                match st.store.set_backup_scope(t, drone, None, "operator").await {
-                    Ok(v) => (StatusCode::OK, Json(v)),
-                    Err(e) => fail(e),
-                }
-            }),
-        )
-        .route(
-            "/v1/operator/ui/pages",
-            get(|State(st): State<St>, h: HeaderMap| async move {
-                if !ok(&st, &h) {
-                    return denied();
-                }
-                // the modules' operator pages, declared and listed only, titles in the caller's language
-                let lang = st.store.i18n.pick(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
-                (StatusCode::OK, Json(json!(i3cm_api::pages::operator_pages(&st.store.model, &st.store.i18n, &lang))))
-            }),
-        )
-        .route(
             "/v1/operator/gc-blobs",
             post(|State(st): State<St>, h: HeaderMap| async move {
                 if !ok(&st, &h) {
@@ -425,7 +415,7 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
 pub async fn serve_full(store: Store, rt: Option<i3cm_wasm::Runtime>, op: Option<Operator>, addr: SocketAddr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    let mut app = i3cm_api::router_with(store.clone(), rt);
+    let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));
     if let Some(op) = op {
         app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
     }

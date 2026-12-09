@@ -81,6 +81,13 @@ fn test_cat() -> Catalog {
     c.types.push(serde_json::from_value(receipt).unwrap());
     c.types.push(ty("t:Stamp", json!([at("ink", "string")]), &["t:Scan"]));
     c.types.push(ty("t:Page", json!([at("n", "int")]), &[]));
+    // a binder holds at most one sheet as its part
+    c.types.push(ty("t:Binder", json!([at("label", "string")]), &[]));
+    c.types.push(ty("t:Sheet", json!([at("n", "int")]), &[]));
+    // a type that brings an assignment along: attaching it must not make an object one
+    let mut granting: serde_json::Value = serde_json::to_value(ty("t:Granting", json!([at("note", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
+    granting["brings"] = json!(["base:Assignment"]);
+    c.types.push(serde_json::from_value(granting).unwrap());
     // a project with a room of its own and members; deadlines with a due date (today())
     c.types
         .push(ty("t:Project", json!([at("name", "string")]), &[]));
@@ -109,6 +116,8 @@ fn test_cat() -> Catalog {
     // pages are parts of a scan (deleted and moved with it)
     c.references.push(serde_json::from_value(json!({"name": "t:Page.scan", "holder": {"type": "t:Page", "end": "scan", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "pages", "min": 0, "max": null},
         "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
+    c.references.push(serde_json::from_value(json!({"name": "t:Sheet.binder", "holder": {"type": "t:Sheet", "end": "binder", "min": 0, "max": 1}, "target": {"type": "t:Binder", "end": "sheets", "min": 0, "max": 1},
+        "partOf": true, "ordered": false, "rightsRelevant": false})).unwrap());
     // a scan attached to another scan as its part (both with content: the part is guarded by an
     // office lock of the whole, but holds no lock of its own)
     c.references.push(serde_json::from_value(json!({"name": "t:Scan.attachedTo", "holder": {"type": "t:Scan", "end": "attachedTo", "min": 0, "max": 1}, "target": {"type": "t:Scan", "end": "attachments", "min": 0, "max": null},
@@ -124,7 +133,7 @@ fn test_cat() -> Catalog {
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
-            "name": "t", "requires": ["base"], "rooms": ["tsub"], "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
+            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
                         {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
@@ -169,7 +178,7 @@ fn test_cat() -> Catalog {
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
-                {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveNote"], "room": "root"}]},
+                {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read", "history"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
                 {"name": "t:team-writer", "rights": [{"sign": "+", "art": ["create", "write"], "types": ["t:Team"], "room": "root"}]},
                 {"name": "t:team-granter", "rights": [{"sign": "+", "art": ["write", "grant"], "types": ["t:Team"], "room": "root"}]},
@@ -209,7 +218,26 @@ fn test_cat() -> Catalog {
                 {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
+                // granting: a person who assigns in `tsub`, a carrier that does, everything but grant
+                {"name": "t:tsub-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["t:LeaveRequest"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "delete", "create"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:carrier-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
+                    {"sign": "+", "art": ["read", "remove", "place"], "types": ["t:LeaveRequest"], "room": "tsub"}]},
+                {"name": "t:member-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "tsub"},
+                    {"sign": "+", "art": ["read"], "types": ["base:Group"], "room": "tsub"}]},
+                {"name": "t:all-but-grant", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["*"], "room": "root"}]},
+                // no fixed room: acts only where it is assigned
+                {"name": "t:roomless-reader", "rights": [{"sign": "+", "art": ["read"], "types": ["t:LeaveRequest"]}]},
+                // makes scans and pages where it is assigned (create with sameRoomsAs, sameWholeAs)
+                {"name": "t:page-maker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Page", "t:Scan"]}]},
+                // the module's own work in its park room, and a block at the root
+                {"name": "t:park-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete", "place", "remove"], "types": ["t:LeaveRequest", "base:Room", "base:Group", "base:GroupMembership"], "room": "park"},
+                    {"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "park"}]},
+                {"name": "t:block-leave-root", "rights": [{"sign": "block", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
     ])).unwrap());
+    t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
+    t.carriers.push(serde_json::from_value(json!({"name": "t:parker", "profiles": ["t:park-keeper"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:keeper", "profiles": ["t:room-keeper"]})).unwrap());
     // a carrier with no profile of its own (gets rights through a group)
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
@@ -225,9 +253,13 @@ fn test_cat() -> Catalog {
     .unwrap();
     t.i18n.get_mut("en").unwrap().push_str("t-page-prefs = Preferences\nt-module-title = Test module\n");
     t.i18n.get_mut("de").unwrap().push_str("t-page-prefs = Einstellungen\n");
+    // a carrier of another module
+    if let Some(f) = c.modules.iter_mut().find(|m| m.name == "fibu") {
+        f.carriers.push(serde_json::from_value(json!({"name": "fibu:other", "profiles": []})).unwrap());
+    }
     // all modules active from the start, as before activation existed (0.6)
     for m in &mut c.modules {
-        m.mandatory = true;
+        m.mandatory = i3cm_core::catalog::Mandatory::Yes;
     }
     c
 }
@@ -593,6 +625,66 @@ async fn tenants_are_isolated() {
     assert_eq!(env1.admin.order(&o).await.unwrap_err().error_id(), Some("value.not_unique"));
 }
 
+/// `POST /v1/qr`: any signed-in caller gets SVG for a text or a transfer (GiroCode); bad input
+/// answers 400 with the field's error id; no token, no code; nothing is written.
+#[tokio::test]
+async fn qr_codes_as_svg() {
+    let env = env().await;
+    let (_, lea) = env.person("qrlea", &[]).await;
+    let url = format!("{}/v1/qr", env.admin.base_url());
+    let token = lea.token().to_string();
+    let post = |body: Value, token: Option<String>| {
+        let url = url.clone();
+        async move {
+            let mut r = reqwest::Client::new().post(url).json(&body);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            let r = r.send().await.unwrap();
+            let status = r.status().as_u16();
+            let headers = r.headers().clone();
+            (status, headers, r.text().await.unwrap())
+        }
+    };
+    let before = env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len();
+    let giro = json!({"girocode": {"bic": "BHBLDEHHXXX", "name": "Franz Mustermänn", "iban": "DE71 1102 2033 0123 4567 89", "amount": "12.30", "purpose": "GDDS", "reference": "RF18539007547034"}});
+    let (code, h, body) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(h["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-security-policy"], "sandbox");
+    assert!(body.contains("<svg") && body.ends_with("</svg>"), "{body}");
+    assert_eq!(body, i3cm_core::qr::render(&serde_json::from_value(giro.clone()).unwrap()).unwrap().svg, "the kernel's encoder");
+    let (code, _, again) = post(giro.clone(), Some(token.clone())).await;
+    assert_eq!((code, again), (200, body), "the same request, the same code");
+    let (code, _, text) = post(json!({"text": "https://example.org/invoice/4711", "ecLevel": "Q"}), Some(token.clone())).await;
+    assert_eq!(code, 200, "{text}");
+    for (req, id) in [
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456788"}}), "qr.bad_iban"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "amount": "0.001"}}), "qr.bad_amount"),
+        (json!({"girocode": {"name": "Franz", "iban": "DE71110220330123456789", "reference": "RF19539007547034"}}), "qr.bad_reference"),
+        (json!({"girocode": {"name": "", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+        (json!({"text": "a", "girocode": {"name": "Franz", "iban": "DE71110220330123456789"}}), "qr.bad_request"),
+        (json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_TEXT_BYTES + 1)}), "qr.too_large"),
+        (json!({"text": "x".repeat(1300), "ecLevel": "H"}), "qr.too_large"),
+        (json!({"girocode": {"name": "Franz\u{202E}", "iban": "DE71110220330123456789"}}), "qr.bad_name"),
+    ] {
+        let (code, _, body) = post(req.clone(), Some(token.clone())).await;
+        assert_eq!(code, 400, "{req}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_id"], id, "{req}: {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
+    }
+    let (code, _, body) = post(giro, None).await;
+    assert_eq!(code, 401, "{body}");
+    // a body over the request limit is refused before it is read
+    let huge = json!({"text": "x".repeat(i3cm_core::qr::MAX_QR_REQUEST_BYTES)});
+    let (code, _, body) = post(huge, Some(token.clone())).await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_id"], "request.too_large", "{body}");
+    assert_eq!(env.admin.list("base:Person", &ListQuery::default()).await.unwrap().len(), before, "nothing written");
+}
+
 /// `GET /v1/ui/pages` as one caller in one language: status, ETag and the list.
 async fn ui_pages(env: &Env, token: &str, lang: &str, etag: Option<&str>) -> (u16, String, Value) {
     let mut r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).bearer_auth(token).header("accept-language", lang);
@@ -776,14 +868,15 @@ async fn operator_lists_the_operator_pages() {
         modules_dir: data_dir(),
         registry: None,
         trust: i3cm_server::install::Trust::keys(&[]),
+        reload_trust: false,
     };
     let (addr, _t) = i3cm_server::serve_full(env.store.clone(), None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let http = reqwest::Client::new();
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("wrong").send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
-    // a tenant token is no operator secret
+    // a token of a tenant that is not the operator tenant opens no operator route
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth(&env.init.token).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.status().as_u16(), 404);
     let r = http.get(format!("http://{addr}/v1/operator/ui/pages")).bearer_auth("o".repeat(40)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
@@ -991,7 +1084,7 @@ async fn tokens_expire_and_are_revoked() {
     let exp = chrono::DateTime::parse_from_rfc3339(long.expires_at.as_deref().unwrap()).unwrap();
     assert!(exp < chrono::Utc::now() + chrono::Duration::days(91));
 
-    env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&t.id]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&t.id]).await.unwrap();
     let e = agent.me().await.unwrap_err();
     assert_eq!((e.status(), e.error_id()), (Some(401), Some("auth.expired_token")));
 
@@ -1525,7 +1618,11 @@ async fn unused_tokens_lapse() {
     let (p, cp) = env.person("idle", &[]).await;
     assert!(cp.me().await.is_ok());
     let c = env.store.client().await.unwrap();
-    c.execute("UPDATE token SET last_used = now() - interval '91 days' WHERE account=$1", &[&p]).await.unwrap();
+    c.execute(
+        "INSERT INTO token_use (tenant_id, object_id, last_used) SELECT tenant_id, object_id, now() - interval '91 days' FROM token_hash WHERE account=$1 AND kind='token' \
+         ON CONFLICT (tenant_id, object_id) DO UPDATE SET last_used=EXCLUDED.last_used",
+        &[&p],
+    ).await.unwrap();
     assert_eq!(cp.me().await.unwrap_err().error_id(), Some("auth.unused_token"));
 }
 
@@ -2822,7 +2919,7 @@ async fn invitations_are_redeemed_once() {
     assert_eq!((st, err(&v).as_str()), (401, "invitation.used"));
     // expired and revoked
     let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
-    env.store.client().await.unwrap().execute("UPDATE invitation SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_invitation SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()]).await.unwrap();
     assert_eq!(err(&redeem(&env, inv["secret"].as_str().unwrap(), &ip).await.2), "invitation.expired");
     let (_, inv) = invite(&env, &lea_token, None).await;
     let (st, _, _) = raw(&env, "DELETE", &format!("/v1/invitations/{}", inv["id"].as_str().unwrap()), None, Some(&lea_token), None, false, &ip).await;
@@ -2931,7 +3028,12 @@ async fn devices_are_listed_and_revoked() {
     let (_, h, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
     let d2 = set_cookie_token(&h);
     env.store.client().await.unwrap()
-        .execute("UPDATE token SET last_used = now() - interval '91 days', created_at = now() - interval '100 days' WHERE id=$1", &[&Uuid::parse_str(v["device"].as_str().unwrap()).unwrap()])
+        .batch_execute(&format!(
+            "INSERT INTO token_use (tenant_id, object_id, last_used) SELECT tenant_id, id, now() - interval '91 days' FROM object WHERE id='{0}' \
+             ON CONFLICT (tenant_id, object_id) DO UPDATE SET last_used=EXCLUDED.last_used; \
+             UPDATE object SET created_at = now() - interval '100 days' WHERE id='{0}'",
+            Uuid::parse_str(v["device"].as_str().unwrap()).unwrap()
+        ))
         .await.unwrap();
     let (st, _, v) = raw(&env, "GET", "/v1/me", None, None, Some(&d2), false, &ip).await;
     assert_eq!((st, v["error_id"].as_str()), (401, Some("auth.unused_token")));
@@ -2971,7 +3073,7 @@ async fn the_last_admin_keeps_a_way_in() {
     // an expired token of the administrator does not count
     let (st, _, t) = raw(&env, "POST", "/v1/tokens", Some(json!({"label": "old"})), None, Some(&device), true, &ip).await;
     assert_eq!(st, 200, "{t}");
-    env.store.client().await.unwrap().execute("UPDATE token SET expires_at = now() - interval '1 second' WHERE id=$1", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
+    env.store.client().await.unwrap().execute("UPDATE t_base_token SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL", &[&Uuid::parse_str(t["id"].as_str().unwrap()).unwrap()]).await.unwrap();
     last(&raw(&env, "DELETE", &format!("/v1/devices/{device_id}"), None, None, Some(&device), true, &ip).await.2);
     // nor the valid token of the deactivated administrator (bob, see above)
     // signing out needs the request header too (it revokes the device)
@@ -4478,4 +4580,996 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert!(r.headers().get("i3cm-next").is_none(), "the real end");
     let v: Value = r.json().await.unwrap();
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+}
+
+/// `GET /v1/rooms/{id}/objects` pages with `I3cm-Next` like the other lists.
+#[tokio::test]
+async fn room_objects_page_with_next() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let root = env.rooms["root"];
+    let mut ops = vec![json!({"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "paged"}}})];
+    for n in 0..3 {
+        ops.push(json!({"op": "create", "ref": format!("p{n}"), "room": "r", "types": {"t:Page": {"n": n}}}));
+    }
+    let v: Value = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap().json().await.unwrap();
+    let room = v["created"]["r"].as_str().unwrap().to_string();
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=2")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()), Some("2"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "{v}");
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=2&offset=2")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the real end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let r = http.get(format!("{base}/v1/rooms/{room}/objects?limit=3")).bearer_auth(&tok).send().await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "exactly one page");
+}
+
+/// `pathName` in the aspect API: the name in paths with collisions resolved exactly as the file
+/// system shows it, for children (also page by page), one entry and an index.
+#[tokio::test]
+async fn path_names_match_the_file_system() {
+    let env = env().await;
+    let de = env.admin.clone().with_lang("de");
+    let mut o = Order::new();
+    for k in ["a", "b", "c"] {
+        o.create(k, None, json!({"sample:Mail": {"receivedAt": "2026-11-25T10:00:00+01:00", "sender": "bob@example.org", "subject": "Plan"}}));
+    }
+    env.admin.order(&o).await.unwrap();
+    let out = de.tool_exec("/sample:mailbox/2026-11-25", &["ls", "."]).await.unwrap();
+    let mut listed: Vec<String> = out["stdout"].as_str().unwrap().lines().filter(|l| !l.ends_with(".md")).map(String::from).collect();
+    listed.sort();
+    assert_eq!(listed.len(), 3, "{out}");
+    assert!(listed.iter().any(|d| d.ends_with(" ~2")) && listed.iter().any(|d| d.ends_with(" ~3")), "{listed:?}");
+    let day = de.aspect_children("sample:mailbox", "").await.unwrap().into_iter().find(|n| n.name == "2026-11-25").unwrap();
+    assert_eq!(day.path_name.as_deref(), Some("2026-11-25"));
+    let kids = de.aspect_children("sample:mailbox", &day.node).await.unwrap();
+    let mut names: Vec<String> = kids.iter().map(|k| k.path_name.clone().expect("pathName")).collect();
+    names.sort();
+    assert_eq!(names, listed, "the names the file system shows");
+    assert!(kids.iter().all(|k| k.name == kids[0].name), "the plain names collide");
+    for (i, k) in kids.iter().enumerate() {
+        let page = de.aspect_children_page("sample:mailbox", &day.node, i as i64, 1).await.unwrap();
+        assert_eq!(page[0].path_name, k.path_name, "page {i}");
+        let e = de.aspect_entry("sample:mailbox", &k.node, None).await.unwrap();
+        assert_eq!(e.path_name, k.path_name, "entry");
+        let name = k.path_name.clone().unwrap();
+        let idx = de.aspect_index("sample:mailbox", &k.node, None).await.unwrap();
+        assert!(idx.contains(&format!("_pathName: \"{name}\"\n")), "{idx}");
+        assert_eq!(idx, de.aspect_index("sample:mailbox", &k.node, Some(&name)).await.unwrap(), "as the file system reads it");
+        assert_eq!(e.size, Some(idx.len() as u64), "the size of that index");
+    }
+}
+
+/// Parts of the same type nest at most four levels below the topmost whole of that type.
+#[tokio::test]
+async fn parts_of_the_same_type_nest_four_levels() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let mut o = Order::new();
+    for n in 0..5 {
+        o.create(&format!("s{n}"), Some(root), json!({"t:Scan": {"label": format!("s{n}")}}));
+    }
+    for n in 1..5 {
+        o.link("t:Scan.attachedTo", format!("s{n}").as_str(), format!("s{}", n - 1).as_str());
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let s4 = r.created["s4"];
+    // a fifth level is refused
+    let mut o = Order::new();
+    o.create("s5", Some(root), json!({"t:Scan": {"label": "s5"}}));
+    o.link("t:Scan.attachedTo", "s5", s4);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!((e.error_id(), e.status()), (Some("partOf.too_deep"), Some(409)), "{e:?}");
+    // so is a chain that would reach below the fourth level as a whole
+    let mut o = Order::new();
+    for n in 0..3 {
+        o.create(&format!("x{n}"), Some(root), json!({"t:Scan": {"label": format!("x{n}")}}));
+    }
+    o.link("t:Scan.attachedTo", "x1", "x0").link("t:Scan.attachedTo", "x2", "x1");
+    let x = env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Scan.attachedTo", x.created["x0"], r.created["s2"]);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("partOf.too_deep"), "levels 3 to 5");
+    let mut o = Order::new();
+    o.link("t:Scan.attachedTo", x.created["x0"], r.created["s1"]);
+    env.admin.order(&o).await.expect("levels 2 to 4");
+    // parts of another type do not count: a page of the deepest scan is fine
+    let mut o = Order::new();
+    o.create("p", Some(root), json!({"t:Page": {"n": 1}}));
+    o.link("t:Page.scan", "p", s4);
+    env.admin.order(&o).await.expect("a page in a scan at the fourth level");
+}
+
+/// Named filters of the catalog may follow references also when module code queries with them;
+/// free expressions keep the restriction.
+#[tokio::test]
+async fn named_filters_with_paths_in_module_queries() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("t", None, json!({"t:Team": {"name": "a"}}));
+    o.create("p", None, json!({"base:Person": {"firstName": "Tea", "lastName": "Team"}, "t:Staff": {}}));
+    o.link("t:Staff.team", "p", "t");
+    o.create("l", None, json!({"t:LeaveRequest": {"days": 3}}));
+    o.link("t:LeaveRequest.applicant", "l", "p");
+    o.create("other", None, json!({"t:LeaveRequest": {"days": 4}}));
+    env.admin.order(&o).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    for named in ["@team-a", "@t:team-a", " @team-a "] {
+        let (items, _) = env.store.query_in(&c, &ctx, "t:LeaveRequest", named, None, 50, "en").await.unwrap();
+        assert_eq!(items.len(), 1, "{named}");
+    }
+    for free in ["applicant.team.name = 'a'", "@team-a and days > 1", "not(@team-a)"] {
+        let e = env.store.query_in(&c, &ctx, "t:LeaveRequest", free, None, 50, "en").await.unwrap_err();
+        assert_eq!(e.error_id, "query.path_not_allowed", "{free}");
+    }
+}
+
+/// The view names the origin of each readable placement beside `rooms`.
+#[tokio::test]
+async fn placements_name_their_origin() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "ra"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "rb"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"},
+        {"op": "place", "id": "p", "room": "a"}
+    ]);
+    let v: Value = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap().json().await.unwrap();
+    let (a, b, p) = (v["created"]["a"].as_str().unwrap(), v["created"]["b"].as_str().unwrap(), v["created"]["p"].as_str().unwrap());
+    let view: Value = http.get(format!("{base}/v1/objects/{p}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let placements = view["placements"].as_array().unwrap();
+    assert!(placements.contains(&json!({"room": b, "origin": "own"})), "{view}");
+    assert!(placements.contains(&json!({"room": a, "origin": "own"})), "{view}");
+    assert!(placements.contains(&json!({"room": a, "origin": "whole"})), "{view}");
+    assert_eq!(placements.len(), 3, "{view}");
+    let rooms: Vec<&str> = view["rooms"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(rooms.len(), 2, "rooms stays, each room once: {view}");
+    // a reader who cannot read the rooms sees none of them
+    let (u, uc) = env.person("pageonly", &[]).await;
+    env.admin.assign("t:all-but-grant", u).await.unwrap();
+    let mine = uc.get_object(p.parse().unwrap(), None).await.unwrap();
+    assert_eq!(mine.placements.len(), 3, "a reader of rooms sees them all");
+    let (w, wc) = env.person("noroom", &[]).await;
+    env.admin.assign("t:scan-editor", w).await.unwrap();
+    let s = v["created"]["s"].as_str().unwrap().parse().unwrap();
+    let theirs = wc.get_object(s, None).await.unwrap();
+    assert!(theirs.rooms.is_empty() && theirs.placements.is_empty(), "no room readable: {:?}", theirs.placements);
+}
+
+/// `create` with `sameRoomsAs` and `sameWholeAs`: the rooms of its own and the whole of a model
+/// object, checked with the caller's rights and never named; `may` answers the same.
+#[tokio::test]
+async fn create_like_a_model_object() {
+    use i3cm_core::catalog::Art;
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "whole-room"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "work"}}},
+        {"op": "create", "ref": "c", "room": root, "types": {"base:Room": {"name": "other"}}},
+        {"op": "create", "ref": "d", "room": "b", "types": {"base:Room": {"name": "below-work"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "m", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "m", "to": "s"},
+        {"op": "create", "ref": "m2", "room": "b", "types": {"t:Page": {"n": 2}}},
+        {"op": "place", "id": "m2", "room": "c"},
+        {"op": "create", "ref": "lone", "room": "b", "types": {"t:Page": {"n": 3}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "lone", "to": "s"},
+        {"op": "remove", "id": "lone", "room": "b"}
+    ]);
+    let order = |tok: String, ops: Value| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = order(env.init.token.clone(), ops).await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (a, b, c, d, s, m, m2, lone) = (id("a"), id("b"), id("c"), id("d"), id("s"), id("m"), id("m2"), id("lone"));
+    let view = |x: &str| {
+        let (http, base, tok) = (http.clone(), base.clone(), env.init.token.clone());
+        let x = x.to_string();
+        async move { http.get(format!("{base}/v1/objects/{x}")).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    // the rooms of its own of the model, not those through its whole
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "types": {"t:Page": {"n": 10}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let n = view(r["created"]["n"].as_str().unwrap()).await;
+    assert_eq!(n["placements"], json!([{"room": b, "origin": "own"}]), "{n}");
+    // and the whole: the new page lies in the whole's room through it
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": m}, "sameWholeAs": m, "types": {"t:Page": {"n": 11}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let n2 = r["created"]["n"].as_str().unwrap().to_string();
+    let nv = view(&n2).await;
+    let pl = nv["placements"].as_array().unwrap();
+    assert!(pl.contains(&json!({"room": b, "origin": "own"})) && pl.contains(&json!({"room": a, "origin": "whole"})), "{nv}");
+    let pages: Value = http.get(format!("{base}/v1/objects/{s}/ends/pages")).bearer_auth(&env.init.token).send().await.unwrap().json().await.unwrap();
+    assert!(pages.as_array().unwrap().iter().any(|p| p["id"] == n2.as_str()), "{pages}");
+    // several rooms of its own: all of them
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m2, "types": {"t:Page": {"n": 12}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(view(r["created"]["n"].as_str().unwrap()).await["rooms"].as_array().map(Vec::len), Some(2));
+    // a model with no whole: no whole for the new object
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "room": root, "sameWholeAs": m2, "types": {"t:Page": {"n": 13}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    // no room of its own: the fallback, else create.no_rooms
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": lone, "types": {"t:Page": {"n": 14}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (409, Some("create.no_rooms")), "{r}");
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": lone, "fallback": c}, "types": {"t:Page": {"n": 14}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(view(r["created"]["n"].as_str().unwrap()).await["rooms"], json!([c]));
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "room": root, "sameRoomsAs": m, "types": {"t:Page": {"n": 15}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (400, Some("create.room_and_same_rooms")), "{r}");
+    // POST /v1/objects takes them as well
+    let r = http.post(format!("{base}/v1/objects")).bearer_auth(&env.init.token).json(&json!({"sameRoomsAs": m, "sameWholeAs": m, "types": {"t:Page": {"n": 16}}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    // a maker of pages and scans in `work` only
+    let (u, uc) = env.person("pagemaker", &[]).await;
+    env.admin.assign_in("t:page-maker", u, b.parse().unwrap()).await.unwrap();
+    let ut = uc.token().to_string();
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "types": {"t:Page": {"n": 20}}}])).await;
+    assert_eq!(code, 200, "in work: {r}");
+    // a room of the model where it may not create: refused, the room not named
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m2, "types": {"t:Page": {"n": 21}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("rights.denied")), "{r}");
+    assert!(!r.to_string().contains(&c), "the room is not named: {r}");
+    // the whole it may not write: refused, the whole not named
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": m, "sameWholeAs": m, "types": {"t:Page": {"n": 22}}}])).await;
+    assert_eq!(code, 404, "an unreadable whole is not found: {r}");
+    assert!(!r.to_string().contains(&s), "the whole is not named: {r}");
+    // a model it cannot read
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": lone, "types": {"t:Page": {"n": 23}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("object.not_found")), "{r}");
+
+    // may(model, "create@T"[, fallback]) answers as such an order would
+    let cl = env.store.client().await.unwrap();
+    let uctx = env.store.ctx(env.init.tenant, u).await.unwrap();
+    let actx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let may = |ctx: &i3cm_store::Ctx, x: &str, fallback: Option<&str>| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        let fallback: Option<Uuid> = fallback.map(|f| f.parse().unwrap());
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Page"), i3cm_store::CreateOn::Like(fallback)).await.unwrap() }
+    };
+    assert!(!may(&uctx, &m2, None).await, "no create in the model's other room");
+    assert!(may(&actx, &m, None).await, "the admin");
+    assert!(!may(&actx, &lone, None).await, "no room of its own, no fallback");
+    assert!(may(&actx, &lone, Some(&c)).await, "the fallback");
+    assert!(!may(&uctx, &m, None).await, "the whole is not writable for the maker");
+    // a model it cannot read: false; a room it cannot read: as the order would (create below work)
+    assert!(!may(&uctx, &lone, Some(&b)).await, "an unreadable model");
+    assert!(may(&uctx, &d, None).await, "a room below work, unreadable but writable");
+    assert!(!may(&uctx, &a, None).await, "a room without the right");
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "room": d, "types": {"t:Page": {"n": 24}}}])).await;
+    assert_eq!(code, 200, "the order agrees: {r}");
+    // a scan of its own in work as a model with a whole it may write
+    let (code, r) = order(ut.clone(), json!([
+        {"op": "create", "ref": "w", "room": b, "types": {"t:Scan": {"label": "mine"}}},
+        {"op": "create", "ref": "q", "room": b, "types": {"t:Page": {"n": 30}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "q", "to": "w"}])).await;
+    assert_eq!(code, 200, "{r}");
+    let q = r["created"]["q"].as_str().unwrap().to_string();
+    assert!(may(&uctx, &q, None).await, "rooms and whole of its own");
+    let (code, r) = order(ut.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": q, "sameWholeAs": q, "types": {"t:Page": {"n": 31}}}])).await;
+    assert_eq!(code, 200, "the order agrees: {r}");
+    // a deleted fallback room: the order says room.unknown, so may says false
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "g", "room": root, "types": {"base:Room": {"name": "gone"}}}])).await;
+    assert_eq!(code, 200, "{r}");
+    let gone = r["created"]["g"].as_str().unwrap().to_string();
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "delete", "id": gone}])).await;
+    assert_eq!(code, 200, "{r}");
+    assert!(!may(&actx, &lone, Some(&gone)).await, "a deleted fallback room");
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": lone, "fallback": gone}, "types": {"t:Page": {"n": 32}}}])).await;
+    assert_eq!((code, r["error_id"].as_str()), (404, Some("room.unknown")), "the order agrees: {r}");
+    // other keys beside `of` and `fallback` are refused
+    let (code, r) = order(env.init.token.clone(), json!([{"op": "create", "ref": "n", "sameRoomsAs": {"of": m, "fallbak": c}, "types": {"t:Page": {"n": 33}}}])).await;
+    assert_eq!(code, 400, "{r}");
+    // create@A+B beside an object means the same as for one type
+    let both = |ctx: &i3cm_store::Ctx, x: &str, on: i3cm_store::CreateOn| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on_with(&***cl, &ctx, x, Art::Create, Some("t:Scan+t:Stamp"), on).await.unwrap() }
+    };
+    assert!(both(&actx, &m, i3cm_store::CreateOn::Like(None)).await, "rooms and whole of the model");
+    assert!(!both(&actx, &lone, i3cm_store::CreateOn::Like(None)).await, "no room of its own");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Like(Some(c.parse().unwrap()))).await, "the fallback");
+    // components built against WIT 0.9.0 and older keep the old meaning: the rooms the object
+    // lies in, those through its whole included; a room only when it is readable
+    let old = |ctx: &i3cm_store::Ctx, x: &str| {
+        let (store, cl, ctx) = (&env.store, &cl, ctx.clone());
+        let x: Uuid = x.parse().unwrap();
+        async move { store.may_on(&***cl, &ctx, x, Art::Create, Some("t:Page")).await.unwrap() }
+    };
+    assert!(old(&actx, &lone).await, "in the whole's room, as before");
+    assert!(!old(&uctx, &d).await, "an unreadable room, as before");
+    assert!(old(&uctx, &m).await, "beside the model in work, no whole asked for");
+    assert!(both(&actx, &lone, i3cm_store::CreateOn::Places).await, "create@A+B as before");
+}
+
+/// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
+/// at the end of the order is reported without naming it.
+#[tokio::test]
+async fn create_like_a_model_object_keeps_the_whole_unnamed() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "binders"}}},
+        {"op": "create", "ref": "b", "room": "r", "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "s", "room": "r", "types": {"t:Sheet": {"n": 1}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s", "to": "b"},
+        {"op": "create", "ref": "w", "room": "r", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "m", "room": "r", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "m", "to": "w"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (r, b, s, m) = (id("r"), id("b"), id("s"), id("m"));
+    // the binder holds one sheet: a second one through sameWholeAs breaks its end
+    let (code, e) = post(json!([{"op": "create", "ref": "n", "sameRoomsAs": s, "sameWholeAs": s, "types": {"t:Sheet": {"n": 2}}}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("integrity.violated")), "{e}");
+    let text = e.to_string();
+    assert!(!text.contains(&b) && !text.contains(&r), "neither the whole nor the room is named: {e}");
+    assert_eq!(e["params"]["unnamed"], json!("1"), "{e}");
+    // sameWholeAs alone: created where a create without `room` is (the root room), in the
+    // whole's rooms through it
+    let (code, c) = post(json!([{"op": "create", "ref": "n", "sameWholeAs": m, "types": {"t:Page": {"n": 2}}}])).await;
+    assert_eq!(code, 200, "{c}");
+    let n = c["created"]["n"].as_str().unwrap();
+    let view: Value = http.get(format!("{base}/v1/objects/{n}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let pl = view["placements"].as_array().unwrap();
+    assert!(pl.contains(&json!({"room": root.to_string(), "origin": "own"})) && pl.contains(&json!({"room": r, "origin": "whole"})), "{view}");
+}
+
+/// `room_grant` agrees with a recomputation from the assignment objects.
+async fn grants_consistent(env: &Env, step: &str) {
+    let m = env.store.room_grant_mismatches(env.init.tenant).await.unwrap();
+    assert!(m.is_empty(), "room_grant after {step}: {m:?}");
+}
+
+/// Assignments are objects: `POST /v1/assignments` and an order creating a `base:Assignment` give
+/// the same; the derived rights stay in step on every way an assignment starts or ends (deleting
+/// it, its room, its group, its account; purging).
+#[tokio::test]
+async fn assignments_are_objects_and_room_grant_follows_every_write_path() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let (lea, _) = env.person("lea-asg", &[]).await;
+    // the shorthand and the order
+    let a1 = env.admin.assign_in("t:read-persons", lea, tsub).await.unwrap();
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:read-leave"}}));
+    o.link("base:Assignment.holder", "a", lea);
+    let a2 = env.admin.order(&o).await.unwrap().created["a"];
+    let listed = env.admin.assignments(Some(lea)).await.unwrap();
+    for (id, profile) in [(a1, "t:read-persons"), (a2, "t:read-leave")] {
+        let e = listed.iter().find(|x| x["id"] == json!(id)).unwrap_or_else(|| panic!("{listed:?}"));
+        assert_eq!((e["profile"].as_str(), e["room"].clone(), e["profileRooms"].clone()), (Some(profile), json!(tsub), json!(false)), "{e}");
+    }
+    // the assignment is an object in its room
+    let v = env.admin.get_q_value(&format!("/objects/{a1}"), &[]).await.unwrap();
+    assert!(v.to_string().contains("base:Assignment"), "{v}");
+    grants_consistent(&env, "assign").await;
+    env.admin.unassign(a1).await.unwrap();
+    grants_consistent(&env, "unassign").await;
+    // a room ends with its assignments
+    let room = env.admin.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "asg-room"}}))).await.unwrap().created["r"];
+    let a3 = env.admin.assign_in("t:read-persons", lea, room).await.unwrap();
+    grants_consistent(&env, "assign in a room").await;
+    env.admin.order(Order::new().delete(room)).await.unwrap();
+    assert!(!env.admin.assignments(Some(lea)).await.unwrap().iter().any(|x| x["id"] == json!(a3)), "ended with its room");
+    grants_consistent(&env, "room deleted").await;
+    // a group ends with its memberships and assignments
+    let g = env.group("asg-group", None).await;
+    env.add_member(g, lea).await;
+    env.admin.assign("t:read-notes", g).await.unwrap();
+    env.admin.order(Order::new().delete(g)).await.unwrap();
+    assert!(env.admin.assignments(Some(g)).await.unwrap().is_empty());
+    grants_consistent(&env, "group deleted").await;
+    // an account ends with its assignments; purging leaves nothing behind
+    env.admin.order(Order::new().delete(lea)).await.unwrap();
+    assert!(env.admin.assignments(Some(lea)).await.unwrap().is_empty());
+    grants_consistent(&env, "account deleted").await;
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, lea, Some(&name), "test").await.unwrap();
+    grants_consistent(&env, "purge").await;
+    // a rebuild gives the same
+    env.store.rebuild_room_grant(env.init.tenant).await.unwrap();
+    grants_consistent(&env, "rebuild").await;
+}
+
+/// The limit for granting: only rights one holds oneself, reserved profiles only by an
+/// administrator or the module's carrier in the module's rooms, nothing changes an assignment,
+/// and write or delete never stand in for `grant`.
+#[tokio::test]
+async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let root = env.init.root_room;
+    let (target, _) = env.person("tom-target", &[]).await;
+    let (gid, granter) = env.person("gina-granter", &[]).await;
+    env.admin.assign("t:tsub-granter", gid).await.unwrap();
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    // a right the granter lacks at the room: beyond its own
+    assert_eq!(code(granter.assign_in("t:read-persons", target, tsub).await.unwrap_err()), "grant.beyond_own");
+    // a profile with place: reserved, even where the granter holds every right of it
+    assert_eq!(code(granter.assign_in("t:leave-mover", target, tsub).await.unwrap_err()), "grant.reserved");
+    // installing for the whole tenant: only an administrator assigns it, and only at the root
+    assert_eq!(code(granter.assign_in("base:installer", gid, tsub).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(granter.assign_in("base:installer", target, tsub).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(env.admin.assign_in("base:installer", target, tsub).await.unwrap_err()), "grant.reserved");
+    // a profile without a fixed room, with rights the granter has there: allowed
+    let ok = granter.assign_in("t:roomless-reader", target, tsub).await.unwrap();
+    granter.unassign(ok).await.unwrap();
+    // outside the room it holds grant in: not allowed
+    assert_eq!(code(granter.assign_in("t:roomless-reader", target, root).await.unwrap_err()), "rights.denied");
+    // the module's carrier: the reserved profile in the module's room, never beyond its own
+    let carrier = env.store.module_carrier(env.init.tenant, "t", "t:granter").await.unwrap();
+    let tok = env.store.create_token_unchecked(env.init.tenant, carrier, Some(1)).await.unwrap().token;
+    let as_carrier = env.admin.with_token(&tok);
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:leave-mover"}}));
+    o.link("base:Assignment.holder", "a", target);
+    let moved = as_carrier.order(&o).await.unwrap().created["a"];
+    assert_eq!(code(as_carrier.assign_in("t:read-persons", target, tsub).await.unwrap_err()), "grant.beyond_own", "also for a carrier");
+    // profileRooms and the guardian profile only in the root
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:read-leave", "profileRooms": true}}));
+    o.link("base:Assignment.holder", "a", target);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "grant.reserved");
+    assert_eq!(code(env.admin.assign_in("base:admin", target, tsub).await.unwrap_err()), "grant.reserved");
+    // nothing of an assignment changes
+    assert_eq!(code(env.admin.order(Order::new().update(moved, json!({"base:Assignment": {"profile": "t:read-leave"}}))).await.unwrap_err()), "assignment.fixed");
+    assert_eq!(code(env.admin.order(Order::new().update(moved, json!({"base:Assignment": {"profileRooms": true}}))).await.unwrap_err()), "assignment.fixed");
+    let (other, _) = env.person("otto-other", &[]).await;
+    assert_eq!(code(env.admin.order(Order::new().link("base:Assignment.holder", moved, other)).await.unwrap_err()), "assignment.fixed");
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": moved.to_string(), "end": "holder"}));
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "assignment.fixed");
+    // write and delete on everything, but no grant: no assignment, membership or group changes
+    let (wid, writer) = env.person("walt-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    let g = env.group("no-grant-group", None).await;
+    env.add_member(g, target).await;
+    let membership = env.store.client().await.unwrap()
+        .query_one("SELECT m.a_id FROM r_base_groupmembership_member m WHERE m.tenant_id=$1 AND m.b_id=$2 AND m.valid_to IS NULL", &[&env.init.tenant, &target])
+        .await.unwrap().get::<_, Uuid>(0);
+    for id in [moved, membership, g] {
+        assert_eq!(code(writer.order(Order::new().delete(id)).await.unwrap_err()), "rights.denied", "{id}");
+    }
+    assert_eq!(code(writer.order(Order::new().update(g, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()), "rights.denied");
+    assert_eq!(code(writer.order(Order::new().create("g", None, json!({"base:Group": {"name": "new"}}))).await.unwrap_err()), "rights.denied");
+    // deleting a room ends its assignments with the same limits: a block there stops the granter
+    let room = granter.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "blocked-room"}}))).await.unwrap().created["r"];
+    env.admin.assign_in("t:block-person", target, room).await.unwrap();
+    assert_eq!(code(granter.order(Order::new().delete(room)).await.unwrap_err()), "grant.reserved");
+    granter.order(Order::new().delete(moved)).await.unwrap_err();
+    env.admin.order(Order::new().delete(room)).await.unwrap();
+    grants_consistent(&env, "limits").await;
+}
+
+/// A membership gives its member what its group holds: adding one or taking one out is held to
+/// the limits of granting for every assignment of the group and of the groups above it, also when
+/// a deleted group ends it; group and member of a membership never change.
+#[tokio::test]
+async fn memberships_are_limited_like_assignments() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let (mia, as_mia) = env.person("mia-member", &[]).await;
+    env.admin.assign("t:member-granter", mia).await.unwrap();
+    let group = |name: &'static str| {
+        let env = &env;
+        async move { env.admin.order(Order::new().create("g", Some(tsub), json!({"base:Group": {"name": name}}))).await.unwrap().created["g"] }
+    };
+    // a membership in the room of its group
+    let join = |cl: &Client, g: Uuid, member: Uuid| {
+        let mut o = Order::new();
+        o.create("m", Some(tsub), json!({"base:GroupMembership": {}}));
+        o.link("base:GroupMembership.group", "m", g).link("base:GroupMembership.member", "m", member);
+        let cl = cl.clone();
+        async move { cl.order(&o).await.map(|r| r.created["m"]) }
+    };
+    let (plain, strong, upper, lower, blocked, sub) = (group("plain").await, group("strong").await, group("upper").await, group("lower").await, group("blocked").await, group("sub").await);
+    env.admin.assign_in("t:delete-leave", strong, tsub).await.unwrap();
+    env.admin.assign_in("t:delete-leave", upper, tsub).await.unwrap();
+    env.admin.assign_in("t:block-person", blocked, tsub).await.unwrap();
+    join(&env.admin, upper, lower).await.unwrap();
+    join(&env.admin, upper, sub).await.unwrap();
+    // a group that gives nothing: in
+    let m = join(&as_mia, plain, mia).await.unwrap();
+    // a group whose assignment holds rights mia lacks, directly or through the group above it
+    assert_eq!(code(join(&as_mia, strong, mia).await.unwrap_err()), "grant.beyond_own");
+    assert_eq!(code(join(&as_mia, lower, mia).await.unwrap_err()), "grant.beyond_own");
+    // leaving a group with a block: reserved, like ending the block itself
+    let held = join(&env.admin, blocked, mia).await.unwrap();
+    assert_eq!(code(as_mia.order(Order::new().delete(held)).await.unwrap_err()), "grant.reserved");
+    // deleting a group ends its membership in the group above it: the same limits
+    assert_eq!(code(as_mia.order(Order::new().delete(sub)).await.unwrap_err()), "grant.beyond_own");
+    // group and member never change, not even for the administrator
+    assert_eq!(code(env.admin.order(Order::new().link("base:GroupMembership.group", m, strong)).await.unwrap_err()), "membership.fixed");
+    for end in ["group", "member"] {
+        let mut o = Order::new();
+        o.ops.push(json!({"op": "unlink", "id": m.to_string(), "end": end}));
+        assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "membership.fixed", "{end}");
+    }
+    // the administrator does all of it
+    join(&env.admin, strong, mia).await.unwrap();
+    env.admin.order(Order::new().delete(held)).await.unwrap();
+    env.admin.order(Order::new().delete(sub)).await.unwrap();
+    as_mia.order(Order::new().delete(m)).await.unwrap();
+    grants_consistent(&env, "memberships").await;
+}
+
+/// The limits of granting hold whatever way an object becomes an assignment: a type that brings
+/// one along neither creates nor attaches one, a new assignment does not change in its own order,
+/// and a second holder link is refused cleanly.
+#[tokio::test]
+async fn an_assignment_has_one_way_in() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let (target, _) = env.person("tim-target", &[]).await;
+    let (other, _) = env.person("olga-other", &[]).await;
+    let (gid, granter) = env.person("gus-granter", &[]).await;
+    env.admin.assign("t:tsub-granter", gid).await.unwrap();
+    // created with an allowed profile, changed in the same order to one beyond the granter's own
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:roomless-reader"}}));
+    o.update("a", json!({"base:Assignment": {"profile": "t:read-persons"}}));
+    o.link("base:Assignment.holder", "a", target);
+    assert_eq!(code(granter.order(&o).await.unwrap_err()), "assignment.fixed");
+    // a type that brings an assignment: not created, not attached
+    let e = env.admin.order(Order::new().create("x", Some(tsub), json!({"t:Granting": {"note": "x"}}))).await.unwrap_err();
+    assert_eq!(code(e), "assignment.alone");
+    let lr = env.admin.order(Order::new().create("l", Some(tsub), json!({"t:LeaveRequest": {"days": 1}}))).await.unwrap().created["l"];
+    assert_eq!(code(env.admin.order(Order::new().attach(lr, "t:Granting", json!({"note": "x"}))).await.unwrap_err()), "assignment.fixed");
+    let mut o = Order::new();
+    o.create("l", Some(tsub), json!({"t:LeaveRequest": {"days": 1}}));
+    o.attach("l", "t:Granting", json!({"note": "x"}));
+    o.update("l", json!({"base:Assignment": {"profile": "base:admin"}}));
+    o.link("base:Assignment.holder", "l", target);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "assignment.fixed");
+    // one holder
+    let mut o = Order::new();
+    o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:read-persons"}}));
+    o.link("base:Assignment.holder", "a", target).link("base:Assignment.holder", "a", other);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(code(e), "integrity.violated");
+    assert!(!env.admin.assignments(Some(target)).await.unwrap().iter().any(|x| x["profile"] == json!("t:read-persons")));
+    grants_consistent(&env, "one way in").await;
+}
+
+/// An assignment row of an earlier version becomes a base:Assignment object with the same id at
+/// the next start, and its rights act through room_grant.
+#[tokio::test]
+async fn assignments_of_an_earlier_version_become_objects() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let (lea, _) = env.person("lea-old", &[]).await;
+    let (old_at, old_root) = (Uuid::new_v4(), Uuid::new_v4());
+    let c = env.store.client().await.unwrap();
+    let txn: i64 = c.query_one("SELECT max(valid_from) FROM object_state WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap().get(0);
+    c.execute(
+        "INSERT INTO assignment (tenant_id, id, profile, carrier, room_id, valid_from) VALUES ($1,$2,'t:read-persons',$3,$4,$5), ($1,$6,'t:read-persons',$3,NULL,$5)",
+        &[&env.init.tenant, &old_at, &lea, &tsub, &txn, &old_root],
+    )
+    .await
+    .unwrap();
+    c.execute("DELETE FROM kern_migration WHERE name='assignment-objects'", &[]).await.unwrap();
+    // the next start migrates
+    let store = Store::connect(&db_url(), test_model(), 4).await.unwrap();
+    let rows = c
+        .query("SELECT assignment_id, room_id, profile_rooms FROM room_grant WHERE tenant_id=$1 AND holder=$2 ORDER BY profile_rooms", &[&env.init.tenant, &lea])
+        .await
+        .unwrap();
+    let got: Vec<(Uuid, Uuid, bool)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    assert_eq!(got, vec![(old_at, tsub, false), (old_root, env.init.root_room, true)]);
+    for id in [old_at, old_root] {
+        let types: i64 = c.query_one("SELECT count(*) FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name='base:Assignment' AND valid_to IS NULL", &[&env.init.tenant, &id]).await.unwrap().get(0);
+        assert_eq!(types, 1);
+    }
+    assert!(store.room_grant_mismatches(env.init.tenant).await.unwrap().is_empty());
+    // and they end like any other assignment
+    env.admin.unassign(old_at).await.unwrap();
+    grants_consistent(&env, "unassign of a migrated assignment").await;
+}
+
+/// Park rooms: only the module's carrier writes there (not the administrator, the guardian role,
+/// a carrier of another module or a right at the root), only the declared types, nothing crosses
+/// the boundary; assignments there are the module sync's; the administrator reads through
+/// `GET /v1/park/…`, recorded once per look and limited per minute.
+#[tokio::test]
+async fn park_rooms_are_the_modules_own() {
+    let env = env().await;
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let tsub = env.rooms["tsub"];
+    let c = env.store.client().await.unwrap();
+    let key = |k: &'static str| {
+        let c = &c;
+        let tenant = env.init.tenant;
+        async move { c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&tenant, &k]).await.unwrap().get::<_, Uuid>(0) }
+    };
+    let (park, drafts) = (key("t:park").await, key("t:park/drafts").await);
+    // a park room lies nowhere: it is not under the root
+    let up: i64 = c.query_one("SELECT count(*) FROM room_anc WHERE tenant_id=$1 AND room_id=$2", &[&env.init.tenant, &park]).await.unwrap().get(0);
+    assert_eq!(up, 1);
+    let below: i64 = c.query_one("SELECT count(*) FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&env.init.tenant, &drafts, &park]).await.unwrap().get(0);
+    assert_eq!(below, 1, "declared park rooms lie below the park room");
+    // the module's carrier writes there
+    let as_carrier = |name: &'static str, module: &'static str| {
+        let env = &env;
+        async move {
+            let id = env.store.module_carrier(env.init.tenant, module, name).await.unwrap();
+            env.admin.with_token(&env.store.create_token_unchecked(env.init.tenant, id, Some(1)).await.unwrap().token)
+        }
+    };
+    let parker = as_carrier("t:parker", "t").await;
+    let lr = parker.order(Order::new().create("l", Some(drafts), json!({"t:LeaveRequest": {"days": 3}}))).await.unwrap().created["l"];
+    parker.order(Order::new().update(lr, json!({"t:LeaveRequest": {"days": 4}}))).await.unwrap();
+    let pg = parker.order(Order::new().create("g", Some(park), json!({"base:Group": {"name": "park-group"}}))).await.unwrap().created["g"];
+    parker.order(Order::new().create("r", Some(park), json!({"base:Room": {"name": "more"}}))).await.unwrap();
+    // only the declared types (and rooms, groups, memberships, assignments)
+    assert_eq!(code(parker.order(Order::new().create("p", Some(park), json!({"base:Person": {"lastName": "x"}}))).await.unwrap_err()), "park.type_not_allowed");
+    // nobody else: the administrator, a right on everything at the root, another module's carrier
+    let (wid, writer) = env.person("park-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    let other = as_carrier("fibu:other", "fibu").await;
+    for (who, cl) in [("admin", &env.admin), ("root writer", &writer), ("other carrier", &other)] {
+        for body in [json!({"t:LeaveRequest": {"days": 1}}), json!({"base:Room": {"name": "x"}}), json!({"base:Group": {"name": "x"}}), json!({"base:GroupMembership": {}})] {
+            assert_eq!(code(cl.order(Order::new().create("x", Some(park), body.clone())).await.unwrap_err()), "park.write_reserved", "{who} {body}");
+        }
+    }
+    // a membership in the tree for a group in the park room: the administrator does not see it
+    let mut o = Order::new();
+    o.create("m", None, json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "m", pg);
+    o.link("base:GroupMembership.member", "m", wid);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "rights.denied");
+    // and the group itself is not written by anyone else
+    assert_eq!(code(env.admin.order(Order::new().update(pg, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()), "park.write_reserved");
+    // neither the guardian role nor a right at the root reads there through the object API
+    assert!(env.admin.get_object(lr, None).await.is_err());
+    assert!(writer.get_object(lr, None).await.is_err());
+    assert!(parker.get_object(lr, None).await.is_ok());
+    let found = env.admin.get_q_value("/types/t:LeaveRequest/objects", &[("limit", "1000")]).await.unwrap().to_string();
+    assert!(!found.contains(&lr.to_string()), "the guardian's list leaves the park room out");
+    // assignments at a park room are the module sync's
+    assert_eq!(code(env.admin.assign_in("t:read-leave", wid, park).await.unwrap_err()), "grant.reserved");
+    // no crossing of the boundary, either way
+    assert_eq!(code(parker.order(Order::new().place(lr, tsub)).await.unwrap_err()), "room.park_boundary");
+    assert_eq!(code(parker.order(Order::new().move_to(lr, tsub)).await.unwrap_err()), "room.park_boundary");
+    let tree_lr = env.admin.order(Order::new().create("l", Some(tsub), json!({"t:LeaveRequest": {"days": 1}}))).await.unwrap().created["l"];
+    assert_eq!(code(env.admin.order(Order::new().place(tree_lr, park)).await.unwrap_err()), "park.write_reserved");
+    // a block at the root reaches the park room too
+    let carrier = env.store.module_carrier(env.init.tenant, "t", "t:parker").await.unwrap();
+    let block = env.admin.assign("t:block-leave-root", carrier).await.unwrap();
+    assert!(parker.get_object(lr, None).await.is_err(), "blocked at the root, blocked in the park room");
+    env.admin.unassign(block).await.unwrap();
+    assert!(parker.get_object(lr, None).await.is_ok());
+    // the administrator's look: one audit line per look, further pages of a list count as one
+    let looks = || {
+        let c = &c;
+        let (tenant, admin) = (env.init.tenant, env.init.admin_account);
+        async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND identity=$2 AND action='park.read'", &[&tenant, &admin]).await.unwrap().get::<_, i64>(0) }
+    };
+    for i in 0..3 {
+        parker.order(Order::new().create("l", Some(park), json!({"t:LeaveRequest": {"days": i}}))).await.unwrap();
+    }
+    let mut page = env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap();
+    let mut calls = 1;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        seen.push(page["objects"][0]["id"].as_str().unwrap().to_string());
+        let after = page["next"].as_str().unwrap().to_string();
+        page = env.admin.get_q_value("/park/t/objects", &[("limit", "1"), ("after", &after)]).await.unwrap();
+        calls += 1;
+    }
+    assert_eq!(seen.len(), 4);
+    assert_eq!(looks().await, 1, "five pages, one look");
+    let one = env.admin.get_q_value(&format!("/park/t/objects/{lr}"), &[]).await.unwrap();
+    calls += 1;
+    assert_eq!(one["id"], json!(lr));
+    assert_eq!(looks().await, 2);
+    assert_eq!(code(writer.get_q_value("/park/t/objects", &[]).await.unwrap_err()), "rights.denied");
+    // at most sixty looks a minute
+    while calls < 60 {
+        env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap();
+        calls += 1;
+    }
+    assert_eq!(code(env.admin.get_q_value("/park/t/objects", &[("limit", "1")]).await.unwrap_err()), "park.rate");
+}
+
+/// The catalog of the test with module `t` activated by hand (not mandatory) in `version`; with
+/// `more` its profile `t:read-leave` has a second right.
+fn records_model(version: &str, more: bool) -> Model {
+    let mut c = test_cat();
+    let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
+    t.mandatory = i3cm_core::catalog::Mandatory::No;
+    t.version = Some(version.into());
+    if more {
+        let p = t.profiles.iter_mut().find(|p| p.name == "t:read-leave").unwrap();
+        p.rights.push(serde_json::from_value(json!({"sign": "+", "art": ["read"], "types": ["t:Team"], "room": "tsub"})).unwrap());
+    }
+    Model::new(c).unwrap()
+}
+
+/// Live objects of a record type in a tenant by their key attribute.
+async fn records_of(c: &tokio_postgres::Client, tenant: Uuid, table: &str, attr: &str) -> std::collections::BTreeMap<String, Uuid> {
+    c.query(
+        &format!(
+            "SELECT x.\"{attr}\", x.object_id FROM {table} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+             WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+        ),
+        &[&tenant],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+/// The targets of a reference held by `holder`.
+async fn targets(c: &tokio_postgres::Client, tenant: Uuid, table: &str, holder: Uuid) -> Vec<Uuid> {
+    c.query(&format!("SELECT b_id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &holder]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// Everything as an object, part 1: activating a module writes base:Module, base:Profile and
+/// base:Registered (base and the mandatory modules have theirs from the start); only the module
+/// sync writes them (`base.managed`); the tenant administrator reads them through the object API;
+/// a sync writes what is missing and nothing more; an upgrade brings the same objects to the new
+/// package.
+#[tokio::test]
+async fn modules_profiles_and_registered_rooms_are_objects() {
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    let env = env_with(Store::connect(&db_url(), records_model("1.0.0", false), 16).await.unwrap().with_files(&data_dir()).unwrap()).await;
+    let tenant = env.init.tenant;
+    let name = env.store.tenant_name(tenant).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let room = |k: &'static str| {
+        let c = &c;
+        async move { c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name=$2", &[&tenant, &k]).await.unwrap().get::<_, Uuid>(0) }
+    };
+    // base and the mandatory modules have their records from the start, in the park room of base
+    let modules = records_of(&c, tenant, "t_base_module", "name").await;
+    assert!(modules.contains_key("base") && modules.contains_key("fibu"), "{modules:?}");
+    assert!(!modules.contains_key("t"), "t is not active yet");
+    let base_park = room("base:park").await;
+    let lies: Uuid = c.query_one("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &modules["base"]]).await.unwrap().get(0);
+    assert_eq!(lies, base_park);
+    let profiles = records_of(&c, tenant, "t_base_profile", "name").await;
+    assert!(profiles.contains_key("base:admin"));
+
+    // activation writes the module, its profiles and what it registered
+    env.admin.post_value("/modules/t/activate", &json!({})).await.unwrap();
+    let modules = records_of(&c, tenant, "t_base_module", "name").await;
+    let t = modules["t"];
+    let v = env.admin.get_object(t, None).await.unwrap();
+    assert_eq!(v.attr("name"), Some(&json!("t")));
+    assert_eq!(v.attr("version"), Some(&json!("1.0.0")));
+    assert_eq!(v.attr("mandatory"), Some(&json!(false)));
+    assert!(v.attr("rulesHash").is_none_or(Value::is_null), "no rules, no hash: {v:?}");
+    let (t_park, tsub, drafts) = (room("t:park").await, room("tsub").await, room("t:park/drafts").await);
+    assert_eq!(targets(&c, tenant, "r_base_module_park", t).await, vec![t_park]);
+    let profiles = records_of(&c, tenant, "t_base_profile", "name").await;
+    let read_leave = profiles["t:read-leave"];
+    assert_eq!(targets(&c, tenant, "r_base_profile_module", read_leave).await, vec![t]);
+    let p = env.admin.get_object(read_leave, None).await.unwrap();
+    assert_eq!(p.attr("rights"), Some(&json!([{"sign": "+", "arts": "read", "types": "t:LeaveRequest", "room": "root"}])));
+    let registered = records_of(&c, tenant, "t_base_registered", "key").await;
+    let parker = env.store.module_carrier(tenant, "t", "t:parker").await.unwrap();
+    for (key, id) in [("t:tsub", tsub), ("t:park/drafts", drafts), ("t:parker", parker)] {
+        assert_eq!(registered.get(key), Some(&id), "{key}: {registered:?}");
+        assert_eq!(targets(&c, tenant, "r_base_registered_module", id).await, vec![t], "{key}");
+    }
+    // a park room carries no mark: base:Module.park names it
+    assert!(!registered.contains_key("t:park") && !registered.contains_key("base:park"), "{registered:?}");
+    let marked: i64 = c
+        .query_one("SELECT count(*) FROM t_base_registered WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL", &[&tenant, &vec![t_park, base_park]])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marked, 0);
+    let r = env.admin.get_object(tsub, None).await.unwrap();
+    assert!(r.has_type("base:Registered") && r.attr("key") == Some(&json!("t:tsub")), "{r:?}");
+    grants_consistent(&env, "activation").await;
+
+    // the administrator lists them through the object API; others do not read them
+    let listed: Vec<Uuid> = env.admin.list("base:Profile", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&read_leave) && listed.contains(&profiles["base:admin"]), "{listed:?}");
+    let listed: Vec<Uuid> = env.admin.list("base:Module", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&t) && listed.contains(&modules["base"]));
+    // base:Registered: on rooms and carriers in the tree through list and read alike; on a room in
+    // another module's park room neither, only through the recorded look
+    let listed: Vec<Uuid> = env.admin.list("base:Registered", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().map(|s| s.id).collect();
+    assert!(listed.contains(&tsub) && listed.contains(&parker), "{listed:?}");
+    assert!(!listed.contains(&drafts), "{listed:?}");
+    assert!(env.admin.get_object(drafts, None).await.is_err());
+    let look = env.admin.get_q_value(&format!("/park/t/objects/{drafts}"), &[]).await.unwrap();
+    assert!(look.to_string().contains("t:park/drafts"), "{look}");
+    let (wid, writer) = env.person("records-writer", &[]).await;
+    env.admin.assign("t:all-but-grant", wid).await.unwrap();
+    assert!(writer.get_object(t, None).await.is_err(), "a right on everything at the root does not reach the park room of base");
+    assert!(!writer.list("base:Module", &ListQuery { limit: Some(1000), ..Default::default() }).await.unwrap().iter().any(|s| s.id == t));
+
+    // only the module sync writes them
+    let refused = [
+        Order::new().update(read_leave, json!({"base:Profile": {"guardian": true}})).clone(),
+        Order::new().update(tsub, json!({"base:Registered": {"key": "t:other"}})).clone(),
+        Order::new().create("m", None, json!({"base:Module": {"name": "fake"}})).clone(),
+        Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "x"}, "base:Registered": {"key": "t:x"}})).clone(),
+        Order::new().detach(tsub, "base:Registered").clone(),
+        Order::new().delete(tsub).clone(),
+        Order::new().delete(read_leave).clone(),
+        Order::new().link("base:Profile.module", read_leave, modules["fibu"]).clone(),
+    ];
+    for o in &refused {
+        assert_eq!(code(env.admin.order(o).await.unwrap_err()), "base.managed", "{o:?}");
+    }
+    let fresh = env.admin.order(Order::new().create("r", Some(tsub), json!({"base:Room": {"name": "fresh"}}))).await.unwrap().created["r"];
+    assert_eq!(code(env.admin.order(Order::new().attach(fresh, "base:Registered", json!({"key": "t:fresh"}))).await.unwrap_err()), "base.managed");
+    assert_eq!(code(writer.order(Order::new().update(tsub, json!({"base:Registered": {"key": "t:other"}}))).await.unwrap_err()), "base.managed");
+    // nor placed, removed or moved: a registered room stays where the module put it
+    let (mid, mover) = env.person("records-mover", &[]).await;
+    env.admin.assign("base:person-clerk", mid).await.unwrap();
+    env.admin.assign("base:reader", mid).await.unwrap();
+    let elsewhere = env.admin.order(Order::new().create("r", None, json!({"base:Room": {"name": "elsewhere"}}))).await.unwrap().created["r"];
+    for (who, cl) in [("mover", &mover), ("admin", &env.admin)] {
+        for o in [
+            Order::new().move_to(tsub, elsewhere).clone(),
+            Order::new().link("base:Room.parent", tsub, elsewhere).clone(),
+            Order::new().place(parker, elsewhere).clone(),
+        ] {
+            assert_eq!(code(cl.order(&o).await.unwrap_err()), "base.managed", "{who} {o:?}");
+        }
+    }
+    assert_eq!(code(env.admin.order(Order::new().place(read_leave, elsewhere)).await.unwrap_err()), "base.managed");
+    let parent_link: Uuid = c
+        .query_one("SELECT id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", &[&tenant, &tsub])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(code(env.admin.order(Order::new().unlink("base:Room.parent", parent_link)).await.unwrap_err()), "base.managed");
+
+    // a sync writes nothing more; what is missing it writes again
+    let records_written = |s: &i3cm_store::tenant::ModuleSync| s.changes.iter().filter(|c| c.ends_with("module records written")).cloned().collect::<Vec<_>>();
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
+    env.store.purge_object(&name, t, Some(&name), "test").await.unwrap();
+    env.store.purge_object(&name, read_leave, Some(&name), "test").await.unwrap();
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert_eq!(records_written(&s), vec!["t: module records written".to_string()], "{s:?}");
+    let t2 = records_of(&c, tenant, "t_base_module", "name").await["t"];
+    assert_ne!(t2, t);
+    let read_leave2 = records_of(&c, tenant, "t_base_profile", "name").await["t:read-leave"];
+    assert_eq!(targets(&c, tenant, "r_base_profile_module", read_leave2).await, vec![t2]);
+    assert_eq!(targets(&c, tenant, "r_base_registered_module", tsub).await, vec![t2]);
+    assert_eq!(targets(&c, tenant, "r_base_module_park", t2).await, vec![t_park]);
+    let s = env.store.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
+
+    // an upgrade brings the same objects to the new package
+    let version_of = |id: Uuid| {
+        let c = &c;
+        async move { c.query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id]).await.unwrap().get::<_, i64>(0) }
+    };
+    let before = version_of(read_leave2).await;
+    let upgraded = Store::connect(&db_url(), records_model("1.1.0", true), 4).await.unwrap();
+    let s = upgraded.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).contains(&"t: module records written".to_string()), "{s:?}");
+    assert_eq!(records_of(&c, tenant, "t_base_module", "name").await["t"], t2, "the same module object");
+    let version: Option<String> = c.query_one("SELECT \"version\" FROM t_base_module WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &t2]).await.unwrap().get(0);
+    assert_eq!(version.as_deref(), Some("1.1.0"));
+    assert_eq!(records_of(&c, tenant, "t_base_profile", "name").await["t:read-leave"], read_leave2, "the same profile object");
+    let rights: Value = c.query_one("SELECT rights FROM t_base_profile WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &read_leave2]).await.unwrap().get(0);
+    assert_eq!(rights.as_array().map(Vec::len), Some(2), "{rights}");
+    assert!(version_of(read_leave2).await > before, "a new version of the profile");
+    assert_eq!(records_of(&c, tenant, "t_base_registered", "key").await.get("t:tsub"), Some(&tsub), "found again by its key");
+    let s = upgraded.sync_modules_named(&name).await.unwrap();
+    assert!(records_written(&s).is_empty(), "{s:?}");
+}
+
+/// Tokens and invitations are objects in the park room of `base`: an order cannot make or change
+/// one, issuing and revoking write versions with a commit number, each version carries the hash of
+/// the secret and never the secret, and `token_hash` equals what the objects say.
+#[tokio::test]
+async fn tokens_and_invitations_are_objects_with_their_hash_not_their_secret() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("t", None, json!({"base:Token": {"account": env.init.admin_account.to_string(), "kind": "bearer"}}));
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("base.managed"), "{e:?}");
+    let t = env.admin.issue_token(None, Some("objects"), Some(5)).await.unwrap();
+    let mut o = Order::new();
+    o.update(t.id, json!({"base:Token": {"revokedAt": "2030-01-01T00:00:00Z"}}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("base.managed"));
+    // the administrator reads it through the object API, with the hash, never the secret
+    let hash = i3cm_store::tenant::hash_token(&t.token);
+    let r = reqwest::Client::new().get(format!("{}/v1/objects/{}", env.admin.base_url(), t.id)).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("objects") && !text.contains(&t.token) && text.contains(&hash), "{text}");
+    env.admin.revoke_token(t.id).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>)> = c
+        .query(
+            "SELECT x.\"revokedAt\", t.seq, x.\"hash\" FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
+            &[&t.id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert!(versions[0].0.is_none() && versions[1].0.is_some());
+    assert!(versions.iter().all(|v| v.1.is_some()), "each version has a commit number: {versions:?}");
+    assert!(versions.iter().all(|v| v.2.as_deref() == Some(hash.as_str())), "each version carries the hash: {versions:?}");
+    for tb in ["t_base_token", "t_base_invitation"] {
+        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {tb} x WHERE to_jsonb(x)::text LIKE '%' || $1 || '%'"), &[&t.token]).await.unwrap().get(0);
+        assert_eq!(n, 0, "no secret in {tb}");
+    }
+    let n: i64 = c.query_one("SELECT count(*) FROM token_hash WHERE hash=$1 AND object_id=$2", &[&hash, &t.id]).await.unwrap().get(0);
+    assert_eq!(n, 1);
+    // token_hash equals a rebuild from the objects
+    assert_eq!(env.store.rebuild_token_hash(None).await.unwrap(), (0, 0, 0));
+    // the revoked token is still told apart from an unknown one
+    let e = Client::new(env.admin.base_url(), &t.token).me().await.unwrap_err();
+    assert_eq!(e.error_id(), Some("auth.revoked_token"));
+}
+
+/// The objects are what counts: with `token_hash` gone (a restore of the objects), the rebuild
+/// brings back every token and invitation, so an old token signs in again, a revoked one is still
+/// revoked and an open invitation redeems.
+#[tokio::test]
+async fn tokens_sign_in_again_after_token_hash_is_rebuilt() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, _) = env.person("lea-rebuild", &[]).await;
+    let keep = env.admin.issue_token(None, Some("keep"), Some(5)).await.unwrap();
+    let gone = env.admin.issue_token(None, Some("gone"), Some(5)).await.unwrap();
+    env.admin.revoke_token(gone.id).await.unwrap();
+    let (st, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    assert_eq!(st, 200, "{inv}");
+    let c = env.store.client().await.unwrap();
+    let before: i64 = c.query_one("SELECT count(*) FROM token_hash WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap().get(0);
+    c.execute("DELETE FROM token_hash WHERE tenant_id=$1", &[&env.init.tenant]).await.unwrap();
+    assert!(env.store.authenticate(&keep.token).await.is_err(), "without the index nobody signs in");
+    let (added, removed, conflicts) = env.store.rebuild_token_hash(Some(env.init.tenant)).await.unwrap();
+    assert_eq!((added as i64, removed, conflicts), (before, 0, 0));
+    assert_eq!(env.store.rebuild_token_hash(None).await.unwrap(), (0, 0, 0), "a second rebuild changes nothing");
+    let a = env.store.authenticate(&keep.token).await.unwrap();
+    assert_eq!(a.token, keep.id);
+    let e = Client::new(env.admin.base_url(), &gone.token).me().await.unwrap_err();
+    assert_eq!(e.error_id(), Some("auth.revoked_token"));
+    let (st, _, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
+    assert_eq!(st, 200, "{v}");
 }

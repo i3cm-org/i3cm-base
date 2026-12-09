@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-api"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-cli"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "base64 0.22.1",
  "fuser",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-client"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "base64 0.22.1",
  "i3cm-sdk",
@@ -1639,11 +1639,13 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "chrono",
  "chrono-tz",
  "fluent-bundle",
+ "fluent-syntax",
+ "qrcode",
  "regex",
  "rust_decimal",
  "serde",
@@ -1655,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-core-client"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "libc",
  "serde",
@@ -1666,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-loadtest"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1682,14 +1684,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-sdk"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "i3cm-server"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1725,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-store"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1751,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-text"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "htmd",
  "html2text",
@@ -1762,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-tools"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1775,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-wasm"
-version = "0.12.0"
+version = "0.12.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2811,6 +2813,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-xml"

@@ -28,6 +28,18 @@ pub struct ContentInfo {
     pub size: u64,
 }
 
+/// What the idempotency store keeps for an operation marked `secretResult`, instead of its
+/// answer: a repeat with the same key answers `idempotency.secret_result`.
+pub fn secret_result_answer() -> Value {
+    serde_json::json!({"secretResult": true})
+}
+
+/// `idempotency.secret_result` (409): the first request with this key ran an operation whose
+/// answer carries a secret, and the answer was not kept.
+pub fn secret_result_error() -> BaseError {
+    BaseError::conflict("idempotency.secret_result", "the first request with this Idempotency-Key answered with a secret, which is not kept").hint("ask for a new secret with a new Idempotency-Key")
+}
+
 /// Start of an idempotent request.
 pub enum IdemStart {
     /// First request with this key: go on and record the answer afterwards.
@@ -110,9 +122,9 @@ impl Store {
             .map_err(db)?
             .get(0);
         if known {
-            tracing::warn!(%tenant, sha256 = sha, size, "content missing after a restore without it");
+            tracing::warn!(%tenant, size, "content missing after a restore without it");
         } else {
-            tracing::error!(%tenant, sha256 = sha, size, "content missing in the file store");
+            tracing::error!(%tenant, size, "content missing in the file store");
         }
         // read only after the caller's right to read the object was checked: others never get here
         Err(BaseError::not_found("content.lost", "this content is missing in the instance; for a restored tenant: it was not in the backup"))
@@ -196,7 +208,11 @@ impl Store {
             return Err(BaseError::conflict("idempotency.in_progress", "the first request with this Idempotency-Key is still running").hint("retry in a moment with the same key"));
         }
         let status: i32 = r.get(3);
-        Ok(IdemStart::Replay(status as u16, r.get::<_, Option<Value>>(4).unwrap_or(Value::Null)))
+        let response = r.get::<_, Option<Value>>(4).unwrap_or(Value::Null);
+        if response == secret_result_answer() {
+            return Err(secret_result_error());
+        }
+        Ok(IdemStart::Replay(status as u16, response))
     }
 
     /// Record the answer of an idempotent request.

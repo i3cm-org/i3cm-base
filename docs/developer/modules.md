@@ -24,6 +24,7 @@ error: [api.md](api.md#limits).
     i18n/de.ftl        display texts, one file per language
     i18n/en.ftl
     ui/<ns>.html       <template> elements for the UI frame (see ui.md)
+    ui/icons/*.svg     icons of the default views (see types.md), nothing else in this directory
   ops/                 code for operations, hooks and schedules (WebAssembly component)
 ```
 
@@ -51,6 +52,226 @@ export const profiles: ProfileDef[] = [];
 Every name in `requires` must be a module that is part of the same build (the kernel's `base` or
 another module repo given to `typecat`); otherwise `typecat` stops with `typecat.unknown_module`. A
 module name given twice stops with `typecat.duplicate_module`.
+
+### Rooms, the park room and profiles
+
+`rooms` declares the module's rooms as paths: `"desk"` lies under the root, `"desk/archive"` under
+`desk`. A path's parent must be declared too (`rooms.bad_path`). The module sync creates missing
+rooms, parents first.
+
+Every module also gets a park room, a room outside the tree under the root, for what the module
+keeps for itself (templates, data of its own). Rooms below it are declared with the prefix `park/`
+(`"park/templates"`). `park` names the types that may lie there besides rooms, groups,
+memberships and assignments; they belong to the module itself or to a module in `requires`
+(`park.bad_type`):
+
+```ts
+export const rooms: string[] = ["desk", "desk/archive", "park/templates"];
+export const park = { types: ["demo:Template"] };
+```
+
+Only the module writes in its park room: its carrier (module code with `impersonate`) and the
+module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
+type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
+room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
+the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
+has one explicit right there: read on the module records in the park room of `base`
+([types](types.md#module-records)). The sync
+assigns each carrier's profiles at the park room as well, so a carrier's rights act there.
+
+A right in a profile names its room as `"root"`, a declared path, `"park"` (or a path under it), or
+a room of a module in `requires`. A right without `room` has no fixed room: it acts only at the
+room where its profile is assigned. `assign` says who a profile is meant for: `"person"` (the
+default), `"account"` (drones, workers, carriers) or `"data"` (assigned by module code from data,
+not by hand); any other value is `profile.bad_assign`. It is a hint for user interfaces (the
+generic user administration is to offer only `person` profiles); the kernel does not check it
+when a profile is assigned. A module's profile does not include `base:self`, the person's own
+profile, and its carriers do not hold it (`profile.reserved`).
+
+### Settings, configuration and color
+
+A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
+module, `settings.multiple` for a second) and at most one of `base:ModuleConfig` (the module's
+configuration in the tenant, `config.multiple`); see [types](types.md#settings-and-configuration)
+and the [API](api.md#settings-of-a-person).
+
+Module code reads the settings of the person who made the request with `person-settings()`
+(0.10.0, [module code](#module-code-webassembly)): those of its own module only. Its handles also
+read them like any object, and only those of its own module: in an order of the person (an
+operation the person runs, a hook in the person's order) a handle reads the person's settings of
+its module, never those of other modules, and hooks of a module do not run on other modules'
+settings. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+(`PUT /v1/settings/{module}` runs the module's hooks).
+
+The configuration lies in a room the module declares under the root (not in its park room, where
+only the module's carrier writes); an `activate` hook may create it. It is an ordinary object:
+tenant administrators and rights at the root reach it, and the module's profiles say who else
+reads or writes it. Name both types in such a profile, the module's subtype and
+`base:ModuleConfig` (`types: ["demo:Config", "base:ModuleConfig"]`): a right covers only the part
+of the type it names, and `colorScheme` belongs to the `base:ModuleConfig` part. Module code reads
+the configuration like any other object, with the rights of its handle. The kernel does not check
+what `colorScheme` points to. A module that wants a particular kind of target checks it in a
+`before` hook on linking `colorScheme` of its configuration type, as the example module does
+(`{ type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" }`).
+
+```ts
+export const color = { start: 7 };
+```
+
+`color.start` is the number in the color scheme the module starts at, an integer from 0
+(`color.bad_start` otherwise); without it 0. The kernel does not check it against the length of a
+scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
+module names it, `GET /v1/modules` always (`{"start": 0}` by default).
+
+### Placement rules
+
+`placements` lets the kernel put objects into rooms, or hang a room under another one, while a
+trigger holds. The kernel evaluates the rules at the end of every order, after the operations and
+their hooks and before the `commit` hooks, acting as the module's first carrier. A module with
+placement rules must declare a carrier (`carriers`); without one, orders that touch objects of a
+rule's type fail with `module.no_carrier`.
+
+```ts
+export const placements = [
+  // a document lies in the room of its project (one step over a reference)
+  { name: "docsAtProject", type: "demo:Doc", on: "project", action: "place", target: "project.room", fallback: "@demo" },
+  // a state is a room
+  { name: "activeTemplate", type: "demo:Template", on: "status", is: ["active"], action: "place", target: "@demo/active", fallback: "@demo" },
+  // the room of an archived project hangs under the archive
+  { name: "archive", type: "demo:Project", on: "status", is: ["archived"], action: "reparent", room: "room", target: "@demo/archive", fallback: "@demo" },
+];
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | name of the rule, unique in the module, without `:`; its placements have the origin `rule:<module>:<name>` |
+| `type` | type of the objects the rule looks at (also a type of another module) |
+| `on` | the trigger: an attribute or a data end of the type |
+| `is` | only with an attribute: the values at which the rule holds; without `is` it holds once the attribute is set |
+| `action` | `place` (put the object into the target room) or `reparent` (hang the room at the end `room` under the target room) |
+| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`) |
+| `room` | only `reparent`: the data end of the object on the room to hang |
+| `leave` | only `place`: an expression like `target`. While the rule holds, the kernel ends the object's ordinary placement in that room (not one from a rule or a whole); it does not put it back when the rule stops holding. The carrier needs `remove` there |
+| `fallback` | `@path`: where the object goes when the rule's placement would be its last one, and where a `reparent` room goes when the rule no longer holds; required unless `on` is a reference with a minimum of 1 (an attribute trigger always needs one) |
+
+* Which objects: those the order wrote or created, those at a lookup end of a link it made or
+  ended, those holding a placement of a rule (they may have lost the rule's type), and, for a rule
+  with `end.end2`, every object reaching an object whose `end2` the order linked or unlinked, or
+  that it deleted. A plain write of that far object (its title) evaluates nothing.
+* While the rule holds, the kernel computes the rule's rooms for the object and brings the
+  placements of the rule's origin to exactly that set; once it no longer holds, it takes back
+  exactly these placements. Two rules into the same room keep it while one of them holds. The
+  last placement of an object goes to the fallback room as an ordinary placement (not the rule's:
+  it stays when the rule holds again, and whoever has `remove` there may end it); without a
+  fallback the order fails with `placement.last_room`.
+* A reached object without the type of `end2` is passed over; one with it but without a room
+  there fails the order with `placement.no_target`.
+* The carrier needs `place` in the target room for the object's types and read on the object; for
+  `leave` also `remove` there; for `reparent` read on the object and `remove` and `place` on
+  `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
+  Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
+  (`room.cycle`). A target in a park room whose module does not keep the type fails with
+  `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
+  (409) leave out a `room` or `id` the caller may not read.
+* Rules run once per order, over what the operations and their hooks wrote: what one rule writes
+  does not trigger other rules in the same order (the next order that writes the object does).
+  Hooks of phase `before` and `after` do not see the rules' placements; `commit` hooks see the end
+  state with them.
+* A placement of a rule belongs to the rule: `remove` on it answers `placement.owned` (`rule`).
+  Placements of rules run no hooks. The order's result counts what rules and parts following
+  their wholes placed or took out in `movements` (left out when none).
+
+### Assurances
+
+`assurances` state what must hold for every object of a type; the kernel checks them at the end
+of each order for what it touched, and over the whole stock in a rules run:
+
+```ts
+export const assurances = [
+  // the contracts room lies inside the project's room
+  { name: "contractsInside", per: "demo:Project", room: "room", requires: "contracts" },
+  // nobody who holds `guest` in the project reaches its contracts room
+  { name: "guestNoContracts", per: "demo:Project", room: "room", profile: "guest", excludes: "contracts" },
+];
+```
+
+* `per` and `room`: the assurance holds per object of `per`; `room` is its data end on its room.
+  An object without a room at `room` is not checked.
+* An assurance has either `requires`, or `profile` with `excludes`, never both
+  (`assurance.bad_reference`); `profile` is a profile of the module itself (`guest` or
+  `demo:guest`).
+* `requires`: every room at that end lies in the subtree of the object's room.
+* `profile` with `excludes`: let R be the object's room and E a room at `excludes`. No account may
+  both hold `profile` at R or below it, and hold any profile of the declaring module in the circle
+  of E: at E, below E, or at an ancestor of E up to and including the topmost room the module
+  declares on that way (with rooms `projects` and `projects/archive`, an assignment at `projects`
+  counts for a project under the archive); the root never counts, and without a declared room on
+  the way every ancestor below the root counts. An account holds a profile directly or as a member
+  of a group (transitively). Only assignments count, not the rights a profile gives: a profile
+  that grants nothing in E still reaches E. An assignment with `profileRooms` counts at the fixed
+  rooms of its profile's rights. Profiles of other modules and of `base` (administrators) do not
+  count. Since R usually lies above E, assigning `profile` at R itself reaches E and breaks the
+  assurance: assign it at a room inside R beside E (a "public" room of the project).
+* The kernel checks an object when the order created it or linked or unlinked one of the
+  assurance's ends on it, and the objects whose room lies in or above a room the order hung
+  elsewhere, at which it wrote an assignment, or at which a group whose members it changed (or a
+  group above it) holds assignments. A room whose attributes alone changed counts for nothing.
+  Such orders take the tenant's room tree lock, so two orders that only together break an
+  assurance never both commit. A broken assurance fails the order with `assurance.violated`
+  (409; `assurance`, `room`, `id`, `reason`: `requires` or `excludes`; `room` and `id` only when
+  the caller may read them). `POST /v1/assignments` and the rules run check them too.
+
+### Room ends
+
+The ends a rule or assurance reads rooms from (`end` and `end2` of `target` and `leave`, `room`,
+and `room`, `requires`, `excludes` of an assurance) are room ends: only the declaring module's
+code acting as one of its carriers (an operation with `impersonates`, using `impersonate(...)`, a
+schedule of the module), the kernel's own rules run, or the operator's repair links or unlinks
+them. An order through the API, also with a token of a carrier's account (the API issues none:
+`token.carrier_account`), an operation or hook of the module in the caller's identity, the
+carrier of another module, a tenant administrator: all get `placement.end_reserved` (409, `rule`
+or `assurance`, `end`), also when creating the object and for a room of the same order. Deleting
+the room such an end points at counts as unlinking. The first end of `end.end2` is no room end.
+The ends are reserved per reference, for every object that links it. While the declaring module
+is not active in a tenant, its rules do not run there and its room ends are not reserved. A
+module with room ends offers operations that set them as its carrier ("create project", "assign
+room"); the trigger of a rule (a status) stays writable for users. An operator repairs a wrong
+room end with `i3cm-server repair room-end` (docs/operator/tenants-and-modules.md).
+
+### Changed rules
+
+A tenant records a hash of the rules, assurances and rooms of the module it applied
+(`rulesHash` on the module's `base:Module`, written only when a rules run is done). Every change
+of `placements`, `assurances` or `rooms`, also a rename or a new order of the entries, makes the
+next sync run the module's rules over the whole stock of each tenant, in batches of 1,000
+objects, each its own order as the carrier: first it takes back placements of rules that no
+longer hold or no longer exist, then it writes those of the new rules, then it checks the
+assurances. A renamed rule takes back its placements and writes them anew under its new origin. A
+version that drops all its rules and assurances gets such a run too: it takes their placements
+back (an object's last one stays as an ordinary placement). On activation the rules run once over
+what the tenant has, at the end of the activation, not per object.
+
+Until the run of a tenant is done, the module's operations, its hooks in others' orders, and
+writers of its types and of the types its rules look at (`type`, and the type of the far object
+of `end.end2`, also of another module) answer `module.upgrade_pending` there, and its schedules
+wait; reads go on. Orders that change rooms or rights meanwhile are checked against the module's
+new assurances, so the run misses nothing. The tenant's sync record stays incomplete until the
+run is done: a run cut short (a stop, a failed batch) starts over at the next start or retry.
+When a tenant's stock breaks an assurance, the module stays held in that tenant
+(`module.assurance_failed` in the sync's result, with the `assurance.violated` under `cause`)
+without holding up the next tenant; the next sync tries again.
+
+typecat checks the rules, and the server refuses a module with the same errors when it loads:
+`placement.bad_name` (a name that is empty, repeated in the module or contains `:`),
+`placement.trigger_not_datum`, `placement.bad_target` (params `field`, `reason`: unknown type or
+end, a lookup end, an end not on `base:Room`, more than one step, an `@path` the module does not
+declare, `room` missing on `reparent` or given on `place`, `leave` on `reparent`, rooms of the park
+and of the tree in one rule), `placement.no_fallback`, `assurance.bad_reference`. typecat also
+reports `assurance.broken_by_profile` (the profile of `excludes` is held by a carrier or has
+rights at a fixed room) and `assurance.broken_by_rule` (a `place` rule whose `target` is the
+excluded end places objects the profile reads there; other paths into the room are found only at
+run time), and the warnings `placement.into_block`, `placement.no_carrier_right` and
+`profile.user_moves` (a profile no carrier holds that places, removes or freezes).
 
 ## Building against the kernel
 
@@ -220,7 +441,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
-| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
+| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen) |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
@@ -228,16 +449,26 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
 | `aspect-data(aspect, node)` | the data of an aspect's object node as raw values with the rights of the view (0.7.0), as `GET /v1/aspects/{a}/data`; reads on the order's connection, so it sees what the open order wrote so far |
 | `impersonate(carrier)` | a handle acting as a carrier of this module (`system` or `<ns>:system`), for operations marked for it; a hook's handler is such an operation: a hook may impersonate when the operation its `op` names lists the carrier, also when the hook runs inside another operation. Its `order` attaches a ticket the caller passed in like any order (`"ticket": "tk_…"` in a `content` operation) |
-| `rooms()` | the rooms of this module in the tenant as `{name: id}` |
+| `rooms()` | the rooms of this module in the tenant as `{path: id}`: the declared paths (`desk`, `desk/archive`) and `park` with the paths under it; module code finds a declared room by its path here |
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
 | `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
+| `person-settings()` | the settings of the person who made the request, for the calling module only (0.10.0): JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers (`id` null, `version` 0 and `values` `{}` before the person first wrote them), read on the order's connection with the handle's rights. Errors: `settings.not_person` (409) when the handle's account is no person (an agent, a drone, a carrier after `impersonate`), `settings.not_requested` (409) when the code does not run in a request of the person (schedules, generators), `settings.no_type` (404) when the module declares no settings |
+| `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
+| `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
+| `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
+| `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
+| `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
+| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
+| `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
+| `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
+| `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 
-In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`) may
-also be the name of one of the module's own rooms (`"room": "example"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
+In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
+`fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
 (0.6.5): if one of the objects changed since it was read (`_version` from `get`), the whole order is
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
@@ -253,12 +484,25 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.8.0` (kernel 0.12): files travel as pickup tickets, `content-ticket`
-is new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.7.0`
-(`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged (the kernel offers
-`wit/compat/module-0.7.0.wit` and `wit/compat/module-0.6.6.wit` beside 0.8.0); for them the strings
-`put-upload` answers and `upload` takes are tickets too, and a 0.7.0 worker input `upload` is a ticket.
-Move a module to 0.8.0 when it uses `content-ticket`. Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
+The WIT package is `i3cm:module@0.11.0` (kernel 0.12.4): it adds the functions for the agent
+accounts of a module (`create-agent-account`, `issue-redeem-code`, `deactivate-account`,
+`activate-account`, `revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`); components built
+against 0.10.0 keep running unchanged (`wit/compat/module-0.10.0.wit`). 0.11.0 changes no
+existing function; a component built against it needs kernel 0.12.4 or later (`GET /v1/version`
+lists the feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
+parameter, the fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room
+id or the path of a room of the module; an unknown path is `room.unknown`; other arts ignore it);
+`create@ns:Type` on an object that is not a room has a **changed meaning** (below). 0.9.0 (kernel
+0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
+new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.9.0`,
+`0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.10.0.wit`,
+`wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
+`wit/compat/module-0.6.6.wit` beside 0.11.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
+`content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
+or the fallback room of `may`, to 0.11.0 when it makes agent accounts.
+Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
@@ -268,13 +512,29 @@ checks what a move checks, the object's parts included.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:A+ns:B")` asks whether one object
 carrying all the types named may be created at once, in the room asked for or beside the object asked
-for: create on each type, a type needing a host finds it among the others, as for one type below.
+for: create on each type, a type needing a host finds it among the others, as for one type below
+(also beside an object, with the fallback room and the whole).
 `may(id, "create@ns:Type")` answers what an order would: a type that needs a host (`@requires`,
 `@requiresAll`) is only ever attached, so on an object that meets the requirement it asks whether
 the type may be attached there (`false` if it is attached already), and on any other object or
-room `false`; a type of its own asks, on a room, whether it may be created in it, and on another
-object whether it may be created in that object's room (e.g. the next task beside a completed
-one). Both need create on the type and on each further type whose rows get a required attribute
+room `false`. A type of its own asks, on a room, whether it may be created in it. On another
+object (e.g. the next task beside a completed one) the meaning depends on the WIT version the
+component was built against:
+
+* **0.10.0 (changed meaning):** whether a `create` with `sameRoomsAs` and `sameWholeAs` of that
+  object would succeed: create in each room the object lies in of its own, else in the fallback room
+  (without one, such an object gives `false`), and write on each of its wholes, which must not be
+  frozen nor take the new part deeper than four levels. The object must be readable. On a room it
+  answers also when the identity cannot read the room, as an order creating there does: `may`
+  reveals no more than the order would.
+* **0.9.0 and older:** whether the type may be created in the rooms that object lies in (its own and
+  those through a whole); a room must be readable. This is the meaning these components were built
+  for, and it stays.
+
+`may` checks rights; an order checks more, so it can still refuse where `may` said `true`: the rules
+of a module's park rooms (writing there is the carrier's), the end state of the order (cardinalities,
+required references, preconditions: for `sameWholeAs` the whole may already hold the most parts its
+end allows), content leases and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
@@ -282,15 +542,29 @@ among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
 `freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
-`derive` (write derived texts, also on a frozen object) and `history` (the right to read earlier
-versions; reads of versions do not check it yet). `derive` and `history` give `false` for an
+`derive` (write derived texts, also on a frozen object), `hide` (as the operations `hide` and
+`unhide` need it: read on the object and `hide` on one of its types in one of its rooms, or
+through its whole) and `history` (the right to read earlier
+versions: the version list and states at earlier versions need it, also from module code). On a hidden object `may` gives `false` for every
+art to an identity that may not hide it. `derive` and `history` give `false` for an
 object the identity cannot read.
+
+Module code sees hidden objects as the API does (see [Hiding](api.md#hiding)). For an identity
+that may not hide the object, `get` of a hidden object fails as not found, queries, lists and
+searches leave it out, and writes to it fail as for an unknown id. An identity that may hide it
+reads it by id; its lists take it in only when the request that started the operation carried
+`?hidden=true`. A carrier reached with `impersonate` needs `hide` itself (in its profile) to read
+a hidden object, for example in an `after` hook that impersonates; its lists take in hidden
+objects only when the caller holds `hide` and asked with `?hidden=true`, and then only of the
+types the caller may hide. Filter on `_hidden` in a query only, never in a named filter of the
+catalog (`path.hidden_in_catalog` when the catalog is loaded).
 
 `module.ts` declares the code:
 
 ```ts
 export const module = { name: "example", requires: ["base"], version: "1.1.0" };  // mandatory: true for kernel-delivered
-                                                                    // modules, developmentOnly: true for tools such as the studio
+                                                                    // modules, developmentOnly: true for tools such as the studio,
+                                                                    // minKernel: "0.12.2" for the smallest kernel it runs on
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["writer"] } ];
 export const operations: OperationDef[] = [ { name: "greet" }, { name: "stamp", impersonates: ["system"] } ];
 export const hooks: HookDef[] = [
@@ -302,6 +576,7 @@ export const hooks: HookDef[] = [
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
   { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
+  { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase, after by default
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
   { on: "upgrade", op: "setup" },                                // a new module version in the tenant
 ];
@@ -317,9 +592,18 @@ export const filters: Record<string, FilterDef> = {
   use the same rule. Named filters are part of the catalog, not objects of a tenant.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
+  In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the
+  link `base:Assignment.holder`) like a tenant administrator, within its own rights and, for
+  profiles with `place`, `remove`, `grant` or a block, only in the module's own rooms; see
+  [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects).
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
   the carrier's rights only, not those of the identity of the whole order.
+  Every assignment created in an order of module code (an operation, a hook, also one inside a
+  plain request's order, a schedule) carries `origin` `module:<m>`. The kernel sets it, and module
+  code cannot set or change `origin` (`base.managed`). Such assignments are module state: they are
+  never copied to an agent a person invites, so when the module ends the person's assignment, no
+  copy is left behind. The person can add such a pair to their agent by hand.
 * Profiles carry no conditions and no minus rights: a right with `when` (also a path that starts
   with `_room`) or with the sign `-` refuses the module at load (`module.conditions_unsupported`).
   Rights act at rooms. To give people access to a set of objects, put the objects into a room
@@ -342,6 +626,41 @@ export const filters: Record<string, FilterDef> = {
   (`typecat.hook_only_data_source`). The server checks the same when it loads the catalog
   (`operation.hook_only`), a generator cannot name such an operation (`module.hook_only`), and
   the module list (`GET /v1/modules`) leaves it out of `operations`.
+* An operation marked `directOnly: true` runs only when an account starts it with a request of its
+  own: `POST /v1/modules/{m}/ops/{op}` or a function at a node. Any account counts: a person (also
+  signed in through the browser), an agent, a drone. Module code calling it (`call`, `call-data`,
+  also from its own module and also after `impersonate`), a hook, a schedule and a generator are
+  refused with `operation.direct_only` (409) before it runs; module code that calls it gets that
+  error object with status 409, like any kernel error ([errors of module
+  code](#errors-of-module-code)). `humanOnly: true` means the same, and the account must be a
+  person's: agent accounts, drones and module carriers get `operation.human_only` (409). Mark
+  operations this way that act for the person beyond the tenant or that hand out rights through a
+  carrier: an agent asking with someone else's rights must not reach them. The module list
+  (`GET /v1/modules`) does not show the flags.
+  typecat refuses with `typecat.direct_only_hook` such an operation that is also `hookOnly`, and one
+  that a hook names; with `typecat.direct_only_schedule` one that a schedule names. The server runs
+  the same checks when it loads the catalog and answers both with `operation.direct_only`; a
+  generator cannot name such an operation either (`operation.direct_only`). See
+  [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
+  `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
+  a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
+  an agent a person invited could start it. Operations that create assignments, memberships, tokens
+  or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
+  bundled modules have no such operation today); this includes the operations that make agent
+  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
+  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
+  agent in mode `read` runs only data sources (`dataSource: true`), see
+  [agents a person invites](api.md#agents-a-person-invites).
+* An operation marked `secretResult: true` answers a secret (a redemption code from
+  `issue-redeem-code`): the kernel never keeps its answer. A repeat with the same
+  `Idempotency-Key` answers `idempotency.secret_result` (409) instead of the stored answer, and a
+  generator or schedule run keeps `{"secretResult": true}` as its result; the answer goes out with
+  `Cache-Control: no-store`. typecat and the server refuse `secretResult` on a data source, an
+  operation for hooks only and an operation behind a pane (`typecat.secret_result`,
+  `operation.secret_result`): such an answer is shown or kept, not handed over once. An operation
+  whose real answer is exactly `{"secretResult": true}` replays as `idempotency.secret_result`
+  too. The kernel guards only its own stores: module code that copies the secret into an object
+  or into another operation's answer keeps it there.
 * Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
   parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -366,6 +685,13 @@ export const filters: Record<string, FilterDef> = {
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
+* Hooks on `hide` and `unhide` (`type` only, no `end` or `textType`) run in any phase (default
+  `after`) for the object the operation names, not for its parts hidden with it, also when the
+  object was hidden already (or visible already, for `unhide`). They get `{"phase", "on", "type",
+  "id", "op"}` with `op` `{"op": "hide", "id", "reason"?}` or `{"op": "unhide", "id"}`. A `before`
+  hook reads only and refuses the order by returning an error. Hiding is no update: `update` hooks
+  and filter hooks (`enter`/`leave`) do not run for it; showing an object again only writes
+  `enter` events for subscribers (see [Hiding](api.md#hiding)).
 * Filter hooks (`filter`, `on: "enter" | "leave"`) run after the operations of an order, for every
   object written in it that entered or left the named filter: the state when the order first
   touched the object against its state at the end (created into the filter is `enter`, deleted out
@@ -411,6 +737,35 @@ export const filters: Record<string, FilterDef> = {
   what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
+* Frozen objects keep their data, also against lifecycle hooks: in the order of an `activate` or
+  `upgrade` hook (sections included), an operation that would fail with `object.frozen` is left
+  out and answered as if it had succeeded: it is undone together with its `before` hooks (what
+  they wrote, what they noted, their lines in the audit trail), and its after and commit hooks do
+  not run. This holds per operation, not per `order` call: in `[link A, update frozen B]` the link
+  stays and only the update is left out. The sync and the activation report `frozenSkipped`:
+  operations left out per explicit type of the object (the first by name; `*` when the object is
+  unknown), from imprinting the objects left out per imprinted type. An object written twice
+  counts twice. A data migration therefore never stops
+  at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
+  frozen objects without the new type. Every other order still gets the error. A derived text is
+  written as usual (it does not fail at a frozen object with `derive`).
+* A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
+  sync's `partsWidened`, its `@partOf`
+  references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
+  parts take every right on their whole now.
+* A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
+  the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
+  so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB
+  as JSON, else `module.section_state_too_large`) and `section` (1 for the second call, 2 for the
+  third, …) in its parameters; the first call has neither. It goes on until the hook answers
+  without `more`, at most 10,000 calls per hook and run (`module.too_many_sections`); the count
+  survives a restart. The hooks after it get their parameters without `state` and `section`.
+  Until then the module answers `module.upgrade_pending`. After a restart the next sync continues
+  with the hook that last answered `more`, with its last `state` and `section`; such a call also
+  carries `resume` (the name of that hook's operation). If the module's new code no longer
+  declares that hook, the sync fails with `module.section_hook_gone`; if a newer version arrives
+  meanwhile, the unfinished sections are dropped and the new version's hooks run from the start.
+  Write such hooks so that a section can run twice.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly). In a
@@ -433,6 +788,217 @@ mkdir -p ../modules && cp target/wasm32-wasip2/release/<crate>.wasm ../modules/<
 i3cm-server serve --modules-dir ../modules
 ```
 
+### Agent accounts of a module
+
+A module that connects agents (a messaging bridge, an assistant) makes an agent account for the
+person who asks, with the functions of 0.11.0 above
+([0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)):
+
+* **Who asks:** the account that started the request, when it is an active person (not an agent
+  or a drone) and asks with a token that was not made in a browser session: the device cookie, or
+  a token made through it, answers `agent.token_required` (403), since page code of a module could
+  send it. Only the operation the request started and calls into the same module (also through
+  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
+  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
+  `activate-account` answer `agent.not_requested` (409).
+* **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
+  `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
+  whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
+  another module).
+* **Failures abort the order:** a writing function that fails aborts the whole order, also when the
+  code catches the error and also for a bad argument or a read-only handle; the request answers
+  that function's error, as for a failed `order`. The reading functions (`account-info`,
+  `sponsor-of`) never abort, so a module checks with them first. Each success writes an audit line
+  (`agent.create`, `agent.code`, `agent.deactivate`, `agent.activate`, `agent.revoke_tokens`,
+  `agent.set_sponsor`) naming the account, never a code.
+* **Codes:** `issue-redeem-code` runs only in an operation the request started that is marked
+  `secretResult: true` (`module.secret_result_needed` otherwise): its answer is never kept, a
+  repeat with the same `Idempotency-Key` answers `idempotency.secret_result` (409). Only the
+  sponsor gets a code (`agent.not_sponsor`, 404), only for an active account (`agent.inactive`);
+  `ttl-minutes` outside 1 to 60 is `invitation.ttl`. A code yields a token of 90 days; the account
+  renews only with a new code from its sponsor (`POST /v1/tokens` for itself never outlives its
+  current token). These codes do not show in `GET /v1/agent-invitations`.
+* **Limits:** such an account never grants and has no guardian role. A profile that administers,
+  grants, places, removes or blocks (itself or through what it includes) gives it nothing, also
+  through a group; only the module's carrier and its sponsor make its assignments and memberships,
+  never of such a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`,
+  `reserved` or `notSponsor`). Anyone with the right ends them. A person sponsors at most 20
+  accounts of one module (`agent.module_limit`, 409). Only the kernel sets `origin` and
+  `deactivatedBy` (`base.managed`).
+* **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
+  The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
+  `admin`). `activate-account` switches on only an account the module switched off, in a request
+  of its sponsor (`agent.not_sponsor`; `agent.deactivated_outside`, 409, otherwise). An account
+  switched off by an administrator or with its sponsor comes back only through an administrator,
+  and never while the sponsor is inactive (`agent.sponsor_inactive`, 409). `set-sponsor` needs a
+  request of the guardian role (`rights.denied`) and an active person as the new sponsor
+  (`agent.bad_sponsor`); it ends the open code, but the tokens issued so far and the assignments
+  stay (end them with `revoke-tokens` and `order`).
+
+| Error | Status | When |
+|---|---|---|
+| `agent.token_required` | 403 | the person asks through a browser session |
+| `agent.not_requested` | 409 | no person asked: a hook, schedule, generator, view provider, another module, an agent |
+| `module.not_carrier` | 400 | a writing function on a handle that is no carrier of the module |
+| `module.read_only` | 400 | a writing function on a read-only handle (a data source, a before hook) |
+| `object.bad_id` | 400 | an account that is not a UUID |
+| `agent.not_found` | 404 | not an agent account of this module, or not visible to the caller |
+| `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
+| `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
+| `agent.module_limit` | 409 | a 21st account of one module for the same sponsor |
+| `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
+| `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
+| `agent.inactive` | 409 | a code for a deactivated account |
+| `invitation.ttl` | 400 | `ttl-minutes` outside 1 to 60 |
+| `agent.deactivated_outside` | 409 | switching on an account an administrator or the sponsor's deactivation switched off |
+| `agent.sponsor_inactive` | 409 | an administrator switches one on while its sponsor is inactive |
+| `agent.bad_sponsor` | 400 | `set-sponsor` to an account that is no active person |
+| `rights.denied` | 404 | `set-sponsor` outside a request of the guardian role (`reason` `guardian`) |
+
+```ts
+export const carriers = [ { name: "system", profiles: [] } ];
+export const operations = [
+  // create-agent-account (and the account's assignments, through the carrier)
+  { name: "connect", impersonates: ["system"], humanOnly: true },
+  // issue-redeem-code
+  { name: "pairingCode", impersonates: ["system"], humanOnly: true, secretResult: true },
+];
+```
+
+### View providers
+
+A default view can name a data-source operation as its view provider
+(`@defaultView({ icon, provider: "describeMail" })`, see [types.md](types.md#view-providers)).
+The kernel calls it when a mixed list (the default views, the search) shows objects of the type,
+once per type with all objects of the page whose answer is not cached (possibly fewer than the
+page; after a change only some). Compute each object's values from that object and what it links
+to, never from the other objects of the call. The parameters:
+
+```json
+{"type": "mail:Mail", "lang": "de", "aspect": null,
+ "objects": [{"id": "…", "values": {"subject": "Invoice March", "status": "open", "…": "…"}}]}
+```
+
+`lang` is the language the answer is given in (from `Accept-Language`); `aspect` is the aspect the
+list was asked in (`aspect` of the request), else `null`. Field labels and messages are looked up
+in them; return language-dependent values in that language too. `values` are the attributes of the
+type and its supertypes that the caller may read, as the Fluent messages see them; a value whose
+JSON is larger than 4 KiB (a long text, a large structure) is left out, and a call whose input
+would exceed 1 MiB fails (`defaultView.provider_input_too_large`): read such values with `get` if
+you need them. The operation answers, for any of these objects:
+
+```json
+{"objects": {"<id>": {"values": {"senderName": "Billing department", "attachments": 2},
+                     "fields": [{"key": "sender", "value": "Billing department"}]}}}
+```
+
+* It runs in the identity of the person or agent who asked, never as the module's carrier, and it
+  only reads: a write is refused with `module.read_only`, and its transaction is rolled back.
+  Everything it reads goes through `get`, `query`, `ends` and the other host functions, so a
+  linked object the caller may not read is not there for it (`get` fails, `references` leave it
+  out); a hidden one is there only for a caller who may hide it, and in lists only when the
+  request asked with `?hidden=true`. Handle missing objects as a normal case.
+* `values`: text (at most 1000 characters), numbers, booleans or `null`, at most 50 per object,
+  names of at most 64 letters, digits and `_`, starting with a letter. They are variables of the type's name
+  and description messages, beside the attributes (a value overrides an attribute of the same
+  name), masked in the Markdown like any value. Return values, not mark-up: the message decides
+  what is emphasised.
+* `fields`: at most 20 per object, `key` as for values, `value` a text, number or boolean
+  (as text, at most 1000 characters), each key once. The label is the module's message
+  `<ns>-<Type>--field-<key>` (fallbacks in [types.md](types.md#view-providers); without any, the
+  key is shown). typecat does not check that the label exists.
+* An object left out of the answer gets no values and no fields; an answer that names an object
+  it was not given, carries other keys than `objects`, `values`, `fields`, `key` and `value`, gives
+  a field key twice, is larger than 1 MiB or breaks another limit is refused as a whole
+  (`defaultView.provider_bad_answer`).
+* All providers of one request have 2 s together (`PROVIDER_BUDGET`); the module's deadline is
+  what is left of them. Code that computes without calling the host still gives its thread back
+  every 10 ms and ends at the deadline. Its frame has at most 64 MiB of linear memory. At most a
+  quarter of the server's database pool (at least one) runs providers at once; a call that finds
+  no free slot within the budget is a `timeout` (`defaultView.provider_busy`). Read each linked
+  object once per page (several objects often share a sender or a project) and prefer one
+  `query` to many `get`s. The example module's `describeNote`
+  (`examples/example-module/ops/src/lib.rs`) reads 100 notes and their 10 notes above in about
+  0.1 s on a test machine.
+* What fails (an error, a trap, the time, a bad answer) leaves the declared view in place and
+  says so in `provider` of each entry; the server logs a warning with the module's error. An
+  error the module returns itself shows as `defaultView.provider_failed`, its id apart in
+  `provider.moduleError` (letters, digits and `_.:-`, at most 64 characters, else `invalid`).
+  Answers are reused for the same caller (and the same rights) while nothing is committed in the
+  tenant, for at most 60 s, failures and timeouts for 30 s. A provider must therefore not depend
+  on the clock to be right, nor on anything outside the tenant's data and the caller (another
+  tenant, a drone, the outside world): the cache only notices commits of this tenant. Code
+  replaced in a development tenant shows when the answers have aged out.
+* A client that wants the list at once, without providers, asks with `views=declared`.
+* The provider is an ordinary operation: anybody may also call it with
+  `POST /v1/modules/{m}/ops/{op}`, and it then reads with that caller's rights too.
+
+### Panes of agents
+
+A module that runs agents in terminal panes (as drones on hosts) lets people look at a pane and type
+into it through the kernel. It declares a type for the pane, with a reference to the agent account,
+and two operations:
+
+```ts
+// i3cm/types/session.ts
+import { ns, Ref } from "@i3cm/lib";
+import { AgentAccount } from "@i3cm/base";
+
+/** The pane of one agent; the agent creates it and links it to its own account. */
+@ns("runner")
+export class Session {
+  title?: string;
+  agent?: Ref<AgentAccount, "runner">;
+}
+
+// i3cm/module.ts
+import type { OperationDef, PaneDef, ProfileDef } from "@i3cm/lib";
+
+export const module = { name: "runner", requires: ["base"], version: "1.0.0" };
+export const profiles: ProfileDef[] = [
+  /** For the agents: register their own pane. */
+  { name: "agent", assign: "account", rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["runner:Session"], room: "root" },
+    { sign: "+", art: ["read"], types: ["base:AgentAccount"], room: "root" } ] },
+];
+export const operations: OperationDef[] = [
+  { name: "paneShow", directOnly: true },
+  { name: "paneKeys", directOnly: true },
+];
+export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "paneKeys" };
+```
+
+* **What typecat checks** (the server does the same when it loads the catalog):
+  * `pane.bad_type`: `pane` is not `{type, show, keys}` with three strings, or `type` is not a type
+    of this module;
+  * `pane.agent_ref`: the type (with its supertypes) has no reference, or more than one, to
+    `base:AgentAccount` or a subtype;
+  * `pane.unknown_operation`: `show` or `keys` names no operation of the module;
+  * `pane.not_direct`: one of them is neither `directOnly` nor `humanOnly`.
+* **The agent registers its pane:** its harness creates the object and links it to the agent's own
+  account, with the agent's token. The kernel counts a link only when the agent account wrote it;
+  links anybody else made to an agent are ignored. Give the agent a profile for this (as above),
+  and keep one registered object per agent that a caller can read: with several, the routes answer
+  `pane.ambiguous`.
+* **Who may look and type:** `GET /v1/agents/{a}/pane` needs `read` on the object,
+  `POST /v1/agents/{a}/pane/keys` `write`. The kernel adds no right of its own: put the object
+  where whoever starts the agent gets `write` (with the right to pass it on, if they may), and
+  others what they need. Input takes a token of the caller's own, never the browser sign-in
+  (`pane.token_required`), so the module's own pages can show a pane but not type into it.
+* **What the operations get:** `show` gets `{agent, object}`, `keys` gets
+  `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
+  only from the pane routes: the operation route and everything else answer
+  `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
+  is printed as such by `i3cm showpane`.
+* **How the input reaches the agent** is the module's business (an object its drone works on, a
+  queue). The kernel writes every input word for word into the audit trail, in the operation's own
+  order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
+  say so in the page where people type. A snapshot leaves a line without content.
+* Errors at the routes: `pane.no_provider`, `rights.denied`, `pane.token_required`,
+  `pane.keys_too_long`, `pane.ambiguous`, `operation.human_only` (for a `humanOnly` operation and
+  a caller who is no person), and the operation's own errors; see
+  [api.md](api.md#panes-of-agents).
+
 ## The WIT interfaces as a package
 
 The kernel's WIT interfaces come as one package per kernel version. Module and drone repos pin it
@@ -451,7 +1017,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.8.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.11.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files
@@ -497,17 +1063,97 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 
 | File | Content |
 |---|---|
-| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
+| `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons and the drone forms), `drones.json` (with `i3cm/drones.json`, [Drone forms](#drone-forms)), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
 
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
+A module depends on other code only through published crates and the kernel repository. Such a
+module may build on its author's machine and on no other build host, so `pack` warns with
+`pack.foreign_dependency` about every git source of its code that is not the kernel repository,
+pinned.
+
+What `pack` reads (as TOML, in every spelling TOML allows: tables, dotted keys, inline tables,
+quoted keys):
+
+| File | Read |
+|---|---|
+| every `Cargo.toml` under `ops/` | `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, the same under `[workspace]` and `[target.<cfg>]`, `[patch.<source>]`, `[replace]` |
+| `.cargo/config.toml` (or `.cargo/config`) in `ops/` and in each directory below it | the same tables, and `[source.<name>]` with `git` |
+| the repo's own `Cargo.toml`, if it declares `[workspace]` | as a `Cargo.toml` under `ops/` |
+| the repo's own `.cargo/config.toml` (or `.cargo/config`) | as one under `ops/` |
+
+Directories named `target` or `node_modules` and other hidden directories are skipped. A symbolic
+link (file or directory) is followed only if it leads to a place inside the repo.
+
+An entry with `git` passes if the URL is `https://github.com/i3cm-org/i3cm-base` (letter case, a
+trailing `/` and `.git` do not matter; `http://`, SSH spellings and user names in the URL count as
+another repository) and it is pinned: `rev` is a commit id (7 to 64 hex digits) or `tag` names any
+tag. Anything else is named: another repository, `branch`, no pin, a `rev` that is no commit id. A
+file that is no valid TOML gets one warning that it was not read. Each warning names the file and
+the line of the git URL, on stderr (in a GitHub workflow also as a `::warning` annotation) and in
+`warnings` of the result printed on stdout:
+
+```text
+pack: warning pack.foreign_dependency: ops/logic/Cargo.toml:5: dependency mdplain: git ssh://git@github.com/someone/private.git is not https://github.com/i3cm-org/i3cm-base (…)
+```
+
+It is a warning: the package is written all the same. The result on stdout always has `warnings`
+(empty when there are none); the registry entry file carries none.
+
+Not covered: `path` dependencies (also those that leave the repo), cargo configuration outside the
+repo (the build host's own), registries other than crates.io (`registry = …`), and git sources
+given on the command line or in the environment (`--config`, `CARGO_*`).
+
 A module without code packs without `--wasm`. The release workflow of
 `examples/example-module/.github/workflows/release.yml` packs and attaches the files to a GitHub
 release on every tag `v*`; it needs the secret `I3CM_SIGNING_KEY` (for modules of i3cm-org the
 organisation's key).
+
+### Drone forms
+
+A module that needs a drone, a worker outside the kernel running in a container of its own, says
+so in `i3cm/drones.json`: the drone forms it brings, in the drone manifest schema (format 2, the
+schema of `i3cm-start`). `pack.mjs` carries the file as `drones.json` in the package and the same
+section in `module.json` under `drones`.
+
+```json
+{"format": 2, "drones": {"shipper": {
+  "image": "ghcr.io/i3cm-org/i3cm-backup", "size": "S",
+  "egress": [{"host": "backup.example.org", "port": 443}],
+  "data": "required", "dataMb": 1024, "stopGrace": 300,
+  "profiles": ["backup:shipper"]
+}}}
+```
+
+A form's name is a lower-case letter, then lower-case letters, digits and `-`, at most 32. Its keys
+(nothing else: no capabilities, mounts, ports, environment, users or commands; settings of a drone
+belong in `base:DroneConfig`):
+
+| Key | Value |
+|---|---|
+| `description` | text, at most 200 characters |
+| `image` | registry and name, never a tag or digest (the digest comes from the signed list); required |
+| `size` | `S`, `M` or `L`; required |
+| `tools` | `{"name", "image", "version"?, "size"?, "count"?, "assets"?}`; `count` 1 to 4, the counts of all tools add up to at most 4; at most 2 asset names; the names `kern`, `egress`, `drone` and `relay` are reserved |
+| `egress` | fixed outbound targets `{"host", "port"}`, TLS with SNI on 443, 465 or 993; at most 10 |
+| `egressDynamic` | a frame for targets that are tenant data: `{"port", "max"}`, one entry per port, the maxima adding up to at most 20 |
+| `data`, `dataMb` | `none` (the default), `optional` or `required`; `dataMb` 1 to 102 400, required unless `none` |
+| `hostSecret` | `true` or `false` |
+| `secrets` | at most 8 names |
+| `stopGrace` | seconds, 0 to 600 |
+| `profiles` | the profiles the drone account needs; shown, not assigned: name them in the module's documentation, because the tenant's administrator assigns them by hand |
+
+The kernel checks the section when the package is installed and when it loads the module
+(`module.drones_invalid`, with `path` and `reason`; a module part that fails is left out, not the
+start); `module.json` and `drones.json` must agree. When the module is activated in a tenant, the
+kernel requests one deployment per form in the operator tenant, with a drone account in the tenant
+(`drone:<module>:<form>`, no profiles); an operator approves it and the host's controller starts the
+drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)). Without an operator
+tenant the activation only warns (`warnings` in its answer); the deployment is requested at the
+first start of the server after the operator tenant exists.
 
 ## Registry
 
@@ -528,12 +1174,52 @@ differs from the entry or whose signature matches none of the trusted keys (see 
 
 ## Activation
 
-A tenant has the base and the mandatory modules from its creation. Other installed modules are
-activated by the tenant administrator: `POST /v1/modules/{name}/activate` checks that required
-modules are active, creates the module's rooms, profiles and carriers, applies imprinting rules to
-existing objects, runs its `activate` hooks, all or nothing, and reports the new rights (`red` where they reach the root room
-or types of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
-modules not active in a tenant do not exist for it.
+A tenant has the base and the mandatory modules from its creation. In `module.ts`, `mandatory` is
+`true` (active in every tenant), `false` (the default) or `"development"`: active in every
+development tenant (in a new one from its creation, in an existing one after the module sync at
+the next start) and in no other tenant, also not where an earlier version of it was activated;
+such a module also declares `developmentOnly: true` (`typecat` refuses it otherwise,
+`typecat.mandatory`), so that it cannot be activated elsewhere (`module.development_only`):
+
+```ts
+export const module = { name: "studio", requires: ["base"], mandatory: "development",
+  developmentOnly: true, minKernel: "0.12.2" };
+```
+
+`typecat` writes the word `"development"` into the catalog. Kernels before 0.12.2 read `mandatory`
+as true or false only: they refuse to install such a package with a parse error of `module.json`
+("expected a boolean") and do not start with its files in the modules directory.
+
+`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
+(`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
+`module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
+install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
+there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
+and ignore it.
+
+Other installed modules are activated by the tenant administrator:
+`POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
+rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
+hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
+of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+modules not active in a tenant do not exist for it. The carriers' profiles are assigned by the
+kernel, as in the module sync.
+
+In the same order the kernel records the module as objects (see
+[module records](types.md#module-records)): a `base:Module`, a `base:Profile` per profile, and
+`base:Registered` on each declared room (key `<module>:<path>`) and on each carrier (key: the
+carrier's name, `<module>:<name>`); the park room carries none, `base:Module.park` names it.
+Carriers and room paths share these keys: a carrier named like a declared room path is refused when
+the package is loaded (`carrier.name_taken`). A room path two modules declare is one room,
+registered by the module that created it. Every module sync brings the objects to the installed
+package: an upgrade updates the same objects, found by name and by `base:Registered.key`; a tenant
+that has none yet gets them at its next sync. The kernel still works from its own tables; the
+objects show the same state. Module code never writes them (`base.managed`), and never places,
+moves or deletes a registered room or carrier. It sees `base:Registered` on the rooms and carrier
+accounts it can read; `base:Module` and `base:Profile` lie in the park room of `base`, which no
+module profile reaches. A module type may require `base:Registered` (`@requires`) but not bring it
+(`type.brings_managed`).
 
 ## Installing (operator)
 
@@ -546,9 +1232,11 @@ modules not active in a tenant do not exist for it.
   operator's own keys from `--trusted`, `I3CM_TRUSTED_KEYS` (comma-separated) and
   `I3CM_TRUSTED_KEYS_FILE` (one hex key per line, `#` comments). Own keys let an instance run
   self-signed modules, e.g. its own customisations.
-* An instance started with `I3CM_ALLOW_DEVELOPMENT` also installs packages without a trusted
-  signature (no `.sig`, or signed by an unknown key), with a warning in the log and in the result;
-  the checksums of the package are checked all the same. Other instances refuse them.
+* An instance started with both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` also
+  installs packages without a trusted signature (no `.sig`, or signed by an unknown key), with a
+  warning in the log and in the result; the checksums of the package are checked all the same.
+  Other instances refuse them, and the refusal names both switches. The first switch alone allows
+  development tenants only.
 * Over HTTP: with `I3CM_OPERATOR_TOKEN` (at least 32 characters) and `--modules-dir`, the server
   offers `GET /v1/operator/registry` and `POST /v1/operator/modules/install` (`{"name", "version"?}`),
   authenticated with that secret, separate from tenant tokens. Off without the secret. (The
@@ -569,11 +1257,24 @@ Packages carry the module's sources (`src/`, the files under `i3cm/`); the insta
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks
 of modules that depend on it (`POST /v1/catalog/check`, see api.md).
 
-Installed modules are in force after the next start of the main container. Mandatory modules of
-the image are bundled with `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`):
-catalog part, UI templates, sources and, for modules with code, `<module>.wasm`, taken from the
-module's release package when a fourth column names it (checked against its `SHA256SUMS`), else
-built from `ops/` at the ref.
+Installed modules are in force after the next start of the main container. The image bundles
+modules from two places ([deploy/modules/README.md](../../deploy/modules/README.md)):
+
+* Published packages named in `deploy/modules.lock.json`, a JSON array with one entry per module:
+  `{ "name": "dms", "version": "0.4.3", "sha256": "<SHA-256 of the package>", "url":
+  "https://…/dms-0.4.3.tar.gz" }`. The image build (`tools/typecat/bundle.mjs`) fetches each
+  package over https, checks it against `sha256` and its `SHA256SUMS`, checks that it holds the
+  module of the entry and names that version in `module.json` (`pack` writes the package's
+  version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
+  into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
+* Modules kept in `deploy/modules` until they have a published package, written there with
+  `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`): catalog part, UI
+  templates, sources and, for modules with code, `<module>.wasm`, taken from the module's release
+  package when a fourth column names it (checked against its `SHA256SUMS`), else built from `ops/`
+  at the ref.
+
+A bundled module with a higher version replaces one the operator installed at the next start
+(see the operator documentation, "Upgrades").
 The kernel itself carries no business types; its own tests use the test module
 `tests/modules/sample`.
 

@@ -497,6 +497,10 @@ async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value>
         if def.is_some_and(|d| d.hook_only) {
             return Err(BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module").with("op", op).hint("the operation runs only as a hook of its module; call the operation the module offers for this instead"));
         }
+        // an operation only a request starts: no generator runs it
+        if def.is_some_and(|d| d.direct()) {
+            return Err(BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own").with("op", op));
+        }
         let params = o.get("params").cloned().unwrap_or(json!({}));
         if !params.is_object() {
             return Err(BaseError::invalid("generator.bad_target", "params is an object"));
@@ -1050,6 +1054,9 @@ impl Store {
                     }
                     seen.insert((module, name));
                 }
+                // a module that is missing (its package left out at start) or inactive keeps
+                // its schedules: they are skipped until it is back
+                None if !self.model.catalog.modules.iter().any(|m| m.name == module) || inactive.contains(&module) => {}
                 None => delete_gen_rows(&**c, tenant, id).await?,
             }
         }
@@ -1139,6 +1146,23 @@ impl Store {
         trim_log(&**c, g).await
     }
 
+    /// A run that did not count: met a passing conflict (a lock, a newer version, a busy
+    /// tenant; `result` `conflict`) or was skipped because its module is not installed or not
+    /// active (`skipped`). Logged without a notice and without counting toward rest; the next
+    /// occurrence tries again.
+    pub async fn note_generator_passed(&self, g: &Generator, due: DateTime<Utc>, worker: &str, result: &str, e: &BaseError) -> Result<()> {
+        let c = self.client().await?;
+        let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params});
+        c.execute(
+            "UPDATE generator_run SET done_at=now(), worker=$4, result=$5, error=$6 WHERE tenant_id=$1 AND generator_id=$2 AND due=$3 AND done_at IS NULL",
+            &[&g.tenant, &g.id, &due, &worker, &result, &err],
+        )
+        .await
+        .map_err(db)?;
+        let _ = trim_log(&**c, g).await;
+        Ok(())
+    }
+
     /// A failed run: logged, a notice (one per generator, updated on later failures), and rest
     /// after three failures in a row. `notify` false: rest without a notice (inactive account
     /// of a user generator).
@@ -1194,7 +1218,7 @@ impl Store {
                 self.apply_rules(&t, &mut a, &g.rules, due, run);
                 types.insert(t, a);
             }
-            ops.push(Op::Create { local: Some(local.clone()), room: room.clone(), types });
+            ops.push(Op::Create { local: Some(local.clone()), room: room.clone(), types, same_rooms_as: None, same_whole_as: None });
             for (tt, text) in data.get("texts").and_then(Value::as_object).cloned().unwrap_or_default() {
                 ops.push(Op::Text { id: local.clone(), text_type: tt, content: text.as_str().map(str::to_string) });
             }

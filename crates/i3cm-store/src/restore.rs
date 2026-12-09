@@ -334,21 +334,20 @@ impl Store {
         if !purged_ids.is_empty() {
             tx.execute(
                 "DELETE FROM restore_row r WHERE r.op NOT IN ('purged','redacted','txn','audit') AND (r.data->>'object_id' = ANY($1) OR (r.tbl='object' AND r.data->>'id' = ANY($1)) \
-                 OR r.data->>'a_id' = ANY($1) OR r.data->>'b_id' = ANY($1) OR (r.tbl='assignment' AND r.data->>'carrier' = ANY($1)) \
-                 OR (r.tbl IN ('token','invitation') AND r.data->>'account' = ANY($1)))",
+                 OR r.data->>'a_id' = ANY($1) OR r.data->>'b_id' = ANY($1))",
                 &[&purged_ids],
             )
             .await
             .map_err(db)?;
         }
-        // under a new name the copy's tokens and invitations get ids of their own and secrets
-        // nobody holds: the original keeps working, the copy's are revoked below
+        // under a new name the copy's tokens and invitations get hashes nobody's secret has (the
+        // same in every version of an object): the original keeps working and its hashes stay
+        // unique in the instance; the copy's are revoked below
         if renamed {
+            let tables: Vec<String> = [crate::credentials::TOKEN, crate::credentials::INVITATION].iter().map(|t| self.model.require_type(t).map(crate::schema::type_table)).collect::<Result<_>>()?;
             tx.execute(
-                "UPDATE restore_row SET data = data || jsonb_build_object('hash', 'restored:' || gen_random_uuid()::text, 'id', md5((data->>'id') || $1::text)::uuid) \
-                 || CASE WHEN tbl='invitation' AND data->>'device' IS NOT NULL THEN jsonb_build_object('device', md5((data->>'device') || $1::text)::uuid) ELSE '{}'::jsonb END \
-                 WHERE tbl IN ('token','invitation')",
-                &[&name],
+                "UPDATE restore_row SET data = data || jsonb_build_object('hash', 'restored:' || md5((data->>'object_id') || $1::text)) WHERE tbl = ANY($2) AND data ? 'hash'",
+                &[&name, &tables],
             )
             .await
             .map_err(db)?;
@@ -362,10 +361,17 @@ impl Store {
         let root: Option<Uuid> = ts("rootRoom").as_str().and_then(|s| Uuid::parse_str(s).ok());
         let created: Option<chrono::DateTime<chrono::Utc>> = ts("createdAt").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
         let development = ts("development").as_bool().unwrap_or(false);
+        let since: Option<chrono::DateTime<chrono::Utc>> = ts("developmentSince").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
         let zone: Option<String> = ts("timeZone").as_str().map(String::from);
-        tx.execute("INSERT INTO tenant (id, name, root_room, created_at, development, time_zone) VALUES ($1,$2,$3,coalesce($4, now()),$5,$6)", &[&tenant, &name, &root, &created, &development, &zone])
-            .await
-            .map_err(db)?;
+        // the operator tenant comes back as such only while the instance has none
+        let was_operator = ts("operator").as_bool().unwrap_or(false);
+        let operator = was_operator && tx.query_opt("SELECT 1 FROM tenant WHERE operator", &[]).await.map_err(db)?.is_none();
+        tx.execute(
+            "INSERT INTO tenant (id, name, root_room, created_at, development, development_since, time_zone, operator) VALUES ($1,$2,$3,coalesce($4, now()),$5,CASE WHEN $5 THEN coalesce($6, now()) END,$7,$8)",
+            &[&tenant, &name, &root, &created, &development, &since, &zone, &operator],
+        )
+        .await
+        .map_err(db)?;
         // a tenant purged earlier under this id left its entries in `purge_log`: the backup
         // brings them again (the entry for the tenant itself stays, as the record of its purge)
         tx.execute("DELETE FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tenant]).await.map_err(db)?;
@@ -394,11 +400,11 @@ impl Store {
         if rows.get("content").copied().unwrap_or(0) > 0 {
             tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
         }
-        // tokens, devices and invitations come back with the rows. Revoked by this restore, in a
-        // transaction of its own after the restored ones: every token and open invitation under a
-        // new name, when cut at --until, or when the directory ends before the backup did (its
-        // last transaction is below the tenant's `seq` in tenants.json, or that `seq` is missing);
-        // otherwise the tokens of backup readers. Backup scopes come back ended either way.
+        // tokens, devices and invitations come back with the rows (objects). Revoked by this
+        // restore, in a transaction of its own after the restored ones: every token and open
+        // invitation under a new name, when cut at --until, or when the directory ends before the
+        // backup did (its last transaction is below the tenant's `seq` in tenants.json, or that
+        // `seq` is missing); otherwise the tokens of backup readers, which are set up anew.
         let all_credentials = renamed || opt.until.is_some() || behind;
         let reason = if renamed {
             "restored under a new name"
@@ -409,9 +415,13 @@ impl Store {
         } else {
             "backup readers set up anew"
         };
+        use crate::credentials::{CredWrite, INVITATIONS, TOKENS};
         let tokens: Vec<Uuid> = tx
             .query(
-                "SELECT id FROM token k WHERE tenant_id=$1 AND revoked_at IS NULL AND ($2 OR EXISTS (SELECT 1 FROM assignment a WHERE a.tenant_id=k.tenant_id AND a.carrier=k.account AND a.profile=$3 AND a.valid_to IS NULL))",
+                &format!(
+                    "SELECT k.id FROM {TOKENS} k WHERE k.tenant_id=$1 AND k.revoked_at IS NULL \
+                     AND ($2 OR EXISTS (SELECT 1 FROM room_grant g WHERE g.tenant_id=k.tenant_id AND g.holder=k.account AND g.profile=$3)) ORDER BY k.id"
+                ),
                 &[&tenant, &all_credentials, &crate::backup::BACKUP_PROFILE],
             )
             .await
@@ -420,40 +430,26 @@ impl Store {
             .map(|r| r.get(0))
             .collect();
         let invitations: Vec<Uuid> = if all_credentials {
-            tx.query("SELECT id FROM invitation WHERE tenant_id=$1 AND used_at IS NULL AND revoked_at IS NULL", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+            tx.query(&format!("SELECT i.id FROM {INVITATIONS} i WHERE i.tenant_id=$1 AND i.used_at IS NULL AND i.revoked_at IS NULL ORDER BY i.id"), &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
         } else {
             vec![]
         };
-        let scopes: i64 = tx.query_one("SELECT count(*) FROM backup_scope WHERE tenant_id=$1 AND valid_to IS NULL", &[&tenant]).await.map_err(db)?.get(0);
-        let (revoked, withdrawn) = (tokens.len(), invitations.len());
-        if revoked + withdrawn > 0 || scopes > 0 {
-            let txn = crate::backup::kernel_txn(&*tx, tenant, None, "restore").await?;
-            tx.execute("UPDATE token SET revoked_at=now(), txn=$2 WHERE id = ANY($1)", &[&tokens, &txn]).await.map_err(db)?;
-            tx.execute("UPDATE invitation SET revoked_at=now(), txn=$2 WHERE id = ANY($1)", &[&invitations, &txn]).await.map_err(db)?;
-            tx.execute("UPDATE backup_scope SET valid_to=$2 WHERE tenant_id=$1 AND valid_to IS NULL", &[&tenant, &txn]).await.map_err(db)?;
-            let mut seq: i32 = 0;
-            if revoked + withdrawn > 0 {
-                seq += 1;
+        let (mut revoked, mut withdrawn) = (0, 0);
+        if !tokens.is_empty() || !invitations.is_empty() {
+            let mut w = CredWrite::new(tenant, Uuid::nil());
+            revoked = w.revoke_tokens(&*tx, &self.model, &tokens).await?;
+            withdrawn = w.revoke_invitations(&*tx, &self.model, &invitations).await?;
+            if let Some(txn) = w.txn() {
                 let target = json!({"tokens": revoked, "invitations": withdrawn, "reason": reason}).to_string();
-                tx.execute(
-                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,$3,0,'base','restore',$4,'restore.tokens_revoked',$5)",
-                    &[&tenant, &txn, &seq, &Uuid::nil(), &target],
-                )
-                .await
-                .map_err(db)?;
-            }
-            if scopes > 0 {
-                seq += 1;
-                let target = json!({"scopes": scopes}).to_string();
-                tx.execute(
-                    "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,$3,0,'base','restore',$4,'restore.scopes_ended',$5)",
-                    &[&tenant, &txn, &seq, &Uuid::nil(), &target],
-                )
-                .await
-                .map_err(db)?;
+                crate::session::audit_line(&*tx, tenant, txn, 0, Some("base"), Some("restore"), Uuid::nil(), "restore.tokens_revoked", Some(&target)).await?;
             }
         }
-        let restored: i64 = tx.query_one("SELECT count(*) FROM token WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.get(0);
+        // the index of hashes from the objects as they are now
+        let (hashes, _, conflicts) = self.rebuild_token_hash_on(&*tx, Some(tenant)).await?;
+        if conflicts > 0 {
+            return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance").with("table", "token_hash").with("skipped", conflicts as i64));
+        }
+        let restored: i64 = tx.query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1"), &[&tenant]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         drop(c);
         // the ordinary module sync brings the tenant to the modules of this instance and opens
@@ -467,7 +463,8 @@ impl Store {
             json!({
                 "until": until, "last": last, "rows": rows, "derived": derived,
                 "purges": {"applied": purges, "later": later}, "redactions": redactions,
-                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "reason": reason}, "scopesEnded": scopes, "moduleVersionsUnknown": unknown_versions, "exportId": origin,
+                "tokens": {"restored": restored, "revoked": revoked, "invitationsRevoked": withdrawn, "hashes": hashes, "reason": reason}, "moduleVersionsUnknown": unknown_versions, "exportId": origin,
+                "operator": was_operator.then_some(operator),
                 "sync": sync,
             }),
         ))
@@ -724,6 +721,33 @@ impl Store {
             )
             .await
             .map_err(db)?;
+        // the rights from the assignments; each person's own room from the assignment of
+        // base:self the kernel made there
+        let grants = crate::order::rebuild_room_grant_on(tx, &self.model, tenant).await?;
+        let own_rooms = tx
+            .execute(
+                "INSERT INTO person_room (tenant_id, account, room_id) SELECT DISTINCT ON (g.holder) $1, g.holder, g.room_id FROM room_grant g \
+                 WHERE g.tenant_id=$1 AND g.profile=$2 ORDER BY g.holder, g.room_id ON CONFLICT DO NOTHING",
+                &[&tenant, &i3cm_core::catalog::SELF_PROFILE],
+            )
+            .await
+            .map_err(db)?;
+        // hidden objects: the last line hide or unhide of the audit trail per object (the reason
+        // given when hiding is not in the trail and stays empty)
+        let hidden = tx
+            .execute(
+                "INSERT INTO object_hidden (tenant_id, object_id, at, by_account, on_behalf_of) \
+                 SELECT $1, x.object_id, x.at, x.identity, x.on_behalf_of FROM ( \
+                   SELECT DISTINCT ON (a.target) a.target::uuid AS object_id, a.action, t.at, a.identity, a.on_behalf_of FROM txn_audit a \
+                   JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn \
+                   WHERE a.tenant_id=$1 AND a.action IN ('hide', 'unhide') AND a.module IS NULL AND a.function IS NULL \
+                   AND a.target ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                   ORDER BY a.target, t.seq DESC, a.seq DESC) x \
+                 JOIN object o ON o.tenant_id=$1 AND o.id=x.object_id WHERE x.action='hide' ON CONFLICT DO NOTHING",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
         tx.execute(
             "UPDATE object o SET last_txn = m.t FROM (SELECT object_id, max(txn) t FROM object_change WHERE tenant_id=$1 AND kind=0 GROUP BY object_id) m WHERE o.tenant_id=$1 AND o.id=m.object_id",
             &[&tenant],
@@ -743,17 +767,17 @@ impl Store {
                 advance_seq(tx, &name, r.get(1)).await?;
             }
         }
-        Ok(json!({"roomAncestors": rooms}))
+        Ok(json!({"roomAncestors": rooms, "roomGrants": grants, "ownRooms": own_rooms, "hidden": hidden}))
     }
 }
 
 /// Move a sequence forward so that it hands out numbers above `target`; never backwards, also
 /// while other sessions draw from it. A short way is walked with `nextval`; a long one is set,
 /// past the value just drawn, so only more draws than the distance in that instant could meet
-/// it.
+/// it. (The walk's aggregate names the series' `g`, so it belongs to the subquery.)
 async fn advance_seq(tx: &tokio_postgres::Transaction<'_>, seq: &str, target: i64) -> Result<()> {
     tx.query_one(
-        "SELECT CASE WHEN a.t <= b.c THEN b.c WHEN a.t - b.c <= 10000 THEN (SELECT max(nextval(a.s)) FROM generate_series(1, a.t - b.c)) ELSE setval(a.s, a.t) END \
+        "SELECT CASE WHEN a.t <= b.c THEN b.c WHEN a.t - b.c <= 10000 THEN (SELECT max(nextval(a.s) + 0 * g) FROM generate_series(1, a.t - b.c) g) ELSE setval(a.s, a.t) END \
          FROM (SELECT $1::text::regclass AS s, $2::bigint AS t) a, LATERAL (SELECT nextval(a.s) AS c) b",
         &[&seq, &target],
     )

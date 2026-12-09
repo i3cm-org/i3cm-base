@@ -1,6 +1,10 @@
 //! The routes of a backup reader: `GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`
 //! and contents of other tenants through `GET /v1/objects/{id}/content?tenant=…`. Only an
 //! account with the right `backup` may use them; the right gives nothing at any other route.
+//!
+//! A running answer (the rows of `changes`, a content) checks the caller again every 60 seconds
+//! ([`RECHECK_SECS`]): its token, its account, its right and its scope as the next request would.
+//! When one of them no longer holds, the answer breaks off (without the end line of `changes`).
 
 use crate::{ApiError, R, auth};
 use axum::body::Body;
@@ -14,7 +18,43 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
+
+/// Seconds between the checks of a running answer (60; tests set less).
+pub static RECHECK_SECS: AtomicU64 = AtomicU64::new(60);
+
+/// Whether the caller of `h` still holds the right `backup` with `tenant` in its scope: token,
+/// account, assignment and scope checked as for a new request.
+async fn still_allowed(s: &Store, h: &HeaderMap, tenant: Uuid) -> bool {
+    match auth(s, h).await {
+        Ok(r) => s.backup_right(&r.ctx).await.is_ok_and(|sc| sc.covers(tenant)),
+        Err(_) => false,
+    }
+}
+
+type Chunks = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>;
+
+/// The body `inner`, checked again every [`RECHECK_SECS`] while it is sent: once the caller has
+/// lost the right or the tenant, it ends with an error (the client sees the answer break off).
+fn guarded(s: Store, h: HeaderMap, tenant: Uuid, inner: Chunks) -> Chunks {
+    let state = (inner, std::time::Instant::now(), s, h, false);
+    Box::pin(futures_util::stream::unfold(state, move |(mut inner, mut last, s, h, done)| async move {
+        if done {
+            return None;
+        }
+        let every = std::time::Duration::from_secs(RECHECK_SECS.load(Ordering::Relaxed).max(1));
+        if last.elapsed() >= every {
+            if !still_allowed(&s, &h, tenant).await {
+                tracing::info!(%tenant, "a running backup answer broke off: the caller lost the right or the tenant");
+                return Some((Err(std::io::Error::other("the right to read this backup ended")), (inner, last, s, h, true)));
+            }
+            last = std::time::Instant::now();
+        }
+        let item = inner.next().await?;
+        Some((item, (inner, last, s, h, false)))
+    }))
+}
 
 /// Downloads of contents running per account with the right `backup` (this process).
 static DOWNLOADS: Mutex<Option<HashMap<Uuid, u32>>> = Mutex::new(None);
@@ -61,22 +101,55 @@ fn take_slot(account: Uuid) -> Result<Slot, BaseError> {
     Ok(Slot(account))
 }
 
-pub(crate) async fn tenants(State(s): State<Store>, h: HeaderMap) -> R<Response> {
+/// The state of the backup routes: the store and the operator secret, if the instance has one.
+#[derive(Clone)]
+struct Bk {
+    store: Store,
+    secret: Option<String>,
+}
+
+/// The two routes of a backup reader; `secret`: the operator secret, which they refuse with
+/// `backup.right_required` like any caller without the right.
+pub(crate) fn router(store: Store, secret: Option<String>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/backup/tenants", axum::routing::get(tenants))
+        .route("/v1/backup/tenants/{id}/changes", axum::routing::get(changes))
+        .with_state(Bk { store, secret })
+}
+
+/// The operator secret is no backup reader: refused as one without the right, not as an
+/// unknown token.
+fn refuse_secret(st: &Bk, h: &HeaderMap) -> R<()> {
+    let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+    if let (Some(b), Some(s)) = (bearer, st.secret.as_deref())
+        && b.len() == s.len()
+        && b.bytes().zip(s.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    {
+        return Err(BaseError::new(ErrorKind::Forbidden, "backup.right_required", "only an account with the right to read backups may use this route").into());
+    }
+    Ok(())
+}
+
+async fn tenants(State(st): State<Bk>, h: HeaderMap) -> R<Response> {
+    refuse_secret(&st, &h)?;
+    let s = st.store;
     let r = auth(&s, &h).await?;
-    let scope = s.backup_overview_right(&r.ctx).await?;
+    let scope = s.backup_right(&r.ctx).await?;
     let list: Vec<serde_json::Value> =
         s.backup_tenants().await?.into_iter().filter(|t| t.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).is_some_and(|id| scope.covers(id))).collect();
     Ok(axum::Json(json!({ "tenants": list })).into_response())
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct ChangesQuery {
+struct ChangesQuery {
     after: Option<String>,
     #[serde(rename = "maxRows")]
     max_rows: Option<String>,
 }
 
-pub(crate) async fn changes(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ChangesQuery>) -> R<Response> {
+async fn changes(State(st): State<Bk>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ChangesQuery>) -> R<Response> {
+    refuse_secret(&st, &h)?;
+    let s = st.store;
     let r = auth(&s, &h).await?;
     let scope = s.backup_right(&r.ctx).await?;
     let unknown = || ApiError::from(BaseError::not_found("backup.tenant_unknown", "no such tenant in the scope of this backup"));
@@ -101,7 +174,7 @@ pub(crate) async fn changes(State(s): State<Store>, h: HeaderMap, Path(id): Path
         }
         Err(e) => Err(std::io::Error::other(e.to_string())),
     });
-    let mut resp = Response::new(Body::from_stream(stream));
+    let mut resp = Response::new(Body::from_stream(guarded(s.clone(), h.clone(), tenant, Box::pin(stream))));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
     Ok(resp)
@@ -121,7 +194,7 @@ pub(crate) async fn content(s: &Store, h: &HeaderMap, ctx: &i3cm_store::Ctx, id:
     // the slot is held until the body has been sent (or the connection dropped)
     let stream = body.into_data_stream().map(move |chunk| {
         let _held = &slot;
-        chunk
+        chunk.map_err(std::io::Error::other)
     });
-    Ok(Some(Response::from_parts(parts, Body::from_stream(stream))))
+    Ok(Some(Response::from_parts(parts, Body::from_stream(guarded(s.clone(), h.clone(), tenant, Box::pin(stream))))))
 }

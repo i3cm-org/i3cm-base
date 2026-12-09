@@ -901,6 +901,17 @@ impl Store {
                     Err(_) => ModuleSync { tenant: t, failed: vec![BaseError::internal("the sync worker stopped")], ..Default::default() },
                 });
             }
+            // the deployments of drone forms of active modules (mandatory ones, or a package that
+            // gained a drone form): requested once per tenant, module and form
+            for t in self.tenant_ids().await? {
+                if let Err(e) = self.ensure_deployments(t).await {
+                    tracing::warn!(tenant = %t, error_id = %e.error_id, "deployments of drone forms not requested");
+                }
+            }
+            // installs whose package arrived with this start become active
+            if let Err(e) = self.settle_installs().await {
+                tracing::warn!(error_id = %e.error_id, "installs not carried out");
+            }
             Ok(out)
         }
         .await;
@@ -1115,7 +1126,7 @@ impl Store {
         if self.lifecycle_pending_on(c, tenant, module).await? {
             return Ok((true, false));
         }
-        let active = self.model.is_default_module(module)
+        let active = self.default_module_on(c, tenant, module).await?
             || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some();
         Ok((false, active))
     }
