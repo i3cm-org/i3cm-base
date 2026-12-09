@@ -1374,8 +1374,9 @@ read.
   belongs to, so event-driven workers see it again.
 * A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
   is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
-  of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
-  row.
+  of hidden objects (parts of hidden wholes included) and probes it as a hash per row, once for
+  each branch of the query (a search has one per branch and configuration). The set is held in
+  memory, not limited by `work_mem`: roughly 300 bytes per hidden object and branch.
 
 ### Derived texts
 
