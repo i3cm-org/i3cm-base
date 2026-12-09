@@ -562,9 +562,27 @@ impl Store {
 
     async fn object_out(&self, nav: &StoreNav<'_>, a: &AspectDef, id: Uuid, lang: &str) -> Result<Option<NodeOut>> {
         let Some(v) = nav.view(id).await? else { return Ok(None) };
-        let set: BTreeSet<String> = v.types.iter().map(|t| t.type_name.clone()).collect();
-        let t = self.model.aspect_node(a, &set).map(|(t, _)| t).or_else(|| v.types.iter().find(|x| !x.implied).map(|x| x.type_name.clone())).unwrap_or_default();
-        let mut attrs = StoreNav::attrs(&v);
+        let types: Vec<(&str, bool)> = v.types.iter().map(|t| (t.type_name.as_str(), t.implied)).collect();
+        let filename = v.content.as_ref().and_then(|c| c.get("filename"));
+        Ok(Some(self.object_entry(a, id, &types, v.parts.iter().map(|p| &p.attributes), filename, lang)))
+    }
+
+    /// The entry of object `id` in aspect `a` with its names, from what the caller reads of it:
+    /// the types it shows as (`(type, implied)`, in type name order), its readable parts in the
+    /// order of their part types and the stored upload file name. The one place that names an
+    /// object entry: [`Self::object_out`] (one object read as a view) and
+    /// [`Self::object_names`] (many objects read set-based) both end here.
+    fn object_entry<'m>(&self, a: &AspectDef, id: Uuid, types: &[(&str, bool)], parts: impl Iterator<Item = &'m Map<String, Value>>, filename: Option<&Value>, lang: &str) -> NodeOut {
+        let set: BTreeSet<String> = types.iter().map(|(t, _)| t.to_string()).collect();
+        let t = self.model.aspect_node(a, &set).map(|(t, _)| t).or_else(|| types.iter().find(|(_, implied)| !implied).map(|(t, _)| t.to_string())).unwrap_or_default();
+        let mut attrs = Map::new();
+        for p in parts {
+            attrs.extend(p.clone());
+        }
+        // name patterns may use the stored upload file name: `{_content.filename}`
+        if let Some(f) = filename.filter(|f| !f.is_null()) {
+            attrs.insert("_content.filename".into(), f.clone());
+        }
         for anc in self.model.ancestors(&t) {
             for x in &anc.attributes {
                 attrs.entry(x.name.clone()).or_insert_with(|| Value::String(String::new()));
@@ -572,7 +590,22 @@ impl Store {
         }
         let (n, d) = self.i18n.names_in(Some(&a.name), lang, &t, &attrs);
         let fallback_display = self.i18n.fallback_in(Some(&a.name), lang, &t, &attrs);
-        Ok(Some(NodeOut { node: format!("o:{id}"), file: false, display_name: n, display_description: d, count: None, type_name: Some(t), id: Some(id), fallback_display, ..Default::default() }))
+        NodeOut { node: format!("o:{id}"), file: false, display_name: n, display_description: d, count: None, type_name: Some(t), id: Some(id), fallback_display, ..Default::default() }
+    }
+
+    /// The UNION of the branches (one per part of `access`) that select the readable entry
+    /// objects of a level: `from` and `conds` as built for the level, keyset after `after`, at
+    /// most `limit` ids per branch. The same rights SQL for a page and for the whole listing.
+    fn object_branches(&self, ctx: &Ctx, access: &crate::rights::Access, from: &str, conds: &str, after: Option<Uuid>, limit: Option<i64>, params: &mut Vec<Param>) -> Result<String> {
+        let mut after_cond = String::new();
+        if let Some(id) = after {
+            params.push(Box::new(id));
+            after_cond = format!(" AND x.object_id > ${}", params.len());
+        }
+        let branches = self.rights_branches(access, ctx, params)?;
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}{after_cond}");
+        let lim = limit.map(|l| format!(" LIMIT {l}")).unwrap_or_default();
+        Ok(branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id{lim})")).collect::<Vec<_>>().join(" UNION "))
     }
 
     /// SQL text of a grouping key applied to the value expression `v`.
@@ -796,15 +829,12 @@ impl Store {
                 .collect())
         } else {
             // objects: one branch per part of the access, merged by UNION (no OR)
-            let mut after_cond = String::new();
-            if let Some(NodeRef::Object(id)) = &after {
-                params.push(Box::new(*id));
-                after_cond = format!(" AND x.object_id > ${}", params.len());
-            }
-            let branches = self.rights_branches(&access, ctx, &mut params)?;
-            let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}{after_cond}");
-            let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id LIMIT {})", limit + offset)).collect();
-            let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit} OFFSET {offset}", parts.join(" UNION "));
+            let after_id = match &after {
+                Some(NodeRef::Object(id)) => Some(*id),
+                _ => None,
+            };
+            let union = self.object_branches(ctx, &access, &from, &conds, after_id, Some(limit + offset), &mut params)?;
+            let sql = format!("SELECT object_id FROM ({union}) u ORDER BY object_id LIMIT {limit} OFFSET {offset}");
             let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
             drop(c);
             let mut out = vec![];
@@ -1710,7 +1740,8 @@ impl Store {
     /// The complete listing of a level of a module aspect that lists objects (the root or a
     /// group at full depth), with the names only: the ids in one query (rights and view filter
     /// as in [`Self::group_level`]), the names by [`Self::object_names`]. `None` for any other
-    /// level, `Some(None)` when it has more than `max` entries (nothing else is read then).
+    /// level, `Some(None)` when it has more than `max` entries (nothing else is read then). The
+    /// reads are not one snapshot: an object deleted in between is left out, as in a paged read.
     async fn object_level_names(&self, ctx: &Ctx, aspect: &str, node: &str, lang: &str, max: usize) -> Result<Option<Option<Vec<NodeOut>>>> {
         if is_builtin(aspect) {
             return Ok(None);
@@ -1733,12 +1764,10 @@ impl Store {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let conds = self.group_conds(ctx, a, &cols, &prefix, &mut params)?;
         let from = Self::entry_from(def);
-        let branches = self.rights_branches(&access, ctx, &mut params)?;
-        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
         // one more than `max` tells that the listing is longer
-        let cap = if max == usize::MAX { String::new() } else { format!(" LIMIT {}", max + 1) };
-        let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id{cap})")).collect();
-        let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id{cap}", parts.join(" UNION "));
+        let cap = (max != usize::MAX).then(|| max as i64 + 1);
+        let union = self.object_branches(ctx, &access, &from, &conds, None, cap, &mut params)?;
+        let sql = format!("SELECT object_id FROM ({union}) u ORDER BY object_id{}", cap.map(|l| format!(" LIMIT {l}")).unwrap_or_default());
         let c = self.client().await?;
         crate::read::trip();
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
@@ -1824,27 +1853,9 @@ impl Store {
         let mut out = vec![];
         for id in ids {
             let (Some(set), Some(tables), Some(parts)) = (carried.get(id), tables_of.get(id), readable.get(id)) else { continue };
-            // the types the object shows as (as in its view): an own or supertype part readable
-            let shown: Vec<(&String, bool)> = set.iter().filter(|(t, _)| self.model.ancestors(t).iter().any(|x| parts.contains_key(&x.name))).map(|(t, i)| (t, *i)).collect();
-            let names: BTreeSet<String> = shown.iter().map(|(t, _)| (*t).clone()).collect();
-            let t = self.model.aspect_node(a, &names).map(|(t, _)| t).or_else(|| shown.iter().find(|(_, implied)| !implied).map(|(t, _)| (*t).clone())).unwrap_or_default();
-            let mut attrs = Map::new();
-            for p in tables {
-                if let Some(x) = parts.get(p) {
-                    attrs.extend(x.clone());
-                }
-            }
-            if let Some(f) = files.get(id) {
-                attrs.insert("_content.filename".into(), f.clone());
-            }
-            for anc in self.model.ancestors(&t) {
-                for x in &anc.attributes {
-                    attrs.entry(x.name.clone()).or_insert_with(|| Value::String(String::new()));
-                }
-            }
-            let (n, d) = self.i18n.names_in(Some(&a.name), lang, &t, &attrs);
-            let fallback_display = self.i18n.fallback_in(Some(&a.name), lang, &t, &attrs);
-            out.push(NodeOut { node: format!("o:{id}"), file: false, display_name: n, display_description: d, count: None, type_name: Some(t), id: Some(*id), fallback_display, ..Default::default() });
+            // the types the object shows as, by the rule of its view
+            let types: Vec<(&str, bool)> = set.iter().filter(|(t, _)| self.shows_as(t, |p| parts.contains_key(p))).map(|(t, i)| (t.as_str(), *i)).collect();
+            out.push(self.object_entry(a, *id, &types, tables.iter().filter_map(|p| parts.get(p)), files.get(id), lang));
         }
         Ok(out)
     }
