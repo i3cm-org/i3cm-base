@@ -632,7 +632,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `redact`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1215,7 +1215,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
 * It needs read on the object (otherwise `object.not_found`) and `freeze` on all types (`*`) or on
   each explicit type of the object; for the parts the right on the whole suffices. A block on the
   object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
-  memberships, accounts) is refused with 409 `object.no_freeze`.
+  memberships, accounts) is refused with 409 `object.no_freeze`, also once a redaction has frozen
+  it ([Redaction](#redaction)).
 * An object created with a type marked `@autoFreeze` is frozen at the end of the order that
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.
@@ -1245,6 +1246,84 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
+
+
+### Redaction
+
+The operator replaces values of one object in every version, in place: the history keeps its
+versions and ids, and the object's rows in the database no longer hold the replaced values. Other
+places can still hold them (below). This is a first form of redaction; a later one may keep the
+old versions and hide the values instead. Only the operator redacts, with
+`i3cm-server redact --tenant <name> --file <redaction.json> --who <name> [--freeze-structure]` or
+`POST /v1/operator/tenants/{id}/redact` (the body is the same object, with `"freezeStructure"`).
+
+```json
+{"object": "<id>", "reason": "court order of 2026-12-01",
+ "attributes": {"dms:Document.title": "[removed]", "dms:Document.note": null},
+ "texts": {"dms:md": "[removed]", "dms:ocr": null},
+ "content": {"ticket": "tk_…", "deleteBlob": true, "mediaType": "text/plain", "filename": "removed.txt"}}
+```
+
+* `attributes` names attributes as `<type>.<attribute>` (also one a supertype defines), each
+  attribute once (two names for one attribute: `redact.bad_input`). The value replaces the
+  attribute in every version of the object; `null` removes it.
+* `texts` replaces a text in every version; `null` removes the text from every version (the
+  history no longer holds it either, unlike ending a text in an order).
+* `content` names a pickup ticket of the tenant (an upload); every content version then names the
+  replacement. `mediaType` and `filename` default to those the upload was sent with. The object
+  must carry a type with content now (`type.no_such_part`), the replacement needs a media type
+  (`content.media_type_missing`), and a type that declares a media type for its content takes only
+  that one (`redact.invalid_value`).
+* **Derived texts** (renderings, OCR, plain text taken from the content) are not touched by
+  replacing attributes or the content. Name them in `texts` as well, as the example does, or they
+  keep the old wording, readable and searchable.
+* `reason` (1 to 2000 characters) is required, and at least one replacement. The log keeps the
+  reason and who for good: never write the removed value or the person's name into it.
+* References, types, placements, rooms, rights and ids stay. Parts are frozen with the object, but
+  their values are redacted only by redacting each part.
+* **The object is frozen afterwards**, with its current parts, as by `freeze`: a version,
+  `_version` rises. An object frozen already gets a version as well. An object or part with a
+  type marked `@noFreeze` (for example an account, group or room) is frozen too, but only when the
+  operator confirms it (`--freeze-structure`, `"freezeStructure": true`); without it the
+  redaction writes nothing and answers 409 `redact.freeze_structure`. The operation `freeze` still
+  answers `object.no_freeze` for such an object.
+* **A redacted object can never be deleted or purged** (`object.frozen`), and neither can a whole
+  it is a part of, nor any object it points to through a data end. An account can no longer be
+  deactivated through its attributes. **If the object must go entirely, purge it
+  (`purge-object`) instead of redacting it.**
+* Pickup tickets for a replaced content, and the object's office autosaves, are dropped. With
+  `deleteBlob` every replaced file that nothing else names any more (no content version of any
+  object, ticket, autosave or template) is removed right after the commit, with the collector's
+  count of the rows, also a file from before 0.12 in the shared place when no tenant names it. A
+  file still named stays, and the answer says `"blobShared": true`: the old content is then still
+  readable through the other object; find it and redact it too. Without `deleteBlob` the files go
+  with the collector once its grace period (`I3CM_BLOB_GC_GRACE`) has passed. The command line
+  refuses `deleteBlob` without the data directory (`redact.no_data_dir`). A removal that fails
+  after the commit leaves the redaction in force and is reported in `warnings`
+  (`redact.delete_blob_failed`); the collector removes the file later.
+* In the same transaction the full-text index rows of the object and its parts are built anew
+  (rows of a deleted object or of a type detached earlier go), and stored answers of idempotent
+  orders that name the object or a part are dropped (such an order is no longer answered twice).
+* The redaction is a transaction of the tenant (`function` `redact`, an audit line
+  `object.redacted` naming the object) and an entry in `purge_log` with the transaction, the
+  replacements, the texts, the reason, who and the ids frozen; never an old value.
+* **Not reached:** the database's own storage (PostgreSQL keeps old row versions until vacuum, and
+  WAL archives, replicas and point-in-time recovery keep them for their retention; run `VACUUM` on
+  the changed tables after a redaction), dumps and file copies taken before, the server's log and
+  access log output, earlier lines of the audit trail (`pane.keys` lines keep typed input word for
+  word), other objects holding the same value (a module may have copied it), what modules,
+  workers and drones received earlier and stored, and copies outside the instance.
+* A backup taken before the redaction holds the old values; restoring it brings them back. Keep
+  the redaction file outside the instance and redact again after such a restore.
+* Refused, with nothing written: `redact.required` (`null` for a required attribute),
+  `redact.unknown_attribute` (an unknown name, or a type the object never carried),
+  `redact.invalid_value` (a replacement that does not fit), `value.not_unique` and
+  `integrity.not_unique` (a replacement another object holds at a unique attribute),
+  `ticket.invalid`, `type.no_such_part`, `content.media_type_missing`, `redact.reason_required`,
+  `redact.bad_input`, `object.not_found`.
+* The answer: `{"redacted": {"tenant", "object", "txn", "seq", "versions" (rows changed per
+  table), "frozen" (ids frozen now), "alreadyFrozen", "ticketsDropped", "autosavesDropped",
+  "answersDropped", "blobsDeleted"?, "blobShared"?, "warnings"?}}`, never a hash.
 
 ### Earlier versions
 
@@ -1926,6 +2005,7 @@ These routes take a person holding `base:operator`, and the operator secret wher
 | `POST /v1/operator/tenants/{id}/claim` | `{"adminClaim"}`: a new claim for a tenant none of whose claims was redeemed; the open ones end; answers like creating it (409 `claim.redeemed` for a tenant claimed already or created without a claim, 404 `tenant.unknown`) |
 | `PUT /v1/operator/tenants/{id}/development` | `{"development": true, "confirm": "<tenant name>"}`: switch the tenant to development mode for good; answers `id`, `name`, `development`, `developmentSince`, `unchanged`, `warnings`? (below) |
 | `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
+| `POST /v1/operator/tenants/{id}/redact` | `{"object", "reason", "attributes"?, "texts"?, "content"?, "freezeStructure"?}`: redact an object of the tenant ([Redaction](#redaction)). The operator tenant's audit has `operator.redact_requested` before it runs and `operator.redacted` or `operator.redact_refused` (with the error id) after; the tenant's line comes with the redaction |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token

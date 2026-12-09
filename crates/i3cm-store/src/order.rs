@@ -3360,6 +3360,24 @@ async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uu
         .map(|r| r.get(0)))
 }
 
+/// The first conflict with `@uniqueIn("room")` object `id` has now in one of the attributes
+/// `attrs` (defining type, attribute), under the locks the end of an order takes: the type named
+/// in the error, the attribute and the other object.
+pub(crate) async fn unique_in_room_conflict<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, id: Uuid, attrs: &BTreeSet<(String, String)>) -> Result<Option<(String, String, Uuid)>> {
+    let mut checks: Vec<UniqueCheck> = unique_checks(m, tx, tenant, &BTreeSet::from([id])).await?.into_iter().filter(|u| attrs.contains(&(u.t.clone(), u.attr.clone()))).collect();
+    checks.sort_by(|x, y| x.key.cmp(&y.key));
+    checks.dedup_by(|x, y| x.key == y.key);
+    for u in &checks {
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&u.key]).await.map_err(db)?;
+    }
+    for u in &checks {
+        if let Some(o) = unique_other(m, tx, tenant, u).await? {
+            return Ok(Some((u.carrier.clone().unwrap_or_else(|| u.t.clone()), u.attr.clone(), o)));
+        }
+    }
+    Ok(None)
+}
+
 /// Conflicts with `@uniqueIn("room")` the objects `ids` have now, without judgement and without a
 /// lock (a concurrent order is not seen): `error_id`, the existing object `id` (only if `ctx` may
 /// read it), `object` (the object checked), `type`, `attribute`, `room`. The check at the end of

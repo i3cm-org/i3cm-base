@@ -192,6 +192,23 @@ enum Cmd {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Replace values of one object in every version for good (attributes, texts, content), freeze
+    /// it and record the redaction without the old values. The file holds {"object", "reason",
+    /// "attributes"?, "texts"?, "content"?: {"ticket", "deleteBlob"?}}
+    Redact {
+        #[arg(long)]
+        tenant: String,
+        /// The redaction as JSON
+        #[arg(long)]
+        file: PathBuf,
+        /// Who is responsible, for the log
+        #[arg(long)]
+        who: String,
+        /// Confirm freezing an object whose type is never frozen otherwise (an account, group or
+        /// room): it stays unchangeable for good
+        #[arg(long)]
+        freeze_structure: bool,
+    },
     /// Rebuild the full-text search index (all tenants, or one; all types, or some) in batches and
     /// wait for it; a rebuild stopped earlier goes on where it stopped. Prints the index size
     ReindexSearch {
@@ -853,6 +870,23 @@ async fn run(cli: Cli) -> Result<()> {
             let who = format!("cli:{}", cli_user(std::env::var("USER").ok().as_deref()));
             let r = store.purge_object(&tenant, id, confirm.as_deref(), &who).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::Redact { tenant, file, who, freeze_structure } => {
+            let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+            let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} is no JSON: {e}", file.display()))?;
+            let r = i3cm_store::redact::Redaction::parse(&body).map_err(be)?;
+            // without the data directory no file could be removed: refused instead of reporting
+            // removals that did not happen
+            if cli.data_dir.is_none() && r.content.as_ref().is_some_and(|c| c.delete_blob) {
+                return Err(be(i3cm_core::BaseError::invalid("redact.no_data_dir", "deleteBlob needs the data directory of the instance (--data-dir)")));
+            }
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let t = store.tenant_by_name(&tenant).await.map_err(be)?;
+            let res = store.redact(t, &r, freeze_structure, who.trim()).await.map_err(be)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Cmd::Repair { cmd: RepairCmd::TokenHash { tenant } } => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
