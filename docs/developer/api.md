@@ -1232,8 +1232,11 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   `freeze` at a part.
 * In the order of a module's `activate` or `upgrade` hook (and when an activation imprints types
   on existing objects), what would fail with `object.frozen` is left out instead: the operation
-  is undone and counted, the hook goes on. The module sync reports the counts per type of the
-  object as `frozenSkipped` (`{"example:Template": 1}`), the activation as well; imprinting
+  is undone with its `before` hooks (what they wrote, their lines in the audit trail) and
+  counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
+  (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
+  by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
+  the activation reports it as well; imprinting
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
@@ -1245,33 +1248,43 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   now, where the object lies now). A part without it is left out; without `history` on any part
   readable now the answer is `rights.denied` with `params.art: "history"`. The current state with
   `_version` stays readable without it. `write` does not include `history`; `*` does, and so does
-  `base:admin`. Modules give it in their own profiles.
+  `base:admin`. Modules give it in their own profiles. A person reads the earlier states of the
+  login parts of its own account without it, as it reads them now.
 * **The version an object was frozen in** is read with `?at=<frozenVersion>` without `history`:
-  it is the object's state now (derived texts are always read as they are now).
+  it is the same as the object's current state apart from `_version`. Rooms and placements are
+  shown as they are now (placements stay free on a frozen object; where it lay then is history),
+  derived texts as they are now.
 * **Ends at a version.** `GET /v1/objects/{F}/ends/{end}?at=<version>` lists a datum end of F as
   it was in that version, each object in its state then; a lookup end answers 400
-  `ends.at_unsupported`. Without `history` on the part of F that declares the end, only F's
-  `frozenVersion` is allowed; at another version an object without `history` on it is left out. A version that is not one of F's answers 400 `version.unknown`.
+  `ends.at_unsupported`. At F's `frozenVersion` the caller needs no `history`. At any other
+  version they need `history` on the part of F that declares the end (else `rights.denied`), and
+  objects at the end on which they lack `history` are left out. A version that is not one of
+  F's answers 400 `version.unknown`. An object deleted since is left out (at a frozen F this
+  cannot happen: what it points to cannot be deleted).
 * **A frozen object pins what it points to.** `ends` of a frozen object F lists the objects at
   its datum ends as they were when F was frozen; each entry carries `"at": <frozenVersion>`.
   Lookup ends list their objects as they are now, without `at`.
 * **`via`, one step.** `GET /v1/objects/{X}?at=<v>&via=<F>&end=<end>` reads X in that state
   without `history` on X, when the caller reads F and the part of F declaring `end` now, `v` is
-  F's `frozenVersion` (any other version of F needs `history` on that part and on X), X hung at the datum end
-  `end` of F in version `v`, and the caller reads X now. Only the parts of X the caller reads now
-  are shown; attributes, datum ends, content and content texts come in the state then, derived
-  texts as they are now. The state of X is its last version committed no later than `v` (by the
-  tenant's commit sequence, so an order that began before the freeze and committed after it is
-  not part of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
-  An object that did not hang at F, another version without `history` and a second step answer
-  `rights.denied` (`params.art: "history"`); an F or X the caller cannot read now
-  `object.not_found`; `via` without `at` or `end` 400 `via.incomplete`. Content and texts take
-  the same parameters.
+  F's `frozenVersion`, X hung at the datum end `end` of F in version `v`, and the caller reads X
+  now. Another version of F needs `history` on that part of F and on X: `via` is then no detour
+  around the right on X. Only the parts of X the caller reads now are shown; attributes, datum
+  ends, content and content texts come in the state then, derived texts, rooms and placements as
+  they are now. The state of X is its last version committed no later than `v` (by the tenant's
+  commit sequence, so an order that began before the freeze and committed after it is not part
+  of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
+  Errors: an X that did not hang at F, and an F or X the caller cannot read now, answer
+  `object.not_found` alike (the answer does not tell whether an object hung there); another
+  version of F, or a second step, without `history` `rights.denied` (`params.art: "history"`);
+  a number that is not a version of F 400 `version.unknown`; `via` without `at` or `end` 400
+  `via.incomplete`. Content and texts take the same parameters.
 * **Views.** Below the node of a frozen object (`o:<F>`, also in its folders) an aspect shows the
   objects at F's datum ends pinned: node `p:<F>:<X>`, with `"pinned": true`, `at`, `via` and
-  `end`, display name and attributes in their state when F was frozen. A pinned node has no
-  children and no files; read it through the object API with `via`. Objects reached over lookup
-  ends show as they are now.
+  `end`, display name and plain attributes in their state when F was frozen; attribute paths
+  over links follow the links of now, and `_changedBy`, `_changedAt` and `changedAt` are left
+  out. A pinned node has no children, no files, no tabs and no functions; read it through the
+  object API with `via`. `GET /v1/aspects/{aspect}/node` and `…/data` take such node ids. Objects
+  reached over lookup ends show as they are now.
 
 ### Hiding
 

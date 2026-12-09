@@ -96,6 +96,8 @@ impl<'a> StoreNav<'a> {
     /// Read object `id` as `v` from now on (an object pinned at a frozen object).
     fn pin(&self, id: Uuid, v: ObjectView) {
         self.cache.lock().unwrap().insert(id, Some(Arc::new(v)));
+        // its last change now is history for a pinned state: left out
+        self.changed.lock().unwrap().insert(id, None);
     }
 
     /// Last change of any readable part: time and account (from the history).

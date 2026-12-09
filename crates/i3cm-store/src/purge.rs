@@ -206,7 +206,7 @@ impl Store {
             .await
             .map_err(db)?
         {
-            return Err(BaseError::conflict("object.frozen", "the object, or a part of it, is frozen: purging is for objects that are not frozen")
+            return Err(BaseError::conflict("object.frozen", "an object the purge would remove (the object, a part of it, or for an account an object in its room) is frozen: purging is for objects that are not frozen")
                 .with("id", row.get::<_, Uuid>(0).to_string())
                 .hint("frozen objects keep their data and cannot be purged"));
         }

@@ -996,7 +996,8 @@ pub struct ModuleSync {
     #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub frozen_skipped: std::collections::BTreeMap<String, u64>,
     /// Parts whose whole's rights now reach them (`@partOf` without `@inheritsRights`), per
-    /// module that reached a new version in the tenant: `{"part", "end", "whole"}` each.
+    /// module that reached a new version in the tenant (not at its first activation):
+    /// `{"part", "end", "whole", "reference"}` each.
     #[serde(rename = "partsWidened", default, skip_serializing_if = "Vec::is_empty")]
     pub parts_widened: Vec<Value>,
 }
@@ -1337,7 +1338,7 @@ impl Store {
             if resumed && self.order_runner().is_some() {
                 self.mark_sections(sess.client(), tenant, &name, None).await?;
                 changes.push(format!("{name}: lifecycle hook continued in sections"));
-                return Ok::<_, BaseError>((changes, life));
+                return Ok::<_, BaseError>((changes, life, false));
             }
             let life = match life {
                 Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
@@ -1364,20 +1365,21 @@ impl Store {
                 changes.push(format!("{name}: module records written"));
             }
             warnings.append(&mut notes);
-            Ok::<_, BaseError>((changes, life))
+            // a new version of the module (not its first activation in the tenant): the parts its
+            // whole's rights reach now that it did not declare so (`@inheritsRights`) are listed
+            let widen = matches!(life, Some(("upgrade", _)));
+            Ok::<_, BaseError>((changes, life, widen))
         }
         .await;
         out.warnings.append(&mut warnings);
         // a module that fails is reported and left as it was; the other modules go on
         match res {
-            Ok((changes, _)) if changes.is_empty() => {
+            Ok((changes, _, _)) if changes.is_empty() => {
                 sess.abort().await;
                 Ok(false)
             }
-            Ok((changes, life)) => {
-                // a new version of the module in the tenant: the parts its whole's rights reach
-                // now that it did not declare so (`@inheritsRights`) are listed
-                let widened = if life.is_some() { self.parts_widened(&name) } else { vec![] };
+            Ok((changes, life, widen)) => {
+                let widened = if widen { self.parts_widened(&name) } else { vec![] };
                 let sess = match life {
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
                     None => Ok(sess),

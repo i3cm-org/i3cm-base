@@ -1317,8 +1317,43 @@ fn hook_op_json(op: &Op) -> Value {
 
 /// Apply one operation of an order, with the hooks around it, in the identity of the order.
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
-/// same order. Any failing hook aborts the order.
+/// same order. Any failing hook aborts the order. In an order of an `activate` or `upgrade` hook
+/// an operation that fails at a frozen object is left out with its hooks: what its `before`
+/// hooks wrote and noted is undone as well, and it counts as skipped.
 async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
+    let g = {
+        let mut gs = shared.session.lock().await;
+        let s = gs.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.frozen_guard(ctx, op).await?
+    };
+    // what the order noted in memory, undone with the operation
+    let mem = if g.active() {
+        Some((
+            shared.trans.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            shared.old.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            shared.commit.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        ))
+    } else {
+        None
+    };
+    let r = apply_hooked(rt, shared, ctx, op, depth).await;
+    let skipped = {
+        let mut gs = shared.session.lock().await;
+        let s = gs.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.frozen_guard_end(g, ctx, op, r.as_ref().err()).await?
+    };
+    if skipped {
+        if let Some((trans, old, commits)) = mem {
+            *shared.trans.lock().unwrap_or_else(|e| e.into_inner()) = trans;
+            *shared.old.lock().unwrap_or_else(|e| e.into_inner()) = old;
+            shared.commit.lock().unwrap_or_else(|e| e.into_inner()).truncate(commits);
+        }
+        return Ok(None);
+    }
+    r
+}
+
+async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
@@ -1346,15 +1381,9 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     let created = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
-        let skipped_before: u64 = s.frozen_skipped().values().sum();
-        let r = s.apply(&shared.store, ctx, op).await;
-        // also after a failed operation: what it did stays in the open transaction
-        let r = r?;
-        // left out at a frozen object (an `activate` or `upgrade` hook): no after hooks either
-        if s.frozen_skipped().values().sum::<u64>() != skipped_before {
-            return Ok(None);
-        }
-        r
+        // also after a failed operation: what it did stays in the open transaction (or, at a
+        // frozen object in a lifecycle hook, is undone with the guard in `apply_with_hooks`)
+        s.apply(&shared.store, ctx, op).await?
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();

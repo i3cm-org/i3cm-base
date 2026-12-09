@@ -619,7 +619,8 @@ pub struct RefDef {
     #[serde(rename = "inheritRights", default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_rights: bool,
     /// A part reference declared without `@inheritsRights`: before kernel 0.12 the part did not
-    /// take the rights on its whole, now it does (reported once as `partsWidened`).
+    /// take the rights on its whole, now it does (the module sync lists it as `partsWidened`
+    /// whenever a new version of the module reaches a tenant).
     #[serde(rename = "rightsWidened", default, skip_serializing_if = "std::ops::Not::not")]
     pub rights_widened: bool,
     pub ordered: bool,
