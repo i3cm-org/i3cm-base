@@ -60,6 +60,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   a hash, whatever Postgres estimates. It is held in memory, not limited by `work_mem`: measured at
   roughly 300 bytes per hidden object for each place (a query with several branches, such as a
   search, has one per branch), about 30 MB with a hundred thousand hidden objects.
+- **Search in the browser:** the header of the UI has a search field. Enter shows the hits of
+  `GET /v1/search` instead of tree and detail pane (address `#s=<words>`), each with the icon,
+  name, type, description, fields and views of its default view and the snippet with the matches
+  marked; "More results" pages with `I3cm-Next`, a click opens the object. `/` focuses the field,
+  Escape clears it. Only types with a default view are searched; an empty answer says so and
+  offers "Search all types" (`all=true`). Warnings of the answer (an index still being built,
+  `search.no_default_view`) show as a short note above the hits. Errors (a refused query, no
+  right, search unavailable) show in place, in English and German
+  ([ui.md](docs/developer/ui.md#search)).
 - **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
   (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
   404; it now answers 404 `request.unknown_path` with a hint, as documented.
