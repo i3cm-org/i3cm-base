@@ -91,6 +91,7 @@ fn ttl_error(what: &str, value: i64, max: i64) -> BaseError {
 }
 
 /// The secret of an agent invitation (256 bits, base64url, prefixed like every invitation).
+pub(crate)
 fn new_secret() -> Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b)
@@ -103,6 +104,7 @@ fn new_secret() -> Result<String> {
 }
 
 /// The kernel acting inside an order of `ctx`.
+pub(crate)
 fn kernel_of(ctx: &Ctx) -> Ctx {
     Ctx {
         tenant: ctx.tenant,
@@ -196,6 +198,7 @@ fn row(r: &tokio_postgres::Row) -> Row {
 
 impl Store {
     /// The profile and every profile it includes, directly or further down.
+    pub(crate)
     async fn profile_closure<C: GenericClient>(c: &C, tenant: Uuid, profile: &str) -> Result<Vec<String>> {
         let rows = c
             .query(
@@ -421,7 +424,7 @@ impl Store {
             // (an invitation that expired unused does not count; revoking ends the invitation)
             let n: i64 = sess
                 .client()
-                .query_one("SELECT count(*) FROM invitation WHERE tenant_id=$1 AND kind='agent' AND created_by=$2 AND revoked_at IS NULL AND (used_at IS NOT NULL OR expires_at > now())", &[&ctx.tenant, &person])
+                .query_one("SELECT count(*) FROM invitation WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 AND revoked_at IS NULL AND (used_at IS NOT NULL OR expires_at > now())", &[&ctx.tenant, &person])
                 .await
                 .map_err(db)?
                 .get(0);
@@ -486,7 +489,7 @@ impl Store {
     async fn own_invitation<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Row> {
         let r = c
             .query_opt(
-                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent'"),
+                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'"),
                 &[&ctx.tenant, &id],
             )
             .await
@@ -506,7 +509,7 @@ impl Store {
     ) -> Result<Row> {
         let r = c
             .query_opt(
-                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent'"),
+                &format!("{ROW_SQL} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'"),
                 &[&ctx.tenant, &id],
             )
             .await
@@ -600,7 +603,7 @@ impl Store {
             &pctx
         };
         let rows: Vec<Row> = c
-            .query(&format!("{ROW_SQL} WHERE tenant_id=$1 AND kind='agent' AND created_by=$2 ORDER BY created_at DESC, id LIMIT 200"), &[&ctx.tenant, &who])
+            .query(&format!("{ROW_SQL} WHERE tenant_id=$1 AND kind='agent' AND coalesce(mode, '') <> 'module' AND created_by=$2 ORDER BY created_at DESC, id LIMIT 200"), &[&ctx.tenant, &who])
             .await
             .map_err(db)?
             .iter()
@@ -908,6 +911,8 @@ impl Store {
         ctx: &Ctx,
         freed: &[Uuid],
     ) -> Result<()> {
+        // the agent accounts of modules these people sponsor
+        self.settle_module_agents(sess, ctx, freed).await?;
         let m = &self.model;
         let (Some(pr), Some(ar), Some(_)) = (
             m.ref_def(DELEGATION_PERSON),

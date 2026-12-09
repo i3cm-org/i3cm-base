@@ -206,6 +206,15 @@ pub struct OperationDef {
     /// carrier, an invited agent) is refused with `operation.human_only`.
     #[serde(rename = "humanOnly", default, skip_serializing_if = "std::ops::Not::not")]
     pub human_only: bool,
+    /// The answer carries a secret (a redemption code from `issue-redeem-code`): it is not kept
+    /// for a repeat with the same `Idempotency-Key` (a repeat answers
+    /// `idempotency.secret_result`), nor as the result of a generator run.
+    #[serde(
+        rename = "secretResult",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub secret_result: bool,
 }
 
 impl OperationDef {

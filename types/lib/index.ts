@@ -149,8 +149,10 @@ export interface ColorDef { start: number }
  *  `module.hook_only`. `directOnly`: runs only when an account starts it with a request of its own
  *  (`POST /v1/modules/{m}/ops/{op}`, a function at a node, a pane route); a call from module code,
  *  a hook, a schedule or a generator is refused with `operation.direct_only`. `humanOnly`: as
- *  `directOnly`, and the account is a person's (`operation.human_only` for agent accounts). */
-export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean }
+ *  `directOnly`, and the account is a person's (`operation.human_only` for agent accounts).
+ *  `secretResult`: the answer carries a secret (a redemption code): it is never kept for a repeat
+ *  with the same `Idempotency-Key` (`idempotency.secret_result`), nor by a generator run. */
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean }
 /** `export const pane: PaneDef` in module.ts: the module offers the panes of agents. `type`: a type
  *  of the module with exactly one reference to `base:AgentAccount` (or a subtype); `show` and
  *  `keys`: operations of the module marked `directOnly` (or `humanOnly`), run in the caller's

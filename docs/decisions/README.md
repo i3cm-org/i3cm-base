@@ -44,7 +44,8 @@ New records start from [the template](0000-template.md).
 | [0033](0033-catalog-and-installs-through-objects.md) | The catalog and installs are objects; a new package waits for the operator's window | proposed |
 | [0037](0037-unsigned-packages-need-a-second-switch-and-module-code-is-precompiled.md) | Unsigned packages need a switch of their own; module code is precompiled like workers | proposed |
 | [0038](0038-command-line-and-controller-contract.md) | The command line and the controller's routes are a contract with fixed codes and an audit trail | proposed |
+| [0040](0040-modules-make-agent-accounts-for-the-person-who-asks.md) | Modules make agent accounts for the person who asks; secret answers are never kept | proposed |
 
-Records 0014 to 0022, 0024 to 0033, 0037 and 0038 (0034 to 0036 are reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
+Records 0014 to 0022, 0024 to 0033, 0037, 0038 and 0040 (0034 to 0036 and 0039 are reserved) belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12.

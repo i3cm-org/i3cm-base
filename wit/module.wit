@@ -1,6 +1,11 @@
-package i3cm:module@0.10.0;
+package i3cm:module@0.11.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.11.0 (kernel 0.12.4) adds the agent accounts a module makes for a person:
+/// `create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
+/// `revoke-tokens`, `account-info`, `sponsor-of` and `set-sponsor`. The kernel still runs
+/// components built against 0.10 (`wit/compat/module-0.10.0.wit`), 0.9, 0.8, 0.7 and 0.6.
 ///
 /// 0.10.0 (kernel 0.12.2) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer, and
 /// `person-settings`, the settings of the person who made the request, for the calling module.
@@ -168,6 +173,51 @@ interface host {
     /// does not run in a request of the person (schedules, generators), `settings.no_type` when
     /// the module declares no settings.
     person-settings: func() -> result<string, string>;
+    /// Agent accounts a module makes for a person (0.11.0). The functions that write need a
+    /// handle acting as a carrier of this module (after `impersonate`, else
+    /// `module.not_carrier`) that may write; a failed one aborts the whole order, like a failed
+    /// `order`. `account` is always an agent account this module made (`agent.not_found`
+    /// otherwise). Such an account never grants: it holds no right `grant` and never the guardian
+    /// role, and only a carrier of its module and its sponsor make its assignments and
+    /// memberships, never of a profile that carries `grant`, `place`, `remove`, a block or the
+    /// guardian role (`grant.agent_reserved`). When its sponsor is deactivated or deleted, the
+    /// kernel deactivates it.
+    ///
+    /// A new agent account (`base:AgentAccount`, `purpose` = `name`, 1 to 100 characters,
+    /// `origin` `module:<this module>`) in `room` (a room of this module's own tree: a declared
+    /// path or the id of a room below one), without assignments; its sponsor is the person who
+    /// made the request. Only in an operation an active person started with a request of their
+    /// own (`agent.not_requested` otherwise: schedules, generators, hooks, an agent's request).
+    /// Answers the account's id.
+    create-agent-account: func(name: string, room: string) -> result<string, string>;
+    /// A redemption code for `account` (an agent invitation of kind `agent`, 1 to 60 minutes),
+    /// only for its sponsor as the person who made the request (`agent.not_sponsor`), only while
+    /// the account is active (`agent.inactive`); open codes of the account end. Answers JSON
+    /// `{"invitation", "secret", "expires"}`: the secret once, the kernel keeps only its hash.
+    /// `POST /v1/invitations/redeem` turns it into a token of 90 days. Only in an operation marked
+    /// `secretResult` (`module.secret_result_needed`), whose answer the kernel never keeps.
+    issue-redeem-code: func(account: string, ttl-minutes: u32) -> result<string, string>;
+    /// Switch `account` off: its tokens stop working.
+    deactivate-account: func(account: string) -> result<_, string>;
+    /// Switch `account` on again, only while its sponsor is an active person
+    /// (`agent.sponsor_inactive`).
+    activate-account: func(account: string) -> result<_, string>;
+    /// Revoke every token and every open redemption code of `account`; answers how many tokens
+    /// were valid.
+    revoke-tokens: func(account: string) -> result<u32, string>;
+    /// The state of `account` as JSON `{"account", "active", "sponsor", "redeemedAt",
+    /// "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}` (`redeemedAt` and
+    /// `attemptsAfterUse` of its last code, `tokens` the number of valid tokens). Reads only: on
+    /// a carrier's handle, or on the handle of the caller when the caller is the account's
+    /// sponsor or holds the guardian role, also in a data source.
+    account-info: func(account: string) -> result<string, string>;
+    /// The sponsor of `account` (none: `none`), for the same handles as `account-info`.
+    sponsor-of: func(account: string) -> result<option<string>, string>;
+    /// Pass `account` to another sponsor, an active person account (`agent.bad_sponsor`); only in
+    /// an operation a person with the guardian role started with a request of their own
+    /// (`rights.denied` with reason `guardian`). Open codes of the account end; its assignments
+    /// and tokens stay (end them with `order` and `revoke-tokens`).
+    set-sponsor: func(account: string, sponsor: string) -> result<_, string>;
   }
 }
 

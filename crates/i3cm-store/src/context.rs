@@ -178,6 +178,9 @@ impl Store {
              SELECT id FROM c"
         );
         let delegated = self.delegation_of(c, tenant, account).await?;
+        // an agent account a module made: never grants, and never acts with a profile that moves
+        // or grants (see `crate::module_agents`)
+        let module_agent = delegated.is_none() && self.agent_origin(c, tenant, account).await?.is_some();
         // a delegated account is never a member of a group: only its own assignments count
         let carriers: Vec<Uuid> = if delegated.is_some() { vec![account] } else { c.query(&sql, &[&tenant, &account]).await.map_err(db)?.iter().map(|r| r.get(0)).collect() };
 
@@ -197,6 +200,9 @@ impl Store {
         let mut profile_rights: HashMap<String, Vec<EffRight>> = HashMap::new();
         // profiles that carry `grant` (a plus right): a delegated account never acts with them
         let mut grants: BTreeSet<String> = BTreeSet::new();
+        // profiles that move or grant (a plus right with `place`, `remove` or `grant`): an agent
+        // account of a module never acts with them
+        let mut moves: BTreeSet<String> = BTreeSet::new();
         let mut guardians = BTreeSet::new();
         for r in c.query("SELECT name, guardian FROM profile WHERE tenant_id=$1", &[&tenant]).await.map_err(db)? {
             if r.get::<_, bool>(1) {
@@ -238,6 +244,9 @@ impl Store {
             if sign == Sign::Plus && arts.contains(&Art::Grant) {
                 grants.insert(profile.clone());
             }
+            if sign == Sign::Plus && arts.iter().any(|a| matches!(a, Art::Grant | Art::Place | Art::Remove)) {
+                moves.insert(profile.clone());
+            }
             profile_rights.entry(profile.clone()).or_default().push(EffRight { sign, arts, types, room: fixed.unwrap_or_default(), profile });
         }
         // profiles of modules installed but not loaded give nothing, not even what they include
@@ -278,6 +287,11 @@ impl Store {
             // a delegated account: an assignment whose profile is, or includes, one it never acts
             // with gives nothing at all (also when the profile gained `grant` after the copy)
             if delegated.is_some() && expand(&profile).iter().any(|x| excluded(x)) {
+                continue;
+            }
+            // an agent account of a module: the same, and also a profile that moves objects (its
+            // blocks would only take away; they come with the rest of the profile or not at all)
+            if module_agent && expand(&profile).iter().any(|x| excluded(x) || moves.contains(x)) {
                 continue;
             }
             if !off(&profile) && !subject.assigned_rooms.contains(&lies) {
@@ -345,6 +359,16 @@ impl Store {
             }
             if !blocks.is_empty() {
                 subject.rights.entry(account).or_default().extend(blocks);
+            }
+        }
+
+        // an agent account of a module never grants and is never a guardian
+        if module_agent {
+            subject.guardian = false;
+            for rs in subject.rights.values_mut() {
+                for r in rs.iter_mut() {
+                    r.arts.retain(|a| *a != Art::Grant);
+                }
             }
         }
 

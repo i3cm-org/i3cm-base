@@ -587,7 +587,9 @@ writes nothing. For orders and module operations the answer is stored in the sam
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
 while the first request still runs is `409 idempotency.in_progress`. Only successful answers are
 stored: after an error (4xx or 5xx) the key is free again. The client library and the tools send a
-fresh key with every order.
+fresh key with every order. A module operation marked `secretResult` (its answer carries a secret, such
+as a redemption code) keeps only a marker: a repeat with its key answers
+`409 idempotency.secret_result`; send a new key to get a new answer.
 
 ## Endpoints
 
@@ -630,7 +632,7 @@ fresh key with every order.
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `solo-http`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1509,6 +1511,26 @@ idempotency store, a URL or a log.
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
 | `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
 | `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
+
+### Agent accounts of a module
+
+A module can make agent accounts itself, for the person who asks, through its carrier
+([module code](modules.md#agent-accounts-of-a-module),
+[0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)). Such an
+account carries `origin` `module:<module>`, is no delegated account and has no
+`base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are rows of the
+invitation table (kind `agent`, mode `module`) and are redeemed like an agent invitation at
+`POST /v1/invitations/redeem` (a bearer token of 90 days), but do not show in or count for
+`/v1/agent-invitations`. Deactivating the sponsor deactivates the sponsor's module agents; only the
+module brings one back, while the sponsor is active. Such an account never grants, has no guardian
+role, and assignments of a profile that administers, grants, places, removes or blocks give it
+nothing. Its assignments and memberships are made only by the module's carrier and its sponsor:
+
+| Error | Status | When |
+|---|---|---|
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `base.managed` | 409 | writing `origin` of an agent account (only the kernel sets it) |
+| `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
 ## Online office (WOPI)
 

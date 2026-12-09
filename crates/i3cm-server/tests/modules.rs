@@ -1951,6 +1951,67 @@ fn type_listing_honours_where() {
     });
 }
 
+/// A filter over a list end (`children.empty()`, the notes without children): as a named filter,
+/// in a listing and in a lock by filter (the work list of a drone), it finds the objects without a
+/// link at that end, and it follows when a link ends. It is a path: no events, and not written
+/// into a query directly.
+#[test]
+fn a_filter_over_a_list_end_finds_objects_without_links() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "k-parent", "status": "open"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "k-child", "status": "open"}}},
+                    {"op": "create", "ref": "l", "types": {"example:Note": {"title": "k-lone", "status": "open"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (parent, child, lone) = (id("p"), id("c"), id("l"));
+        let names = |v: &Value| {
+            let mut n: Vec<String> = v.as_array().unwrap().iter().map(|o| o["displayName"].as_str().unwrap_or_default().to_string()).filter(|n| n.starts_with("k-")).collect();
+            n.sort();
+            n
+        };
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string()], "{v}");
+        // the path only as a named filter of the catalog, not written into a query
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=children.empty%28%29").await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.path_not_allowed")), "{v}");
+        // the work list of a drone
+        let (code, d) = e.post("/v1/drones", json!({"name": "archiver", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let dtoken = d["token"]["token"].as_str().unwrap().to_string();
+        let r = e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:childless", "limit": 10, "ttl": 60})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let lock: Value = r.json().await.unwrap();
+        let mut locked: Vec<String> = lock["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        locked.sort();
+        let mut want = vec![child.clone(), lone.clone()];
+        want.sort();
+        assert_eq!(locked, want, "{lock}");
+        let r = e.http.delete(format!("{}/v1/locks/{}", e.base, lock["lock"].as_str().unwrap())).bearer_auth(&dtoken).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        // the link ends: the parent has no children any more
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": child, "end": "parent"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get("/v1/types/example:Note/objects?where=%40example%3Achildless").await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(names(&v), vec!["k-child".to_string(), "k-lone".to_string(), "k-parent".to_string()], "{v}");
+        let _ = parent;
+        // a path carries no events
+        let (code, v) = e.get("/v1/filters/example:childless/events").await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (400, Some("filter.not_bindable"), Some("path")), "{v}");
+    });
+}
+
 #[test]
 fn purge_removes_objects_and_tenants_for_good() {
     rt().block_on(async {

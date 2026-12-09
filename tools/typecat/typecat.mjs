@@ -477,6 +477,7 @@ export function buildCatalog(typesDir, opts = {}) {
         if (o.hookOnly === true) out.hookOnly = true;
         if (o.directOnly === true) out.directOnly = true;
         if (o.humanOnly === true) out.humanOnly = true;
+        if (o.secretResult === true) out.secretResult = true;
         return out;
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));

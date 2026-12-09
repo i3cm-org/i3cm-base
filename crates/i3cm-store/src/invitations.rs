@@ -332,7 +332,16 @@ impl Store {
         tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &sponsor]).await.map_err(db)?;
         tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &account]).await.map_err(db)?;
         let delegated = self.delegation_of(&*tx, tenant, account).await?;
-        if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || delegated.is_none_or(|d| d.person != sponsor) {
+        // an agent a person invited: its record names the person; an agent account of a module:
+        // the person is still its sponsor
+        let sponsored = match delegated {
+            Some(d) => d.person == sponsor,
+            None => {
+                self.agent_origin(&*tx, tenant, account).await?.is_some()
+                    && self.sponsor_on(&*tx, tenant, account).await? == Some(sponsor)
+            }
+        };
+        if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || !sponsored {
             return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.inactive", "the person who invited this agent, or the agent account, is deactivated; the invitation does not let it in"));
         }
         let days = days.map(i64::from).unwrap_or(crate::agents::TOKEN_DAYS_DEFAULT);

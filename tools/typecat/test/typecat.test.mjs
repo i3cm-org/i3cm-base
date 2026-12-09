@@ -543,6 +543,9 @@ test("operations only a request starts: kept in the catalog, never hooks or sche
   const cat = buildCatalog(base(ops, { pane: pane(`{ type: "P", show: "s", keys: "k" }`) }));
   const m = cat.modules.find((x) => x.name === "m");
   assert.deepEqual(m.operations.map((o) => [o.name, o.directOnly ?? false, o.humanOnly ?? false]), [["s", true, false], ["k", false, true], ["plain", false, false]]);
+  const secret = buildCatalog(base(`[{ name: "code", secretResult: true }, { name: "plain", secretResult: false }]`)).modules.find((x) => x.name === "m");
+  assert.deepEqual(secret.operations.map((o) => [o.name, o.secretResult ?? false]), [["code", true], ["plain", false]]);
+  assert.ok(!("secretResult" in secret.operations[1]), "secretResult only when set");
   assert.deepEqual(m.pane, { type: "m:P", show: "s", keys: "k" });
   assert.ok(!("pane" in buildCatalog(base(ops)).modules.find((x) => x.name === "m")), "no pane unless declared");
   assert.throws(() => buildCatalog(base(`[{ name: "s", directOnly: true, hookOnly: true }]`, { hooks: `[{ type: "m:P", on: "update", op: "s" }]` })), (e) => e.id === "typecat.direct_only_hook");

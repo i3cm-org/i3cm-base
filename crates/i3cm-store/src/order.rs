@@ -1060,7 +1060,10 @@ impl Exec<'_> {
     ///   `read` (`agent.read_only`);
     /// - nobody adds a delegated account to a group (`grant.reserved`);
     /// - `origin` and the sponsor of an agent are the kernel's to set (`base.managed`); `mask` is
-    ///   `read` or nothing.
+    ///   `read` or nothing; `origin` of any agent account is the kernel's alone;
+    /// - an assignment or membership for an agent account a module made (`origin` `module:<m>`) is
+    ///   made by that module's carrier or the account's sponsor only, never of a profile that
+    ///   administers, grants, places, removes or blocks (`grant.agent_reserved`).
     async fn check_delegated(&self, op: &Op) -> Result<()> {
         let kernel = self.ctx.subject.kernel();
         let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g));
@@ -1072,6 +1075,31 @@ impl Exec<'_> {
                     .with("reason", "delegated"),
             }
         };
+        // the origin of an agent account (`module:<m>`) is the kernel's to set
+        let sets_origin = |t: &str, v: &Map<String, Value>, create: bool| {
+            self.m.is_a(t, crate::module_agents::AGENT_ACCOUNT_TYPE)
+                && v.get("origin")
+                    .is_some_and(|o| !create || (!o.is_null() && o.as_str() != Some("")))
+        };
+        if !kernel {
+            let hit = match op {
+                Op::Create { types, .. } => types
+                    .iter()
+                    .find(|(t, v)| sets_origin(t, v, true))
+                    .map(|(t, _)| t.clone()),
+                Op::Update { types, .. } => types
+                    .iter()
+                    .find(|(t, v)| sets_origin(t, v, false))
+                    .map(|(t, _)| t.clone()),
+                Op::Attach {
+                    type_name, values, ..
+                } if sets_origin(type_name, values, false) => Some(type_name.clone()),
+                _ => None,
+            };
+            if let Some(t) = hit {
+                return Err(managed(&t).with("attribute", "origin"));
+            }
+        }
         match op {
             Op::Create { types, .. } => {
                 if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| self.ctx.delegated.is_some()) {
@@ -1105,7 +1133,20 @@ impl Exec<'_> {
                     return Err(managed("base:AgentAccount").with("reference", reference.clone()));
                 }
                 if reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER {
-                    let Some(target) = self.resolve(to).ok().filter(|t| !self.new_objects.contains(t)) else { return Ok(()) };
+                    let Ok(target) = self.resolve(to) else { return Ok(()) };
+                    // an agent account of a module (also one made in this order)
+                    if let Some(origin) = self
+                        .store
+                        .agent_origin(self.tx, self.tenant(), target)
+                        .await?
+                    {
+                        return self
+                            .check_module_agent_grant(reference, from, target, &origin)
+                            .await;
+                    }
+                    if self.new_objects.contains(&target) {
+                        return Ok(());
+                    }
                     let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
                     let reserved = |why: &str| {
                         BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
@@ -1129,6 +1170,55 @@ impl Exec<'_> {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// An assignment or membership for an agent account a module made (`origin` `module:<m>`):
+    /// only a carrier of that module or the account's sponsor (a person acting as such) makes it,
+    /// not even a tenant administrator; an assignment never of a profile that carries `grant`,
+    /// `place`, `remove`, a block or the guardian role, or of administration
+    /// (`grant.agent_reserved`).
+    async fn check_module_agent_grant(
+        &self,
+        reference: &str,
+        from: &str,
+        target: Uuid,
+        origin: &str,
+    ) -> Result<()> {
+        let module = origin
+            .strip_prefix(crate::module_agents::ORIGIN_PREFIX)
+            .unwrap_or_default();
+        if !self.ctx.subject.kernel() {
+            let me = self.ctx.me();
+            let carrier = self.ctx.order.as_module
+                && self
+                    .store
+                    .is_carrier_of(self.tx, self.tenant(), module, me)
+                    .await?;
+            let sponsor = self.ctx.delegated.is_none()
+                && !me.is_nil()
+                && self
+                    .store
+                    .sponsor_on(self.tx, self.tenant(), target)
+                    .await?
+                    == Some(me);
+            if !carrier && !sponsor {
+                return Err(crate::module_agents::agent_reserved(target, "notSponsor")
+                    .with("module", module.to_string())
+                    .hint("a carrier of the module or the sponsor of the agent account makes its assignments and memberships"));
+            }
+        }
+        if reference == ASSIGNMENT_HOLDER {
+            let a = self.resolve(from)?;
+            if let Some(g) = self.grant_of_any(a).await?
+                && let Some(why) = self
+                    .store
+                    .module_agent_excluded(self.tx, self.tenant(), &g.profile)
+                    .await?
+            {
+                return Err(crate::module_agents::agent_reserved(target, why)
+                    .with("profile", g.profile.clone()));}
         }
         Ok(())
     }

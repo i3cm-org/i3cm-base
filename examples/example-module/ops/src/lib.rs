@@ -3,15 +3,18 @@
 // `--features v06` builds the same code against `i3cm:module@0.6.6` (without the 0.7 functions):
 // the kernel tests that such components keep running. `--features v09` builds it against
 // `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
-// `qr` and `may` with a fallback room.
+// `qr` and `may` with a fallback room; `--features v11` against `i3cm:module@0.11.0`, with the
+// agent accounts of the module as well.
 #[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
 wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
 #[cfg(all(feature = "v09", not(feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
-#[cfg(feature = "v10")]
+#[cfg(all(feature = "v10", not(feature = "v11")))]
 wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
+#[cfg(feature = "v11")]
+wit_bindgen::generate!({ path: "../wit-0.11", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -152,6 +155,10 @@ impl Guest for Example {
                 let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
                 Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
             }
+            // 0.11: the agent accounts of the module, as its carrier `system` (`carrier: false`:
+            // on the caller's own handle)
+            #[cfg(feature = "v11")]
+            "agent" | "agentCode" | "agentData" => agent(conn, &args),
             // 0.10: a QR code as SVG (the request passed on as it came)
             #[cfg(feature = "v10")]
             "qr" => Ok(json!({ "svg": conn.qr(&args.to_string())? }).to_string()),
@@ -580,6 +587,48 @@ impl Guest for Example {
             }
             other => Err(format!("unknown operation {other}")),
         }
+    }
+}
+
+/// One action on the agent accounts of the module (0.11): `create` (`name`, `room`), `code`
+/// (`account`, `ttl`), `switch` (`account`, `active`), `revoke`, `info`, `sponsor` (`account`),
+/// `setSponsor` (`account`, `sponsor`); as the carrier `system` unless `carrier` is false.
+#[cfg(feature = "v11")]
+fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
+    let sys;
+    let h: &Connection = if args["carrier"].as_bool() == Some(false) {
+        conn
+    } else {
+        sys = conn.impersonate("system")?;
+        &sys
+    };
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    match args["action"].as_str().unwrap_or_default() {
+        "create" => {
+            Ok(json!({ "account": h.create_agent_account(&s("name"), &s("room"))? }).to_string())
+        }
+        "code" => h.issue_redeem_code(&s("account"), args["ttl"].as_u64().unwrap_or(60) as u32),
+        "switch" => {
+            if args["active"].as_bool() == Some(true) {
+                h.activate_account(&s("account"))?;
+            } else {
+                h.deactivate_account(&s("account"))?;
+            }
+            Ok("{}".into())
+        }
+        "revoke" => Ok(json!({ "revoked": h.revoke_tokens(&s("account"))? }).to_string()),
+        "info" => h.account_info(&s("account")),
+        "sponsor" => Ok(json!({ "sponsor": h.sponsor_of(&s("account"))? }).to_string()),
+        "setSponsor" => {
+            h.set_sponsor(&s("account"), &s("sponsor"))?;
+            Ok("{}".into())
+        }
+        // a failed call, caught: the order is aborted all the same
+        "createCaught" => {
+            let first = h.create_agent_account("", &s("room")).err();
+            Ok(json!({ "caught": first }).to_string())
+        }
+        other => Err(format!("unknown agent action {other}")),
     }
 }
 

@@ -38,9 +38,14 @@ export class PersonAccount extends Account {}
 export class AgentAccount extends Account {
   purpose?: string;
   /** The person who invited the agent through the invitation dialog (`POST /v1/agent-invitations`).
-   * Set by the kernel when it creates the account and never changed (`base.managed`); an agent
-   * account with a sponsor is a delegated account. Accounts made otherwise have none. */
+   * Also the person who asked a module to make the account (`origin` `module:…`). Set by the
+   * kernel when it creates the account, changed only through its module (`set-sponsor`) and otherwise
+   * never (`base.managed`). Accounts made otherwise have none. */
   sponsor?: Ref<PersonAccount, "sponsored">;
+  /** `module:<name>` for an agent account a module made through its carrier
+   * (`create-agent-account`): the module manages it, its sponsor hands it out, it never grants.
+   * Set by the kernel and never changed (`base.managed`); accounts made otherwise have none. */
+  origin?: string;
 }
 
 /** The record of an agent invited by a person: who invited whom, and in which mode (`own`: a copy

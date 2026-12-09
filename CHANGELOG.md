@@ -6,6 +6,25 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.4 (unreleased)
 
+- **Agent accounts a module makes (WIT `i3cm:module@0.11.0`):** module code acting as its
+  carrier makes an agent account for the person who asks (`create-agent-account`; `origin`
+  `module:<module>`, the person its `sponsor`, in a room of the module's tree), hands that person a
+  redemption code (`issue-redeem-code`, 1–60 minutes, a token of 90 days), switches the account off
+  and on, revokes its tokens, reads its state (`account-info`, `sponsor-of`) and passes it to another
+  sponsor in a request of the guardian role (`set-sponsor`). Such an account never grants, has no
+  guardian role, and gets nothing from profiles that administer, grant, place, remove or block;
+  only the module's carrier and its sponsor make its assignments and memberships
+  (`grant.agent_reserved`). Deactivating the sponsor deactivates it. Only the kernel sets `origin`.
+  Components built against 0.10.0 keep running (`wit/compat/module-0.10.0.wit`). `GET /v1/version`
+  lists `module-agents`. See
+  [0040](docs/decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md).
+- **`secretResult` on module operations:** the answer of an operation marked so is never kept; a
+  repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`, and a generator or
+  schedule run keeps only a marker.
+- **Tests for filters over a list end and placement rules on foreign types:** a filter such as
+  `children.empty()` works in queries, named filters and locks by filter (no events: it is a path),
+  and a placement rule may file objects of a module it requires into a room of its own; both were
+  already possible and are now covered by tests.
 - **Breaking: unsigned packages need a second switch.** `I3CM_ALLOW_DEVELOPMENT` now allows
   development tenants only. Module packages (command line, operator routes, loading at the start),
   worker packages and catalog entries of the source `dev` without a trusted signature are accepted
