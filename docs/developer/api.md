@@ -1524,8 +1524,8 @@ A module can make agent accounts itself, for the person who asks, through its ca
 ([module code](modules.md#agent-accounts-of-a-module),
 [0040](../decisions/0040-modules-make-agent-accounts-for-the-person-who-asks.md)). Such an
 account carries `origin` `module:<module>`, is no delegated account and has no
-`base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are rows of the
-invitation table (kind `agent`, mode `module`) and are redeemed like an agent invitation at
+`base:Delegation` record; the person who asked is its `sponsor`. Its redemption codes are
+`base:Invitation` objects (kind `agent`, mode `module`) and are redeemed like an agent invitation at
 `POST /v1/invitations/redeem` (a bearer token of 90 days), but do not show in or count for
 `/v1/agent-invitations`. Deactivating the sponsor deactivates the sponsor's module agents; only the
 module brings one back, while the sponsor is active. Such an account never grants, has no guardian

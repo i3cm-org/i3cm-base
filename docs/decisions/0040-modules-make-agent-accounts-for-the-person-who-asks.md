@@ -34,7 +34,7 @@ the same `Idempotency-Key`), and an account lives on after the person it works f
    assignment. It lies in a room of the module's own tree (a declared room that is not a park room,
    or a room below one). Only the kernel sets `origin`, and it never changes (`base.managed`). An
    agent account with that `origin` and without a `base:Delegation` record is a **module agent**.
-4. **Redemption codes** are rows of the invitation table, kind `agent`, mode `module`: 1–60 minutes,
+4. **Redemption codes** are `base:Invitation` objects ([0035](0035-tokens-and-invitations-are-objects.md)), shared with the agent invitations of a person: kind `agent`, mode `module`, 1–60 minutes,
    redeemed once at `POST /v1/invitations/redeem`, a bearer token of 90 days. Only the sponsor gets
    one, only for an active account; a new code ends the open one. They are not agent invitations of
    a person: `/v1/agent-invitations` neither lists nor counts them.
@@ -75,7 +75,7 @@ the same `Idempotency-Key`), and an account lives on after the person it works f
 - **Reusing agent invitations of a person** (`/v1/agent-invitations`, a `base:Delegation`
   record, a copy of the person's rights): the module's agents are not the person's delegates and
   must not carry the person's rights; their codes would count for the person's limit and show in
-  the person's dialog. Hence a mode of their own on the invitation table, and no record.
+  the person's dialog. Hence a mode of their own on the shared `base:Invitation`, and no record.
 - **Keeping the answer and hiding it from the replay** (store it encrypted, or only for the same
   token): a secret in a store is a secret to protect, rotate and purge. Keeping only a marker
   costs the client a new code after a lost answer, which is cheap.
