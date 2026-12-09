@@ -69,25 +69,12 @@ pub fn promote_headers(html: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn headerless_tables_become_markdown_tables() {
-        let html = "<P>Liste</P><TABLE><TR><TD>Name</TD><TD WIDTH=40>Betrag</TD></TR><TR><TD>Müller</TD><TD>12,50 €</TD></TR></TABLE><p>Ende</p>";
-        let md = html_to_md(html).unwrap();
-        assert!(md.contains("| Name"), "{md}");
-        assert!(md.contains("| Müller"), "{md}");
-        assert!(md.lines().any(|l| l.starts_with("| -")), "{md}");
-        assert_eq!(crate::count_tables(&md), 1);
-        // tables with headers and nested tables stay as they are
-        let th = "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>";
-        assert_eq!(promote_headers(th), th);
-        let nested = "<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>";
-        assert_eq!(promote_headers(nested), nested);
-    }
+    // headerless_tables_become_markdown_tables (from the drones) is in tests/acceptance.rs.
 
     #[test]
     fn deep_html_gives_plain_text_or_is_refused() {
         let deep = format!("{}<b>tief</b><script>x()</script>", "<div></x>".repeat(1_500));
-        let md = std::thread::Builder::new().stack_size(512 << 10).spawn(move || html_to_md(&deep).unwrap()).unwrap().join().unwrap();
+        let md = crate::tests::on_small_stack(move || html_to_md(&deep).unwrap());
         assert!(md.contains("tief") && !md.contains("x()"), "{md}");
         assert!(html_to_md(&"<div/>".repeat(3_000)).is_err());
         assert!(html_to_md(&"<p>x".repeat(400_001)).is_err());
