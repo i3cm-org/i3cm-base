@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.4 (unreleased)
+## 0.12.4 (2026-12-09)
 
 - **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
   `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`, or the operator secret)
@@ -206,9 +206,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
   `409 order.retry`. Existing rows move at the first start; no rolling update across this change
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
-
-## 0.12.3 (2026-12-08)
-
 - **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
   `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
   (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
@@ -218,6 +215,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag (file and line
   on stderr, `warnings` in the result); it still packs. typecat now depends on `smol-toml`
   ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
+
+## 0.12.3 (2026-12-08)
+
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as
