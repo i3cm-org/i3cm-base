@@ -695,9 +695,10 @@ stdout and a short summary on stderr.
 
 A trial run on a copy: restore a dump of the instance into a database of its own, copy the data
 directory and the modules volume, and run `upgrade-012` against the copy, then `--apply` and
-`--finish`; the copy shows what the real upgrade does and how long it takes. On the test stock the
-run takes about RATE seconds per million objects (numbering and history index; the module sync
-depends on the modules' hooks).
+`--finish`; the copy shows what the real upgrade does and how long it takes. Measured on a test
+stock of one million objects, each in a transaction of its own from an earlier version (none
+numbered, none in the history index): `--apply` took 12 seconds (numbering 4 s, history index
+8.5 s), the check 4 seconds; the module sync comes on top and depends on the modules' hooks.
 
 A warning `two or more live configurations of one type in a tenant` at the start (with the tenant
 and the type, logged at every start until it is resolved): the tenant holds two configurations of

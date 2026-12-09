@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists", "upgrade.no_database", "upgrade.server_running", "upgrade.not_finished", "upgrade.modules_not_ready"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -366,6 +366,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.bad_assign", "write assign as person, account or data"),
     ("color.bad_start", "write color as { start: n } with an integer n from 0"),
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),
+    ("upgrade.no_database", "point I3CM_DATABASE_URL at the database of the instance to upgrade"),
+    ("upgrade.server_running", "stop every server of the instance, then run upgrade-012 --apply or --finish again"),
+    ("upgrade.not_finished", "run upgrade-012 --apply, and --accept-dropped <tenant> where a tenant needs attention, then --finish"),
+    ("upgrade.modules_not_ready", "install a version of the module that loads (see modules.notLoaded), or run with --allow-not-loaded"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
     ("purge.room_in_use", "purge the objects inside the room, not the root room or a module room"),
     ("purge.carrier_in_use", "carriers belong to their module; remove the module from the tenant instead"),
