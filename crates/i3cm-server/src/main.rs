@@ -872,12 +872,14 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::Redact { tenant, file, who, freeze_structure } => {
-            if who.trim().is_empty() {
-                return Err(be(i3cm_core::BaseError::invalid("redact.who_required", "name who is responsible for the redaction")));
-            }
             let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
             let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} is no JSON: {e}", file.display()))?;
             let r = i3cm_store::redact::Redaction::parse(&body).map_err(be)?;
+            // without the data directory no file could be removed: refused instead of reporting
+            // removals that did not happen
+            if cli.data_dir.is_none() && r.content.as_ref().is_some_and(|c| c.delete_blob) {
+                return Err(be(i3cm_core::BaseError::invalid("redact.no_data_dir", "deleteBlob needs the data directory of the instance (--data-dir)")));
+            }
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;

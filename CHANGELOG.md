@@ -7,13 +7,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## 0.12.4 (unreleased)
 
 - **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
-  `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`) replace attributes,
-  texts and the content of one object in every version, in place, and freeze it with its parts.
-  An account, group or room is frozen only with `--freeze-structure` (`"freezeStructure": true`),
-  and then for good. Tickets on the replaced content and the object's autosaves are dropped;
-  `deleteBlob` removes replaced files at once where nothing else names them (`blobShared`
-  otherwise). The redaction is a transaction of the tenant and an entry in `purge_log` with the
-  replacements, never the old values. New feature `redact` in `GET /v1/version`
+  `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`, or the operator secret)
+  replace attributes, texts and the content of one object in every version, in place, and freeze
+  it with its parts. **A redacted object can no longer be deleted or purged**, nor a whole it is
+  part of or what it points to through data ends: purge an object that must go entirely instead
+  of redacting it. A type marked `@noFreeze` (for example an account, group or room) is frozen
+  only with `--freeze-structure` (`"freezeStructure": true`), and then for good. Tickets on the
+  replaced content, the object's autosaves, its search index rows and stored idempotent answers
+  naming it are dropped; `deleteBlob` removes replaced files at once where nothing else names them
+  (`blobShared` otherwise). The redaction is a transaction of the tenant and an entry in
+  `purge_log` with the replacements, never the old values. Backups taken before keep the old
+  values. New feature `redact` in `GET /v1/version`
   ([api.md](docs/developer/api.md#redaction),
   [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
 - **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in

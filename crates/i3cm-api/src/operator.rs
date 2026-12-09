@@ -156,9 +156,13 @@ async fn unset_development(State(st): State<St>, h: HeaderMap, Path(id): Path<St
 }
 
 /// `POST /v1/operator/tenants/{id}/redact` (`{"object", "reason", "attributes"?, "texts"?,
-/// "content"?: {"ticket", "deleteBlob"?}, "freezeStructure"?}`): replace values of an object of
-/// the tenant in every version and freeze it, as `i3cm-server redact` does. Audited in the operator
-/// tenant (the person) and, through the redaction's own transaction, in the tenant.
+/// "content"?: {"ticket", "deleteBlob"?, "mediaType"?, "filename"?}, "freezeStructure"?}`): replace
+/// values of an object of the tenant in every version and freeze it, as `i3cm-server redact` does.
+/// The operator tenant's audit names the request before the redaction runs
+/// (`operator.redact_requested`) and its outcome after (`operator.redacted`, or
+/// `operator.redact_refused` with the error id): a redaction that cannot be undone is never left
+/// without a line, and one that failed is not recorded as done. The tenant's own line comes with
+/// the redaction's transaction.
 async fn redact(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let id = tenant_id(&id)?;
@@ -166,13 +170,24 @@ async fn redact(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body
     let confirm = match b.remove("freezeStructure") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(x)) => x,
-        Some(_) => return Err(BaseError::invalid("redact.bad_request", "\"freezeStructure\" is true or false").into()),
+        Some(_) => return Err(BaseError::invalid("redact.bad_input", "\"freezeStructure\" is true or false").into()),
     };
     let r = i3cm_store::redact::Redaction::parse(&Value::Object(b))?;
-    let made = st.store.redact(id, &r, confirm, &c.actor()).await?;
-    let name = made["redacted"]["tenant"].as_str().unwrap_or_default();
-    st.store.operator_audit(&c, "operator.redacted", &format!("{name}: {}", r.object), None).await?;
-    Ok(Json(made))
+    let target = format!("{id}: {}", r.object);
+    st.store.operator_audit(&c, "operator.redact_requested", &target, None).await?;
+    match st.store.redact(id, &r, confirm, &c.actor()).await {
+        Ok(made) => {
+            // the redaction is in force: a failed line is logged, never turned into an error
+            if let Err(e) = st.store.operator_audit(&c, "operator.redacted", &format!("{target} txn {}", made["redacted"]["txn"]), None).await {
+                tracing::error!(error = %e.description, "the operator tenant's line for a redaction that is in force could not be written");
+            }
+            Ok(Json(made))
+        }
+        Err(e) => {
+            let _ = st.store.operator_audit(&c, "operator.redact_refused", &format!("{target} {}", e.error_id), None).await;
+            Err(e.into())
+        }
+    }
 }
 
 #[derive(Deserialize)]

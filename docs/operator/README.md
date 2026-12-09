@@ -662,8 +662,8 @@ These commands bypass versioning; they record who removed what and when in `purg
   settings of every module, with their versions). Refused: the root room, module rooms and the
   personal room of a person on its own (it goes with the account), a room that still holds
   objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
-  `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`. A purge is a transaction of the
-  tenant (`function` `purge`) that its entry in `purge_log` names, so a backup carries it.
+  `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`. A purge is a numbered transaction of
+  the tenant (`function` `purge`) that its entry in `purge_log` names.
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first
   removes expired pickup tickets, upload sessions and autosave buffers past their time (the
   server does the same every minute), then per tenant the blobs no row names any more (no content
@@ -693,22 +693,31 @@ log ends with a line `ready` that names address, version and revision.
 
 `i3cm-server redact --tenant <name> --file <redaction.json> --who <name> [--freeze-structure]`
 replaces values of one object in every version, in place, and freezes it; the format and the rules
-are in [api.md](../developer/api.md#redaction). People holding `base:operator` do the same with
-`POST /v1/operator/tenants/{id}/redact`. A replacement content comes as a pickup ticket of the
-tenant: someone with an upload token of the tenant uploads the replacement and hands over the
-ticket. `"deleteBlob": true` removes the replaced files at once where nothing else names them.
+are in [api.md](../developer/api.md#redaction). People holding `base:operator`, or the operator
+secret, do the same with `POST /v1/operator/tenants/{id}/redact`. A replacement content comes as
+a pickup ticket of the tenant: someone with an upload token of the tenant uploads the replacement
+and hands over the ticket. `"deleteBlob": true` removes the replaced files at once where nothing
+else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
 
-* The log (`purge_log`, read only by the operator) records who, when, the reason and the
-  replacements, never an old value; the hash of a replacement content is the one hash it holds.
-* An account, group or room is frozen by a redaction only with `--freeze-structure`: afterwards
-  it can never change again (an account can no longer be deactivated through its attributes, and
-  what it points to through data ends can no longer be deleted). Without the flag nothing is
-  written.
-* Backups taken before keep the old values. A backup reader receives the redaction as the event
-  `redacted`; a restore applies it to every version before it, and a restore to a state before
-  it brings the old values back: redact again after such a restore.
-* Logs, idempotent answers of orders written before and copies outside the instance (exports,
-  mails, files people saved) are not reached.
+* **A redacted object can never be deleted or purged afterwards**, nor can a whole it is a part
+  of, nor what it points to through data ends: every redacted object is frozen. If the object must
+  go entirely, purge it with `purge-object` instead of redacting it.
+* An account, group, room or other type marked `@noFreeze` is frozen by a redaction only with
+  `--freeze-structure`: afterwards it can never change again (an account can no longer be
+  deactivated through its attributes). Without the flag nothing is written.
+* Name derived texts (renderings, OCR) in `texts` too: replacing an attribute or the content leaves
+  them as they were.
+* The log (`purge_log`) records who, when, the reason and the replacements, never an old value;
+  the hash of a replacement content is the one hash it holds. It keeps the reason for good: do not
+  write the removed value or the person's name into it.
+* Backups taken before the redaction (database dump and file copies) keep the old values and
+  files; restoring one undoes the redaction together with its log entry. Keep the redaction file
+  and the answer outside the instance, and redact again after such a restore.
+* Not reached: old row versions in the database until vacuum (run `VACUUM` on the changed tables;
+  WAL archives and replicas follow their own retention), the server's log output, earlier audit
+  lines, other objects holding the same value or file (`blobShared: true` names that case), what
+  modules and drones stored, and copies outside the instance. Without `deleteBlob` the old files
+  stay until the collector's grace period (`I3CM_BLOB_GC_GRACE`) has passed.
 
 ## Repairs
 

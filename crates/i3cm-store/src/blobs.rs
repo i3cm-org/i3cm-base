@@ -879,6 +879,11 @@ impl Store {
     /// `deleteBlob`): only while its counter is 0 and, as the collector checks again, no row names
     /// it. A counter of 0 with rows naming the blob is corrected (`blob.refs_mismatch` in the log)
     /// and nothing removed. Answers whether the blob is gone; `false` means it is still in use.
+    ///
+    /// A reference made meanwhile (an upload or ticket of the same bytes) goes through the trigger
+    /// that counts it, which waits for the row this holds: either it counted first (the counter is
+    /// above 0 here and nothing goes), or it writes a new row after the commit and its writer puts
+    /// the file in place while it holds that row, as every writer of a blob does.
     pub(crate) async fn delete_blob_now(&self, t: Uuid, sha: &str, size: i64) -> Result<bool> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -908,6 +913,29 @@ impl Store {
             return Ok(false);
         }
         self.remove_blob_in(&*tx, t, sha, size).await?;
+        // a file written before blobs were kept per tenant (the shared place `blobs/aa/bb/<sha>`)
+        // goes too when no tenant names the bytes any more; a tenant's own file may be a link to
+        // it, which keeps its bytes
+        if let Some(fs) = self.files_opt() {
+            let old = fs.blob_path(sha);
+            if old.is_file() {
+                let named: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) OR EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                         OR EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) OR EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
+                         OR EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
+                        &[&sha],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0);
+                if !named && let Err(e) = std::fs::remove_file(&old)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(BaseError::internal(format!("file store: remove blob: {e}")));
+                }
+            }
+        }
         tx.commit().await.map_err(db)?;
         Ok(true)
     }

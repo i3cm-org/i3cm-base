@@ -15,7 +15,7 @@ values is left for later.
 
 1. **In place.** A redaction replaces the named attributes in every row of the object's type
    tables, the named texts in every row of its texts and the content in every content version.
-   `null` removes a value or ends a text in every version. No version and no id is added for the
+   `null` removes a value, or removes a text from every version. No version and no id is added for the
    replaced values; references, types, placements, rooms and rights stay. Parts are redacted one by
    one.
 2. **Only the operator,** on the command line (`i3cm-server redact --tenant --file --who`) and on
@@ -36,15 +36,20 @@ values is left for later.
    numbered like every write, an audit line `object.redacted`) and an entry in `purge_log` with that
    transaction, the replacements as the rows now hold them (per table, columns in camel case), the
    texts, the reason and who. The hash of a replacement content is the one hash the log holds.
-6. **Backup.** The entry is the backup's event `redacted`, in the format a restore applies: the
-   replacements of `summary.values` go into every version before it. Texts are in `summary.texts`
-   (text type → replacement or `null`), because a text table holds several text types per object
-   and a replacement per table would reach all of them.
-7. **Content.** The replacement comes as a pickup ticket of the tenant. Tickets on each replaced
+6. **A form a restore can apply.** The entry names the replacements per table
+   (`summary.values`), so a backup that reads the tenant's transactions can carry it and a restore
+   can apply it to every version before it. Texts are in `summary.texts` (text type → replacement
+   or `null`), because a text table holds several text types per object and a replacement per
+   table would reach all of them. Backups as they are today (a database dump) keep the old values.
+7. **Content.** The replacement comes as a pickup ticket of the tenant and follows the content
+   rules of an order (a type with content, a media type, the media type the type declares). Tickets on each replaced
    file and the object's office autosaves are dropped. With `deleteBlob` each replaced file that
    nothing else names is removed right after the commit, after counting the rows that name it
-   again as the collector does; a file still named stays and the answer says `blobShared`.
-8. **`purge-object`** becomes a numbered transaction of the tenant (`function` `purge`) that its log
+   again as the collector does, also a file from before 0.12 in the shared place when no tenant
+   names it; a file still named stays and the answer says `blobShared`.
+8. **Derived data goes with it.** The object's full-text index rows are built anew and stored
+   answers of idempotent orders naming it are dropped, in the same transaction.
+9. **`purge-object`** becomes a numbered transaction of the tenant (`function` `purge`) that its log
    entry names, so a backup carries purges as well.
 
 ## Alternatives considered
@@ -62,9 +67,14 @@ values is left for later.
 
 ## Consequences
 
-- A backup taken before keeps the old values; a restore to a state before the redaction brings
-  them back, and the operator redacts again.
-- Logs, idempotent answers recorded before and copies outside the instance are not reached.
-- A redacted account can never change again, nor can what it points to through data ends be
-  deleted. The confirmation flag makes the operator name that consequence each time.
+- **A redacted object can never be deleted or purged**, nor can a whole it is a part of or what it
+  points to through data ends, because it is frozen. If an object must go entirely, the operator
+  purges it instead of redacting it; `purge-object` is not changed.
+- A backup taken before keeps the old values; restoring it brings them back, and the operator
+  redacts again.
+- Not reached: old row versions the database keeps until vacuum, WAL archives and replicas, the
+  server's log output, earlier audit lines, other objects holding the same value, what modules and
+  drones stored, and copies outside the instance.
+- A redacted account can never change again. The confirmation flag makes the operator name that
+  consequence each time.
 - The search index of the redacted objects is rebuilt in the same transaction.

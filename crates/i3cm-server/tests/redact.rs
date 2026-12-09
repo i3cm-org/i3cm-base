@@ -54,16 +54,19 @@ fn db_url() -> String {
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
-    let attr = |name: &str, required: bool, unique: bool| json!({"name": name, "vt": {"kind": "string"}, "required": required, "list": false, "indexed": true, "unique": unique});
-    let ty = |name: &str, attrs: Vec<Value>, content: bool, texts: &[&str]| {
+    let attr = |name: &str, required: bool, unique: bool| json!({"name": name, "vt": {"kind": "string"}, "required": required, "list": false, "indexed": true, "unique": unique, "searchable": "A"});
+    let ty = |name: &str, extends: Option<&str>, attrs: Vec<Value>, content: Value, texts: &[&str]| {
         let (ns, local) = name.split_once(':').unwrap();
-        serde_json::from_value(json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": null, "attributes": attrs,
-            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": if content { json!({"mediaType": null}) } else { Value::Null },
+        serde_json::from_value(json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": attrs,
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": content,
             "textTypes": texts}))
         .unwrap()
     };
-    c.types.push(ty("r:Doc", vec![attr("title", false, false), attr("code", true, true)], true, &["r:body", "r:md"]));
-    c.types.push(ty("r:Page", vec![attr("title", false, false)], false, &[]));
+    c.types.push(ty("r:Doc", None, vec![attr("title", false, false), attr("code", true, true)], json!({"mediaType": null}), &["r:body", "r:md"]));
+    c.types.push(ty("r:SubDoc", Some("r:Doc"), vec![], json!({"mediaType": null}), &[]));
+    c.types.push(ty("r:Page", None, vec![attr("title", false, false)], Value::Null, &[]));
+    c.types.push(ty("r:Tag", None, vec![attr("label", false, false)], Value::Null, &[]));
+    c.types.push(ty("r:Pdf", None, vec![attr("title", false, false)], json!({"mediaType": "application/pdf"}), &[]));
     for (name, derived) in [("r:body", false), ("r:md", true)] {
         c.text_types.push(serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "r:Doc", "grep": true, "derived": derived})).unwrap());
     }
@@ -161,6 +164,11 @@ async fn every_version_holds_the_replacement() {
     let d = env.doc(&format!("{w} one"), &code, format!("{w} bytes one").as_bytes()).await;
     let mut o = Order::new();
     o.update(d, json!({"r:Doc": {"title": format!("{w} two")}}));
+    let mut keyed = Order::new();
+    keyed.update(d, json!({"r:Doc": {"title": format!("{w} keyed")}}));
+    env.admin.order_with_key(&keyed, &format!("k-{w}")).await.unwrap();
+    let keyed: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    assert!(keyed >= 1, "the keyed order's answer names the object");
     o.content(d, format!("{w} bytes two").as_bytes(), "text/plain", Some(&format!("{w}.txt")));
     o.text(d, "r:body", &format!("{w} body two"));
     o.text(d, "r:md", &format!("{w} md"));
@@ -178,6 +186,7 @@ async fn every_version_holds_the_replacement() {
         (json!({"object": d, "reason": "r", "attributes": {"r:Page.title": "x"}}), "redact.unknown_attribute"),
         (json!({"object": d, "reason": "r", "texts": {"r:none": "x"}}), "redact.unknown_attribute"),
         (json!({"object": d, "reason": "r", "attributes": {"r:Doc.code": 5}}), "redact.invalid_value"),
+        (json!({"object": d, "reason": "r", "attributes": {"r:Doc.title": "a", "r:SubDoc.title": "b"}}), "redact.bad_input"),
         (json!({"object": d, "reason": "r", "texts": {"r:body": 5}}), "redact.invalid_value"),
         (json!({"object": d, "attributes": {"r:Doc.title": "x"}}), "redact.reason_required"),
         (json!({"object": Uuid::new_v4(), "reason": "r", "attributes": {"r:Doc.title": "x"}}), "object.not_found"),
@@ -198,6 +207,9 @@ async fn every_version_holds_the_replacement() {
     assert_eq!(red["alreadyFrozen"], false, "{res}");
     assert_eq!(red["frozen"], json!([d]));
     assert!(red.get("blobShared").is_none(), "only with deleteBlob: {res}");
+    assert!(red["answersDropped"].as_i64().unwrap() >= keyed, "the stored answers naming the object or a part went: {res}");
+    let left: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    assert_eq!(left, 0);
     assert!(!res.to_string().contains(&sha_hex(format!("{w} bytes one").as_bytes())), "no hash in the answer");
 
     for v in &versions {
@@ -271,7 +283,7 @@ async fn delete_blob_removes_what_nothing_else_names() {
     assert!(env.store.blob_file(env.tenant, &sha_hex(alone.as_bytes()), alone.len() as i64).is_some());
 
     let up = env.admin.upload(b"gone").await.unwrap();
-    let res = env.redact(json!({"object": a, "reason": "r", "content": {"ticket": up, "deleteBlob": true}}), false).await.unwrap();
+    let res = env.redact(json!({"object": a, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false).await.unwrap();
     let red = &res["redacted"];
     assert_eq!((red["blobsDeleted"].as_u64(), red["blobShared"].as_bool()), (Some(1), Some(false)), "{res}");
     assert_eq!((red["ticketsDropped"].as_u64(), red["autosavesDropped"].as_u64()), (Some(1), Some(1)), "{res}");
@@ -284,7 +296,7 @@ async fn delete_blob_removes_what_nothing_else_names() {
     assert_eq!(env.admin.get_content(a).await.unwrap(), b"gone");
 
     let up = env.admin.upload(b"gone too").await.unwrap();
-    let res = env.redact(json!({"object": b, "reason": "r", "content": {"ticket": up, "deleteBlob": true}}), false).await.unwrap();
+    let res = env.redact(json!({"object": b, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false).await.unwrap();
     assert_eq!((res["redacted"]["blobsDeleted"].as_u64(), res["redacted"]["blobShared"].as_bool()), (Some(0), Some(true)), "{res}");
     assert!(env.store.blob_file(env.tenant, &sha_hex(shared.as_bytes()), shared.len() as i64).is_some(), "the other document keeps it");
     assert_eq!(env.admin.get_content(_c).await.unwrap(), shared.as_bytes());
@@ -366,8 +378,15 @@ async fn the_operator_route() {
     let who: String = c.query_one("SELECT who FROM purge_log WHERE tenant_id=$1 AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
     assert_eq!(who, "operator:alice");
     let here: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='object.redacted' AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
-    let there: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='operator.redacted'", &[&ops.tenant]).await.unwrap().get(0);
-    assert_eq!((here, there), (1, 1));
+    let count = |action: &'static str| {
+        let c = &c;
+        async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&ops.tenant, &action]).await.unwrap().get::<_, i64>(0) }
+    };
+    assert_eq!((here, count("operator.redact_requested").await, count("operator.redacted").await), (1, 1, 1));
+    // a refused redaction leaves its request and the refusal, not a redaction
+    let r = http.post(&url).bearer_auth(&ops.token).json(&json!({"object": d, "reason": "r", "attributes": {"r:Doc.nope": "x"}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert_eq!((count("operator.redact_requested").await, count("operator.redacted").await, count("operator.redact_refused").await), (2, 1, 1));
 }
 
 /// `purge-object` is a transaction of the tenant with its number, and the log names it.
@@ -387,4 +406,47 @@ async fn purging_an_object_is_a_numbered_transaction() {
     assert_eq!(f, "purge");
     let last: i64 = c.query_one("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&env.tenant]).await.unwrap().get(0);
     assert_eq!(seq, Some(last), "the purge is the tenant's last transaction");
+}
+
+/// The search index keeps no old word: neither of a deleted object nor of a type detached earlier.
+#[tokio::test]
+async fn the_search_index_forgets_deleted_objects_and_detached_types() {
+    let env = env().await;
+    let w = word();
+    let d = env.doc(&format!("{w} title"), &format!("S-{}", Uuid::new_v4().simple()), b"s").await;
+    let mut o = Order::new();
+    o.delete(d);
+    env.admin.order(&o).await.unwrap();
+    assert!(env.rows_with(&w).await.iter().any(|t| t.starts_with("search_doc")), "the deleted object is indexed: {:?}", env.rows_with(&w).await);
+    env.redact(json!({"object": d, "reason": "r", "attributes": {"r:Doc.title": "x"}, "texts": {"r:body": "x"}}), false).await.unwrap();
+    assert_eq!(env.rows_with(&w).await, Vec::<String>::new());
+
+    let w2 = word();
+    let e = env.doc("e", &format!("T-{}", Uuid::new_v4().simple()), b"e").await;
+    let mut o = Order::new();
+    o.attach(e, "r:Tag", json!({"label": format!("{w2} tag")}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.detach(e, "r:Tag");
+    env.admin.order(&o).await.unwrap();
+    assert!(env.rows_with(&w2).await.iter().any(|t| t.starts_with("t_r_tag")), "{:?}", env.rows_with(&w2).await);
+    env.redact(json!({"object": e, "reason": "r", "attributes": {"r:Tag.label": null}}), false).await.unwrap();
+    assert_eq!(env.rows_with(&w2).await, Vec::<String>::new());
+}
+
+/// The content of a replacement follows the type's rules: the media type it declares.
+#[tokio::test]
+async fn a_replacement_content_follows_the_types_rules() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("p", None, json!({"r:Pdf": {"title": "p"}}));
+    o.content("p", b"%PDF-1", "application/pdf", Some("p.pdf"));
+    let p = env.admin.order(&o).await.unwrap().created["p"];
+    let up = env.admin.upload_with(b"plain", Some("text/plain"), Some("r.txt")).await.unwrap();
+    assert_eq!(env.redact(json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"]}}), false).await.unwrap_err(), "redact.invalid_value");
+    // refused before anything was written: the ticket still holds
+    env.redact(json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"], "mediaType": "application/pdf", "filename": "removed.pdf"}}), false).await.unwrap();
+    let v = env.admin.get_object(p, None).await.unwrap();
+    assert_eq!(v.content.as_ref().and_then(|c| c["mediaType"].as_str()), Some("application/pdf"));
+    assert_eq!(env.admin.get_content(p).await.unwrap(), b"plain");
 }

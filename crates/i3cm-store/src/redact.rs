@@ -2,8 +2,8 @@
 //! new ids. Attributes, texts and the content of the object get the replacement the operator
 //! names; references, types, placements and ids stay. The object is frozen afterwards (also one
 //! whose type is never frozen otherwise, which the operator confirms), and the transaction is
-//! recorded in `purge_log` with the replacements, never with the old values; a backup reader
-//! receives it as the event `redacted` and a restore applies it to the versions before it.
+//! recorded in `purge_log` with the replacements, never with the old values. The search index
+//! rows and the stored idempotent answers that name the object go in the same transaction.
 
 use crate::context::db;
 use crate::read::types_of;
@@ -41,14 +41,20 @@ pub struct Redaction {
 pub struct ContentReplacement {
     pub ticket: String,
     pub delete_blob: bool,
+    /// The media type and file name of the replacement; otherwise those the upload was sent with.
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
 }
 
+/// The longest name of who is responsible.
+const MAX_WHO: usize = 200;
+
 fn bad(msg: &str) -> BaseError {
-    BaseError::invalid("redact.bad_request", format!("the redaction is {{\"object\", \"reason\", \"attributes\"?, \"texts\"?, \"content\"?: {{\"ticket\", \"deleteBlob\"?}}}}: {msg}"))
+    BaseError::invalid("redact.bad_input", format!("the redaction is {{\"object\", \"reason\", \"attributes\"?, \"texts\"?, \"content\"?: {{\"ticket\", \"deleteBlob\"?, \"mediaType\"?, \"filename\"?}}}}: {msg}"))
 }
 
 fn unknown(what: &str, name: &str) -> BaseError {
-    BaseError::invalid("redact.unknown_attribute", format!("the object carries no such {what} in any version")).with("attribute", name)
+    BaseError::invalid("redact.unknown_attribute", format!("no such {what}, or the object carried no type with it in any version")).with("attribute", name)
 }
 
 impl Redaction {
@@ -74,7 +80,7 @@ impl Redaction {
         let content = match o.get("content") {
             None | Some(Value::Null) => None,
             Some(Value::Object(c)) => {
-                if let Some(k) = c.keys().find(|k| !["ticket", "deleteBlob"].contains(&k.as_str())) {
+                if let Some(k) = c.keys().find(|k| !["ticket", "deleteBlob", "mediaType", "filename"].contains(&k.as_str())) {
                     return Err(bad("unknown field in \"content\"").with("field", k.clone()));
                 }
                 let ticket = c.get("ticket").and_then(Value::as_str).ok_or_else(|| bad("\"content\" names the ticket of the replacement"))?.to_string();
@@ -83,7 +89,16 @@ impl Redaction {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(bad("\"deleteBlob\" is true or false")),
                 };
-                Some(ContentReplacement { ticket, delete_blob })
+                let text = |k: &str| -> Result<Option<String>> {
+                    match c.get(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(x)) => Ok(Some(x.clone())),
+                        Some(_) => Err(bad(&format!("\"{k}\" is a string"))),
+                    }
+                };
+                let (media_type, filename) = (text("mediaType")?, text("filename")?);
+                crate::blobs::UploadMeta { media_type: media_type.clone(), filename: filename.clone() }.check()?;
+                Some(ContentReplacement { ticket, delete_blob, media_type, filename })
             }
             Some(_) => return Err(bad("\"content\" is an object")),
         };
@@ -111,16 +126,28 @@ fn camel(col: &str) -> String {
     out
 }
 
-/// A table as the database names it (cut to its longest name).
+/// A table as the database names it (cut to its longest name in bytes, at a character boundary).
 fn db_name(t: &str) -> String {
-    t.chars().take(MAX_NAME).collect()
+    let mut end = t.len().min(MAX_NAME);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    t[..end].to_string()
+}
+
+/// Whether a media type fits the one a type declares for its content (`type/*` for a family).
+fn media_fits(declared: &str, m: &str) -> bool {
+    match declared.strip_suffix("/*") {
+        Some(family) => m.split('/').next() == Some(family),
+        None => crate::order::normalize_media_type(declared) == m,
+    }
 }
 
 /// The refusal for an object that is never frozen otherwise, without the confirmation.
 fn structure_error(id: Uuid, t: &str) -> BaseError {
     BaseError::conflict(
         "redact.freeze_structure",
-        "a redaction freezes the object, and this one carries a type that is never frozen otherwise (an account, group, room or similar): it stays unchangeable for good. An account can no longer be deactivated through its attributes, and what it points to through data ends can no longer be deleted",
+        "a redaction freezes the object, and this one carries a type that is never frozen otherwise (for example an account, group or room): it stays unchangeable for good. It can no longer be deleted or purged, an account can no longer be deactivated through its attributes, and what it points to through data ends can no longer be deleted",
     )
     .with("id", id.to_string())
     .with("type", t)
@@ -134,6 +161,10 @@ impl Store {
     /// (`blobShared`); never a hash.
     pub async fn redact(&self, tenant: Uuid, r: &Redaction, freeze_structure: bool, who: &str) -> Result<Value> {
         let id = r.object;
+        let who = who.trim();
+        if who.is_empty() || who.chars().count() > MAX_WHO {
+            return Err(BaseError::invalid("redact.who_required", "name who is responsible for the redaction (1 to 200 characters)"));
+        }
         let _turn = self.write_turn(tenant).await;
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -148,7 +179,9 @@ impl Store {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         // the object and its current parts, locked in id order (the order every writer locks
-        // in); parts attached meanwhile are found by the next round
+        // in). A part attached before a round's lock is found by the next round; once the whole
+        // is locked no part can be attached (linking a part locks its whole), so the last round
+        // that finds nothing new sees every part
         let mut all = BTreeSet::from([id]);
         let mut locked: BTreeSet<Uuid> = BTreeSet::new();
         loop {
@@ -204,6 +237,9 @@ impl Store {
             let owner = self.model.defining_type(&def.name, aname).ok_or_else(|| unknown("attribute", key))?;
             let a = owner.attributes.iter().find(|x| x.name == aname).ok_or_else(|| unknown("attribute", key))?;
             let tb = type_table(owner);
+            if columns.iter().any(|(t, n)| *t == tb && *n == a.name) {
+                return Err(bad("two names for the same attribute").with("attribute", key.clone()));
+            }
             let has: bool = tx.query_one(&format!("SELECT EXISTS (SELECT 1 FROM {tb} WHERE tenant_id=$1 AND object_id=$2)"), &[&tenant, &id]).await.map_err(db)?.get(0);
             if !has {
                 return Err(unknown("attribute", key));
@@ -273,12 +309,33 @@ impl Store {
             if old.is_empty() {
                 return Err(unknown("content", "content"));
             }
+            // the rules an order follows: a type of the object with content now, a media type, and
+            // the media type that type declares
+            let set = types_of(&*tx, tenant, id, None).await?;
+            let tables = self.model.table_types(&set.keys().cloned().collect());
+            let ctype = tables
+                .iter()
+                .filter_map(|t| self.model.type_def(t))
+                .find(|d| d.content.is_some())
+                .ok_or_else(|| BaseError::invalid("type.no_such_part", "the object has no type with content now; its content cannot be replaced"))?;
             let picked = self.take_ticket(&*tx, tenant, &cr.ticket).await?;
-            let media = crate::order::normalize_media_type(picked.media_type.as_deref().unwrap_or(""));
+            let given = cr.media_type.clone().or(picked.media_type.clone()).ok_or_else(|| {
+                BaseError::invalid("content.media_type_missing", "the replacement needs a media type").hint("give \"mediaType\" in \"content\" or with the upload")
+            })?;
+            let media = crate::order::normalize_media_type(&given);
+            if let Some(declared) = ctype.content.as_ref().and_then(|c| c.media_type.as_deref())
+                && !media_fits(declared, &media)
+            {
+                return Err(BaseError::invalid("redact.invalid_value", "the replacement's media type is not the one the type declares for its content")
+                    .with("attribute", "content")
+                    .with("mediaType", media.clone())
+                    .with("allowed", declared));
+            }
+            let filename = cr.filename.clone().or(picked.filename.clone());
             let n = tx
                 .execute(
                     "UPDATE content SET sha256=$3, size=$4, media_type=$5, filename=$6 WHERE tenant_id=$1 AND object_id=$2",
-                    &[&tenant, &id, &picked.sha256, &picked.size, &media, &picked.filename],
+                    &[&tenant, &id, &picked.sha256, &picked.size, &media, &filename],
                 )
                 .await
                 .map_err(db)?;
@@ -289,7 +346,7 @@ impl Store {
                 tickets += tx.execute("DELETE FROM pickup WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, sha, size]).await.map_err(db)?;
             }
             autosaves = tx.execute("DELETE FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id]).await.map_err(db)?;
-            content_values = Some(json!({"sha256": picked.sha256, "size": picked.size, "mediaType": media, "filename": picked.filename}));
+            content_values = Some(json!({"sha256": picked.sha256, "size": picked.size, "mediaType": media, "filename": filename}));
         }
 
         // the transaction of its own, numbered in the tenant (the clock last, after the objects)
@@ -332,27 +389,42 @@ impl Store {
         tx.execute("INSERT INTO purge_log (tenant_id, kind, target, who, summary, txn) VALUES ($1,'redact',$2,$3,$4,$5)", &[&tenant, &id.to_string(), &who, &summary, &txn])
             .await
             .map_err(db)?;
-        // the full-text index from the redacted state
+        // the full-text index: every row of the object and its parts goes (also those of a deleted
+        // object or of a type detached earlier, which a rebuild leaves alone), then the live ones
+        // are built from the redacted state
+        tx.execute("DELETE FROM search_doc WHERE tenant_id=$1 AND object_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         let ctx = self.kernel_ctx(tenant).await?;
-        self.index_written(&*tx, &ctx, &bumped.iter().copied().collect(), &BTreeSet::new(), txn).await?;
+        self.index_written(&*tx, &ctx, &ids.iter().copied().collect(), &BTreeSet::new(), txn).await?;
+        // stored answers of idempotent orders that name the object or a part (they may hold its
+        // values): the order is no longer answered from them
+        let pattern: Vec<String> = ids.iter().map(|x| format!("%{x}%")).collect();
+        let answers = tx.execute("DELETE FROM idempotency WHERE tenant_id=$1 AND response::text LIKE ANY($2)", &[&tenant, &pattern]).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         self.note_commit();
 
         let mut out = json!({
             "tenant": name, "object": id, "txn": txn, "seq": seq, "versions": versions, "frozen": to_freeze, "alreadyFrozen": frozen.contains(&id),
-            "ticketsDropped": tickets, "autosavesDropped": autosaves,
+            "ticketsDropped": tickets, "autosavesDropped": autosaves, "answersDropped": answers,
         });
+        // after the commit: a failure here leaves the redaction in force; it is reported, not
+        // raised, so the caller keeps the transaction and the counts
         if r.content.as_ref().is_some_and(|c| c.delete_blob) {
-            let (mut deleted, mut shared) = (0u64, false);
+            let (mut deleted, mut shared, mut warnings) = (0u64, false, vec![]);
             for (sha, size) in &replaced {
-                if self.delete_blob_now(tenant, sha, *size).await? {
-                    deleted += 1;
-                } else {
-                    shared = true;
+                match self.delete_blob_now(tenant, sha, *size).await {
+                    Ok(true) => deleted += 1,
+                    Ok(false) => shared = true,
+                    Err(e) => {
+                        tracing::error!(tenant = %tenant, txn, error = %e.description, "removing a replaced file after a redaction failed; the collector removes it later");
+                        warnings.push(json!({"warning": "redact.delete_blob_failed", "description": "a replaced file could not be removed now; the redaction is in force, the collector removes the file after its grace period", "txn": txn}));
+                    }
                 }
             }
             out["blobsDeleted"] = json!(deleted);
             out["blobShared"] = json!(shared);
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
         }
         Ok(json!({"redacted": out}))
     }
@@ -370,11 +442,11 @@ mod tests {
         let err = |v: Value| Redaction::parse(&v).unwrap_err().error_id;
         assert_eq!(err(json!({"object": id, "attributes": {"a.b": 1}})), "redact.reason_required");
         assert_eq!(err(json!({"object": id, "reason": "  ", "attributes": {"a.b": 1}})), "redact.reason_required");
-        assert_eq!(err(json!({"object": id, "reason": "r"})), "redact.bad_request", "nothing to replace");
-        assert_eq!(err(json!({"object": "x", "reason": "r", "texts": {"t": null}})), "redact.bad_request");
-        assert_eq!(err(json!({"object": id, "reason": "r", "texts": {"t": null}, "extra": 1})), "redact.bad_request");
-        assert_eq!(err(json!({"object": id, "reason": "r", "content": {"ticket": "tk", "deleteBlob": "yes"}})), "redact.bad_request");
-        assert_eq!(err(json!({"object": id, "reason": "r", "content": {"deleteBlob": true}})), "redact.bad_request");
+        assert_eq!(err(json!({"object": id, "reason": "r"})), "redact.bad_input", "nothing to replace");
+        assert_eq!(err(json!({"object": "x", "reason": "r", "texts": {"t": null}})), "redact.bad_input");
+        assert_eq!(err(json!({"object": id, "reason": "r", "texts": {"t": null}, "extra": 1})), "redact.bad_input");
+        assert_eq!(err(json!({"object": id, "reason": "r", "content": {"ticket": "tk", "deleteBlob": "yes"}})), "redact.bad_input");
+        assert_eq!(err(json!({"object": id, "reason": "r", "content": {"deleteBlob": true}})), "redact.bad_input");
     }
 
     #[test]
