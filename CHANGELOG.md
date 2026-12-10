@@ -130,6 +130,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   object is current, is now checked for each row as the query walks the objects in id order, so
   it stops after `limit` hits; lookups by attribute values (`find`) do the same. Results are
   unchanged: an attribute of a type the caller cannot read still counts as absent.
+- **Fixed: pages of aspect children are fast again.** To give each child its `pathName`, every
+  page read every object of the listing one by one, even an empty page and even a listing too long
+  to get path names at all (more than 10,000 entries). In a tenant with about 18,000 items one page
+  of 100 took about 5.5 seconds; it now takes about 850 ms. An empty page reads nothing for names,
+  a listing over the limit is recognised from one query, and the names of a shorter listing come
+  from a few queries for all its objects together. Results and paging are unchanged.
 
 ## 0.12.4 (2026-12-09)
 

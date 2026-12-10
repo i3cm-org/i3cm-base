@@ -327,6 +327,12 @@ pub struct ListQuery {
 
 impl Store {
     /// Unset attributes render as empty text in display templates.
+    /// Whether an object shows as of type `t`: its own part or a supertype part is readable
+    /// (`readable` by part type). The rule of the view, shared with set-based entry names.
+    pub(crate) fn shows_as(&self, t: &str, readable: impl Fn(&str) -> bool) -> bool {
+        self.model.ancestors(t).iter().any(|a| readable(&a.name))
+    }
+
     pub(crate) fn fill_missing(&self, t: &str, attrs: &mut Map<String, Value>) {
         for a in self.model.ancestors(t) {
             for x in &a.attributes {
@@ -518,7 +524,7 @@ impl Store {
         for (t, implied) in &set {
             // the object shows as of its type when its own part or a supertype part is readable
             // (a right on a supertype reads the object as a whole, not the subtype's own part)
-            if !self.model.ancestors(t).iter().any(|a| readable.contains_key(&a.name)) {
+            if !self.shows_as(t, |p| readable.contains_key(p)) {
                 continue;
             }
             let mut merged = Map::new();

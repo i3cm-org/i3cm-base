@@ -133,11 +133,14 @@ fn test_cat() -> Catalog {
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
-            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
+            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\nt-names--sample-Document-name = Dok { $title }\n    .fallback = Dok { $title } - { $label }\n",
+                     "en": "t-LeaveNote-name = { $mark } { $days }\nt-names--sample-Document-name = { $title }\n    .fallback = { $title } - { $label }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
                         {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
-            "aspects": [{"name": "t:mail-drop", "entry": {"type": "sample:Mail", "groupBy": []},
+            "aspects": [{"name": "t:names", "entry": {"type": "sample:Document", "groupBy": []},
+                "nodes": {"sample:Document": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "t:mail-drop", "entry": {"type": "sample:Mail", "groupBy": []},
                 "nodes": {"sample:Mail": {"attributes": [], "subNodes": [{"label": "attachments", "path": "attachments", "folder": true, "dropType": "sample:MailAttachment"}],
                     "files": [{"name": "mail.md", "path": "_texts.`mail.md`"}, {"name": "mail.eml", "path": "_content"}], "tabs": [], "functions": [], "filesFirst": false}}},
                 {"name": "t:big-leaves", "entry": {"type": "t:LeaveRequest", "groupBy": [], "where": "@big and @t:open"},
@@ -179,6 +182,7 @@ fn test_cat() -> Catalog {
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:read-docs", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Document"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read", "history"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
@@ -4989,6 +4993,120 @@ async fn path_names_match_the_file_system() {
         assert!(idx.contains(&format!("_pathName: \"{name}\"\n")), "{idx}");
         assert_eq!(idx, de.aspect_index("sample:mailbox", &k.node, Some(&name)).await.unwrap(), "as the file system reads it");
         assert_eq!(e.size, Some(idx.len() as u64), "the size of that index");
+    }
+}
+
+/// A page of children with `pathName` asks the database a number of times that does not grow
+/// with the listing: the names of the whole listing come from a set-based read, not from one
+/// object read per child, and they are the names the complete listing gives.
+#[tokio::test]
+async fn aspect_pages_do_not_read_every_child() {
+    let env = env().await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let mut trips = vec![];
+    let mut made = 0;
+    for total in [40usize, 240] {
+        let mut o = Order::new();
+        for i in made..total {
+            // seven subjects only: the plain names collide and take ` ~2`, ` ~3`, …
+            o.create(&format!("m{i}"), None, json!({"sample:Mail": {"receivedAt": "2026-10-03T10:00:00+01:00", "sender": "bob@example.org", "subject": format!("Plan {}", i % 7)}}));
+        }
+        env.admin.order(&o).await.unwrap();
+        made = total;
+        let day = env.store.aspect_children(&ctx, "sample:mailbox", "", "en").await.unwrap().into_iter().find(|n| n.name == "2026-10-03").expect("the day");
+        let all = env.store.aspect_children(&ctx, "sample:mailbox", &day.node, "en").await.unwrap();
+        assert_eq!(all.len(), total);
+        assert!(all.iter().any(|n| n.path_name.as_deref().is_some_and(|p| p.contains(" ~"))), "names collide");
+        for offset in [10, 35] {
+            let page = i3cm_store::aspect::Page { offset, limit: Some(5), after: None };
+            let (kids, t) = i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+            let kids = kids.unwrap();
+            assert_eq!(kids.len(), 5);
+            for k in &kids {
+                let whole = all.iter().find(|x| x.node == k.node).expect("in the complete listing");
+                assert!(k.path_name.is_some(), "{k:?}");
+                assert_eq!(k.path_name, whole.path_name, "the name of the complete listing");
+            }
+            trips.push(t);
+        }
+        // an empty page reads nothing for names
+        let page = i3cm_store::aspect::Page { offset: total as i64, limit: Some(5), after: None };
+        let (kids, t) = i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+        assert!(kids.unwrap().is_empty());
+        assert!(t < 10, "an empty page asked the database {t} times");
+    }
+    println!("trips per page of 5: 40 children {:?}, 240 children {:?}", &trips[..2], &trips[2..]);
+    assert!(trips[2] <= trips[0] + 10 && trips[3] <= trips[1] + 10, "six times the children must not cost a read per child: {trips:?}");
+}
+
+/// The set-based names of a listing are the names the view of each object gives, for every
+/// reader and language: a member who cannot read a second part type, a hidden object (left out,
+/// or listed with `show_hidden`), uploads with a file name, objects without a name, names that
+/// take their fallback and names that still collide (` ~2`). Each page, read through the
+/// set-based names, carries the names of the complete listing, read object by object.
+#[tokio::test]
+async fn aspect_page_names_match_the_listing_for_every_reader() {
+    let env = env().await;
+    let mut o = Order::new();
+    for i in 0..60 {
+        let r = format!("d{i}");
+        // six titles, a third of them empty; every second one also a scan (a second part type)
+        let title = if i % 3 == 0 { String::new() } else { format!("Report {}", i % 6) };
+        let mut types = json!({"sample:Document": {"title": title}});
+        if i % 2 == 0 {
+            types["t:Scan"] = json!({"label": format!("L{}", i % 4)});
+        }
+        o.create(&r, None, types);
+        if i % 10 == 1 {
+            o.content(r.as_str(), b"some bytes", "text/plain", Some(format!("upload {i}.txt").as_str()));
+        }
+    }
+    let created = env.admin.order(&o).await.unwrap().created;
+    let mut h = Order::new();
+    h.hide(created["d7"], None);
+    env.admin.order(&h).await.unwrap();
+    let (pid, _) = env.person("docreader", &[]).await;
+    env.admin.assign("t:read-docs", pid).await.unwrap();
+
+    let admin = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let shown = i3cm_store::context::Ctx { show_hidden: true, ..admin.clone() };
+    let member = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let mut lens = vec![];
+    for (who, ctx, lang) in [("admin", &admin, "en"), ("admin", &admin, "de"), ("admin with hidden", &shown, "en"), ("member", &member, "en")] {
+        let all = env.store.aspect_children(ctx, "t:names", "", lang).await.unwrap();
+        lens.push(all.len());
+        let names: Vec<String> = all.iter().map(|n| n.path_name.clone().unwrap_or_else(|| panic!("{who}/{lang}: pathName of {n:?}"))).collect();
+        assert!(names.iter().any(|n| n.contains(" ~")), "{who}/{lang}: names still collide: {names:?}");
+        let mut paged = vec![];
+        for offset in (0..all.len()).step_by(7) {
+            let page = i3cm_store::aspect::Page { offset: offset as i64, limit: Some(7), after: None };
+            for k in env.store.aspect_children_paged(ctx, "t:names", "", lang, page).await.unwrap() {
+                let whole = all.iter().find(|x| x.node == k.node).unwrap_or_else(|| panic!("{who}/{lang}: {} not in the listing", k.node));
+                assert_eq!((&k.name, &k.path_name), (&whole.name, &whole.path_name), "{who}/{lang}: {}", k.node);
+                paged.push(k.path_name.clone().unwrap());
+            }
+        }
+        let mut a = names.clone();
+        a.sort();
+        paged.sort();
+        assert_eq!(paged, a, "{who}/{lang}: the pages together give the listing");
+        match (who, lang) {
+            ("admin", "en") => assert!(names.iter().any(|n| n.contains(" - L")), "fallback names from the second part: {names:?}"),
+            ("admin", "de") => assert!(names.iter().all(|n| n.starts_with("Dok")), "{names:?}"),
+            ("member", _) => assert!(!names.iter().any(|n| n.contains(" - L")), "the member reads no scan part: {names:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(lens, vec![59, 59, 60, 59], "the hidden object only with show_hidden, never for the member");
+    // the same over HTTP with Accept-Language
+    let de = env.admin.clone().with_lang("de");
+    let all = de.aspect_children("t:names", "").await.unwrap();
+    for offset in (0..all.len()).step_by(9) {
+        for k in de.aspect_children_page("t:names", "", offset as i64, 9).await.unwrap() {
+            let whole = all.iter().find(|x| x.node == k.node).expect("in the listing");
+            assert_eq!(k.path_name, whole.path_name, "over HTTP: {}", k.node);
+            assert!(k.path_name.as_deref().is_some_and(|p| p.starts_with("Dok")), "{k:?}");
+        }
     }
 }
 
