@@ -857,12 +857,25 @@ impl Store {
     /// SQL for a free query's filter on `x` of type `t`: values of other type parts of the
     /// object (supertypes, hosts, attached types, their texts) count only where the caller may
     /// read that part; elsewhere they are absent, so the result reveals nothing about them.
+    /// `$1` is the tenant, and the caller must restrict `x` to its current, not deleted state
+    /// (see `readable_part`).
     pub fn query_filter_sql(&self, f: &Filter, t: &str, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
         self.fsql(&mut FilterSql { t, ctx, guard: true, readable: BTreeMap::new() }, f, params)
     }
 
     /// Condition: the caller may read type part `owner` of the entry object `x` (built once per
     /// filter and owner).
+    ///
+    /// A test of this one row, not a set: the object carries a current part of that type, and
+    /// the rights clause of the part holds for `x`. The clause looks only at the object's
+    /// placements and hidden state, which all its type parts share, so it is checked on `x`
+    /// itself. A set of all readable objects of the other type (`x.object_id IN (…)`) would be
+    /// built in full before a query's limit could stop it: seconds on a tenant with a hundred
+    /// thousand such objects.
+    ///
+    /// Callers must restrict `x` to a current, not deleted state (a join of `object_state`, or
+    /// `CURRENT_STATE` in read.rs): the test does not look at it, so a caller without that
+    /// restriction would count deleted objects as readable.
     pub(crate) fn readable_part(&self, q: &mut FilterSql, owner: &str, params: &mut Vec<Param>) -> Result<String> {
         if let Some(c) = q.readable.get(owner) {
             return Ok(c.clone());
@@ -873,9 +886,13 @@ impl Store {
         } else {
             let clause = self.rights_clause(&a, q.ctx, params)?;
             let tb = type_table(self.model.require_type(owner)?);
+            // `OFFSET 0` keeps the test a lookup per row: without it Postgres may turn an
+            // `EXISTS` into a hashed set of all objects of the type, or of all placements in the
+            // rooms of the rights clause, whenever it expects to test many rows, and build that
+            // set before the limit. The rights clause stays inside the fence for that reason:
+            // outside it, its placement test was hashed so (measured).
             format!(
-                "x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {clause})"
+                "EXISTS (SELECT 1 FROM {tb} rp WHERE rp.tenant_id=x.tenant_id AND rp.object_id=x.object_id AND rp.valid_to IS NULL AND rp.deleted_at IS NULL AND {clause} OFFSET 0)"
             )
         };
         q.readable.insert(owner.to_string(), c.clone());

@@ -281,7 +281,7 @@ impl SyncGate {
     }
 }
 
-fn env_secs(name: &str, default: u64) -> u64 {
+pub(crate) fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
@@ -321,7 +321,7 @@ fn parse_parallel(new: Option<&str>, old: Option<&str>) -> Result<Option<usize>>
 /// The running catalog: kernel version and build revision (when the build names one), every
 /// definition of the catalog and the checked module code. A changed revision or module code
 /// syncs again, also under the same version.
-fn fingerprint(model: &Model) -> String {
+pub(crate) fn fingerprint(model: &Model) -> String {
     use sha2::Digest;
     let cat = serde_json::to_value(&model.catalog).map(|v| v.to_string()).unwrap_or_default();
     // the module code (the browser files do not take part in a sync)
@@ -577,7 +577,7 @@ impl Store {
         for _ in 0..REGISTER_TRIES {
             let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = c
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             if n == 1 {
@@ -601,7 +601,7 @@ impl Store {
                 .map_err(db)?;
             let g: i64 = tx.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = tx
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             tx.commit().await.map_err(db)?;
@@ -616,6 +616,12 @@ impl Store {
     /// The instance's generation is drawn and recorded: keep it and start the heartbeat, one
     /// every `I3CM_INSTANCE_HEARTBEAT` seconds counted from the start of the previous one.
     async fn registered(&self, c: deadpool_postgres::Object, g: i64) -> Result<i64> {
+        // recorded first, then the upgrade lock: a run of `upgrade-012` that took the lock before
+        // sees this row, one that takes it later refuses (it looks for live servers after locking)
+        if crate::upgrade::running(&**c).await? {
+            c.execute("DELETE FROM server_instance WHERE generation=$1", &[&g]).await.map_err(db)?;
+            return Err(crate::upgrade::upgrade_running_error());
+        }
         drop(c);
         let _ = self.gate.generation.set(g);
         self.heartbeat_once().await;
@@ -675,7 +681,7 @@ impl Store {
         let n = c.execute("UPDATE server_instance SET last_seen=clock_timestamp() WHERE generation=$1", &[&g]).await.map_err(db)?;
         if n == 0 {
             let host = std::env::var("HOSTNAME").unwrap_or_default();
-            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+            c.execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)]).await.map_err(db)?;
         }
         c.execute("DELETE FROM server_instance WHERE last_seen < now() - make_interval(hours => $1)", &[&INSTANCE_KEEP_HOURS]).await.map_err(db)?;
         let live: HashMap<String, usize> = c
@@ -1004,6 +1010,26 @@ impl Store {
         self.sync_queued(tenant, true, true).await
     }
 
+    /// What a sync reported beyond its changes (frozen objects its hooks left out, parts whose
+    /// whole's rights now reach them), kept with the tenant's record for the running catalog so
+    /// that `upgrade-012` names it after the start synced the tenant. A sync that reported
+    /// neither leaves the kept report as it was. A failure to keep it is logged, the sync stays.
+    async fn keep_sync_report(&self, tenant: Uuid, s: &ModuleSync) {
+        if s.frozen_skipped.is_empty() && s.parts_widened.is_empty() {
+            return;
+        }
+        let report = serde_json::json!({"frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "at": Utc::now().to_rfc3339()});
+        let res = async {
+            let c = self.client().await?;
+            c.execute("UPDATE tenant_sync SET report=$3 WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog, &report]).await.map_err(db)?;
+            Ok::<_, BaseError>(())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::warn!(%tenant, error = %e.description, "the report of a module sync (frozenSkipped, partsWidened) could not be kept");
+        }
+    }
+
     /// A tenant's sync right here (tests, tools): `sync_modules_with` without force.
     pub async fn sync_modules(&self, tenant: Uuid) -> Result<ModuleSync> {
         self.sync_modules_with(tenant, false).await
@@ -1035,6 +1061,9 @@ impl Store {
         let Err(e) = &res else {
             self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
             self.gate.reclaimed(tenant);
+            if let Ok(s) = &res {
+                self.keep_sync_report(tenant, s).await;
+            }
             return res;
         };
         // waiting for another instance's sync of the tenant is not a failure of this one

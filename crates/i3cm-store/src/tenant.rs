@@ -936,6 +936,15 @@ async fn write_profile<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p:
     write_rights(c, tenant, p, rows).await
 }
 
+/// How the rows of a profile an earlier package wrote (`have`) differ from the new ones
+/// (`want`) in what the upgrade check reports: a condition, a minus right, a block the new rows
+/// lack, and whether the old rows blocked anything.
+fn replaced_rows(have: &[RightRow], want: &[RightRow]) -> (bool, bool, bool, bool) {
+    let blocks = |rows: &[RightRow]| -> Vec<(Vec<String>, Vec<String>, Option<Uuid>)> { rows.iter().filter(|r| r.1 == "block").map(|r| (r.2.clone(), r.3.clone(), r.4)).collect() };
+    let (old, new) = (blocks(have), blocks(want));
+    (have.iter().any(|r| r.5.is_some()), have.iter().any(|r| r.1 == "-"), old.iter().any(|b| !new.contains(b)), !old.is_empty())
+}
+
 /// Write the rights and includes of a profile (after the old ones were removed).
 async fn write_rights<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid, p: &i3cm_core::catalog::ProfileDef, rows: &[RightRow]) -> Result<()> {
     for (i, sign, arts, types, room, cond) in rows {
@@ -1319,6 +1328,32 @@ impl Store {
                     if have == want && have_inc == want_inc && guardian == guardian_of(p) {
                         continue;
                     }
+                    // rows of an earlier package with a condition or a minus right gave nothing
+                    // since 0.12; replaced, the profile's assignments act without them. A block
+                    // the new package no longer has opens to others what it kept from them.
+                    // Recorded for the operator (`upgrade-012` lists it until accepted).
+                    // plain values only across the awaits below (the sync's future stays small)
+                    let (condition, minus, block_removed, had_blocks) = replaced_rows(&have, &want);
+                    if condition || minus || block_removed {
+                        let blocks = minus || had_blocks;
+                        let reason = if condition {
+                            "condition"
+                        } else if minus {
+                            "minus"
+                        } else {
+                            "block_removed"
+                        };
+                        c.execute(
+                            "INSERT INTO profile_replaced (tenant_id, profile, reason, blocks) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, profile) DO NOTHING",
+                            &[&tenant, &p.name, &reason, &blocks],
+                        )
+                        .await
+                        .map_err(db)?;
+                        warnings.push(format!(
+                            "{name}: profile {} had a condition, a minus right or a block its new version lacks; its assignments now act without it (upgrade-012 lists them)",
+                            p.name
+                        ));
+                    }
                     c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
@@ -1513,14 +1548,19 @@ impl Store {
     /// module did not declare `@inheritsRights` (`rightsWidened` in the catalog): `{"part",
     /// "end", "whole", "reference"}` each.
     pub fn parts_widened(&self, module: &str) -> Vec<Value> {
-        self.model
-            .catalog
-            .references
-            .iter()
-            .filter(|r| r.rights_widened && Model::module_of(&r.holder.type_name) == module)
-            .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
-            .collect()
+        parts_widened_of(&self.model, Some(module))
     }
+}
+
+/// [`Store::parts_widened`] of one module, or of every module of the catalog (`None`).
+pub fn parts_widened_of(model: &Model, module: Option<&str>) -> Vec<Value> {
+    model
+        .catalog
+        .references
+        .iter()
+        .filter(|r| r.rights_widened && module.is_none_or(|m| Model::module_of(&r.holder.type_name) == m))
+        .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
+        .collect()
 }
 
 /// Whether a profile is stored as guardian: only profiles of the module base are (the catalog

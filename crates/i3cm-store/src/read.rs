@@ -15,6 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
+/// Condition: the entry object `x` has a current, not deleted state. A lookup per row
+/// (`OFFSET 0`) rather than a join, for the paged queries of module code: with a join Postgres
+/// may walk the states in id order and read the type table as a whole beside them, so a limit
+/// no longer stops the walk over the type. This is the restriction that the guards of other
+/// type parts (`Store::readable_part`) rely on.
+const CURRENT_STATE: &str = "EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL OFFSET 0)";
+
 /// Validity condition for a row at a version (or the current row).
 fn at_cond(alias: &str, at: Option<i64>, p: usize) -> String {
     match at {
@@ -805,9 +812,10 @@ impl Store {
         self.view(c, ctx, id, None, lang).await
     }
 
-    /// Objects of a type whose own attributes equal the given values, inside an open order;
-    /// only objects the caller can read, at most `limit`.
-    pub async fn find_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64, lang: &str) -> Result<Vec<ObjectView>> {
+    /// The statement of [`Store::find_in`] with its parameters; none when the caller may read no
+    /// object of the type. For tests and diagnosis (`EXPLAIN`).
+    #[doc(hidden)]
+    pub fn find_sql(&self, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
         let def = self.model.require_type(t)?;
         let tb = type_table(def);
         let mut cond = vec![];
@@ -827,15 +835,23 @@ impl Store {
         // rights in the query, before the limit: objects the caller may not read do not use up places
         let access = self.access(ctx, Art::Read, t)?;
         if access.is_empty() {
-            return Ok(vec![]);
+            return Ok(None);
         }
         let branches = self.rights_branches(&access, ctx, &mut params)?;
-        let from = format!("FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL");
         let parts: Vec<String> = branches
             .iter()
-            .map(|b| format!("(SELECT x.object_id {from} WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{wh} AND {b} ORDER BY x.object_id LIMIT {limit})"))
+            .map(|b| format!("(SELECT x.object_id FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{wh} AND {b} ORDER BY x.object_id LIMIT {limit})"))
             .collect();
         let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
+        Ok(Some((sql, params)))
+    }
+
+    /// Objects of a type whose own attributes equal the given values, inside an open order;
+    /// only objects the caller can read, at most `limit`.
+    pub async fn find_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, filter: &Map<String, Value>, limit: i64, lang: &str) -> Result<Vec<ObjectView>> {
+        let Some((sql, params)) = self.find_sql(ctx, t, filter, limit)? else {
+            return Ok(vec![]);
+        };
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         // the placements of the whole page in one query
         let pre = states_of(c, ctx.tenant, &ids).await?;
@@ -863,31 +879,10 @@ impl Store {
     /// reference paths inside it are allowed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn query_origin(&self, c: &tokio_postgres::Client, ctx: &Ctx, t: &str, expr: &str, origin: i3cm_core::paths::Origin, after: Option<Uuid>, limit: i64, lang: &str) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
-        let def = self.model.require_type(t)?;
         let limit = limit.clamp(1, 500);
-        let access = self.access(ctx, Art::Read, t)?;
-        if access.is_empty() {
+        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit)? else {
             return Ok((vec![], None));
-        }
-        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
-        let mut conds = String::new();
-        if !expr.trim().is_empty() {
-            let f = i3cm_core::paths::filter_in(&self.model, t, expr, origin, i3cm_core::Model::module_of(t), &ctx.inactive)?;
-            conds.push_str(&format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?));
-        }
-        if let Some(a) = after {
-            params.push(Box::new(a));
-            conds.push_str(&format!(" AND x.object_id > ${}", params.len()));
-        }
-        let from = format!(
-            "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
-            type_table(def)
-        );
-        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
-        // one branch per part of the access, merged by UNION (no OR)
-        let branches = self.rights_branches(&access, ctx, &mut params)?;
-        let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id LIMIT {limit})")).collect();
-        let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
+        };
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let next = if ids.len() as i64 == limit { ids.last().copied() } else { None };
         // the placements of the whole page in one query
@@ -899,6 +894,42 @@ impl Store {
             }
         }
         Ok((out, next))
+    }
+
+    /// The statement of [`Store::query_in`] (ids in id order, at most `limit`, after `after`) with
+    /// its parameters; none when the caller may read no object of the type. For tests and
+    /// diagnosis (`EXPLAIN`).
+    #[doc(hidden)]
+    pub fn query_sql(&self, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
+        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500))
+    }
+
+    /// The statement of [`Store::query_origin`]. Each rights branch walks the type in id order
+    /// and stops at the limit, and so does their union: a query with a limit reads only as many
+    /// rows as it takes to find that many hits.
+    fn query_origin_sql(&self, ctx: &Ctx, t: &str, expr: &str, origin: i3cm_core::paths::Origin, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
+        let def = self.model.require_type(t)?;
+        let access = self.access(ctx, Art::Read, t)?;
+        if access.is_empty() {
+            return Ok(None);
+        }
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
+        let mut conds = String::new();
+        if !expr.trim().is_empty() {
+            let f = i3cm_core::paths::filter_in(&self.model, t, expr, origin, i3cm_core::Model::module_of(t), &ctx.inactive)?;
+            conds.push_str(&format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?));
+        }
+        if let Some(a) = after {
+            params.push(Box::new(a));
+            conds.push_str(&format!(" AND x.object_id > ${}", params.len()));
+        }
+        let from = format!("FROM {} x", type_table(def));
+        let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");
+        // one branch per part of the access, merged by UNION (no OR)
+        let branches = self.rights_branches(&access, ctx, &mut params)?;
+        let parts: Vec<String> = branches.iter().map(|b| format!("(SELECT x.object_id {from} {wh} AND {b} ORDER BY x.object_id LIMIT {limit})")).collect();
+        let sql = format!("SELECT object_id FROM ({}) u ORDER BY object_id LIMIT {limit}", parts.join(" UNION "));
+        Ok(Some((sql, params)))
     }
 
     /// How many current objects of type `t` match a catalog filter for the caller, counted up to
