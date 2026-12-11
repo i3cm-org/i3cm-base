@@ -1579,6 +1579,59 @@ mod bundle_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The image that copied a module from `deploy/modules` (catalog part without a version,
+    /// template and sources, no code) is followed by one that bundles the module's package
+    /// (version, code, template, icons under `ui/<name>/`, other sources): the copy in the
+    /// modules directory is replaced as a whole, files the package lacks are gone. A copy the
+    /// operator put there (no marker) is kept, also with the image's higher version, because
+    /// the copy names none to compare with.
+    #[test]
+    fn a_copied_module_is_replaced_by_its_package_and_its_stale_files_go() {
+        let write = |base: &Path, rel: &str, data: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let old = tmp("copy-old");
+        let copy = serde_json::json!({"format": 1, "modules": [{"name": "dms", "requires": ["base"], "rooms": ["dms"], "profiles": [], "i18n": {}}],
+            "types": [], "references": [], "textTypes": []});
+        write(&old, "dms.json", &copy.to_string());
+        write(&old, "ui/dms.html", "<template>copy</template>");
+        write(&old, "src/dms/i3cm/module.ts", "copy");
+        write(&old, "src/dms/i3cm/old-only.ts", "gone with the copy");
+        let new = tmp("copy-new");
+        write(&new, "dms.json", &part("dms", "0.5.2"));
+        write(&new, "dms.wasm", "code");
+        write(&new, "ui/dms.html", "<template>package</template>");
+        write(&new, "ui/dms/icons/document.svg", "<svg/>");
+        write(&new, "src/dms/i3cm/module.ts", "package");
+        // the modules directory as the earlier image left it
+        let d = tmp("copy-dir");
+        assert_eq!(sync_bundled(&old, &d).unwrap(), vec!["dms: copied from the image"]);
+        assert_eq!(std::fs::read_to_string(d.join(".bundled/dms.sha256")).unwrap(), module_hash(&old, "dms").unwrap().unwrap());
+        // the new image
+        assert_eq!(sync_bundled(&new, &d).unwrap(), vec!["dms: copied from the image"]);
+        assert_eq!(part_version(&d, "dms").as_deref(), Some("0.5.2"));
+        assert_eq!(std::fs::read_to_string(d.join("dms.wasm")).unwrap(), "code");
+        assert_eq!(std::fs::read_to_string(d.join("ui/dms.html")).unwrap(), "<template>package</template>");
+        assert!(d.join("ui/dms/icons/document.svg").is_file());
+        assert_eq!(std::fs::read_to_string(d.join("src/dms/i3cm/module.ts")).unwrap(), "package");
+        assert!(!d.join("src/dms/i3cm/old-only.ts").exists(), "a file only the copy had is gone");
+        assert_eq!(module_hash(&d, "dms").unwrap(), module_hash(&new, "dms").unwrap());
+        assert_eq!(std::fs::read_to_string(d.join(".bundled/dms.sha256")).unwrap(), module_hash(&new, "dms").unwrap().unwrap());
+        assert!(sync_bundled(&new, &d).unwrap().is_empty(), "the next start has nothing to do");
+        // the same copy, put there by the operator (no marker): kept
+        let op = tmp("copy-op");
+        for f in ["dms.json", "ui/dms.html", "src/dms/i3cm/module.ts"] {
+            write(&op, f, &std::fs::read_to_string(old.join(f)).unwrap());
+        }
+        assert_eq!(sync_bundled(&new, &op).unwrap(), vec!["dms: kept the copy in the modules directory (not from this image)"]);
+        assert!(!op.join("dms.wasm").exists());
+        for x in [old, new, d, op] {
+            let _ = std::fs::remove_dir_all(x);
+        }
+    }
+
     /// A catalog part of module `name` declaring `version`.
     fn part(name: &str, version: &str) -> String {
         serde_json::json!({"format": 1, "modules": [{"name": name, "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "version": version}],

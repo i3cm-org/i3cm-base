@@ -16,15 +16,16 @@ What changed between releases is in [CHANGELOG.md](../../CHANGELOG.md).
 ## Install
 
 The kernel image contains the server (`i3cm-server`), the agent program (`i3cm`), the catalog of the
-kernel, Node and `typecat` (for source checks), the mandatory modules `tasks` and `dms` and the
-module `office` (not mandatory: tenants activate it when an online office is set up). The
-mandatory modules `mail`, `text` and the colour schemes (`colors`) join them in a later release,
+kernel, Node and `typecat` (for source checks), the mandatory modules `tasks`, `dms` and `mail`
+and the module `office` (not mandatory: tenants activate it when an online office is set up). The
+mandatory modules `text` and the colour schemes (`colors`) join them in a later release,
 as published packages; the module sync then activates them in every tenant by itself
 ([tenants-and-modules.md](tenants-and-modules.md#mandatory-modules)). The build
 takes the bundled modules from two places: published packages named with version and SHA-256 in
-`deploy/modules.lock.json` (fetched and checked by the build; a wrong checksum stops it) and the
-modules kept in `deploy/modules` until they have a published package (today `tasks`, `dms` and
-`office`); see [deploy/modules/README.md](../../deploy/modules/README.md). Both
+`deploy/modules.lock.json` (today `dms` and `mail`; fetched and checked by the build, a wrong
+checksum or signature stops it) and the modules kept in `deploy/modules` until they have a
+published package (today `tasks` and `office`). The lock file names the versions the image
+bundles; see [deploy/modules/README.md](../../deploy/modules/README.md). Both
 programs are in `/usr/local/bin`, on the `PATH` of the container, so `exec server i3cm-server …`
 works; a setup that mounts the binaries elsewhere calls them by their full path.
 

@@ -33,7 +33,7 @@ The kernel of i3cm, a base for function portals (interoperable, integrated infra
 management): business data that stays reliable, opened to agents that stay flexible. Typed objects carry
 several types at once, every change is versioned, rooms and profiles decide who may do what, and one API
 serves the browser UI, the file system view, the Unix tools and agents alike. Business functions come
-from modules; the mandatory modules `tasks` and `dms` are delivered with the kernel.
+from modules; the mandatory modules `tasks`, `dms` and `mail` are delivered with the kernel.
 
 Current release: v0.12.5 (operator tenant and single-user mode, hosts, deployments and the drone-token bridge, catalog and installs as objects, agent panes, agents a person invites, default views assembled by module code, two images for kernel and UI, earlier versions and frozen objects, tokens and invitations as objects, module agents, development mode switched on later, generators and tenant settings as objects, search in the browser, `upgrade-012` to check and finish an upgrade, faster module queries, lists and aspect pages on large tenants); the rest of milestone 0.12 follows in 0.12.x releases. Earlier milestone 0.8 brought: kernel with views, rights paths, the data as a file system with Unix tools,
 modules as signed WebAssembly packages with installer and activation per tenant (module code that

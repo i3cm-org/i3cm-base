@@ -18,11 +18,13 @@ COPY types types
 RUN node tools/typecat/typecat.mjs types --out /catalog.json
 
 # Bundle the modules of the image: those kept in the repository (deploy/modules) and the published
-# packages deploy/modules.lock.json names, each checked against its SHA-256 there
+# packages deploy/modules.lock.json names, each checked against its SHA-256 there and its signature
+# by the key of i3cm-org (deploy/keys/i3cm-org.pub)
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS modules
 WORKDIR /src
 COPY tools/typecat/bundle.mjs tools/typecat/deps.mjs tools/typecat/
 COPY deploy/modules.lock.json deploy/
+COPY deploy/keys/i3cm-org.pub deploy/keys/
 COPY deploy/modules /bundled
 RUN rm -f /bundled/README.md /bundled/SOURCES && node tools/typecat/bundle.mjs deploy/modules.lock.json --out /bundled
 

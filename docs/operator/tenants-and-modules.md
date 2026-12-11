@@ -12,7 +12,7 @@ i3cm-server init-tenant <name> [--admin <login>] [--time-zone <IANA name>] [--op
 creates the root room, the rooms, profiles and carriers (agent accounts) of the base and the mandatory
 modules, a group of administrators, the login (default `admin`) and prints a start token valid for one
 day. `--time-zone` sets the tenant's zone for `today()` at once (an unknown name creates nothing);
-without it the server's `I3CM_TIMEZONE` applies. The mandatory modules `tasks` and `dms` are active in every tenant from its creation. Run it with
+without it the server's `I3CM_TIMEZONE` applies. The mandatory modules `tasks`, `dms` and `mail` are active in every tenant from its creation. Run it with
 the same `I3CM_MODULES_DIR` as the server (inside the main container it is set), so that it knows the
 installed modules.
 
@@ -347,8 +347,8 @@ gets the requirement through sets up both. The sync takes the modules in the ord
 (`install.mandatory`). A module only for development tenants is never brought into another tenant
 this way, not even when a mandatory module requires it.
 
-The mandatory modules of the image are `tasks` and `dms`. `mail`, `text` and the colour schemes
-(`colors`) join them in a later release, as published packages in `deploy/modules.lock.json`
+The mandatory modules of the image are `tasks`, `dms` and `mail` (which requires `dms`). `text`
+and the colour schemes (`colors`) join them in a later release, as published packages in `deploy/modules.lock.json`
 ([deploy/modules/README.md](../../deploy/modules/README.md)); the module sync then activates them
 in every tenant at the start, as described. Tenants in which one stayed held show in
 `GET /v1/operator/modules/sync` and in the `failed` count of `GET /health?format=json`.

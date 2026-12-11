@@ -29,7 +29,8 @@ it brought as objects (`base:Module`, `base:Profile`, `base:Registered`, see
 whether there ever will be one is not settled yet). Types and views of
 modules that are not active do not exist for the tenant.
 
-The mandatory modules `tasks` (tasks and deadlines) and `dms` (documents) are active from the start.
+The mandatory modules `tasks` (tasks and deadlines), `dms` (documents) and `mail` (mail) are
+active from the start.
 
 ### Installing a module
 

@@ -912,18 +912,29 @@ test("placement rules and assurances: data ends on rooms, one step, a fallback",
 });
 
 // ---- bundling published packages into the image (deploy/modules.lock.json) ----
-import { bundle, readLock } from "../bundle.mjs";
+import { bundle, readLock, urlOf } from "../bundle.mjs";
+
+/** A throwaway ed25519 key pair: the private key (PEM) for pack, a key file (hex) for bundle. */
+async function bundleKey(dir, name = "key") {
+  const crypto = await import("node:crypto");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const hex = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
+  const file = path.join(dir, `${name}.pub`);
+  fs.writeFileSync(file, `# test key\n${hex}\n`);
+  return { pem: privateKey.export({ format: "pem", type: "pkcs8" }), file };
+}
 
 test("bundle: the locked package is checked and unpacked into the layout the server loads", async () => {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bcache-"));
-  pack({ typesDir, repo: uiRepo, version: "0.1.0", out: cache });
+  const key = await bundleKey(cache);
+  pack({ typesDir, repo: uiRepo, version: "0.1.0", out: cache, keyPem: key.pem });
   const gz = fs.readFileSync(path.join(cache, "test-0.1.0.tar.gz"));
   const sha = (await import("node:crypto")).createHash("sha256").update(gz).digest("hex");
   const lockFile = path.join(cache, "lock.json");
   const write = (entries) => fs.writeFileSync(lockFile, JSON.stringify(entries));
-  write([{ name: "test", version: "0.1.0", sha256: sha, url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  write([{ name: "test", version: "0.1.0", sha256: sha }]);
   const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
-  assert.deepEqual(await bundle(lockFile, out, cache), ["test 0.1.0"]);
+  assert.deepEqual(await bundle(lockFile, out, cache, key.file), ["test 0.1.0"]);
   const files = (d, rel = "") => fs.readdirSync(path.join(d, rel), { withFileTypes: true }).flatMap((e) => e.isDirectory() ? files(d, `${rel}${e.name}/`) : [`${rel}${e.name}`]).sort();
   const got = files(out);
   for (const f of ["test.json", "ui/test.html", "ui/test/test.js", "ui/test/hello.js", "src/test/i3cm/module.ts"]) assert.ok(got.includes(f), `${f} in ${got}`);
@@ -933,36 +944,68 @@ test("bundle: the locked package is checked and unpacked into the layout the ser
   assert.equal(part.modules[0].version, "0.1.0", "pack names the package's version in module.json");
   // the same lock gives the same files
   const again = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
-  await bundle(lockFile, again, cache);
+  await bundle(lockFile, again, cache, key.file);
   for (const f of got) assert.deepEqual(fs.readFileSync(path.join(again, f)), fs.readFileSync(path.join(out, f)), f);
   // a module of the same name already in the output directory (kept in the repository) stops it
-  await assert.rejects(bundle(lockFile, out, cache), /already in the output directory/);
+  await assert.rejects(bundle(lockFile, out, cache, key.file), /already in the output directory/);
   // a wrong checksum stops it, and nothing is written
-  write([{ name: "test", version: "0.1.0", sha256: "0".repeat(64), url: "https://example.invalid/test-0.1.0.tar.gz" }]);
+  write([{ name: "test", version: "0.1.0", sha256: "0".repeat(64) }]);
   const none = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-bout-"));
-  await assert.rejects(bundle(lockFile, none, cache), /SHA-256/);
+  await assert.rejects(bundle(lockFile, none, cache, key.file), /SHA-256/);
   assert.deepEqual(fs.readdirSync(none), []);
+  // the right checksum with a signature by a key that is not trusted stops it
+  write([{ name: "test", version: "0.1.0", sha256: sha }]);
+  const other = await bundleKey(cache, "other");
+  await assert.rejects(bundle(lockFile, none, cache, other.file), /signature is not one of a trusted key/);
+  // a signature that does not match the package (another package's) stops it
+  const sigFile = path.join(cache, "test-0.1.0.tar.gz.sig");
+  const goodSig = fs.readFileSync(sigFile);
+  const crypto = await import("node:crypto");
+  fs.writeFileSync(sigFile, crypto.sign(null, Buffer.from("1".repeat(64), "hex"), crypto.createPrivateKey(key.pem)).toString("hex") + "\n");
+  await assert.rejects(bundle(lockFile, none, cache, key.file), /signature is not one of a trusted key/);
+  fs.writeFileSync(sigFile, "not hex\n");
+  await assert.rejects(bundle(lockFile, none, cache, key.file), /signature is not one of a trusted key/);
+  assert.deepEqual(fs.readdirSync(none), []);
+  fs.writeFileSync(sigFile, goodSig);
   // a package under another module's name
   fs.copyFileSync(path.join(cache, "test-0.1.0.tar.gz"), path.join(cache, "other-0.1.0.tar.gz"));
-  write([{ name: "other", version: "0.1.0", sha256: sha, url: "https://example.invalid/other-0.1.0.tar.gz" }]);
-  await assert.rejects(bundle(lockFile, none, cache), /holds the module test, not other/);
+  fs.copyFileSync(sigFile, path.join(cache, "other-0.1.0.tar.gz.sig"));
+  write([{ name: "other", version: "0.1.0", sha256: sha }]);
+  await assert.rejects(bundle(lockFile, none, cache, key.file), /holds the module test, not other/);
   // an empty lock bundles nothing
   write([]);
-  assert.deepEqual(await bundle(lockFile, none, cache), []);
+  assert.deepEqual(await bundle(lockFile, none, cache, key.file), []);
 });
 
-test("bundle: the lock file names each module once with version, SHA-256 and an https URL", () => {
-  const ok = { name: "dms", version: "0.4.3", sha256: "a".repeat(64), url: "https://github.com/o/r/releases/download/v0.4.3/dms-0.4.3.tar.gz" };
+test("bundle: the lock file names each module once with version and SHA-256; a url only below i3cm-org", () => {
+  const ok = { name: "dms", version: "0.4.3", sha256: "a".repeat(64) };
   assert.deepEqual(readLock(JSON.stringify([ok])), [ok]);
+  assert.equal(urlOf(ok), "https://github.com/i3cm-org/i3cm-dms/releases/download/v0.4.3/dms-0.4.3.tar.gz");
+  const moved = { ...ok, url: "https://github.com/i3cm-org/i3cm-documents/releases/download/v0.4.3/dms-0.4.3.tar.gz" };
+  assert.deepEqual(readLock(JSON.stringify([moved])), [moved]);
+  assert.equal(urlOf(moved), moved.url);
   for (const [bad, why] of [
     [{}, /array/],
     [[{ ...ok, name: "base" }], /never base/],
     [[{ ...ok, version: "1.0" }], /version/],
     [[{ ...ok, sha256: "A".repeat(64) }], /sha256/],
-    [[{ ...ok, url: "http://x/y.tar.gz" }], /https/],
+    [[{ ...ok, url: "http://github.com/i3cm-org/x/dms-0.4.3.tar.gz" }], /below https:\/\/github.com\/i3cm-org\//],
+    [[{ ...ok, url: "https://github.com/someone/r/releases/download/v0.4.3/dms-0.4.3.tar.gz" }], /below/],
+    [[{ ...ok, url: "https://github.com/i3cm-org.evil.example/dms-0.4.3.tar.gz" }], /below/],
+    [[{ ...ok, url: "https://github.com/i3cm-org/../someone/dms-0.4.3.tar.gz" }], /below/],
     [[{ ...ok, extra: 1 }], /unknown fields/],
     [[ok, ok], /named twice/],
   ]) assert.throws(() => readLock(JSON.stringify(bad)), why);
+});
+
+test("bundle: the key file of the repository is the one the server builds in", async () => {
+  const { readKeys } = await import("../bundle.mjs");
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const keys = readKeys(fs.readFileSync(path.join(here, "../../../deploy/keys/i3cm-org.pub"), "utf8"));
+  assert.equal(keys.length, 1);
+  assert.match(keys[0], /^[0-9a-f]{64}$/);
+  assert.throws(() => readKeys("# none\n"), /no key/);
+  assert.throws(() => readKeys("abc\n"), /not a hex ed25519/);
 });
 
 test("module browser code: the tool page helpers and the frame's editor, diagram and issue list are typed", () => {
