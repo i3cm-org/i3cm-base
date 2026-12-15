@@ -816,6 +816,12 @@ async fn pinned_states_show_the_placements_of_now() {
     let r = &env.admin;
     let via = r.get_object_via(t, fv, m, "concerns").await.unwrap();
     assert_eq!(via.rooms, vec![r2], "{via:?}");
+    // the end of the frozen mail (its placements read for the whole page at once): the entry in
+    // the frozen state, as read through the mail
+    let ctx = env.store.ctx(env.tenant, env.admin_id).await.unwrap();
+    let (ends, _) = env.store.ends_page(&ctx, m, "concerns", 100, 0, "en").await.unwrap();
+    assert_eq!(ends.iter().map(|s| (s.id, s.at)).collect::<Vec<_>>(), vec![(t, Some(fv))], "{ends:?}");
+    assert_eq!(ends[0].types, via.types.iter().map(|x| x.type_name.clone()).collect::<Vec<_>>(), "{ends:?}");
     let at = r.get_object(m, Some(fv)).await.unwrap();
     assert_eq!(at.rooms, vec![r2], "{at:?}");
     // with `history` the earlier state shows where it lay then

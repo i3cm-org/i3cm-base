@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## 0.12.4 (unreleased)
+## 0.12.6 (unreleased)
 
 - **Application backup:** backup readers read a tenant's transactions as rows
   (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents
@@ -27,11 +27,147 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   backup readers (all tokens under `--as`, `--until`, a directory that ends early or
   `--revoke-credentials`), reports who can act in each restored tenant, refuses content rows whose
   hash could name a path, and keeps development mode on; exit codes
-  7 (contents lost) and 8 (the report could not be written). Rows written before they named
+  8 (contents lost) and 9 (the report could not be written). Rows written before they named
   their transaction are stamped at every start. New errors `content.not_restored` (503),
   `content.lost` (404), `backup.*`, `restore.*`, `grant.reserved`, `token.ttl_required`; new
   setting `I3CM_BACKUP_DOWNLOADS`
   ([0042](docs/decisions/0042-backup-reads-transactions-restore-in-two-phases.md)).
+
+## 0.12.5 (2026-12-10)
+
+- **Load test: the `rooms` gauge.** `i3cm-loadtest --rooms catalog|build|measure|run` measures
+  reading and writing in rooms with a gauge module of its own and 19 filler modules (20 active
+  modules): tenants of 20,000, 500,000 and 2,000,000 objects (50, 2,000 and 5,000 cases with four
+  rooms each), read by an administrator and by members of 3 and of 200 cases with ten queries
+  each (object, batch of 200, list pages 1, 10 and 100, list with `where`, aspect pages 1 and 10,
+  room objects, a reference end), two cases of parts read by a reader of the whole only,
+  `GET /v1/ui/pages`, and the writes `create`, `link` and `place` with the database time per order
+  (`pg_stat_statements`). `build` writes the tenant once into a database meant to be dumped;
+  `measure` starts from a copy and appends one JSON line per run. The same source builds against
+  0.11, where the members' rights come from a room condition instead of assignments. `--probe
+  case=ms` adds a `pg_sleep` to one case, to check the thresholds of a comparison.
+- **Fixed: installing a module next to a running server no longer deadlocks with the search index
+  build.** The schema setup at every open (`module install`, every command that opens the store,
+  every server start) ran its DDL even when the schema was current, and `ALTER TABLE … ADD COLUMN
+  IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS` take table locks even when they change nothing.
+  Now each applied statement is recorded by its fingerprint and only new ones run, under the
+  advisory lock of migrations. On a current schema nothing runs, so an open or an install neither
+  waits for nor deadlocks with a running server; installing a new module runs only that module's
+  statements. When statements on existing tables are due (a kernel upgrade, a module update that
+  adds attributes), each waits at most 5 seconds for its table lock, and an install can still meet
+  a deadlock; it is then tried again. A server start tries each due statement three times (about
+  18 seconds per statement); an install tries the whole install three times (about 18 seconds of
+  waiting for table locks in all). Then the start or command fails with `database.schema_busy`
+  (exit code 6 on the command line) instead of hanging, and an install installs nothing. Waiting
+  for another opener that holds the schema lock ends the same way after 60 seconds, once per start
+  and once per install try (an install gives up after about 198 seconds at worst). **Changed:** a
+  container that starts while another one runs a long data migration or index build on the same
+  database now stops with `database.schema_busy` after 60 seconds instead of waiting; restart it,
+  or start the containers one after another for such upgrades. The first start of this version
+  applies the kernel schema once more and records it (its statements changed); from then on only
+  new statements run.
+
+- **Generators and the settings of a tenant are objects:** every generator is a `base:Generator`,
+  every template a `base:GeneratorTemplate`, and each tenant has one `base:TenantSettings` (time
+  zone, development mode, search configurations), all in the park room of `base`. Creating,
+  changing, deleting and resuming a generator, each run, `PUT /v1/tenant/time-zone`,
+  `PUT /v1/tenant/search-configs` and the switch to development mode write versions with a commit
+  number; an order that writes, places, removes, deletes or links one answers `base.managed`. No
+  profile reads generators and templates through the object API (their routes stay the way to
+  them); `base:admin` reads the settings. A run keeps what it created in its version
+  (`lastRun.created`); the list of recent runs is read from the versions; which container ran a
+  run is no longer kept. Versions are never trimmed: measured at about 2.4 KB a run, some 3.5 MB a
+  day per module schedule that runs every minute (tenant and user generators run at most hourly).
+  At the first start existing rows move with their ids; only the latest run of each generator
+  moves into it, the earlier ones stay in the renamed table `generator_run_moved` for one release
+  (`upgrade-012 --finish` drops it with the other renamed generator tables).
+  No rolling update across this change
+  ([0041](docs/decisions/0041-generators-and-tenant-settings-are-objects.md)).
+- **Changed: templates take their content when the run happens.** A template names the object it
+  takes its content from and no longer keeps the hash of the content it was given: a run clones
+  the content that object has then. If it has none, the run fails with `content.none`; if it was
+  deleted, with `template.source_gone`; if the generator's account cannot read it, with
+  `rights.denied`; three failures in a row put the generator to rest. Creating or replacing a
+  template checks that the generator's account can read the object (`template.source_unreadable`).
+  `GET /v1/generators/{id}` shows the content's details only to a caller who may read that object.
+  Right after the upgrade, a template whose object still holds the content it was given goes on as
+  before; where that object changed or went since, the content it was given is kept for it as a
+  `base:TemplateContent` of the kernel (logged), so no run takes other content than before.
+- **Changed: new answers on the generator and settings routes.** Changing, deleting or resuming a
+  generator and changing its templates wait at most 5 seconds for a run of it in progress and then
+  answer `409 generator.running`; these routes, `PUT /v1/tenant/time-zone` and
+  `PUT /v1/tenant/search-configs` can also answer `409 tenant.busy` or `409 order.retry`, as
+  writes of tokens do. Repeat the request. `GET /v1/generators/{id}/preview` builds the next run's
+  operations with the rights of the generator's account, as the run does.
+- **Changed: a passing conflict leaves the occurrence open.** A run that meets `lock.held`,
+  `lock.expired`, `version.changed`, `order.retry` or `tenant.busy` is no longer logged as
+  `conflict`: nothing is written, and a later scheduler pass runs the occurrence while it is still
+  the due one. Real failures are logged and counted as before.
+- **Fixed: lists, counts and search in a tenant with many hidden objects stay fast.** Postgres
+  could decide to read the whole set of hidden objects (the parts below hidden wholes included)
+  again for every row when it expected the set to be large or memory to be short: with ten thousand
+  hidden objects a list of 100 took a quarter of a second and a count over the type several
+  seconds. The set is now built once for each place a query needs it and always looked up through
+  a hash, whatever Postgres estimates. It is held in memory, not limited by `work_mem`: measured at
+  roughly 300 bytes per hidden object for each place (a query with several branches, such as a
+  search, has one per branch), about 30 MB with a hundred thousand hidden objects.
+- **Search in the browser:** the header of the UI has a search field. Enter shows the hits of
+  `GET /v1/search` instead of tree and detail pane (address `#s=<words>`), each with the icon,
+  name, type, description, fields and views of its default view and the snippet with the matches
+  marked; "More results" pages with `I3cm-Next`, a click opens the object. `/` focuses the field,
+  Escape clears it. Only types with a default view are searched; an empty answer says so and
+  offers "Search all types" (`all=true`). Warnings of the answer (an index still being built,
+  `search.no_default_view`) show as a short note above the hits. Errors (a refused query, no
+  right, search unavailable) show in place, in English and German
+  ([ui.md](docs/developer/ui.md#search)).
+- **`i3cm-server upgrade-012`: check, complete and finish the upgrade to 0.12.** The migration at
+  the start stays; the command reports it ([0044](docs/decisions/0044-upgrade-012-checks-and-completes-the-start-migration.md)).
+  Without options it only reads (one read-only transaction, no schema change, nothing written):
+  what the start still has to do, modules left out and where they are active, per tenant its state
+  and what is left (generators waiting for their move among it), `partsWidened`, `frozenSkipped`,
+  rows that could not be moved (`credentials_unmoved`, `generators_unmoved`), profiles whose assignments give other rights than before (`dropped`),
+  and `ready`. `--apply` numbers transactions written before they were counted (the numbers of
+  the others move: take a new full backup afterwards, backup readers start over), fills the
+  history index for old versions, syncs tenants not yet synced and moves the generators the start
+  left (with the start's own code), repeatable after an abort;
+  `--accept-dropped <tenant>` records the operator's consent; `--finish` links every content file
+  into its tenant's place after checking it, then removes the files of the shared layout and drops
+  the tables kept for one release: `token_moved`, `invitation_moved` and the four renamed generator
+  tables by exact name, generator tables renamed with a time stamp by a strict pattern, nothing
+  else. **`--finish` cannot be undone**: only a backup taken before
+  brings back what it removes. **`--apply`, `--accept-dropped` and `--finish` need every server of
+  the instance stopped**; while they run a server does not start (`upgrade.running`). A run that
+  did not do everything exits with the new code 7. See the order of steps in
+  [docs/operator/README.md](docs/operator/README.md#upgrading-to-012-with-upgrade-012).
+  The first start adds `tenant_sync.report`, `server_instance.alive_secs` and the tables
+  `profile_replaced` and `upgrade_accept`. The module sync now keeps its `frozenSkipped` and
+  `partsWidened` with the tenant, records a profile it replaced whose earlier rows carried a
+  condition, a minus right or a block the new version lacks, and servers record the liveness
+  they count with.
+- **Fixed: unknown paths answer in the error format again.** On a server with the operator routes
+  (`I3CM_OPERATOR_TOKEN` set), every unknown path, under `/v1` and elsewhere, answered an empty
+  404; it now answers 404 `request.unknown_path` with a hint, as documented.
+- **Fixed: reads of many objects no longer ask for the placements of each object on its own.** A
+  batch read (`POST /v1/objects/batch`), a page of an end, of a room's objects and of a list with
+  `where` read the placements of all their objects in one query; administrators were slower there
+  than in 0.11.3. The answers are unchanged.
+- **Fixed: a module query with a limit stops at its limit when its condition reads another type
+  of the object.** A condition on an attribute of another type the objects carry (a mail query
+  testing the document hash, say) first built the set of every object of that type the caller may
+  read, then filtered: more than 14 seconds on a tenant with about 100,000 mails and 150,000
+  documents, past the module time limit. Whether the caller may read that type, and whether an
+  object is current, is now checked for each row as the query walks the objects in id order, so
+  it stops after `limit` hits; lookups by attribute values (`find`) do the same. Results are
+  unchanged: an attribute of a type the caller cannot read still counts as absent.
+- **Fixed: pages of aspect children are fast again.** To give each child its `pathName`, every
+  page read every object of the listing one by one, even an empty page and even a listing too long
+  to get path names at all (more than 10,000 entries). In a tenant with about 18,000 items one page
+  of 100 took about 5.5 seconds; it now takes about 850 ms. An empty page reads nothing for names,
+  a listing over the limit is recognised from one query, and the names of a shorter listing come
+  from a few queries for all its objects together. Results and paging are unchanged.
+
+## 0.12.4 (2026-12-09)
+
 - **Changed: earlier versions need the right `history`.** `GET /v1/objects/{id}/versions` and
   `?at=<version>` on an object need `history` on the part read, besides reading it now; parts
   without it are left out, and with none left the answer is 404 `rights.denied` with
@@ -216,9 +352,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   revoking and redeeming now wait for the tenant's write turn and can answer `409 tenant.busy` or
   `409 order.retry`. Existing rows move at the first start; no rolling update across this change
   ([0035](docs/decisions/0035-tokens-and-invitations-are-objects.md)).
-
-## 0.12.3 (2026-12-08)
-
 - **`i3cm-text` as a component:** the crate builds and is tested as `wasm32-wasip2`;
   `make test-text-wasm` (part of `make test` and CI) runs its tests on the kernel's wasm engine
   (`crates/i3cm-wasm/examples/wasi-run.rs` as the cargo runner). The drones' tests for `mdplain`
@@ -228,6 +361,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that is not `https://github.com/i3cm-org/i3cm-base` pinned to a commit or a tag (file and line
   on stderr, `warnings` in the result); it still packs. typecat now depends on `smol-toml`
   ([0021](docs/decisions/0021-products-depend-only-on-the-kernel.md)).
+
+## 0.12.3 (2026-12-08)
+
 - **Catalog and installs through objects:** the controller of a host writes the catalog of each
   source (`PUT /v1/operator/registry/{source}`, `listVersion`, missing entries become withdrawn,
   older lists `registry.stale_list`, other bytes for a known version `registry.bad_entry`) as

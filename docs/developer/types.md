@@ -72,7 +72,7 @@ export class JournalLine {
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
   none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
   it under `partsWidened` when a new version of the module reaches a tenant, not at its first
-  activation), and refuses a declared chain of parts deeper than four levels
+  activation; `i3cm-server upgrade-012` names them per tenant too), and refuses a declared chain of parts deeper than four levels
   (`partOf.too_deep`; a type that is a part of itself is fine and inherits to the fourth level). The server holds such data
   to the same depth: a link that would put a part of the same type as its whole more than four
   levels below the topmost whole of that type is refused with `partOf.too_deep` (409); chains that
@@ -344,6 +344,36 @@ Issuing, revoking, redeeming and acknowledging each write a version. The profile
 both types in the park room of `base` through the object API, with accounts, labels, times and
 hashes (never secrets): code of a module that reads, exports or indexes the park room sees them
 too.
+
+## Generators and the settings of the tenant
+
+Generators, their templates and the settings of a tenant are objects in the park room of `base`,
+`@noFreeze`, written only by the kernel; any other write, placement, removal, deletion or link is
+`409 base.managed`, and modules cannot derive types from them. Ids are id-valued text
+attributes; JSON is kept as text.
+
+| Type | Attributes |
+|---|---|
+| `base:Generator` | `origin` (`module`, `tenant`, `user`), `module` (`@indexed`), `name`, `identity` (`@indexed`, the account it runs as), `owner` (`@indexed`, user generators), `rrule`, `target` (JSON text: `{"op", "params"}` or `{"clone": true, "room"}`), `rules` (JSON text), `state` (`active`, `resting`), `failures` (in a row), `runs` (successful), `since` (occurrences before it are not run), `lastRun: Struct<{due, doneAt?, result?, error?, created?}>` (`result`: `ok`, `skipped` or an error id; `error` and `created` as JSON text), `notice: Struct<{error, count, updatedAt}>` (`error` as JSON text) |
+| `base:GeneratorTemplate` | `generator` (`@indexed`, its generator's id), `ord`, `data` (JSON text of `types`, `texts`, `links`), `contentFrom` (the object a clone takes its content from at the time of the run) |
+| `base:TemplateContent` | `template` (`@indexed`); with content: what a template of an earlier version was given, kept when the object it was taken from changed or went before the upgrade; it goes with its template |
+| `base:TenantSettings` | `timeZone`, `development`, `developmentSince`, `searchConfigs: string[]`; one per tenant, made with it |
+
+The routes of [generators](api.md#generators) write generators and templates, `PUT
+/v1/tenant/time-zone`, `PUT /v1/tenant/search-configs` and the switch to development mode the
+settings. Each run of a generator is a version (`lastRun`, `runs`, `failures`, `notice`), with
+what a successful run created; a passing conflict writes none. Versions are never trimmed: about
+2.4 KB a run with indexes and the run's transaction, some 3.5 MB a day for a module schedule that
+runs every minute (tenant and user generators run at most hourly). Which container ran it is not
+kept. No profile reads generators, templates and kept content through the object API: users
+reach them only through their routes, which check the origin, and otherwise they are seen only in
+a backup. Their versions carry the errors and parameters of runs: a profile that read the park
+room of `base` for them would see those. `base:admin` reads `base:TenantSettings`, and so does
+code of a module that reads the park room with such rights; module code takes the time zone from
+its context or `today()`. The kernel keeps the columns of the tenant it reads on every request
+(`time_zone`, `development`, `development_since`, `search_configs`) derived from the settings
+object, written with it and rebuilt from it at every start; development mode stays on once on,
+whatever an object restored from an earlier state says.
 
 ## Backup scopes
 

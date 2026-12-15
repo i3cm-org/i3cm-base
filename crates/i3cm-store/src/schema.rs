@@ -56,6 +56,15 @@ pub fn col(name: &str) -> String {
     format!("\"{}\"", name.replace('"', ""))
 }
 
+/// The kernel's tables. Each statement runs once per database and is recorded by its fingerprint
+/// (`schema_ensure`): edit a comment freely, but any other edit of a statement makes it a new one
+/// that runs once more on every database. Undo an earlier statement with a later one (a
+/// `DROP INDEX` after its `CREATE INDEX` is recognised and keeps the earlier one from running
+/// again), never by editing it. A statement added again with the same text after its undo never
+/// runs (its fingerprint is recorded): to redo something, write a changed statement. Comment lines
+/// and whitespace do not count, also inside string literals and `$$` bodies. (A database set up by a version before 0.12.5, which recorded one
+/// fingerprint of the whole schema, is taken over without DDL only while this text and the catalog
+/// statements are byte for byte the ones that version recorded.)
 pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
@@ -236,23 +245,35 @@ ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
 -- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- what the last sync for the catalog reported beyond its changes (`frozenSkipped`,
+-- `partsWidened`), kept for `upgrade-012`; NULL when it reported neither
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS report jsonb;
+-- profiles a module sync replaced whose rows of an earlier package carried a condition, a minus
+-- right or a block the new package lacks (their assignments act without it from then on), for
+-- `upgrade-012`
+CREATE TABLE IF NOT EXISTS profile_replaced (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, blocks boolean NOT NULL, replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
+-- profiles whose assignments give less or more since 0.12 (a condition, a minus right, a removed
+-- block, a module not loaded), accepted per tenant by the operator with
+-- `upgrade-012 --accept-dropped`
+CREATE TABLE IF NOT EXISTS upgrade_accept (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, accepted_by text NOT NULL, accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
 -- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
 -- they run, a heartbeat
 CREATE SEQUENCE IF NOT EXISTS server_generation;
 CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catalog text NOT NULL, host text, started_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now());
+-- the liveness the instance counts with (its `I3CM_INSTANCE_ALIVE`), so that others judge its
+-- heartbeat by it
+ALTER TABLE server_instance ADD COLUMN IF NOT EXISTS alive_secs integer;
 -- secrets of the instance, created on first use (`worker_cache`: HMAC key of precompiled workers)
 CREATE TABLE IF NOT EXISTS instance_secret (name text PRIMARY KEY, value bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
-CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
-CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator (tenant_id uuid NOT NULL, id uuid NOT NULL, origin text NOT NULL, module text, name text, identity uuid NOT NULL, owner uuid, rrule text NOT NULL, target jsonb NOT NULL, rules jsonb NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', failures int NOT NULL DEFAULT 0, runs bigint NOT NULL DEFAULT 0, since timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id));
-CREATE UNIQUE INDEX IF NOT EXISTS generator_module_name ON generator (tenant_id, module, name) WHERE origin = 'module';
-CREATE INDEX IF NOT EXISTS generator_owner ON generator (tenant_id, owner) WHERE origin = 'user';
-CREATE TABLE IF NOT EXISTS generator_template (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, id uuid NOT NULL, ord int NOT NULL, data jsonb NOT NULL, PRIMARY KEY (tenant_id, generator_id, id));
-CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, error jsonb, created jsonb, PRIMARY KEY (tenant_id, generator_id, due));
-CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
+-- generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`), each
+-- run a version of its generator with what it created; the rows of the former tables
+-- `generator`, `generator_template`, `generator_run` and `generator_notice` are moved into
+-- objects at start (`migrate_generators`, each tenant recorded in `kern_migration`), and the
+-- tables, with all their rows, are then renamed `*_moved`; rows that cannot be moved are copied
+-- to `generators_unmoved` (not tried again).
+CREATE TABLE IF NOT EXISTS generators_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
 -- hidden objects (their parts are hidden through them, computed when read): the current state
 -- only, no version of the object; hiding and showing again are lines in txn_audit
@@ -323,7 +344,12 @@ END $$;
 CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- templates of an earlier version name blobs by hash until they are moved into objects
+DO $$ BEGIN
+IF to_regclass('generator_template') IS NOT NULL THEN
+  CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+END IF;
+END $$;
 -- rows of module tables without their transaction (written before
 -- they named it, or by an older process during an upgrade): stamped at every start, see
 -- `Store::stamp_unnumbered`; these indexes keep the search cheap when there are none
@@ -332,9 +358,13 @@ CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id
 CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
 CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
--- so every row is counted exactly once (the triggers count from here on)
+-- so every row is counted exactly once (the triggers count from here on; a new database has no
+-- templates of an earlier version)
 DO $$ BEGIN
 IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
+  IF to_regclass('generator_template') IS NULL THEN
+    CREATE TEMP TABLE generator_template (tenant_id uuid, data jsonb) ON COMMIT DROP;
+  END IF;
   LOCK TABLE content, wopi_buffer, pickup, generator_template IN SHARE MODE;
   INSERT INTO tenant_blob AS b (tenant_id, sha256, size, refs)
     SELECT tenant_id, sha256, size, count(*) FROM (
@@ -386,6 +416,11 @@ BEGIN
   END LOOP;
 END $$;
 "#;
+
+/// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling
+/// update a server of an earlier version may still write rows without the value they fill in.
+/// (`tenant_sync.state` needs none: the column is NOT NULL with a default.)
+pub const BACKFILLS: &str = "UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;";
 
 /// The GIN index of the full-text search: per tenant and configuration first, so a search reads
 /// only its own tenant (needs the extension btree_gin). No pending list (`fastupdate`): its
@@ -461,6 +496,8 @@ pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
 
 /// The statement making the configuration index of `t` (none for other types). It does not fail
 /// where a tenant holds two live configurations: that would stop the start of every tenant.
+/// Where it leaves the index out, the statement is not recorded (`schema_ensure` checks the index
+/// after a statement with an exception handler), so every open tries it again; keep the handler.
 fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
     if t.name == i3cm_core::catalog::MODULE_CONFIG || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
         return None;

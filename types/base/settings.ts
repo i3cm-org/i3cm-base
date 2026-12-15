@@ -1,4 +1,4 @@
-import { ns, abstractType, noFreeze, Ref, AnyObject } from "../lib";
+import { ns, abstractType, noFreeze, Ref, AnyObject, DateTime } from "../lib";
 import { PersonAccount } from "./parties";
 
 /** Settings of one person for one module. A module declares at most one subtype with its own
@@ -20,4 +20,19 @@ export abstract class PersonSettings {
 @ns("base") @abstractType @noFreeze
 export abstract class ModuleConfig {
   colorScheme?: Ref<AnyObject, "colorSchemeOf">;
+}
+
+/** The settings of the tenant: one object per tenant in the park room of `base`, written only by
+ * the kernel (`base.managed`): `timeZone` through `PUT /v1/tenant/time-zone` (empty: the server's
+ * `I3CM_TIMEZONE`), `development` and `developmentSince` when the tenant is created as or switched
+ * to a development tenant (one way), `searchConfigs` through `PUT /v1/tenant/search-configs`
+ * (empty: the server's default). `base:admin` reads it through the object API. The kernel keeps
+ * the same values beside the tenant's name, derived from this object, for the requests that read
+ * them. */
+@ns("base") @noFreeze
+export class TenantSettings {
+  timeZone?: string;
+  development?: boolean;
+  developmentSince?: DateTime;
+  searchConfigs?: string[];
 }

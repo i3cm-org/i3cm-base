@@ -28,7 +28,7 @@ Objects, versions and texts live in the database; binary contents live in the fi
 directory (`I3CM_DATA_DIR`, files per tenant, named by SHA-256 and size; older contents can still be in the database
 table `blob` until `i3cm-server migrate-blobs` has moved them). A complete backup of the instance is a
 consistent `pg_dump` of the database, a copy of the data directory's content files (one directory per
-tenant, plus the shared `blobs/` files written before 0.12; taken right after the dump, with the collector `gc-blobs` not running in between: it removes
+tenant, plus the shared `blobs/` files written before 0.12 (until `upgrade-012 --finish` removes them); taken right after the dump, with the collector `gc-blobs` not running in between: it removes
 only files no row names, so a copy taken then contains every file the dump refers to) and a copy of the
 modules directory (installed packages and their sources). The staging area (`staging/`, `tmp/`) holds
 unfinished upload sessions and need not be saved; tickets not yet attached may point to blobs a
@@ -180,8 +180,8 @@ object id and version; `--report <file>` writes the full report, with the hash o
 content, to a file readable by its owner only (mode 0600): keep it like the directory. The report
 is printed first; a report file that cannot be written does not undo the restore. Exit codes: 0
 when every tenant was restored and no content was lost; 1 when a tenant failed (a tenant whose
-module sync or contents run failed after its rows were written counts as failed); 7 when every
-tenant was restored but contents were lost; 8 when the `--report` file could not be written (2,
+module sync or contents run failed after its rows were written counts as failed); 8 when every
+tenant was restored but contents were lost; 9 when the `--report` file could not be written (2,
 5 and 6 as for every command: usage, database, refused).
 Options of another phase are refused (`restore.option_invalid`): `--complete` and `--export-id`
 belong to `--phase contents`, `--until` to `rows` and `all`.

@@ -126,7 +126,6 @@ impl Env {
                    (SELECT count(*) FROM content x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
                  + (SELECT count(*) FROM wopi_buffer x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
                  + (SELECT count(*) FROM pickup x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
-                 + (SELECT count(*) FROM generator_template x WHERE x.tenant_id=b.tenant_id AND x.data->'content'->>'sha256'=b.sha256) \
                  FROM tenant_blob b WHERE b.tenant_id=$1",
                 &[&self.tenant],
             )
