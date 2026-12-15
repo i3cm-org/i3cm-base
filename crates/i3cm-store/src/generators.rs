@@ -731,10 +731,10 @@ async fn drop_kept<C: GenericClient>(
     tenant: Uuid,
     from: Option<Uuid>,
 ) -> Result<()> {
-    if let Some(f) = from {
-        if kept_content(c, tenant, f).await? {
-            w.delete(c, m, TEMPLATE_CONTENT, f).await?;
-        }
+    if let Some(f) = from
+        && kept_content(c, tenant, f).await?
+    {
+        w.delete(c, m, TEMPLATE_CONTENT, f).await?;
     }
     Ok(())
 }

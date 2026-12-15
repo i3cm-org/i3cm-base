@@ -1115,6 +1115,12 @@ impl Store {
     }
 }
 
+/// Whether generator templates of an earlier version are still waiting to become objects (until
+/// then they name blobs by hash; templates as objects name the object they take the content from).
+async fn old_templates<C: GenericClient>(c: &C) -> Result<bool> {
+    Ok(c.query_one("SELECT to_regclass('generator_template') IS NOT NULL", &[]).await.map_err(db)?.get(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,10 +1158,4 @@ mod tests {
         assert_eq!(ticket_hash(&a), ha);
         assert_ne!(ha, a);
     }
-}
-
-/// Whether generator templates of an earlier version are still waiting to become objects (until
-/// then they name blobs by hash; templates as objects name the object they take the content from).
-async fn old_templates<C: GenericClient>(c: &C) -> Result<bool> {
-    Ok(c.query_one("SELECT to_regclass('generator_template') IS NOT NULL", &[]).await.map_err(db)?.get(0))
 }

@@ -458,7 +458,7 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     // at a time, so two orders never link the same case
     let t = Instant::now();
     let wanted: std::collections::BTreeSet<usize> = r3.iter().chain(r200.iter().take(3)).copied().chain(0..3.min(size.cases)).collect();
-    let kept: Arc<Mutex<BTreeMap<usize, (Vec<(Uuid, usize)>, Vec<Uuid>)>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let kept: Arc<Mutex<BTreeMap<usize, Kept>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let done = Arc::new(AtomicUsize::new(0));
     {
         let (a, cs, cr, kept, wanted, done) =
@@ -588,6 +588,9 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
 // measuring
 
 /// What one read or write case does once.
+/// What the build keeps of a case: its items with their room, and its notes.
+type Kept = (Vec<(Uuid, usize)>, Vec<Uuid>);
+
 type Op = Arc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>> + Send + Sync>;
 
 fn op<F, Fut>(f: F) -> Op

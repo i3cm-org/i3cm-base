@@ -322,7 +322,9 @@ impl Store {
         let name = rename.unwrap_or(&src_name).to_string();
         let mut report = json!({"tenant": src_name, "id": src, "as": rename.map(|n| json!({"name": n})), "phase": opt.phase.as_str()});
         let (tenant, rows) = self.restore_rows(opt, t, src, &name, rename.is_some(), origin).await?;
-        report.as_object_mut().map(|o| o.extend(rows.as_object().cloned().unwrap_or_default()));
+        if let Some(o) = report.as_object_mut() {
+            o.extend(rows.as_object().cloned().unwrap_or_default());
+        }
         if rename.is_some() {
             report["as"]["id"] = json!(tenant);
         }

@@ -466,7 +466,7 @@ async fn ready(c: &Client) -> Result<()> {
         match c.rooms().await {
             Ok(_) => return Ok(()),
             Err(e) if t.elapsed() < Duration::from_secs(300) => {
-                if t.elapsed().as_secs() % 30 == 0 {
+                if t.elapsed().as_secs().is_multiple_of(30) {
                     eprintln!("waiting for the server: {e}");
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
