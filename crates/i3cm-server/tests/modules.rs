@@ -1012,7 +1012,8 @@ fn task_views_mine_overdue_and_deadlines() {
 #[test]
 fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
     rt().block_on(async {
-        // the kernel catalog plus deploy/modules (tasks, dms), as the image starts
+        // the kernel catalog plus the modules kept in deploy/modules (tasks, office), as the image
+        // starts (the published packages of deploy/modules.lock.json come with the image build)
         let kernel = root().join("target/kernel-catalog.json");
         let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--out").arg(&kernel).stdout(std::process::Stdio::null()).status().unwrap();
         assert!(st.success());
@@ -1021,7 +1022,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let store = Store::connect(&db_named("image_test"), model, 8).await.unwrap();
         let init = store.init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
-        // tasks and dms are active without activation; the optional fibu example and the bundled
+        // tasks is active without activation; the optional fibu example and the bundled
         // but optional office module are not
         assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
         // a development tenant has the same modules active, and those mandatory in development
@@ -1043,8 +1044,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
             .post(format!("http://{addr}/v1/orders"))
             .bearer_auth(&init.token)
             .json(&json!({"ops": [
-                {"op": "create", "types": {"tasks:Task": {"subject": "first", "status": "open"}}},
-                {"op": "create", "types": {"dms:Document": {"title": "Statutes"}}}
+                {"op": "create", "types": {"tasks:Task": {"subject": "first", "status": "open"}}}
             ]}))
             .send()
             .await
@@ -1067,10 +1067,8 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["changed"], true, "{v}");
         let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
-        for m in ["tasks", "dms"] {
-            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
-            assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
-        }
+        let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "tasks").unwrap();
+        assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{e}");
     });
 }
 
@@ -6764,15 +6762,17 @@ fn a_package_with_conditions_is_left_out_at_start() {
     use i3cm_server::install::{load_model_checked, Verdict};
     let dir = std::env::temp_dir().join(format!("i3cm-cond-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut part: Value = serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap()).unwrap();
+    // a small module with one right (tests/fixtures/conditions-module), given a condition
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conditions-module/cond.json");
+    let mut part: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
     part["modules"][0]["profiles"][0]["rights"][0]["when"] = json!("name = 'x'");
-    std::fs::write(dir.join("dms.json"), serde_json::to_vec(&part).unwrap()).unwrap();
+    std::fs::write(dir.join("cond.json"), serde_json::to_vec(&part).unwrap()).unwrap();
     std::fs::copy(root().join("deploy/modules/office.json"), dir.join("office.json")).unwrap();
     let model = load_model_checked(&i3cm_server::default_catalog(), Some(&dir), &|_, _, _| Verdict::Load).expect("the start goes on");
     let left: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
-    assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
+    assert!(left.contains(&("cond", "module.conditions_unsupported")), "{left:?}");
     assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
-    assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
+    assert!(!model.catalog.modules.iter().any(|m| m.name == "cond"));
 }
 
 /// Frozen objects and module code: an object created with an `@autoFreeze` type is frozen at

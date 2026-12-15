@@ -48,17 +48,25 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-/// Catalog: kernel types, the bundled dms module (sources from deploy/modules) and `devonly`.
+/// The modules directory of these tests: an installed module `archive` with its sources and a
+/// template (`tests/fixtures/studio-modules`), read by the server for checks, sources and UI files.
+fn modules_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/studio-modules")
+}
+
+/// Catalog: kernel types, the installed module `archive` (sources from the test modules
+/// directory) and `devonly`.
 fn catalog() -> &'static PathBuf {
     static C: OnceLock<PathBuf> = OnceLock::new();
     C.get_or_init(|| {
+        i3cm_api::dev::set_modules_dir(modules_dir());
         let root = root();
         let out = std::env::temp_dir().join(format!("i3cm-studio-test-{}.json", std::process::id()));
         let st = Command::new("node")
             .arg(root.join("tools/typecat/typecat.mjs"))
             .arg(root.join("types"))
             .args(["--module"])
-            .arg(root.join("deploy/modules/src/dms"))
+            .arg(modules_dir().join("src/archive"))
             .args(["--module"])
             .arg(root.join("tests/modules/devonly"))
             .arg("--out")
@@ -99,7 +107,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
 
-const MODULE_TS: &str = r#"export const module = { name: "probe", requires: ["base", "dms"] };
+const MODULE_TS: &str = r#"export const module = { name: "probe", requires: ["base", "archive"] };
 export const rooms: string[] = [];
 export const profiles = [];
 "#;
@@ -130,7 +138,7 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
     rt().block_on(async {
         let files = json!([
             {"path": "i3cm/module.ts", "text": MODULE_TS},
-            {"path": "i3cm/types/a.ts", "text": "import { ns, Ref } from \"@i3cm/lib\";\nimport { Document } from \"@i3cm/dms\";\n@ns(\"probe\") export class A {\n  _bad!: string;\n  doc!: Ref<Document, \"probes\">;\n  missing!: Nope;\n}\n"}
+            {"path": "i3cm/types/a.ts", "text": "import { ns, Ref } from \"@i3cm/lib\";\nimport { Document } from \"@i3cm/archive\";\n@ns(\"probe\") export class A {\n  _bad!: string;\n  doc!: Ref<Document, \"probes\">;\n  missing!: Nope;\n}\n"}
         ]);
         let e = Env::new(false).await;
         let (code, v) = e.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": files}]})).await;
@@ -146,10 +154,10 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
         let tc = issues.iter().find(|i| i["error_id"] == "typecat.reserved_name").expect("typecat issue");
         assert_eq!(tc["line"].as_i64(), Some(4));
 
-        // fixed: builds against the installed dms (its sources from the package), no issues
+        // fixed: builds against the installed archive (its sources from the modules directory), no issues
         let good = json!([
             {"path": "i3cm/module.ts", "text": MODULE_TS},
-            {"path": "i3cm/types/a.ts", "text": "import { ns, Ref } from \"@i3cm/lib\";\nimport { Document } from \"@i3cm/dms\";\n@ns(\"probe\") export class A {\n  title!: string;\n  doc!: Ref<Document, \"probes\">;\n}\n"}
+            {"path": "i3cm/types/a.ts", "text": "import { ns, Ref } from \"@i3cm/lib\";\nimport { Document } from \"@i3cm/archive\";\n@ns(\"probe\") export class A {\n  title!: string;\n  doc!: Ref<Document, \"probes\">;\n}\n"}
         ]);
         let (code, v) = d.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": good}]})).await;
         assert_eq!(code, 200, "{v}");
@@ -158,7 +166,7 @@ fn check_reports_all_issues_with_positions_in_development_tenants_only() {
         assert_eq!(mine, 0, "{v}");
         assert!(v["catalog"]["types"].as_array().unwrap().iter().any(|t| t["name"] == "probe:A"));
         assert_eq!(v["positions"]["type:probe:A"]["file"].as_str(), Some("probe:i3cm/types/a.ts"));
-        assert_eq!(v["positions"]["type:dms:Document"]["file"].as_str(), Some("dms:i3cm/types/documents.ts"));
+        assert_eq!(v["positions"]["type:archive:Document"]["file"].as_str(), Some("archive:i3cm/types/documents.ts"));
         assert_eq!(v["positions"]["type:base:Person"]["file"].as_str(), Some("kernel:base/parties.ts"));
 
         let (code, v) = d.post("/v1/catalog/check", json!({"modules": [{"name": "probe", "files": [{"path": "../x.ts", "text": ""}]}]})).await;
@@ -209,7 +217,7 @@ fn a_third_check_of_a_tenant_at_the_same_time_is_busy() {
 fn sources_of_installed_modules() {
     rt().block_on(async {
         let e = Env::new(false).await;
-        let (code, v) = e.get("/v1/modules/dms/sources").await;
+        let (code, v) = e.get("/v1/modules/archive/sources").await;
         assert_eq!(code, 200, "{v}");
         let files = v["files"].as_array().unwrap();
         assert!(files.iter().any(|f| f["path"] == "i3cm/module.ts"));
@@ -225,9 +233,9 @@ fn sources_of_installed_modules() {
 fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_directory() {
     rt().block_on(async {
         let e = Env::new(false).await;
-        let ui = root().join("deploy/modules/ui");
-        // files of a loaded module only (dms); a directory of no loaded module serves nothing
-        let probe = ui.join("dms");
+        let ui = modules_dir().join("ui");
+        // files of a loaded module only (archive); a directory of no loaded module serves nothing
+        let probe = ui.join("archive");
         let stray = ui.join("zzprobe");
         std::fs::create_dir_all(&stray).unwrap();
         std::fs::write(stray.join("zzprobe.js"), "x").unwrap();
@@ -235,17 +243,17 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         std::fs::write(probe.join("zzprobe.js"), "export const a = 1;\n").unwrap();
         std::fs::write(probe.join(".hidden.js"), "x").unwrap();
         // a file outside the ui directory, reachable only by climbing out of it
-        let secret = root().join("deploy/modules/zzsecret.js");
+        let secret = modules_dir().join("zzsecret.js");
         std::fs::write(&secret, "secret").unwrap();
         let http = reqwest::Client::new();
         let get = |p: &str| http.get(format!("{}{p}", e.base)).send();
-        let r = get("/v1/ui/modules/dms/zzprobe.js").await.unwrap();
+        let r = get("/v1/ui/modules/archive/zzprobe.js").await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
         assert_eq!(r.text().await.unwrap(), "export const a = 1;\n");
-        assert_eq!(get("/v1/ui/modules/dms.html").await.unwrap().status().as_u16(), 200, "templates too");
-        for bad in ["/v1/ui/modules/dms%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/dms/.hidden.js", "/v1/ui/modules/dms/zzprobe.wasm", "/v1/ui/modules/nope.js", "/v1/ui/modules/zzprobe/zzprobe.js"] {
+        assert_eq!(get("/v1/ui/modules/archive.html").await.unwrap().status().as_u16(), 200, "templates too");
+        for bad in ["/v1/ui/modules/archive%2F..%2F..%2Fzzsecret.js", "/v1/ui/modules/..%2Fzzsecret.js", "/v1/ui/modules/archive/.hidden.js", "/v1/ui/modules/archive/zzprobe.wasm", "/v1/ui/modules/nope.js", "/v1/ui/modules/zzprobe/zzprobe.js"] {
             let r = get(bad).await.unwrap();
             assert_eq!(r.status().as_u16(), 404, "{bad}");
         }
@@ -254,10 +262,10 @@ fn ui_files_of_installed_modules_are_served_without_token_and_only_from_the_ui_d
         let _ = std::fs::remove_dir(&probe);
         std::fs::remove_dir_all(&stray).unwrap();
         std::fs::remove_file(&secret).unwrap();
-        // /v1/modules names the entry of a module's browser code (none for dms)
+        // /v1/modules names the entry of a module's browser code (none for archive)
         let (code, v) = e.get("/v1/modules").await;
         assert_eq!(code, 200);
-        let dms = v.as_array().unwrap().iter().find(|m| m["name"] == "dms").unwrap();
-        assert!(dms["ui"].is_null() && dms["i18n"].is_null(), "{dms}");
+        let archive = v.as_array().unwrap().iter().find(|m| m["name"] == "archive").unwrap();
+        assert!(archive["ui"].is_null() && archive["i18n"].is_null(), "{archive}");
     })
 }
