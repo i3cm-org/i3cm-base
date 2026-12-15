@@ -28,7 +28,7 @@ Objects, versions and texts live in the database; binary contents live in the fi
 directory (`I3CM_DATA_DIR`, files per tenant, named by SHA-256 and size; older contents can still be in the database
 table `blob` until `i3cm-server migrate-blobs` has moved them). A complete backup of the instance is a
 consistent `pg_dump` of the database, a copy of the data directory's content files (one directory per
-tenant, plus the shared `blobs/` files written before 0.12; taken right after the dump, with the collector `gc-blobs` not running in between: it removes
+tenant, plus the shared `blobs/` files written before 0.12 (until `upgrade-012 --finish` removes them); taken right after the dump, with the collector `gc-blobs` not running in between: it removes
 only files no row names, so a copy taken then contains every file the dump refers to) and a copy of the
 modules directory (installed packages and their sources). The staging area (`staging/`, `tmp/`) holds
 unfinished upload sessions and need not be saved; tickets not yet attached may point to blobs a

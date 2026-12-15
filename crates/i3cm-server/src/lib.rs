@@ -121,11 +121,23 @@ pub async fn connect_with(url: &str, catalog: &Path, modules_dir: Option<&Path>,
 /// `base`, packages signed by a key trusted now or files of the image's bundle, see
 /// [`install::trust_check`]); parts that may not load stay out instead of stopping the start.
 pub async fn connect_serving(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust, pool: usize) -> Result<Store> {
+    let model = serving_model(url, catalog, modules_dir, bundled, trust).await?;
+    connect_model(url, model, pool).await
+}
+
+/// The model a serving instance loads (see [`connect_serving`]), without writing to the
+/// database (it reads which packages were installed).
+pub async fn serving_model(url: &str, catalog: &Path, modules_dir: &Path, bundled: Option<&Path>, trust: &install::Trust) -> Result<i3cm_core::Model> {
     let installed = install::installed_packages(url).await?;
     let check = install::trust_check(modules_dir, bundled, trust, &installed);
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
     model.bundled = model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
+    Ok(model)
+}
+
+/// Connect with a loaded model (the start migration runs here).
+pub async fn connect_model(url: &str, model: i3cm_core::Model, pool: usize) -> Result<Store> {
     Store::connect(url, model, pool).await.map_err(|e| {
         let detail = format!("{:?}", e.params);
         anyhow::Error::new(e).context(detail)

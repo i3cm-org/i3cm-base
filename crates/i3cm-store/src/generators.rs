@@ -1621,10 +1621,12 @@ async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &V
     Ok(())
 }
 
-const OLD_TABLES: [&str; 4] = ["generator", "generator_template", "generator_run", "generator_notice"];
+/// The former tables, renamed `<t>_moved` (or `<t>_moved_<YYYYMMDDHHMMSS>` when that name is
+/// taken) once every tenant is moved.
+pub(crate) const OLD_TABLES: [&str; 4] = ["generator", "generator_template", "generator_run", "generator_notice"];
 
 /// The record that a tenant's rows of the former tables were moved (they stay in the tables).
-fn moved_marker(tenant: Uuid) -> String {
+pub(crate) fn moved_marker(tenant: Uuid) -> String {
     format!("generators-moved:{tenant}")
 }
 

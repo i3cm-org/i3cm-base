@@ -752,7 +752,11 @@ export const filters: Record<string, FilterDef> = {
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
-  parts take every right on their whole now.
+  parts take every right on their whole now. The kernel keeps both lists (`frozenSkipped`,
+  `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
+  shows them. A profile whose earlier rows had a condition, a minus right or a block the new
+  version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
+  accepts it; the module's `upgrade` hook is the place to build replacement assignments.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB
