@@ -6,22 +6,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.6 (unreleased)
 
-- **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
-  `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`, or the operator secret)
-  replace attributes, texts and the content of one object in every version, in place, and freeze
-  it with its parts. **A redacted object can no longer be deleted or purged**, nor a whole it is
-  part of or what it points to through data ends: purge an object that must go entirely instead
-  of redacting it. A type marked `@noFreeze` (for example an account, group or room) is frozen
-  only with `--freeze-structure` (`"freezeStructure": true`), and then for good. Tickets on the
-  replaced content, the object's autosaves, its search index rows and stored idempotent answers
-  naming it are dropped; `deleteBlob` removes replaced files at once where nothing else names them
-  (`blobShared` otherwise). The redaction is a transaction of the tenant and an entry in
-  `purge_log` with the replacements, never the old values. Backups taken before keep the old
-  values. New feature `redact` in `GET /v1/version`
-  ([api.md](docs/developer/api.md#redaction),
-  [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
-- **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in
-  `purge_log` names it (new column `txn`).
+- **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from
+  their signed release packages. `deploy/modules.lock.json` names each with its version and
+  SHA-256; the build fetches the package from the module's release in i3cm-org and stops unless
+  the checksum matches and the signature is one by the key of i3cm-org
+  (`deploy/keys/i3cm-org.pub`). An entry's `url` is now optional and only allowed below
+  `https://github.com/i3cm-org/`. The copy of dms in `deploy/modules` is gone; the modules still
+  kept there are `tasks` and `office`. The image build needs https access to github.com.
 - **Application backup:** backup readers read a tenant's transactions as rows
   (`GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes`) and its contents
   (`GET /v1/objects/{id}/content?tenant=`). A backup reader is a drone account of the operator
@@ -48,6 +39,33 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `content.lost` (404), `backup.*`, `restore.*`, `grant.reserved`, `token.ttl_required`; new
   setting `I3CM_BACKUP_DOWNLOADS`
   ([0042](docs/decisions/0042-backup-reads-transactions-restore-in-two-phases.md)).
+- **Redaction.** `i3cm-server redact --tenant <name> --file <redaction.json> --who <name>` and
+  `POST /v1/operator/tenants/{id}/redact` (people holding `base:operator`, or the operator secret)
+  replace attributes, texts and the content of one object in every version, in place, and freeze
+  it with its parts. **A redacted object can no longer be deleted or purged**, nor a whole it is
+  part of or what it points to through data ends: purge an object that must go entirely instead
+  of redacting it. A type marked `@noFreeze` (for example an account, group or room) is frozen
+  only with `--freeze-structure` (`"freezeStructure": true`), and then for good. Tickets on the
+  replaced content, the object's autosaves, its search index rows and stored idempotent answers
+  naming it are dropped; `deleteBlob` removes replaced files at once where nothing else names them
+  (`blobShared` otherwise). The redaction is a transaction of the tenant and an entry in
+  `purge_log` with the replacements, never the old values. Backups taken before keep the old
+  values. New feature `redact` in `GET /v1/version`
+  ([api.md](docs/developer/api.md#redaction),
+  [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
+- **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in
+  `purge_log` names it (new column `txn`).
+
+### Upgrade notes
+
+- **mail is new, dms now runs code, both are active everywhere after the first start.** The image
+  brings `mail` for the first time, as a mandatory module, and `dms` now as its package with
+  module code (`dms.wasm`, compiled at the first start and kept in `<modules dir>/.cache`). At the
+  first start of the new image the module sync activates `mail` in every existing tenant, with
+  `dms` it requires, and moves `dms` to the package's version (its upgrade hook runs once per
+  tenant). This happens once and needs no action; tenants where it stayed held show in
+  `GET /v1/operator/modules/sync`. A `dms` you installed yourself in a lower version is replaced
+  by the image's, as for every bundled module; one that names no version is kept.
 
 ## 0.12.5 (2026-12-10)
 

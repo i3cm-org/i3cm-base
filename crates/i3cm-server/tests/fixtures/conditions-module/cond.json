@@ -1,0 +1,74 @@
+{
+ "format": 1,
+ "modules": [
+  {
+   "name": "cond",
+   "requires": [
+    "base"
+   ],
+   "rooms": [],
+   "profiles": [
+    {
+     "name": "cond:reader",
+     "rights": [
+      {
+       "sign": "+",
+       "art": [
+        "read"
+       ],
+       "types": [
+        "cond:Note"
+       ],
+       "room": "root"
+      }
+     ],
+     "includes": [],
+     "guardian": false
+    }
+   ],
+   "i18n": {
+    "de": "cond-Note-name = Notiz\ncond-Note-description = Notiz\n",
+    "en": "cond-Note-name = Note\ncond-Note-description = Note\n"
+   },
+   "aspects": [],
+   "operations": [],
+   "hooks": [],
+   "schedules": [],
+   "carriers": [],
+   "filters": [],
+   "mandatory": false,
+   "developmentOnly": false
+  }
+ ],
+ "types": [
+  {
+   "name": "cond:Note",
+   "ns": "cond",
+   "local": "Note",
+   "abstract": false,
+   "extends": null,
+   "attributes": [
+    {
+     "name": "title",
+     "vt": {
+      "kind": "string"
+     },
+     "required": false,
+     "list": false,
+     "indexed": false,
+     "unique": false
+    }
+   ],
+   "requires": {
+   "mode": "any",
+   "types": []
+  },
+   "imprintsOn": [],
+   "brings": [],
+   "content": null,
+   "textTypes": []
+  }
+ ],
+ "references": [],
+ "textTypes": []
+}
