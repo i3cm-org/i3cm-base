@@ -1082,7 +1082,8 @@ fn task_views_mine_overdue_and_deadlines() {
 #[test]
 fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
     rt().block_on(async {
-        // the kernel catalog plus deploy/modules (tasks, dms), as the image starts
+        // the kernel catalog plus the modules kept in deploy/modules (tasks, office), as the image
+        // starts (the published packages of deploy/modules.lock.json come with the image build)
         let kernel = root().join("target/kernel-catalog.json");
         let st = Command::new("node")
             .arg(root().join("tools/typecat/typecat.mjs"))
@@ -1098,7 +1099,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let store = Store::connect(&db_named("image_test"), model, 8).await.unwrap();
         let init = store.init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
-        // tasks and dms are active without activation; the optional fibu example and the bundled
+        // tasks is active without activation; the optional fibu example and the bundled
         // but optional office module are not
         assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
         // a development tenant has the same modules active, and those mandatory in development
@@ -1126,8 +1127,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
             .post(format!("http://{addr}/v1/orders"))
             .bearer_auth(&init.token)
             .json(&json!({"ops": [
-                {"op": "create", "types": {"tasks:Task": {"subject": "first", "status": "open"}}},
-                {"op": "create", "types": {"dms:Document": {"title": "Statutes"}}}
+                {"op": "create", "types": {"tasks:Task": {"subject": "first", "status": "open"}}}
             ]}))
             .send()
             .await
@@ -1165,10 +1165,8 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         assert_eq!(v["changed"], true, "{v}");
         let mods: Value =
             http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
-        for m in ["tasks", "dms"] {
-            let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
-            assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{m}");
-        }
+        let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "tasks").unwrap();
+        assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{e}");
     });
 }
 
@@ -2910,7 +2908,8 @@ fn g_catalog() -> PathBuf {
             }
         }
         let mods = cat["modules"].as_array_mut().unwrap();
-        assert!(mods.iter().any(|m| m["name"] == "example"));
+        let ex = mods.iter_mut().find(|m| m["name"] == "example").unwrap();
+        let profiles = ex["profiles"].as_array_mut().unwrap();
         mods.push(json!({"name": "second", "requires": ["base", "example"], "rooms": [], "i18n": {}, "aspects": [], "operations": [], "hooks": [],
             "schedules": [], "carriers": [], "filters": [], "mandatory": false, "developmentOnly": false,
             "profiles": [{"name": "second:reader", "includes": [], "guardian": false, "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}]}));
@@ -3311,6 +3310,32 @@ fn review_fixes_events_in_new_rooms_purge_guards_filters_list_preview_and_lock_h
     });
 }
 
+/// Catalog of the 0.10.a checks: notes below a note are its parts and take its rights
+/// (`inheritRights`); a profile reads open notes, never sealed ones (a block with a condition), and
+/// may read rooms; a second profile writes notes but not final ones; an aspect over all notes; a
+/// reference of the example module to carriers (for the type info while it is inactive).
+fn k_catalog() -> PathBuf {
+    catalog_variant("k", |cat| {
+        for r in cat["references"].as_array_mut().unwrap() {
+            if r["name"] == "example:Note.parent" {
+                r["partOf"] = json!(true);
+                r["inheritRights"] = json!(true);
+            }
+        }
+        cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.assignee",
+            "holder": {"type": "example:Note", "end": "assignee", "min": 0, "max": 1},
+            "target": {"type": "base:Carrier", "end": "assignedNotes", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["aspects"] = json!([{"name": "example:allNotes", "entry": {"type": "example:Note", "groupBy": []},
+            "nodes": {"example:Note": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}]);
+    })
+}
+
+fn k_db() -> String {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| db_named("k_test")).clone()
+}
+
 /// Catalog with a profile that writes rooms below the example room (for the module's carrier).
 fn r_catalog() -> PathBuf {
     catalog_variant("r", |cat| {
@@ -3638,7 +3663,6 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
 }
 
 #[path = "../../../examples/worker-mdplain/src/plain.rs"]
-#[allow(dead_code)] // the worker reads all of the verdict, the tests only part of it
 mod plain;
 
 /// Workers (0.11.b): installed only signed (unsigned only on development instances), previewed
@@ -4199,7 +4223,7 @@ fn filter_events_long_run_with_gone_loses_nothing() {
             if let Some(s) = self.segments.last_mut() {
                 s.1 = Some((id.clone(), kind.to_string()));
             }
-            if drop && self.received.is_multiple_of(97) {
+            if drop && self.received % 97 == 0 {
                 return;
             }
             match kind {
@@ -4575,6 +4599,12 @@ fn module_query_without_where_pages_and_equals_compares() {
         let (code, v) = q(json!({"title": "eq9"})).await;
         assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
     });
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
 }
 
 /// A signed package of the example module in `work/dist` (key in `work`); returns the package
@@ -5354,7 +5384,7 @@ fn the_versions_of_runs_are_measured() {
         let mut total = 0f64;
         let mut parts = vec![];
         for (table, rows) in [
-            ("t_base_generator", "SELECT pg_column_size(r.*) AS b FROM t_base_generator r WHERE r.tenant_id=$1 AND r.object_id=$2 AND r.\"lastRun\"->>'result'='ok'".to_string()),
+            ("t_base_generator", format!("SELECT pg_column_size(r.*) AS b FROM t_base_generator r WHERE r.tenant_id=$1 AND r.object_id=$2 AND r.\"lastRun\"->>'result'='ok'")),
             ("object_change", format!("SELECT pg_column_size(r.*) AS b FROM object_change r WHERE r.tenant_id=$1 AND r.object_id=$2 AND r.txn IN ({txns})")),
             ("txn", format!("SELECT pg_column_size(r.*) AS b FROM txn r WHERE r.tenant_id=$1 AND r.id IN ({txns})")),
             ("txn_audit", format!("SELECT pg_column_size(r.*) AS b FROM txn_audit r WHERE r.tenant_id=$1 AND r.txn IN ({txns})")),
@@ -7470,15 +7500,17 @@ fn a_package_with_conditions_is_left_out_at_start() {
     use i3cm_server::install::{Verdict, load_model_checked};
     let dir = std::env::temp_dir().join(format!("i3cm-cond-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut part: Value = serde_json::from_slice(&std::fs::read(root().join("deploy/modules/dms.json")).unwrap()).unwrap();
+    // a small module with one right (tests/fixtures/conditions-module), given a condition
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conditions-module/cond.json");
+    let mut part: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
     part["modules"][0]["profiles"][0]["rights"][0]["when"] = json!("name = 'x'");
-    std::fs::write(dir.join("dms.json"), serde_json::to_vec(&part).unwrap()).unwrap();
+    std::fs::write(dir.join("cond.json"), serde_json::to_vec(&part).unwrap()).unwrap();
     std::fs::copy(root().join("deploy/modules/office.json"), dir.join("office.json")).unwrap();
     let model = load_model_checked(&i3cm_server::default_catalog(), Some(&dir), &|_, _, _| Verdict::Load).expect("the start goes on");
     let left: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
-    assert!(left.contains(&("dms", "module.conditions_unsupported")), "{left:?}");
+    assert!(left.contains(&("cond", "module.conditions_unsupported")), "{left:?}");
     assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
-    assert!(!model.catalog.modules.iter().any(|m| m.name == "dms"));
+    assert!(!model.catalog.modules.iter().any(|m| m.name == "cond"));
 }
 
 /// Frozen objects and module code: an object created with an `@autoFreeze` type is frozen at

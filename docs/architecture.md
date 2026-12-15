@@ -19,8 +19,8 @@ flowchart TB
     Sched["Scheduler"]
   end
   subgraph Modules["Modules (packages)"]
-    Mand["Mandatory: tasks, dms"]
-    Opt["Optional: mail, studio, …"]
+    Mand["Mandatory: tasks, dms, mail"]
+    Opt["Optional: office, studio, …"]
   end
   DB[("PostgreSQL<br/>object core, placements, one table per type,<br/>references, versions")]
   Files[("Data directory<br/>contents by hash, per tenant")]
