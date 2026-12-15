@@ -32,7 +32,7 @@ curl -H "$H" $SERVER/v1/types                   # types of the active modules, r
 curl -H "$H" $SERVER/v1/types/tasks:Task        # one type in full (value types, enum values)
 ```
 
-A new tenant has the modules `base`, `tasks` and `dms` active; others are installed but must be
+A new tenant has the modules `base`, `tasks`, `dms` and `mail` active; others are installed but must be
 activated (`POST /v1/modules/{name}/activate`). Create a task in the room `tasks`, read it, change it
 with the version you read:
 
