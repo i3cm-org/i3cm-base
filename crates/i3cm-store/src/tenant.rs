@@ -266,6 +266,8 @@ impl Store {
                     for m in self.model.catalog.modules.iter().filter(|m| everywhere.contains(&m.name)) {
                         self.mirror_module(&mut sess, &mut ctx, m).await?;
                     }
+                    // the settings of the tenant, in its park room
+                    crate::tenant_settings::create_in(&mut sess, &self.model, tenant).await?;
                     sess.mark_wrote();
                     Ok::<_, BaseError>(())
                 }
@@ -319,6 +321,10 @@ impl Store {
                     e.error_id, e.description
                 )),
             }
+            // drones that read the backup of every tenant read this one too: its audit says so
+            if let Err(e) = self.note_backup_scopes(tenant).await {
+                warnings.push(format!("backup scopes not recorded in the new tenant: {} {}", e.error_id, e.description));
+            }
             Ok(TenantInit {
                 tenant,
                 root_room: root,
@@ -359,7 +365,14 @@ impl Store {
             self.check_zone_known(z).await?;
         }
         let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("timeZone".into()), tool: None }).await?;
-        sess.client().execute("UPDATE tenant SET time_zone=$2 WHERE id=$1", &[&ctx.tenant, &zone]).await.map_err(db)?;
+        // the settings object, and the column derived from it (a tenant without its object yet:
+        // the column alone)
+        let tz = zone.map(|z| Value::String(z.to_string())).unwrap_or(Value::Null);
+        if !crate::tenant_settings::write_in(&mut sess, &self.model, ctx.tenant, ctx.me(), crate::credentials::values([("timeZone", tz)]))
+            .await?
+        {
+            sess.client().execute("UPDATE tenant SET time_zone=$2 WHERE id=$1", &[&ctx.tenant, &zone]).await.map_err(db)?;
+        }
         sess.mark_wrote();
         sess.audit(ctx, 0, None, Some("timeZone"), "tenant.time_zone", Some(zone.unwrap_or(""))).await?;
         let mut c = ctx.clone();
@@ -822,7 +835,7 @@ impl Store {
                     .await?
                     .ok_or_else(|| BaseError::internal("carrier not created"))?;
                 sess.client()
-                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                    .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                     .await
                     .map_err(db)?;
                 // the carrier's profiles come from the package: assigned by the kernel, as the
@@ -898,7 +911,7 @@ impl Store {
             sess.mark_wrote();
             sess.client().execute("INSERT INTO module_active (tenant_id, name, txn) VALUES ($1,$2,$3)", &[&tenant, &name, &sess.txn]).await.map_err(db)?;
             sess.client()
-                .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                 .await
                 .map_err(db)?;
             // the module, its profiles and what it registered, as objects
@@ -924,19 +937,21 @@ impl Store {
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
                     // the module's placement rules, once, over the stock it finds
-                    if self.rules_pending_on(&**self.client().await?, tenant, name).await?
-                        && let Err(e) = self.run_rules(tenant, name).await
-                    {
-                        // the tenant's sync record is no longer complete: the next start or
-                        // retry runs the rules again
-                        let c = self.client().await?;
-                        c.execute(
-                            "UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2",
-                            &[&tenant, &self.gate.catalog],
-                        )
-                        .await
-                        .map_err(db)?;
-                        return Err(e.hint("the module is active; it waits until its placement rules are applied at the next module sync"));
+                    if self.rules_pending_on(&**self.client().await?, tenant, name).await? {
+                        if let Err(e) = self.run_rules(tenant, name).await {
+                            // the tenant's sync record is no longer complete: the next start or
+                            // retry runs the rules again
+                            let c = self.client().await?;
+                            c.execute(
+                                "UPDATE tenant_sync SET state='held_modules', complete=false WHERE tenant_id=$1 AND catalog=$2",
+                                &[&tenant, &self.gate.catalog],
+                            )
+                            .await
+                            .map_err(db)?;
+                            return Err(
+                                e.hint("the module is active; it waits until its placement rules are applied at the next module sync")
+                            );
+                        }
                     }
                 }
                 // a module with drone forms: a deployment per form waits for an operator
@@ -1132,6 +1147,17 @@ async fn write_profile<C: tokio_postgres::GenericClient>(
     write_rights(c, tenant, p, rows).await
 }
 
+/// How the rows of a profile an earlier package wrote (`have`) differ from the new ones
+/// (`want`) in what the upgrade check reports: a condition, a minus right, a block the new rows
+/// lack, and whether the old rows blocked anything.
+fn replaced_rows(have: &[RightRow], want: &[RightRow]) -> (bool, bool, bool, bool) {
+    let blocks = |rows: &[RightRow]| -> Vec<(Vec<String>, Vec<String>, Option<Uuid>)> {
+        rows.iter().filter(|r| r.1 == "block").map(|r| (r.2.clone(), r.3.clone(), r.4)).collect()
+    };
+    let (old, new) = (blocks(have), blocks(want));
+    (have.iter().any(|r| r.5.is_some()), have.iter().any(|r| r.1 == "-"), old.iter().any(|b| !new.contains(b)), !old.is_empty())
+}
+
 /// Write the rights and includes of a profile (after the old ones were removed).
 async fn write_rights<C: tokio_postgres::GenericClient>(
     c: &C,
@@ -1172,13 +1198,16 @@ impl Store {
         let tenant = kctx.tenant;
         let mut made = vec![];
         let park_key = room_key(&m.name, "park");
-        if let std::collections::hash_map::Entry::Vacant(e) = have.entry(park_key) {
+        if !have.contains_key(&park_key) {
             let id = self.create_park_room(sess, tenant).await?;
             sess.client()
-                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, e.key(), &id])
+                .execute(
+                    "INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)",
+                    &[&tenant, &park_key, &id, &sess.txn],
+                )
                 .await
                 .map_err(db)?;
-            e.insert(id);
+            have.insert(park_key, id);
             made.push("park".to_string());
         }
         let mut paths: Vec<&String> = m.rooms.iter().filter(|p| p.as_str() != "park").collect();
@@ -1214,7 +1243,7 @@ impl Store {
                 .await?
                 .ok_or_else(|| BaseError::internal("room not created"))?;
             sess.client()
-                .execute("INSERT INTO module_room (tenant_id, name, room_id) VALUES ($1,$2,$3)", &[&tenant, &key, &id])
+                .execute("INSERT INTO module_room (tenant_id, name, room_id, txn) VALUES ($1,$2,$3,$4)", &[&tenant, &key, &id, &sess.txn])
                 .await
                 .map_err(db)?;
             have.insert(key, id);
@@ -1469,6 +1498,13 @@ impl Store {
         if let Err(e) = self.migrate_credentials_now().await {
             tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "tokens and invitations of an earlier version were not moved into objects");
         }
+        // so did generators and the settings of the tenant (a new tenant gets its settings object here)
+        if let Err(e) = self.migrate_generators_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "generators of an earlier version were not moved into objects");
+        }
+        if let Err(e) = self.migrate_tenant_settings_now().await {
+            tracing::warn!(tenant = %tenant, error_id = %e.error_id, error = %e.description, "the settings of the tenant did not become an object");
+        }
         self.note_open(tenant, !complete || rules_wait);
         if !rules_wait {
             return Ok(out);
@@ -1606,6 +1642,32 @@ impl Store {
                     if have == want && have_inc == want_inc && guardian == guardian_of(p) {
                         continue;
                     }
+                    // rows of an earlier package with a condition or a minus right gave nothing
+                    // since 0.12; replaced, the profile's assignments act without them. A block
+                    // the new package no longer has opens to others what it kept from them.
+                    // Recorded for the operator (`upgrade-012` lists it until accepted).
+                    // plain values only across the awaits below (the sync's future stays small)
+                    let (condition, minus, block_removed, had_blocks) = replaced_rows(&have, &want);
+                    if condition || minus || block_removed {
+                        let blocks = minus || had_blocks;
+                        let reason = if condition {
+                            "condition"
+                        } else if minus {
+                            "minus"
+                        } else {
+                            "block_removed"
+                        };
+                        c.execute(
+                            "INSERT INTO profile_replaced (tenant_id, profile, reason, blocks) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, profile) DO NOTHING",
+                            &[&tenant, &p.name, &reason, &blocks],
+                        )
+                        .await
+                        .map_err(db)?;
+                        warnings.push(format!(
+                            "{name}: profile {} had a condition, a minus right or a block its new version lacks; its assignments now act without it (upgrade-012 lists them)",
+                            p.name
+                        ));
+                    }
                     c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_include WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
@@ -1632,7 +1694,7 @@ impl Store {
                             .await?
                             .ok_or_else(|| BaseError::internal("carrier not created"))?;
                         sess.client()
-                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1,$2,$3,$4)", &[&tenant, &name, &cr.name, &id])
+                            .execute("INSERT INTO module_carrier (tenant_id, module, name, account, txn) VALUES ($1,$2,$3,$4,$5)", &[&tenant, &name, &cr.name, &id, &sess.txn])
                             .await
                             .map_err(db)?;
                         changes.push(format!("{name}: carrier {} created", cr.name));
@@ -1717,7 +1779,7 @@ impl Store {
                 }
                 Some(l) => {
                     sess.client()
-                        .execute("INSERT INTO module_version (tenant_id, name, version) VALUES ($1,$2,$3) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version", &[&tenant, &name, &m.version])
+                        .execute("INSERT INTO module_version (tenant_id, name, version, txn) VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id, name) DO UPDATE SET version=EXCLUDED.version, txn=EXCLUDED.txn", &[&tenant, &name, &m.version, &sess.txn])
                         .await
                         .map_err(db)?;
                     changes.push(match &had {
@@ -1800,14 +1862,19 @@ impl Store {
     /// module did not declare `@inheritsRights` (`rightsWidened` in the catalog): `{"part",
     /// "end", "whole", "reference"}` each.
     pub fn parts_widened(&self, module: &str) -> Vec<Value> {
-        self.model
-            .catalog
-            .references
-            .iter()
-            .filter(|r| r.rights_widened && Model::module_of(&r.holder.type_name) == module)
-            .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
-            .collect()
+        parts_widened_of(&self.model, Some(module))
     }
+}
+
+/// [`Store::parts_widened`] of one module, or of every module of the catalog (`None`).
+pub fn parts_widened_of(model: &Model, module: Option<&str>) -> Vec<Value> {
+    model
+        .catalog
+        .references
+        .iter()
+        .filter(|r| r.rights_widened && module.is_none_or(|m| Model::module_of(&r.holder.type_name) == m))
+        .map(|r| json!({"part": r.holder.type_name, "end": r.holder.end, "whole": r.target.type_name, "reference": r.name}))
+        .collect()
 }
 
 /// Whether a profile is stored as guardian: only profiles of the module base are (the catalog

@@ -130,12 +130,30 @@ pub async fn connect_serving(
     trust: &install::Trust,
     pool: usize,
 ) -> Result<Store> {
+    let model = serving_model(url, catalog, modules_dir, bundled, trust).await?;
+    connect_model(url, model, pool).await
+}
+
+/// The model a serving instance loads (see [`connect_serving`]), without writing to the
+/// database (it reads which packages were installed).
+pub async fn serving_model(
+    url: &str,
+    catalog: &Path,
+    modules_dir: &Path,
+    bundled: Option<&Path>,
+    trust: &install::Trust,
+) -> Result<i3cm_core::Model> {
     let installed = install::installed_packages(url).await?;
     let check = install::trust_check(modules_dir, bundled, trust, &installed);
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
     model.checking = !trust.allow_unsigned;
     model.bundled =
         model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
+    Ok(model)
+}
+
+/// Connect with a loaded model (the start migration runs here).
+pub async fn connect_model(url: &str, model: i3cm_core::Model, pool: usize) -> Result<Store> {
     Store::connect(url, model, pool).await.map_err(|e| {
         let detail = format!("{:?}", e.params);
         anyhow::Error::new(e).context(detail)
@@ -342,6 +360,8 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
             i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
             i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            i3cm_core::ErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            i3cm_core::ErrorKind::TooMany => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
         };
         (code, Json(serde_json::to_value(&e).unwrap_or_default()))
@@ -385,10 +405,10 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                 }
                 let tenant = b.as_ref().and_then(|b| b["tenant"].as_str().map(str::to_string));
                 // a named tenant must exist: refused at once, not in the job
-                if let Some(t) = &tenant
-                    && let Err(e) = st.store.tenant_by_name(t).await
-                {
-                    return fail(e);
+                if let Some(t) = &tenant {
+                    if let Err(e) = st.store.tenant_by_name(t).await {
+                        return fail(e);
+                    }
                 }
                 // ids sort by time: the oldest finished jobs are dropped first
                 let job = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"), uuid::Uuid::new_v4().simple());

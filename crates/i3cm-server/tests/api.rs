@@ -130,11 +130,14 @@ fn test_cat() -> Catalog {
     c.references.push(rf("t:Watch.on", "base:Person", "watches", "*", "watchers"));
     c.modules.push(
         serde_json::from_value(json!({
-            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\n", "en": "t-LeaveNote-name = { $mark } { $days }\n"},
+            "name": "t", "requires": ["base"], "rooms": ["tsub", "park/drafts"], "park": {"types": ["t:LeaveRequest"]}, "i18n": {"de": "t-mail-nomd--label-attachments = Anhänge\nt-names--sample-Document-name = Dok { $title }\n    .fallback = Dok { $title } - { $label }\n",
+                     "en": "t-LeaveNote-name = { $mark } { $days }\nt-names--sample-Document-name = { $title }\n    .fallback = { $title } - { $label }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
                         {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
-            "aspects": [{"name": "t:mail-drop", "entry": {"type": "sample:Mail", "groupBy": []},
+            "aspects": [{"name": "t:names", "entry": {"type": "sample:Document", "groupBy": []},
+                "nodes": {"sample:Document": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "t:mail-drop", "entry": {"type": "sample:Mail", "groupBy": []},
                 "nodes": {"sample:Mail": {"attributes": [], "subNodes": [{"label": "attachments", "path": "attachments", "folder": true, "dropType": "sample:MailAttachment"}],
                     "files": [{"name": "mail.md", "path": "_texts.`mail.md`"}, {"name": "mail.eml", "path": "_content"}], "tabs": [], "functions": [], "filesFirst": false}}},
                 {"name": "t:big-leaves", "entry": {"type": "t:LeaveRequest", "groupBy": [], "where": "@big and @t:open"},
@@ -168,12 +171,15 @@ fn test_cat() -> Catalog {
                 {"name": "t:read-special", "rights": [{"sign": "+", "art": ["read"], "types": ["t:SpecialLeave"], "room": "root"}]},
                 {"name": "t:read-receipt", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Receipt"], "room": "root"}]},
                 {"name": "t:read-stamp", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp", "t:Scan"], "room": "root"}]},
+                {"name": "t:read-stamp-scan-tsub", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp"], "room": "root"}, {"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "tsub"}]},
+                {"name": "t:read-stamp-only", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Stamp"], "room": "root"}]},
                 {"name": "t:scan-editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["t:Scan"], "room": "root"}]},
                 {"name": "t:scan-not-pages", "rights": [{"sign": "+", "art": ["read"], "types": ["t:Scan"], "room": "root"}, {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
                 {"name": "t:attach-sub", "rights": [{"sign": "+", "art": ["create", "write", "read"], "types": ["sample:MailAttachment"], "room": "tsub"},
                     {"sign": "+", "art": ["read", "write"], "types": ["sample:MailAttachment"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["sample:Mail"], "room": "root"}]},
                 {"name": "t:write-mail", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sample:Mail"], "room": "root"}]},
+                {"name": "t:read-docs", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Document"], "room": "root"}]},
                 {"name": "t:read-mail", "rights": [{"sign": "+", "art": ["read"], "types": ["sample:Mail", "sample:MailAttachment"], "room": "root"}]},
                 {"name": "t:read-notes", "rights": [{"sign": "+", "art": ["read", "history"], "types": ["t:LeaveNote"], "room": "root"}]},
                 {"name": "t:read-persons", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Person"], "room": "root"}]},
@@ -901,6 +907,60 @@ async fn operator_lists_the_operator_pages() {
     assert_eq!(r.status().as_u16(), 200);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v, json!([{"module": "t", "moduleTitle": "Test module", "name": "health", "title": "Health"}]));
+}
+
+/// An unknown path answers `request.unknown_path` with a hint also on a server with the operator
+/// routes merged in (their default fallback once replaced the API's and answered an empty 404),
+/// under `/v1` and elsewhere, with and without a token; known paths keep working.
+#[tokio::test]
+async fn unknown_paths_are_json_with_operator_routes() {
+    let env = env().await;
+    let op = i3cm_server::Operator {
+        token: "o".repeat(40),
+        db_url: db_url(),
+        catalog: i3cm_server::test_catalog(),
+        modules_dir: data_dir(),
+        registry: None,
+        trust: i3cm_server::install::Trust::keys(&[]),
+        reload_trust: false,
+    };
+    let (addr, _t) = i3cm_server::serve_full(env.store.clone(), None, Some(op), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http = reqwest::Client::new();
+    let upload = format!("/v1/uploads/{}", Uuid::new_v4());
+    let cases: [(reqwest::Method, &str, bool); 5] = [
+        (reqwest::Method::GET, "/v1/nonexistent", false),
+        (reqwest::Method::GET, "/v1/nonexistent", true),
+        (reqwest::Method::DELETE, &upload, true),
+        (reqwest::Method::GET, "/nonexistent", false),
+        (reqwest::Method::GET, "/nonexistent", true),
+    ];
+    for (method, path, auth) in cases {
+        let mut req = http.request(method.clone(), format!("http://{addr}{path}"));
+        if auth {
+            req = req.bearer_auth(&env.init.token);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{method} {path} (token: {auth})");
+        assert!(
+            r.headers().get("content-type").is_some_and(|c| c.to_str().unwrap().starts_with("application/json")),
+            "{method} {path}: {:?}",
+            r.headers()
+        );
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error_id"], json!("request.unknown_path"), "{method} {path} (token: {auth}): {v}");
+        assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{method} {path}: {v}");
+    }
+    // known paths are untouched
+    assert_eq!(http.get(format!("http://{addr}/health")).send().await.unwrap().status().as_u16(), 200);
+    let api: Value = http.get(format!("http://{addr}/openapi.json")).send().await.unwrap().json().await.unwrap();
+    assert!(api["paths"].is_object());
+    let r = http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("o".repeat(40)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "operator route merged in");
+    // 405 on a known path keeps its Allow header
+    let r = http.delete(format!("http://{addr}/v1/rooms")).bearer_auth(&env.init.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405);
+    assert!(r.headers().get("allow").is_some_and(|a| a.to_str().unwrap().contains("GET")), "{:?}", r.headers());
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], json!("request.method_not_allowed"));
 }
 
 #[tokio::test]
@@ -2693,6 +2753,160 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(bad.error_id, "path.bad_filter", "{bad:?}");
 }
 
+/// Rows visited over the plan nodes that read `table` (an `EXPLAIN (ANALYZE, FORMAT JSON)`
+/// plan): rows returned plus rows removed by the node's filter, times its loops.
+fn rows_read(plan: &Value, table: &str) -> f64 {
+    let mut n = 0.0;
+    if plan.get("Relation Name").and_then(Value::as_str) == Some(table) {
+        let f = |k: &str| plan[k].as_f64().unwrap_or(0.0);
+        n += (f("Actual Rows") + f("Rows Removed by Filter")) * plan["Actual Loops"].as_f64().unwrap_or(1.0);
+    }
+    for p in plan.get("Plans").and_then(Value::as_array).into_iter().flatten() {
+        n += rows_read(p, table);
+    }
+    n
+}
+
+/// `EXPLAIN (ANALYZE, BUFFERS)` of a statement as text, and from its JSON plan the root node's
+/// type and the rows read of each table in `tables`.
+async fn explain(c: &tokio_postgres::Client, sql: &str, params: &[i3cm_store::sql::Param], tables: &[&str]) -> (String, String, Vec<f64>) {
+    let p = i3cm_store::sql::refs(params);
+    let text: Vec<String> = c.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), &p).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let plan: Value = c.query_one(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), &p).await.unwrap().get(0);
+    let root = &plan[0]["Plan"];
+    (text.join("\n"), root["Node Type"].as_str().unwrap_or_default().to_string(), tables.iter().map(|t| rows_read(root, t)).collect())
+}
+
+/// A free query with a limit whose condition reads an attribute of another type part of the
+/// same object stops at its limit: the other part's readability is tested per row, not built
+/// as the set of all its readable objects first. So does `find` (the guard as a top-level
+/// condition), also in a tenant with hidden objects. Results stay the same, an unreadable part
+/// still counts as absent.
+#[tokio::test]
+async fn query_on_another_type_part_stops_at_its_limit() {
+    let env = env().await;
+    let n: i64 = 4000;
+    let m = &env.store.model;
+    let stamp = i3cm_store::schema::type_table(m.require_type("t:Stamp").unwrap());
+    let scan = i3cm_store::schema::type_table(m.require_type("t:Scan").unwrap());
+    let c = env.store.client().await.unwrap();
+    let tenant = env.init.tenant;
+    let sub = env.rooms["tsub"];
+    let txn: i64 = c.query_one("SELECT max(id) FROM txn WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0);
+    // n objects in `tsub`, each a stamp and a scan; every other scan is labelled `hit`
+    let sql = format!(
+        "WITH objs AS (SELECT gen_random_uuid() id, g FROM generate_series(0, $3::bigint - 1) g),
+              o AS (INSERT INTO object (tenant_id, id, created_txn) SELECT $1, id, $4 FROM objs RETURNING id),
+              s AS (INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) SELECT $1, id, $2, $4 FROM objs RETURNING object_id),
+              p AS (INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) SELECT $1, id, $2, '', $4 FROM objs RETURNING object_id),
+              ty AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from)
+                     SELECT $1, id, 't:Stamp', false, $4 FROM objs UNION ALL SELECT $1, id, 't:Scan', false, $4 FROM objs RETURNING object_id),
+              st AS (INSERT INTO {stamp} (tenant_id, object_id, valid_from, ink) SELECT $1, id, $4, 'red' FROM objs RETURNING object_id),
+              sc AS (INSERT INTO {scan} (tenant_id, object_id, valid_from, label) SELECT $1, id, $4, CASE WHEN g % 2 = 0 THEN 'hit' ELSE 'miss' END FROM objs RETURNING object_id)
+         SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM sc)"
+    );
+    c.query_one(&sql, &[&tenant, &sub, &n, &txn]).await.unwrap();
+    c.batch_execute("ANALYZE").await.unwrap();
+    // the caller reads the stamps everywhere, the scans only in `tsub`: the scan part's rights
+    // are tested over the object's placements
+    let (u, _) = env.person("stamp-tsub", &[]).await;
+    env.admin.assign("t:read-stamp-scan-tsub", u).await.unwrap();
+    let ctx = env.store.ctx(tenant, u).await.unwrap();
+    let expr = "label = 'hit' and ink.exists()";
+    let eq: serde_json::Map<String, Value> = serde_json::from_value(json!({"label": "hit"})).unwrap();
+    // the expected hits in id order, read from the scans directly (all objects are current
+    // stamps and scans, none deleted)
+    let hits = |after: Option<Uuid>| {
+        let (c, scan) = (&c, &scan);
+        async move {
+            let r = c
+                .query_one(
+                    &format!("SELECT x.object_id FROM {scan} x WHERE x.tenant_id=$1 AND x.label='hit' AND x.valid_to IS NULL AND ($2::uuid IS NULL OR x.object_id > $2) ORDER BY x.object_id LIMIT 1"),
+                    &[&tenant, &after],
+                )
+                .await
+                .unwrap();
+            r.get::<_, Uuid>(0)
+        }
+    };
+    // the plans of `query` (guard inside the attribute's CASE) and `find` (guard as a top-level
+    // condition): a limit at the root, far fewer rows read of either table than there are objects
+    let check = |ctx: i3cm_store::Ctx, label: &'static str| {
+        let (c, store, stamp, scan, eq, hits) = (&c, &env.store, &stamp, &scan, &eq, &hits);
+        async move {
+            let first = hits(None).await;
+            let t0 = std::time::Instant::now();
+            let (items, next) = store.query_in(c, &ctx, "t:Stamp", expr, None, 1, "en").await.unwrap();
+            eprintln!("{label}: query with limit 1 took {:?}", t0.elapsed());
+            assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![first], "{label}");
+            assert_eq!(next, Some(first), "{label}");
+            let (items, _) = store.query_in(c, &ctx, "t:Stamp", expr, Some(first), 1, "en").await.unwrap();
+            assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![hits(Some(first)).await], "{label}: paging on");
+            assert_eq!(
+                store.find_in(c, &ctx, "t:Stamp", eq, 1, "en").await.unwrap().iter().map(|v| v.id).collect::<Vec<_>>(),
+                vec![first],
+                "{label}: find"
+            );
+            let stmts = [
+                ("query", store.query_sql(&ctx, "t:Stamp", expr, None, 1).unwrap().unwrap()),
+                ("find", store.find_sql(&ctx, "t:Stamp", eq, 1).unwrap().unwrap()),
+            ];
+            for (what, (sql, params)) in stmts {
+                let (text, root, rows) = explain(c, &sql, &params, &[stamp, scan, "object_hidden"]).await;
+                eprintln!(
+                    "{label}, {what}: EXPLAIN (ANALYZE, BUFFERS), {n} objects, limit 1:\n{text}\nrows read: {stamp} {}, {scan} {}, object_hidden {}",
+                    rows[0], rows[1], rows[2]
+                );
+                assert_eq!(root, "Limit", "{label}, {what}:\n{text}");
+                // every other object is a hit: the walk ends after a few rows
+                assert!(rows[0] < 50.0, "{label}, {what}: the walk over the stamps stops at the limit: {} rows of {n}\n{text}", rows[0]);
+                assert!(
+                    rows[1] < 100.0,
+                    "{label}, {what}: the scans are looked up per row, not read as a set: {} rows of {n}\n{text}",
+                    rows[1]
+                );
+                // the set of hidden objects is hashed once per use, not rebuilt for each row
+                assert!(rows[2] < 3000.0, "{label}, {what}: the hidden objects are read once: {} rows of 1000\n{text}", rows[2]);
+            }
+        }
+    };
+    assert!(!ctx.hides);
+    check(ctx.clone(), "no hidden objects").await;
+    // a tenant with hidden objects: a thousand of the misses
+    let admin = env.init.admin_account;
+    c.execute(
+        &format!("INSERT INTO object_hidden (tenant_id, object_id, by_account) SELECT $1, x.object_id, $2 FROM {scan} x WHERE x.tenant_id=$1 AND x.label='miss' ORDER BY x.object_id LIMIT 1000"),
+        &[&tenant, &admin],
+    )
+    .await
+    .unwrap();
+    c.batch_execute("ANALYZE object_hidden").await.unwrap();
+    let hctx = env.store.ctx(tenant, u).await.unwrap();
+    assert!(hctx.hides);
+    check(hctx, "hidden objects").await;
+    // semantics: a reader of the stamps only sees no labels (absent, not false)
+    let (o, _) = env.person("stamp-only-tsub", &[]).await;
+    env.admin.assign("t:read-stamp-only", o).await.unwrap();
+    let octx = env.store.ctx(tenant, o).await.unwrap();
+    assert!(
+        env.store.query_in(&c, &octx, "t:Stamp", expr, None, 5, "en").await.unwrap().0.is_empty(),
+        "no oracle on the unreadable scan part"
+    );
+    assert!(env.store.find_in(&c, &octx, "t:Stamp", &eq, 5, "en").await.unwrap().is_empty(), "no oracle in find either");
+    assert_eq!(
+        env.store.query_in(&c, &octx, "t:Stamp", "label.empty()", None, 5, "en").await.unwrap().0.len(),
+        5,
+        "an unreadable label is absent"
+    );
+    assert_eq!(env.store.query_in(&c, &octx, "t:Stamp", "not(label = 'miss')", None, 5, "en").await.unwrap().0.len(), 5);
+    assert_eq!(
+        env.store.query_in(&c, &ctx, "t:Stamp", "label.empty()", None, 5, "en").await.unwrap().0.len(),
+        0,
+        "a readable label exists"
+    );
+    assert_eq!(env.store.query_in(&c, &ctx, "t:Stamp", "label.exists() and not(label = 'hit')", None, 1, "en").await.unwrap().0.len(), 1);
+}
+
 /// Writers of different objects of one tenant do not wait for each other; writers of the same
 /// object queue behind the open order that holds it.
 #[tokio::test]
@@ -3073,7 +3287,6 @@ async fn list_display_names_from_hosts_without_a_query_per_object() {
 
 /// A raw request: bearer token and/or device cookie, `X-I3cm-Request` on demand, a source
 /// address of its own (the redeem limit counts per address).
-#[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
 async fn raw(
     env: &Env,
     method: &str,
@@ -3520,7 +3733,6 @@ impl Office {
     }
 
     /// A WOPI call on `/wopi/files/{id}{suffix}` with proof (`proof: None` = sign correctly).
-    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn call(
         &self,
         method: reqwest::Method,
@@ -4433,6 +4645,20 @@ async fn the_last_admin_needs_a_way_in_and_inactive_accounts_are_not_invited() {
     let _ = t;
 }
 
+/// A project with its own room and one member (who holds `profile`), for the room-step tests.
+async fn project_room(env: &Env, profile: &str) -> (Uuid, Uuid, Client) {
+    let root = env.rooms["root"];
+    let (member, cm) = env.person(&format!("member{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign(profile, member).await.unwrap();
+    let mut o = Order::new();
+    o.create("room", None, json!({"base:Room": {"name": format!("project-{}", Uuid::new_v4().simple())}}));
+    o.link("base:Room.parent", "room", root);
+    o.create("p", None, json!({"t:Project": {"name": "A"}}));
+    o.link("t:Project.room", "p", "room").link("t:Project.members", "p", member);
+    let r = env.admin.order(&o).await.unwrap();
+    (r.created["room"], member, cm)
+}
+
 /// Runs an order as `account` through the store, so the error keeps its hint.
 async fn order_as(env: &Env, account: Uuid, o: &Order) -> Result<i3cm_store::OrderResult, i3cm_core::BaseError> {
     let mut ctx = env.store.ctx(env.init.tenant, account).await.unwrap();
@@ -4557,6 +4783,16 @@ async fn parent_of(env: &Env, room: Uuid) -> Option<Uuid> {
         .await
         .unwrap()
         .map(|r| r.get(0))
+}
+
+/// The id of the live link of `reference` held by `holder`.
+async fn link_id(env: &Env, reference: &str, holder: Uuid) -> Uuid {
+    let table = i3cm_store::schema::ref_table(env.store.model.ref_def(reference).unwrap());
+    let c = env.store.client().await.unwrap();
+    c.query_one(&format!("SELECT id FROM {table} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&env.init.tenant, &holder])
+        .await
+        .unwrap()
+        .get(0)
 }
 
 /// Every room lies in its parent (one created without a room lies in the root): moving it needs
@@ -4823,6 +5059,197 @@ async fn written_batch_references_combined_filters_and_end_paging() {
     assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
 }
 
+/// Reads of many objects (a batch, a page of an end, of a room, of a list with `where`, an end at
+/// a version) read the placements of the whole page in one query, and show each object exactly as
+/// a read of it alone does: rooms in the same order, origins, no room the caller may not read,
+/// deleted and hidden objects left out as before.
+#[tokio::test]
+async fn pages_of_objects_read_their_placements_at_once() {
+    use i3cm_store::read::{ListQuery as StoreQuery, Shown, count_trips};
+    let env = env().await;
+    let rooms = rooms_under(&env, env.rooms["root"], &["ra", "rb", "rc"]).await;
+    let (ra, rb, rc) = (rooms[0], rooms[1], rooms[2]);
+    // a scan in ra; its pages lie in rb (own), in ra (through the scan), every third also in rc
+    let mut o = Order::new();
+    o.create("s", Some(ra), json!({"t:Scan": {"label": "many"}}));
+    let scan = env.admin.order(&o).await.unwrap().created["s"];
+    let mut pages = vec![];
+    let mut v0 = 0;
+    for chunk in 0..3 {
+        let mut o = Order::new();
+        for i in 0..100 {
+            let n = chunk * 100 + i;
+            let p = format!("p{n}");
+            o.create(&p, Some(rb), json!({"t:Page": {"n": n}}));
+            o.link("t:Page.scan", p.as_str(), scan);
+            if n % 3 == 0 {
+                o.place(p.as_str(), rc);
+            }
+        }
+        let r = env.admin.order(&o).await.unwrap();
+        pages.extend((0..100).map(|i| r.created[&format!("p{}", chunk * 100 + i)]));
+        if chunk == 0 {
+            // the version of the scan with the first hundred pages
+            v0 = r.txn;
+        }
+    }
+    // after that version some of the first pages move on (the end at the version shows the
+    // placements of now to a reader with `history`, rights where they lie now)
+    let mut o = Order::new();
+    for p in &pages[1..20] {
+        o.place(*p, rc);
+    }
+    env.admin.order(&o).await.unwrap();
+    // a deleted and a hidden page at the end and in rc
+    let mut o = Order::new();
+    for (k, n) in [("gone", 1000), ("veiled", 1001)] {
+        o.create(k, Some(rb), json!({"t:Page": {"n": n}}));
+        o.link("t:Page.scan", k, scan);
+        o.place(k, rc);
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let (gone, veiled) = (r.created["gone"], r.created["veiled"]);
+    env.admin.order(Order::new().delete(gone)).await.unwrap();
+    let mut all = pages.clone();
+    all.extend([gone, veiled]);
+    // a member who makes pages in ra only: reads every page, but only the room ra
+    let (member_id, _) = env.person(&format!("pager{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign_in("t:page-maker", member_id, ra).await.unwrap();
+    // a summary as a list shows it, from an object read alone (`at`: of an end at a version)
+    let summary = |v: &Value, at: Option<i64>| {
+        let types: Vec<Shown> = serde_json::from_value(v["types"].clone()).unwrap();
+        let mut s = json!({"id": v["id"], "displayName": env.store.main_type(&types).map(|t| t.display_name.clone()).unwrap_or_default(), "types": types.iter().map(|t| t.type_name.clone()).collect::<Vec<_>>()});
+        if let Some(a) = at {
+            s["at"] = json!(a);
+        }
+        s
+    };
+    // the entries of a page without their link, by id
+    let entries = |l: &[i3cm_store::read::Summary], linked: bool| -> std::collections::BTreeMap<Uuid, Value> {
+        l.iter()
+            .map(|s| {
+                assert_eq!(s.link.is_some(), linked, "{s:?}");
+                let mut v = serde_json::to_value(s).unwrap();
+                v.as_object_mut().unwrap().remove("link");
+                (s.id, v)
+            })
+            .collect()
+    };
+    // first without hidden objects (no read asks for them then), then with the page `veiled`
+    // hidden, which every view asks about on its own
+    for hiding in [false, true] {
+        if hiding {
+            env.admin.order(Order::new().hide(veiled, Some("test"))).await.unwrap();
+        }
+        let admin = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+        let member = env.store.ctx(env.init.tenant, member_id).await.unwrap();
+        // no round trip per object for the placements: a fixed number per page (with hidden objects
+        // one more per object, the hidden state)
+        let bound = |n: usize| if hiding { n as u64 + 10 } else { 10 };
+        for (who, ctx) in [("admin", &admin), ("member", &member)] {
+            let who = format!("{who}{}", if hiding { " (hiding)" } else { "" });
+            let who = who.as_str();
+            // each object read alone: its view, or none where it is not found
+            let mut alone: std::collections::BTreeMap<Uuid, Option<Value>> = Default::default();
+            for id in &all {
+                alone.insert(
+                    *id,
+                    match env.store.get_object(ctx, *id, None, "en").await {
+                        Ok(v) => Some(serde_json::to_value(v).unwrap()),
+                        Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => None,
+                        Err(e) => panic!("{who}: {e:?}"),
+                    },
+                );
+            }
+            assert!(alone[&gone].is_none(), "{who}: the deleted page is not found");
+            // in a list: neither deleted nor hidden
+            let listed = |id: &Uuid| {
+                alone[id].as_ref().filter(|v| !v["deleted"].as_bool().unwrap() && v["hidden"].is_null()).map(|v| summary(v, None))
+            };
+            let rooms_of =
+                |v: &Value| v["rooms"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().parse::<Uuid>().unwrap()).collect::<Vec<_>>();
+            for (n, id) in pages.iter().enumerate() {
+                let v = alone[id].as_ref().unwrap_or_else(|| panic!("{who}: page {n} readable"));
+                let want = if who.starts_with("member") {
+                    1
+                } else if n % 3 == 0 || (1..20).contains(&n) {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!(rooms_of(v).len(), want, "{who}: page {n}: {v}");
+                if who.starts_with("member") {
+                    assert_eq!(rooms_of(v), vec![ra], "{who}: only the room it may read: {v}");
+                }
+            }
+            // a batch with the deleted, the hidden, an unknown and a repeated id
+            let mut ids: Vec<Uuid> = pages[..196].to_vec();
+            ids.extend([gone, veiled, Uuid::new_v4(), pages[0]]);
+            let (got, trips) = count_trips(env.store.get_objects(ctx, &ids, "en")).await;
+            let (found, missing) = got.unwrap();
+            let want_found: Vec<&Value> = ids[..198].iter().filter_map(|id| alone[id].as_ref()).collect();
+            let want_missing: Vec<Uuid> = ids[..199].iter().filter(|id| alone.get(*id).is_none_or(|v| v.is_none())).copied().collect();
+            assert_eq!(
+                found.iter().map(|f| serde_json::to_value(f).unwrap()).collect::<Vec<_>>(),
+                want_found.into_iter().cloned().collect::<Vec<_>>(),
+                "{who}: the batch shows each object as a read of it alone"
+            );
+            assert_eq!(missing, want_missing, "{who}");
+            assert!(trips <= bound(200), "{who}: a batch of 200 asked the database {trips} times");
+            // the end of the scan, a page of a room and a list with `where`: the entries of objects
+            // read alone, none else
+            let want_end: std::collections::BTreeMap<Uuid, Value> = all.iter().filter_map(|id| listed(id).map(|s| (*id, s))).collect();
+            let (r, trips) = count_trips(env.store.ends_page(ctx, scan, "pages", 1000, 0, "en")).await;
+            assert_eq!(entries(&r.unwrap().0, true), want_end, "{who}: the end");
+            assert!(
+                trips <= bound(want_end.len() + 1),
+                "{who}: a page of {} entries of an end asked the database {trips} times",
+                want_end.len()
+            );
+            let in_rc: Vec<Uuid> =
+                all.iter().enumerate().filter(|(n, _)| n % 3 == 0 || (1..20).contains(n) || *n >= 300).map(|(_, id)| *id).collect();
+            let want_rc: std::collections::BTreeMap<Uuid, Value> = in_rc.iter().filter_map(|id| listed(id).map(|s| (*id, s))).collect();
+            let (r, trips) = count_trips(env.store.room_objects_page(ctx, rc, 1000, 0, "en")).await;
+            assert_eq!(entries(&r.unwrap().0, false), want_rc, "{who}: the room");
+            assert!(
+                trips <= bound(want_rc.len() + 1),
+                "{who}: a page of {} objects of a room asked the database {trips} times",
+                want_rc.len()
+            );
+            let q = StoreQuery { where_: Some("n >= 0".into()), limit: Some(500), ..Default::default() };
+            let (r, trips) = count_trips(env.store.list(ctx, "t:Page", &q, "en")).await;
+            assert_eq!(entries(&r.unwrap(), false), want_end, "{who}: the list with `where`");
+            assert!(trips <= bound(want_end.len() + 1), "{who}: a list page with `where` asked the database {trips} times");
+            // the end at the version with the first hundred pages: each entry in its state then, as
+            // read alone through the scan at that version
+            let (r, trips) = count_trips(env.store.ends_page_at(ctx, scan, "pages", Some(v0), 1000, 0, "en")).await;
+            let mut want_at = std::collections::BTreeMap::new();
+            let mut denied = None;
+            for id in &pages[..100] {
+                match env.store.get_object_at(ctx, *id, Some(v0), Some((scan, "pages")), "en").await {
+                    Ok(v) => {
+                        want_at.insert(*id, summary(&serde_json::to_value(v).unwrap(), Some(v0)));
+                    }
+                    Err(e) if e.kind == i3cm_core::ErrorKind::NotFound => denied = Some(e.error_id),
+                    Err(e) => panic!("{who}: {e:?}"),
+                }
+            }
+            match r {
+                Ok((l, _)) => {
+                    assert_eq!(entries(&l, true), want_at, "{who}: the end at a version");
+                    // the state at the version is read per entry; the placements of now once
+                    assert!(trips <= bound(100) + 100, "{who}: the end at a version asked the database {trips} times");
+                }
+                // without `history` on the scan: refused as reading each entry through it is
+                Err(e) => assert_eq!((Some(e.error_id.clone()), want_at.len()), (denied, 0), "{who}: {e:?}"),
+            }
+            if who.starts_with("admin") {
+                assert_eq!(want_at.len(), 100, "the administrator reads the end at the version");
+            }
+        }
+    }
+}
+
 /// `GET /v1/rooms/{id}/objects` pages with `I3cm-Next` like the other lists.
 #[tokio::test]
 async fn room_objects_page_with_next() {
@@ -4888,6 +5315,131 @@ async fn path_names_match_the_file_system() {
         assert!(idx.contains(&format!("_pathName: \"{name}\"\n")), "{idx}");
         assert_eq!(idx, de.aspect_index("sample:mailbox", &k.node, Some(&name)).await.unwrap(), "as the file system reads it");
         assert_eq!(e.size, Some(idx.len() as u64), "the size of that index");
+    }
+}
+
+/// A page of children with `pathName` asks the database a number of times that does not grow
+/// with the listing: the names of the whole listing come from a set-based read, not from one
+/// object read per child, and they are the names the complete listing gives.
+#[tokio::test]
+async fn aspect_pages_do_not_read_every_child() {
+    let env = env().await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let mut trips = vec![];
+    let mut made = 0;
+    for total in [40usize, 240] {
+        let mut o = Order::new();
+        for i in made..total {
+            // seven subjects only: the plain names collide and take ` ~2`, ` ~3`, …
+            o.create(&format!("m{i}"), None, json!({"sample:Mail": {"receivedAt": "2026-10-03T10:00:00+01:00", "sender": "bob@example.org", "subject": format!("Plan {}", i % 7)}}));
+        }
+        env.admin.order(&o).await.unwrap();
+        made = total;
+        let day = env
+            .store
+            .aspect_children(&ctx, "sample:mailbox", "", "en")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.name == "2026-10-03")
+            .expect("the day");
+        let all = env.store.aspect_children(&ctx, "sample:mailbox", &day.node, "en").await.unwrap();
+        assert_eq!(all.len(), total);
+        assert!(all.iter().any(|n| n.path_name.as_deref().is_some_and(|p| p.contains(" ~"))), "names collide");
+        for offset in [10, 35] {
+            let page = i3cm_store::aspect::Page { offset, limit: Some(5), after: None };
+            let (kids, t) =
+                i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+            let kids = kids.unwrap();
+            assert_eq!(kids.len(), 5);
+            for k in &kids {
+                let whole = all.iter().find(|x| x.node == k.node).expect("in the complete listing");
+                assert!(k.path_name.is_some(), "{k:?}");
+                assert_eq!(k.path_name, whole.path_name, "the name of the complete listing");
+            }
+            trips.push(t);
+        }
+        // an empty page reads nothing for names
+        let page = i3cm_store::aspect::Page { offset: total as i64, limit: Some(5), after: None };
+        let (kids, t) = i3cm_store::read::count_trips(env.store.aspect_children_paged(&ctx, "sample:mailbox", &day.node, "en", page)).await;
+        assert!(kids.unwrap().is_empty());
+        assert!(t < 10, "an empty page asked the database {t} times");
+    }
+    println!("trips per page of 5: 40 children {:?}, 240 children {:?}", &trips[..2], &trips[2..]);
+    assert!(trips[2] <= trips[0] + 10 && trips[3] <= trips[1] + 10, "six times the children must not cost a read per child: {trips:?}");
+}
+
+/// The set-based names of a listing are the names the view of each object gives, for every
+/// reader and language: a member who cannot read a second part type, a hidden object (left out,
+/// or listed with `show_hidden`), uploads with a file name, objects without a name, names that
+/// take their fallback and names that still collide (` ~2`). Each page, read through the
+/// set-based names, carries the names of the complete listing, read object by object.
+#[tokio::test]
+async fn aspect_page_names_match_the_listing_for_every_reader() {
+    let env = env().await;
+    let mut o = Order::new();
+    for i in 0..60 {
+        let r = format!("d{i}");
+        // six titles, a third of them empty; every second one also a scan (a second part type)
+        let title = if i % 3 == 0 { String::new() } else { format!("Report {}", i % 6) };
+        let mut types = json!({"sample:Document": {"title": title}});
+        if i % 2 == 0 {
+            types["t:Scan"] = json!({"label": format!("L{}", i % 4)});
+        }
+        o.create(&r, None, types);
+        if i % 10 == 1 {
+            o.content(r.as_str(), b"some bytes", "text/plain", Some(format!("upload {i}.txt").as_str()));
+        }
+    }
+    let created = env.admin.order(&o).await.unwrap().created;
+    let mut h = Order::new();
+    h.hide(created["d7"], None);
+    env.admin.order(&h).await.unwrap();
+    let (pid, _) = env.person("docreader", &[]).await;
+    env.admin.assign("t:read-docs", pid).await.unwrap();
+
+    let admin = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let shown = i3cm_store::context::Ctx { show_hidden: true, ..admin.clone() };
+    let member = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let mut lens = vec![];
+    for (who, ctx, lang) in
+        [("admin", &admin, "en"), ("admin", &admin, "de"), ("admin with hidden", &shown, "en"), ("member", &member, "en")]
+    {
+        let all = env.store.aspect_children(ctx, "t:names", "", lang).await.unwrap();
+        lens.push(all.len());
+        let names: Vec<String> =
+            all.iter().map(|n| n.path_name.clone().unwrap_or_else(|| panic!("{who}/{lang}: pathName of {n:?}"))).collect();
+        assert!(names.iter().any(|n| n.contains(" ~")), "{who}/{lang}: names still collide: {names:?}");
+        let mut paged = vec![];
+        for offset in (0..all.len()).step_by(7) {
+            let page = i3cm_store::aspect::Page { offset: offset as i64, limit: Some(7), after: None };
+            for k in env.store.aspect_children_paged(ctx, "t:names", "", lang, page).await.unwrap() {
+                let whole = all.iter().find(|x| x.node == k.node).unwrap_or_else(|| panic!("{who}/{lang}: {} not in the listing", k.node));
+                assert_eq!((&k.name, &k.path_name), (&whole.name, &whole.path_name), "{who}/{lang}: {}", k.node);
+                paged.push(k.path_name.clone().unwrap());
+            }
+        }
+        let mut a = names.clone();
+        a.sort();
+        paged.sort();
+        assert_eq!(paged, a, "{who}/{lang}: the pages together give the listing");
+        match (who, lang) {
+            ("admin", "en") => assert!(names.iter().any(|n| n.contains(" - L")), "fallback names from the second part: {names:?}"),
+            ("admin", "de") => assert!(names.iter().all(|n| n.starts_with("Dok")), "{names:?}"),
+            ("member", _) => assert!(!names.iter().any(|n| n.contains(" - L")), "the member reads no scan part: {names:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(lens, vec![59, 59, 60, 59], "the hidden object only with show_hidden, never for the member");
+    // the same over HTTP with Accept-Language
+    let de = env.admin.clone().with_lang("de");
+    let all = de.aspect_children("t:names", "").await.unwrap();
+    for offset in (0..all.len()).step_by(9) {
+        for k in de.aspect_children_page("t:names", "", offset as i64, 9).await.unwrap() {
+            let whole = all.iter().find(|x| x.node == k.node).expect("in the listing");
+            assert_eq!(k.path_name, whole.path_name, "over HTTP: {}", k.node);
+            assert!(k.path_name.as_deref().is_some_and(|p| p.starts_with("Dok")), "{k:?}");
+        }
     }
 }
 
@@ -5934,8 +6486,7 @@ async fn tokens_and_invitations_are_objects_with_their_hash_not_their_secret() {
     assert!(text.contains("objects") && !text.contains(&t.token) && text.contains(&hash), "{text}");
     env.admin.revoke_token(t.id).await.unwrap();
     let c = env.store.client().await.unwrap();
-    type Version = (Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>);
-    let versions: Vec<Version> = c
+    let versions: Vec<(Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>)> = c
         .query(
             "SELECT x.\"revokedAt\", t.seq, x.\"hash\" FROM t_base_token x JOIN txn t ON t.tenant_id=x.tenant_id AND t.id=x.valid_from WHERE x.object_id=$1 ORDER BY x.valid_from",
             &[&t.id],

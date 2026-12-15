@@ -1,8 +1,9 @@
 //! Operator routes a person holding `base:operator` reaches without the operator secret:
 //! `POST` and `DELETE /v1/operator/session`, `GET` and `POST /v1/operator/tenants`,
 //! `POST /v1/operator/tenants/{id}/claim`, `PUT /v1/operator/tenants/{id}/development`,
-//! `GET /v1/operator/ui/pages`, and hosts and
-//! deployments (`/v1/operator/hosts…`, `/v1/operator/deployments…`).
+//! `POST /v1/operator/tenants/{id}/redact`, `GET /v1/operator/ui/pages`, hosts and deployments
+//! (`/v1/operator/hosts…`, `/v1/operator/deployments…`) and the scopes of backup readers
+//! (`/v1/operator/backup-scopes…`).
 //!
 //! The routes under `/v1/operator/hosts/me/…` are the controller's of a host (`i3cm-start`): they
 //! take the token of the host's account in the operator tenant and nothing else.
@@ -38,12 +39,15 @@ pub fn router(store: Store, secret: Option<String>) -> Router {
         .route("/v1/operator/tenants", get(tenants).post(create_tenant))
         .route("/v1/operator/tenants/{id}/claim", post(reissue_claim))
         .route("/v1/operator/tenants/{id}/development", put(set_development).delete(unset_development))
+        .route("/v1/operator/tenants/{id}/redact", post(redact))
         .route("/v1/operator/ui/pages", get(ui_pages))
         .route("/v1/operator/hosts", get(hosts).post(create_host))
         .route("/v1/operator/hosts/{id}", get(host).patch(patch_host))
         .route("/v1/operator/hosts/{id}/account", post(replace_host_account))
         .route("/v1/operator/deployments", get(deployments).post(create_deployment))
         .route("/v1/operator/deployments/{id}", get(deployment).patch(patch_deployment))
+        .route("/v1/operator/backup-scopes", get(backup_scopes))
+        .route("/v1/operator/backup-scopes/{drone}", get(backup_scope).put(set_backup_scope).delete(end_backup_scope))
         .route("/v1/operator/hosts/me/lock", put(host_lock))
         .route("/v1/operator/hosts/me/desired", get(host_desired))
         .route("/v1/operator/hosts/me/events", get(host_events))
@@ -174,6 +178,48 @@ async fn unset_development(State(st): State<St>, h: HeaderMap, Path(id): Path<St
     caller(&st, &h).await?;
     let id = tenant_id(&id)?;
     Err(i3cm_store::development::one_way().with("tenant", id.to_string()).into())
+}
+
+/// `POST /v1/operator/tenants/{id}/redact` (`{"object", "reason", "attributes"?, "texts"?,
+/// "content"?: {"ticket", "deleteBlob"?, "mediaType"?, "filename"?}, "freezeStructure"?}`): replace
+/// values of an object of the tenant in every version and freeze it, as `i3cm-server redact` does.
+/// The operator tenant's audit names the request before the redaction runs
+/// (`operator.redact_requested`) and its outcome after (`operator.redacted`, or
+/// `operator.redact_refused` with the error id): a redaction that cannot be undone is never left
+/// without a line, and one that failed is not recorded as done. The tenant's own line comes with
+/// the redaction's transaction.
+async fn redact(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let id = tenant_id(&id)?;
+    let mut b = object_body(body, "{\"object\", \"reason\", \"attributes\"?, \"texts\"?, \"content\"?, \"freezeStructure\"?}")?;
+    let confirm = match b.remove("freezeStructure") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(x)) => x,
+        Some(_) => return Err(BaseError::invalid("redact.bad_input", "\"freezeStructure\" is true or false").into()),
+    };
+    let r = i3cm_store::redact::Redaction::parse(&Value::Object(b))?;
+    let target = format!("{id}: {}", r.object);
+    st.store.operator_audit(&c, "operator.redact_requested", &target, None).await?;
+    match st.store.redact(id, &r, confirm, &c.actor()).await {
+        Ok(made) => {
+            // the redaction is in force: a failed line is logged, never turned into an error
+            if let Err(e) =
+                st.store.operator_audit(&c, "operator.redacted", &format!("{target} txn {}", made["redacted"]["txn"]), None).await
+            {
+                tracing::error!(error = %e.description, "the operator tenant's line for a redaction that is in force could not be written");
+            }
+            Ok(Json(made))
+        }
+        Err(e) => {
+            let _ = st.store.operator_audit(&c, "operator.redact_refused", &format!("{target} {}", e.error_id), None).await;
+            Err(e.into())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,6 +356,37 @@ async fn patch_deployment(
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"state\"?, \"host\"?, \"egress\"?, \"recoverAllowed\"?}")?;
     Ok(Json(st.store.operator_patch_deployment(&c, &id, &b).await?))
+}
+
+/// `GET /v1/operator/backup-scopes`: the scopes of the backup readers.
+async fn backup_scopes(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
+    caller(&st, &h).await?;
+    Ok(Json(json!(st.store.operator_backup_scopes().await?)))
+}
+
+/// `GET /v1/operator/backup-scopes/{drone}`.
+async fn backup_scope(State(st): State<St>, h: HeaderMap, Path(drone): Path<String>) -> R<Json<Value>> {
+    caller(&st, &h).await?;
+    Ok(Json(st.store.operator_backup_scope(&drone).await?))
+}
+
+/// `PUT /v1/operator/backup-scopes/{drone}` (`{"tenants": [...]}` or `{"allTenants": true}`):
+/// set the tenants a drone account of the operator tenant with `base:backupReader` reads.
+async fn set_backup_scope(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(drone): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    let b = object_body(body, "{\"tenants\": [<tenant id>, …]} or {\"allTenants\": true}")?;
+    Ok(Json(st.store.operator_set_backup_scope(&c, &drone, Some(&b)).await?))
+}
+
+/// `DELETE /v1/operator/backup-scopes/{drone}`: end the scope; the drone reaches no tenant.
+async fn end_backup_scope(State(st): State<St>, h: HeaderMap, Path(drone): Path<String>) -> R<Json<Value>> {
+    let c = caller(&st, &h).await?;
+    Ok(Json(st.store.operator_set_backup_scope(&c, &drone, None).await?))
 }
 
 /// The controller of a host: the token of the host's account (never a cookie).

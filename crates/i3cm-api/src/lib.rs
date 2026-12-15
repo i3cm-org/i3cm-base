@@ -5,6 +5,7 @@
 pub const REVISION: &str = env!("I3CM_REV");
 
 mod agents;
+pub mod backup;
 pub mod describe;
 pub mod dev;
 mod files;
@@ -61,8 +62,14 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %e, "internal error");
         }
-        let retry = (status == StatusCode::SERVICE_UNAVAILABLE)
-            .then(|| e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS));
+        let retry = match status {
+            StatusCode::SERVICE_UNAVAILABLE => {
+                Some(e.params.get("retryAfter").and_then(Value::as_u64).unwrap_or(i3cm_store::sync_gate::RETRY_AFTER_SECS))
+            }
+            // a limit that says when to try again
+            StatusCode::TOO_MANY_REQUESTS => e.params.get("retryAfter").and_then(Value::as_u64),
+            _ => None,
+        };
         let mut r = (status, Json(e)).into_response();
         if let Some(secs) = retry {
             r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
@@ -258,7 +265,8 @@ struct Mods {
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
-/// operations marked `secretResult`).
+/// operations marked `secretResult`), `redact` (`i3cm-server redact` and
+/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -275,6 +283,7 @@ pub const FEATURES: &[&str] = &[
     "keys-reload",
     "module-agents",
     "operator-tenant",
+    "redact",
     "solo-http",
     "ui-pages",
 ];
@@ -311,17 +320,30 @@ pub fn router_full(store: Store, rt: Option<i3cm_wasm::Runtime>, operator_secret
         .with_state(store.clone())
         .layer(axum::extract::DefaultBodyLimit::max((i3cm_store::wopi::MAX_FILE_BYTES + 1) as usize))
         .layer(axum::middleware::from_fn(wopi::refuse_too_large));
+    let bk = backup::router(store.clone(), operator_secret.clone());
     let ops = operator::router(store.clone(), operator_secret);
     base_router(store.clone())
         .merge(mods)
+        .merge(bk)
         .merge(wopi_files)
         .merge(ops)
+        // An explicit fallback, under the layers below: axum's default one is replaced by the
+        // unlayered default of any router merged in later (the operator routes of the server),
+        // and an unknown path would then answer an empty 404 instead of `request.unknown_path`.
+        // A router merged in later must not bring its own custom fallback (axum panics); call
+        // `reset_fallback` on it first.
+        .fallback(unknown_path)
         .layer(axum::middleware::from_fn_with_state(store, agents::delegated_guard))
         .layer(axum::middleware::from_fn(session::require_request_header))
         .layer(axum::middleware::from_fn(session::solo_guard))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn(localize_hints))
         .layer(axum::middleware::from_fn(hidden_param))
+}
+
+/// A path no route takes: an empty 404 that `json_errors` turns into `request.unknown_path`.
+async fn unknown_path() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 /// Internal header that carries `hidden=true` of the query string to the context of the
@@ -1408,8 +1430,31 @@ async fn ends(
     Ok(resp)
 }
 
-async fn get_content(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(at): Query<At>) -> R<Response> {
+/// `?tenant=` on the content route: the caller's own tenant, or one in the scope of a caller with
+/// the right `backup`.
+#[derive(Deserialize, Default)]
+struct TenantQuery {
+    tenant: Option<String>,
+}
+
+async fn get_content(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(at): Query<At>,
+    Query(tq): Query<TenantQuery>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
+    if let Some(t) = tq.tenant.as_deref() {
+        let not_found = || ApiError::from(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        let t = Uuid::parse_str(t).map_err(|_| not_found())?;
+        if let Some(resp) = backup::content(&s, &h, &r.ctx, id, t, at.at).await? {
+            return Ok(resp);
+        }
+        if t != r.ctx.tenant {
+            return Err(not_found());
+        }
+    }
     let info = s.content_info_at(&r.ctx, id, at.at, at.via()?).await?;
     files::stream(&h, info, true).await
 }
