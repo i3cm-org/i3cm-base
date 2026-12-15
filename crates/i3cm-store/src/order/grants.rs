@@ -45,6 +45,12 @@ fn derived_sql(m: &Model) -> Result<String> {
     ))
 }
 
+/// Compute `room_grant` of `tenant` anew inside the open transaction `c`; returns the rows.
+pub(crate) async fn rebuild_room_grant_on<C: GenericClient>(c: &C, m: &Model, tenant: Uuid) -> Result<u64> {
+    c.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
+    c.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) {}", derived_sql(m)?), &[&tenant]).await.map_err(db)
+}
+
 /// Bring the rows of `room_grant` for the assignments `ids` to their state in this transaction.
 pub(crate) async fn recompute<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, ids: &[Uuid]) -> Result<()> {
     if ids.is_empty() {
@@ -192,6 +198,24 @@ impl Exec<'_> {
                 .with("room", g.room.to_string())
                 .with("reason", why)
         };
+        // `base:backupReader`: only in the operator tenant, at its root, by a person who holds
+        // `base:operator` (the holder, a drone account, is checked when it is linked). Its right
+        // `backup` is no one's own to hand on: the limit of one's own rights does not apply.
+        if g.profile == crate::backup::BACKUP_PROFILE {
+            let reason = if !self.ctx.operator {
+                Some("tenant")
+            } else if g.room != self.ctx.root {
+                Some("root")
+            } else if !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await? {
+                Some("operator")
+            } else {
+                None
+            };
+            return match reason {
+                Some(r) => Err(crate::backup::reserved_error(g.room, r)),
+                None => Ok(()),
+            };
+        }
         // `base:operator`: only in the operator tenant, at its root, by a person who holds it
         if g.profile == crate::operator::OPERATOR_PROFILE && (!self.ctx.operator || g.room != self.ctx.root || !crate::operator::holds_operator(self.tx, self.m, tenant, self.ctx.me()).await?) {
             return Err(crate::operator::reserved_error(&g.profile, g.room));
@@ -241,7 +265,8 @@ impl Exec<'_> {
     }
 
     /// The holder of a new assignment of `base:operator` or `base:agentInviter` is a person account
-    /// (no group, agent, drone or carrier of a module): `grant.reserved` otherwise, for the kernel
+    /// (no group, agent, drone or carrier of a module), that of `base:backupReader` a drone account
+    /// without long-lived tokens: `grant.reserved` (`token.ttl_required`) otherwise, for the kernel
     /// too. The account of a host's controller holds no profile and belongs to no group: an
     /// assignment to it, or a membership of it, is `grant.reserved` too.
     pub(super) async fn check_operator_holder(&self, reference: &str, assignment: Uuid, holder: Uuid, holder_types: &std::collections::BTreeMap<String, bool>) -> Result<()> {
@@ -252,6 +277,13 @@ impl Exec<'_> {
             return Ok(());
         }
         let Some(g) = self.grant_of_any(assignment).await? else { return Ok(()) };
+        // `base:backupReader`: a drone account, without tokens that live longer than 90 days
+        if g.profile == crate::backup::BACKUP_PROFILE {
+            if !self.m.set_is_a(holder_types.keys(), "base:DroneAccount") {
+                return Err(crate::backup::reserved_error(g.room, "holder"));
+            }
+            return crate::backup::check_backup_tokens(self.tx, self.tenant(), holder).await;
+        }
         if g.profile != crate::operator::OPERATOR_PROFILE && g.profile != crate::agents::AGENT_INVITER {
             return Ok(());
         }
@@ -710,8 +742,7 @@ impl Store {
     pub async fn rebuild_room_grant(&self, tenant: Uuid) -> Result<u64> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        tx.execute("DELETE FROM room_grant WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?;
-        let n = tx.execute(&format!("INSERT INTO room_grant (tenant_id, assignment_id, holder, room_id, profile, profile_rooms, read_only) {}", derived_sql(&self.model)?), &[&tenant]).await.map_err(db)?;
+        let n = rebuild_room_grant_on(&*tx, &self.model, tenant).await?;
         tx.commit().await.map_err(db)?;
         Ok(n)
     }

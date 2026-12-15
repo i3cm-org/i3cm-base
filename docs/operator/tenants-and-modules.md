@@ -75,6 +75,8 @@ Exit codes are fixed:
 | 5 | the database is not configured, both `I3CM_DATABASE_URL` and `I3CM_DATABASE_URL_FILE` are set, or the database cannot be reached | `database.not_configured`, `database.unreachable` |
 | 6 | refused: a package without a signature trusted for its name, a package that is both a module and a worker package, a development tenant where the instance does not allow them, switching development mode off or switching the operator tenant, a conflict with the state | `package.untrusted`, `module.untrusted`, `package.ambiguous`, `tenant.development_not_allowed`, `tenant.development_one_way`, `tenant.development_operator`, `upgrade.server_running`, `upgrade.servers_unknown`, `upgrade.running`, `upgrade.modules_not_ready`, `upgrade.not_finished`, `upgrade.module_unresolved` |
 | 7 | `upgrade-012 --apply` or `--finish` ran but did not do everything (a step failed in a tenant, a blob had no file or other bytes, a shared file could not be removed); the report is printed and names it under `incomplete` | |
+| 8 | `restore` restored every tenant, but contents were missing in the directory and are lost ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) | |
+| 9 | `restore` is done, but the `--report` file could not be written (the report was printed) | |
 
 Other errors of the kernel keep their own ids and take the code of their class (not found 4,
 invalid 2, conflict or refusal 6, anything else 1).
@@ -796,6 +798,7 @@ operator session. The routes for people, marked below, are also open to a person
 | `DELETE /v1/operator/registry/{source}` | reset a source: forget its list version, withdraw its entries ([above](#installs-requested-by-tenants)) | yes |
 | `GET /v1/operator/installs` | every tenant's installs, `?state=` to filter ([above](#installs-requested-by-tenants)) | yes |
 | `PATCH /v1/operator/installs/{id}` | `{"confirmRestart": true}`: allow the restart for one install for 24 hours ([above](#installs-requested-by-tenants)) | yes |
+| `GET /v1/operator/backup-scopes`, `PUT`, `DELETE /v1/operator/backup-scopes/{drone}` | the tenants a backup reader reads, as `base:BackupScope` objects of the operator tenant ([tokens-backup-fuse.md](tokens-backup-fuse.md#application-backup)) | yes |
 | `/v1/operator/hosts/me/…` | the controller of a host with its account's token: lock, desired state, report, the bridge ([api.md](../developer/api.md#hosts-deployments-and-the-bridge-for-drone-tokens)) | controller |
 | `PUT /v1/operator/registry/{source}`, `PATCH /v1/operator/installs/{id}` with `state` | the controller writes the catalog and moves installs on ([api.md](../developer/api.md#catalog-and-installs)) | controller |
 | `POST /v1/operator/session` | open an operator session; not with the secret (below) | only |

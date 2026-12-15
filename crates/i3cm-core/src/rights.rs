@@ -33,7 +33,7 @@ impl EffRight {
     pub fn covers(&self, art: Art, type_name: &str) -> bool {
         // write includes read for a granted right only: a block names exactly what it stops (a
         // sealed object stays readable under `block write`)
-        let art_ok = self.arts.contains(&art) || self.arts.contains(&Art::All) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
+        let art_ok = self.arts.contains(&art) || (self.arts.contains(&Art::All) && art != Art::Backup) || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
     }
@@ -58,18 +58,18 @@ pub const STRUCTURAL: &[&str] = &[
     "base:Registered",
     "base:Host",
     "base:Deployment", "base:RegistryEntry", "base:Install",
-    "base:Token", "base:Invitation",
+    "base:Token", "base:Invitation", "base:BackupScope",
     "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
 /// hosts, deployments, catalog entries and installs from their routes; the record of an invited
 /// agent from the invitation route; tokens and invitations from their routes; generators, their
-/// templates and the settings of the tenant from their routes, module code and the scheduler): any
-/// other write is `base.managed`.
+/// templates and the settings of the tenant from their routes, module code and the scheduler; the
+/// scopes of backup readers from the operator routes): any other write is `base.managed`.
 pub const MANAGED: &[&str] = &[
     "base:Module", "base:Profile", "base:Registered", "base:Host", "base:Deployment", "base:RegistryEntry", "base:Install", "base:Delegation", "base:Token", "base:Invitation",
-    "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings",
+    "base:Generator", "base:GeneratorTemplate", "base:TemplateContent", "base:TenantSettings", "base:BackupScope",
 ];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any

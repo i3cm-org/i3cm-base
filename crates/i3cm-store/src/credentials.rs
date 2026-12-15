@@ -117,6 +117,11 @@ impl CredWrite {
         CredWrite { function: "upgrade", ..Self::new(tenant, Uuid::nil()) }
     }
 
+    /// The transaction the write numbered, once it wrote.
+    pub(crate) fn txn(&self) -> Option<i64> {
+        self.txn
+    }
+
     /// The same write recorded under another function name (`txn.function`) when it takes a
     /// transaction of its own.
     pub(crate) fn function(mut self, f: &'static str) -> Self {
@@ -207,6 +212,11 @@ impl CredWrite {
         values.insert("hash".into(), Value::String(hash.to_string()));
         let account: Uuid = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::internal("a token or invitation names its account"))?;
         let kind = if t == TOKEN { HASH_TOKEN } else { HASH_INVITATION };
+        // an account that reads backups only gets tokens that expire within 90 days
+        if t == TOKEN {
+            let expires = values.get("expiresAt").and_then(Value::as_str).and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|d| d.with_timezone(&Utc));
+            crate::backup::check_backup_ttl(c, self.tenant, account, expires).await?;
+        }
         self.create_object(c, m, t, id, values).await?;
         c.execute("INSERT INTO token_hash (hash, tenant_id, kind, object_id, account) VALUES ($1,$2,$3,$4,$5)", &[&hash, &self.tenant, &kind, &id, &account]).await.map_err(db)?;
         Ok(())
@@ -295,8 +305,16 @@ impl CredWrite {
         else {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         };
-        let txn = self.number(c).await?;
         let (from, mut row): (i64, Value) = (cur.get(0), cur.get(1));
+        // a later expiry is held to the same 90 days as a new token of a backup reader
+        if t == TOKEN && changes.contains_key("expiresAt") {
+            let expires = changes.get("expiresAt").and_then(Value::as_str).and_then(|x| DateTime::parse_from_rfc3339(x).ok()).map(|d| d.with_timezone(&Utc));
+            let account = row.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
+            if let Some(account) = account {
+                crate::backup::check_backup_ttl(c, tenant, account, expires).await?;
+            }
+        }
+        let txn = self.number(c).await?;
         if let Some(o) = row.as_object_mut() {
             o.extend(changes);
         }
