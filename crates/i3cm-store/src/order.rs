@@ -24,7 +24,7 @@ pub use grants::assignment_ops;
 pub(crate) use rules::{count_movements, recorded_is_current, Mode as RulesMode};
 pub use rules::{movements_total, rules_hash};
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
-pub(crate) use grants::profile_info;
+pub(crate) use grants::{profile_info, rebuild_room_grant_on};
 
 /// References that stay when their target is deleted: the person who invited an agent stays named
 /// by the agent and its record (`base:Delegation`) after the person is deleted; the kernel settles
@@ -367,6 +367,11 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("hosts and deployments are written through /v1/operator/hosts and /v1/operator/deployments");
     }
+    if t == crate::backup::BACKUP_SCOPE {
+        return BaseError::conflict("base.managed", "only the operator routes write this type")
+            .with("type", t.to_string())
+            .hint("the scopes of backup readers are written through /v1/operator/backup-scopes");
+    }
     if t == crate::installs::INSTALL || t == crate::installs::REGISTRY_ENTRY {
         return BaseError::conflict("base.managed", "only the kernel and the controller of a host write this type")
             .with("type", t.to_string())
@@ -376,6 +381,16 @@ fn managed(t: &str) -> BaseError {
         return BaseError::conflict("base.managed", "only the kernel writes this type")
             .with("type", t.to_string())
             .hint("tokens, devices and invitations are made and revoked through /v1/tokens, /v1/invitations and the device routes");
+    }
+    if t == crate::generators::GENERATOR || t == crate::generators::TEMPLATE || t == crate::generators::TEMPLATE_CONTENT {
+        return BaseError::conflict("base.managed", "only the kernel writes this type")
+            .with("type", t.to_string())
+            .hint("generators and their templates are made and changed through /v1/generators, and by module code through the host function generator");
+    }
+    if t == crate::tenant_settings::SETTINGS {
+        return BaseError::conflict("base.managed", "only the kernel writes this type")
+            .with("type", t.to_string())
+            .hint("the settings of the tenant are changed through PUT /v1/tenant/time-zone, PUT /v1/tenant/search-configs and the development switch");
     }
     BaseError::conflict("base.managed", "only the module sync writes this type").with("type", t.to_string())
 }

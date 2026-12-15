@@ -449,6 +449,9 @@ pub enum Art {
     History,
     /// Hide an object and show it again, and see hidden objects.
     Hide,
+    /// Read the backup of tenants (the routes under `/v1/backup/` and contents named with
+    /// `tenant`); never part of the joker `*`.
+    Backup,
     /// Every art (`*` in a profile): expanded into [`Art::EVERY`] when rights are loaded.
     #[serde(rename = "*")]
     All,
@@ -484,6 +487,7 @@ impl Art {
             Art::Derive => "derive",
             Art::History => "history",
             Art::Hide => "hide",
+            Art::Backup => "backup",
             Art::All => "*",
         }
     }

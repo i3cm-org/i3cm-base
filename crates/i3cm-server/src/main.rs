@@ -166,6 +166,44 @@ enum Cmd {
     },
     /// Move content still held in the database to the data directory (once, after upgrading)
     MigrateBlobs,
+    /// Check and report the migration to 0.12, which the server makes at its start: per tenant
+    /// what is done and what is left, parts whose whole's rights now reach them, writes to frozen
+    /// objects left out, rows that could not be moved, profiles whose assignments act otherwise.
+    /// Without an option it only reads (nothing is written, the schema is not touched); prints
+    /// JSON on stdout and a short summary on stderr
+    #[command(name = "upgrade-012")]
+    Upgrade012 {
+        /// Only read and report (the default)
+        #[arg(long, conflicts_with_all = ["apply", "finish", "accept_dropped"])]
+        check: bool,
+        /// Make the start migration and complete what it leaves out, per tenant and repeatable:
+        /// numbers for transactions written before they were counted (numbers of the others
+        /// move), the history index for old versions, the module sync of tenants not synced yet.
+        /// With every server stopped; take a new full backup afterwards
+        #[arg(long)]
+        apply: bool,
+        /// After --apply, once the instance is ready: link every blob into its tenant's place,
+        /// remove the blob files of the shared layout and the tables one release kept. Cannot be
+        /// undone: only a backup taken before brings them back. With every server stopped and
+        /// the data directory set
+        #[arg(long)]
+        finish: bool,
+        /// The database records no heartbeats (0.11.0): confirm that every server of the
+        /// instance is stopped
+        #[arg(long)]
+        servers_stopped: bool,
+        /// Only this tenant (name)
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Accept for a tenant (name) the profiles the report lists under `dropped` as needing
+        /// acceptance (assignments that give other rights than before); repeatable
+        #[arg(long = "accept-dropped", value_name = "TENANT")]
+        accept_dropped: Vec<String>,
+        /// Go on with --apply although a module active in a tenant is not loaded (it stays out,
+        /// its profiles give nothing until a package without conditions is installed)
+        #[arg(long)]
+        allow_not_loaded: bool,
+    },
     /// Remove a tenant with all data, history, uploads and its unreferenced blobs for good; a
     /// tenant that is not a development tenant needs --confirm <name>
     PurgeTenant {
@@ -232,6 +270,42 @@ enum Cmd {
         /// grace period)
         #[arg(long)]
         files: bool,
+    },
+    /// Restore tenants from a backup directory (tenants.json, changes/<tenant id>/*.ndjson,
+    /// blobs/<aa>/<bb>/<sha256>); prints a report as JSON, exit 1 when a tenant failed, 8 when
+    /// contents were lost, 9 when the --report file could not be written
+    Restore {
+        /// Tenant to restore, by id or name in tenants.json (repeatable; default: every tenant)
+        #[arg(long)]
+        tenant: Vec<String>,
+        /// Restore the tenant OLD (id or name) under the name NEW with a new id (repeatable)
+        #[arg(long = "as", value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// The backup directory
+        #[arg(long)]
+        from: PathBuf,
+        /// Restore up to this seq only (later purges are listed, not applied)
+        #[arg(long)]
+        until: Option<i64>,
+        /// rows (every row, the tenant usable), contents (the files), or all
+        #[arg(long, default_value = "all")]
+        phase: String,
+        /// Write the report (the JSON printed, with the hashes of missing contents) to this
+        /// file as well, mode 0600
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// With --phase contents: the last contents run; afterwards contents still missing are
+        /// lost (content.lost) instead of pending
+        #[arg(long)]
+        complete: bool,
+        /// The export the waiting tenants came from, when --from is a replacement directory
+        /// whose export.json names another id
+        #[arg(long)]
+        export_id: Option<uuid::Uuid>,
+        /// Revoke every token and open invitation of the restored tenants, not only those of
+        /// backup readers (phases rows and all)
+        #[arg(long)]
+        revoke_credentials: bool,
     },
     /// Print the public key upload tokens are checked with (hex, Ed25519)
     UploadKey,
@@ -583,6 +657,14 @@ mod exit {
     /// Refused: a package without a trusted signature, a setting of the instance that does not
     /// allow it, a conflict with the state.
     pub const REFUSED: i32 = 6;
+    /// `upgrade-012 --apply` or `--finish` ran but did not do everything: a step failed in a
+    /// tenant, a blob had no file or other bytes, a shared file could not be removed (the report
+    /// is printed and says what).
+    pub const INCOMPLETE: i32 = 7;
+    /// `restore`: done, but contents were missing in the directory and are lost.
+    pub const RESTORE_LOST: i32 = 8;
+    /// `restore`: done, but the `--report` file could not be written (the report was printed).
+    pub const RESTORE_REPORT: i32 = 9;
 
     /// A failure with its exit code and error id, made by the command itself.
     #[derive(Debug)]
@@ -703,6 +785,7 @@ async fn run(cli: Cli) -> Result<()> {
             if unsigned {
                 tracing::warn!("I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance");
             }
+            i3cm_api::backup::downloads_limit().map_err(|e| anyhow::anyhow!("{}", e.description))?;
             if i3cm_api::session::dev_http() {
                 tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
             }
@@ -759,6 +842,8 @@ async fn run(cli: Cli) -> Result<()> {
             })?;
             let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
             let server_trust = i3cm_server::install::Trust::from_env(&[])?;
+            // not while `upgrade-012` writes (checked again once this instance is recorded)
+            i3cm_store::upgrade::refuse_while_running(&db()?).await.map_err(be)?;
             let store = match &cli.modules_dir {
                 Some(dir) => with_data(i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?, &data_dir)?,
                 None => with_data(connect_with(&db()?, &catalog, None, pool).await?, &data_dir)?,
@@ -936,6 +1021,59 @@ async fn run(cli: Cli) -> Result<()> {
             let r = store.gc_blobs(t, files).await.map_err(be)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
+        Cmd::Restore { tenant, rename, from, until, phase, report, complete, export_id, revoke_credentials } => {
+            let usage = |d: String| be(i3cm_core::BaseError::invalid("restore.option_invalid", d));
+            let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| usage("--phase: rows, contents or all".into()))?;
+            let mut renames = vec![];
+            for r in rename {
+                let (old, new) = r.split_once('=').filter(|(o, n)| !o.is_empty() && !n.is_empty()).ok_or_else(|| usage(format!("--as {r}: give OLD=NEW")))?;
+                renames.push((old.to_string(), new.to_string()));
+            }
+            let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
+            if let Some(d) = &cli.data_dir {
+                store = with_data(store, d)?;
+            }
+            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id, revoke_credentials };
+            let r = store.restore(&opt).await.map_err(be)?;
+            // the report first: a failure to write the file must not hide what was restored
+            let mut shown = r.clone();
+            for t in shown["tenants"].as_array_mut().into_iter().flatten() {
+                for p in t["contents"]["problems"].as_array_mut().into_iter().flatten() {
+                    p.as_object_mut().map(|o| o.remove("sha256"));
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&shown)?);
+            // who can act in each restored tenant, to compare with what is expected
+            for t in r["tenants"].as_array().into_iter().flatten().filter(|t| t.get("access").is_some()) {
+                let a = &t["access"];
+                let n = |p: &str| a[p].as_array().map_or(0, Vec::len);
+                eprintln!(
+                    "restored {} ({}): {} usable tokens; base:operator {}, base:admin {}, base:backupReader {} holders; tokens revoked: {}",
+                    t["as"]["name"].as_str().or(t["tenant"].as_str()).unwrap_or("?"),
+                    t["as"]["id"].as_str().or(t["id"].as_str()).unwrap_or("?"),
+                    a["usableTokens"],
+                    n("base:operator"),
+                    n("base:admin"),
+                    n("base:backupReader"),
+                    t["tokens"]["revoked"]
+                );
+            }
+            // the hashes of missing contents only in the report file, readable by its owner only
+            if let Some(p) = report
+                && let Err(e) = write_private(&p, &format!("{}\n", serde_json::to_string_pretty(&r)?))
+            {
+                eprintln!("--report {}: {e}", p.display());
+                std::process::exit(exit::RESTORE_REPORT);
+            }
+            // 1: a tenant failed; 7: contents were lost (not in the directory); 8: the report
+            // file could not be written
+            if r["failed"].as_u64().unwrap_or(0) > 0 {
+                std::process::exit(exit::OTHER);
+            }
+            if r["lost"].as_i64().unwrap_or(0) > 0 {
+                std::process::exit(exit::RESTORE_LOST);
+            }
+        }
         Cmd::UploadKey => {
             let store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 2).await?;
             let k = store.upload_public_key().map_err(be)?;
@@ -944,6 +1082,10 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("{}", hex::encode(k));
             }
+        }
+        Cmd::Upgrade012 { check: _, apply, finish, servers_stopped, tenant, accept_dropped, allow_not_loaded } => {
+            let url = db()?;
+            upgrade_012(&url, &catalog, cli.modules_dir.as_deref(), cli.data_dir.as_deref(), Upgrade { apply, finish, servers_stopped, tenant, accept_dropped, allow_not_loaded }).await?;
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
@@ -1178,6 +1320,181 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// What `upgrade-012` is asked to do besides reading.
+struct Upgrade {
+    apply: bool,
+    finish: bool,
+    servers_stopped: bool,
+    tenant: Option<String>,
+    accept_dropped: Vec<String>,
+    allow_not_loaded: bool,
+}
+
+/// `upgrade-012`: read first (a connection of its own, read-only); only `--apply`, `--finish` and
+/// `--accept-dropped` take the upgrade lock and open the store, which makes the start migration.
+/// Exit code 0 for a check (readiness is `ready` in the JSON) and for a writing run that did
+/// everything; `exit::INCOMPLETE` (7) after printing the report when a step failed in a tenant,
+/// a blob had no file or other bytes, or a shared file could not be removed.
+async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&std::path::Path>, data_dir: Option<&std::path::Path>, u: Upgrade) -> Result<()> {
+    use i3cm_store::upgrade;
+    if u.finish && u.tenant.is_some() {
+        return Err(exit::fail(exit::USAGE, "usage", "--finish works on the whole instance: leave out --tenant"));
+    }
+    if u.finish && data_dir.is_none() {
+        return Err(exit::fail(exit::USAGE, upgrade::NO_DATA_DIR, "--finish needs the data directory of the instance: set I3CM_DATA_DIR (or --data-dir)"));
+    }
+    let writes = u.apply || u.finish || !u.accept_dropped.is_empty();
+    // held until the end: a server does not start meanwhile, a second run is refused
+    let _lock = if writes { Some(upgrade::lock(url).await.map_err(be)?) } else { None };
+    let trust = i3cm_server::install::Trust::from_env(&[])?;
+    let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
+    // as the start does: the image's mandatory modules into the modules directory (not when only
+    // reading: the check reads the directory as it is)
+    if writes && let (Some(dir), Some(b)) = (modules_dir, &bundled) {
+        i3cm_server::install::ensure_writable(dir)?;
+        for line in i3cm_server::install::sync_bundled(b, dir)? {
+            eprintln!("bundled modules: {line}");
+        }
+    }
+    let model = match modules_dir {
+        Some(dir) => i3cm_server::serving_model(url, catalog, dir, bundled.as_deref(), &trust).await?,
+        None => i3cm_server::install::load_model(catalog, None)?,
+    };
+    let scope = upgrade::Scope { tenant: u.tenant.clone() };
+    let mut report = upgrade::check(url, &model, data_dir, &scope).await.map_err(be)?;
+    let mut incomplete: Vec<String> = vec![];
+    if writes {
+        // refused before anything is written
+        match report["servingInstances"].as_i64() {
+            Some(n) if n > 0 => {
+                eprintln!("{}", upgrade::summary(&report));
+                return Err(exit::fail(exit::REFUSED, upgrade::SERVER_RUNNING, "a server of this database is running: stop every server of the instance first"));
+            }
+            None if !u.servers_stopped => {
+                eprintln!("{}", upgrade::summary(&report));
+                return Err(exit::fail(
+                    exit::REFUSED,
+                    upgrade::SERVERS_UNKNOWN,
+                    "this database records no heartbeats (0.11.0), so running servers cannot be seen: stop every server of the instance, then repeat with --servers-stopped",
+                ));
+            }
+            _ => {}
+        }
+        let blocking: Vec<String> = report["modules"]["notLoaded"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["activeIn"].as_array().is_some_and(|a| !a.is_empty()))
+            .map(|m| format!("{} ({}, active in {})", m["module"].as_str().unwrap_or(""), m["errorId"].as_str().unwrap_or(""), m["activeIn"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()))
+            .collect();
+        if (u.apply || u.finish) && !blocking.is_empty() && !u.allow_not_loaded {
+            eprintln!("{}", upgrade::summary(&report));
+            return Err(exit::fail(
+                exit::REFUSED,
+                upgrade::MODULES_NOT_READY,
+                format!("modules active in a tenant are not loaded: {}; install packages without conditions first, or go on with --allow-not-loaded", blocking.join("; ")),
+            ));
+        }
+        let mut store = i3cm_server::connect_model(url, model, 8).await?;
+        if let Some(d) = data_dir {
+            store = with_data(store, d)?;
+        }
+        let who = format!("cli:{}", cli_user(std::env::var("USER").ok().as_deref()));
+        let mut accepted = serde_json::Map::new();
+        for name in &u.accept_dropped {
+            let list = store.upgrade_accept(name, &who).await.map_err(be)?;
+            let t = store.tenant_by_name(name).await.map_err(be)?;
+            let profiles: Vec<&str> = list.iter().filter_map(|d| d["profile"].as_str()).collect();
+            cli_audit(&store, Some(t), "upgrade-012 accept-dropped", &profiles.join(","), None).await;
+            if list.is_empty() {
+                eprintln!("accepted in {name}: nothing (no profile needs acceptance)");
+            }
+            for d in &list {
+                eprintln!(
+                    "accepted in {name}: {} ({}, {} assignment(s){}, after the sync: {})",
+                    d["profile"].as_str().unwrap_or(""),
+                    d["reason"].as_str().unwrap_or(""),
+                    d["assignments"],
+                    if d["blocks"] == serde_json::json!(true) { ", it blocked" } else { "" },
+                    d["afterSync"].as_str().unwrap_or("")
+                );
+            }
+            accepted.insert(name.clone(), serde_json::json!(list));
+        }
+        let mut applied = serde_json::Value::Null;
+        let mut finished = serde_json::Value::Null;
+        if u.apply || u.finish {
+            // module code, so that the syncs run the modules' lifecycle hooks
+            let _rt = match modules_dir {
+                Some(d) => Some(i3cm_server::runtime(&store, d)?),
+                None => None,
+            };
+            applied = store.upgrade_apply(&scope, &|line| eprintln!("{line}")).await.map_err(be)?;
+            for n in applied["failed"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                incomplete.push(format!("tenant {n}: a step failed"));
+            }
+            if applied["generators"].get("error").is_some() {
+                incomplete.push("the move of the generators failed".into());
+            }
+        }
+        report = upgrade::check(url, &store.model, data_dir, &scope).await.map_err(be)?;
+        if u.finish && incomplete.is_empty() {
+            finished = match store.upgrade_finish(&report).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", upgrade::summary(&report));
+                    return Err(be(e));
+                }
+            };
+            cli_audit(&store, None, "upgrade-012 finish", "instance", None).await;
+            if finished.get("stopped").is_some() {
+                incomplete.push("blobs without a file or with other bytes: nothing removed".into());
+            }
+            if finished["blobs"]["removeErrors"].as_array().is_some_and(|e| !e.is_empty()) {
+                incomplete.push("shared blob files that could not be removed".into());
+            }
+            report = upgrade::check(url, &store.model, data_dir, &scope).await.map_err(be)?;
+        } else if u.finish {
+            incomplete.push("--finish not run".into());
+        }
+        if let Some(per) = applied.get("tenants").and_then(|t| t.as_object()) {
+            for t in report["tenants"].as_array_mut().into_iter().flatten() {
+                if let Some(a) = t["tenant"].as_str().and_then(|n| per.get(n)) {
+                    t["applied"] = a.clone();
+                }
+            }
+        }
+        report["mode"] = serde_json::json!(if u.finish { "finish" } else if u.apply { "apply" } else { "accept" });
+        if !applied.is_null() {
+            report["applySeconds"] = applied["seconds"].clone();
+            report["generatorMove"] = applied["generators"].clone();
+            let objects = report["objects"].as_f64().unwrap_or(0.0);
+            let secs = applied["seconds"].as_f64().unwrap_or(0.0);
+            if objects > 0.0 {
+                report["secondsPerMillionObjects"] = serde_json::json!(secs / objects * 1_000_000.0);
+            }
+        }
+        if !accepted.is_empty() {
+            report["accepted"] = serde_json::Value::Object(accepted);
+        }
+        if !finished.is_null() {
+            report["finished"] = finished;
+        }
+        if !incomplete.is_empty() {
+            report["incomplete"] = serde_json::json!(incomplete);
+        }
+    }
+    eprintln!("{}", upgrade::summary(&report));
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !incomplete.is_empty() {
+        eprintln!("upgrade-012: not complete: {}", incomplete.join("; "));
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(exit::INCOMPLETE);
+    }
+    Ok(())
+}
+
 /// Log what module syncs changed, noticed and could not do.
 fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
     for s in all {
@@ -1191,6 +1508,25 @@ fn log_syncs(all: &[i3cm_store::tenant::ModuleSync]) {
             tracing::error!(tenant = %s.tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed; the module stays blocked (module.upgrade_pending), repeated at the next start or by `POST /v1/operator/modules/sync`");
         }
     }
+}
+
+/// Write a file only its owner can read (mode 0600), replacing an earlier one.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
 }
 
 #[cfg(test)]

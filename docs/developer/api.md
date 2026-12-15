@@ -58,7 +58,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
-| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device or invitation write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device, invitation, generator or tenant-settings write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
+| wait of a change to a generator for a run of it in progress (`RUNNING_WAIT_SECS`) | 5 s | a run holds its generator until it commits | 409 `generator.running` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
 | objects per lock request (`MAX_LOCK_OBJECTS`) | 100 (parts not counted) | | `lock.objects` |
 | rows of a group tab in one export (`MAX_GROUP_TAB_ROWS`) | 20,000 | an export reads every row | `aspect.tab_too_large` |
@@ -78,6 +79,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | time of a worker preview (`PREVIEW_TIMEOUT`) | 10 s (as module code) | long runs belong in a drone | `worker.timeout` |
 | locked objects per account (`MAX_LOCKS_PER_ACCOUNT`) | 1000 (parts not counted) | protects from forgotten locks | `lock.too_many` |
 | locked objects per account with their parts (`MAX_LOCKED_ROWS_PER_ACCOUNT`) | 100 000 | bounds parts, which the limit above leaves out | `lock.too_many` |
+| rows of one `changes` answer of a backup reader (`maxRows`, `MAX_ROWS`) | 1 to 100,000, default 10,000; whole transactions, so an answer may exceed it by the rest of its last transaction | bounds one answer | `backup.max_rows_invalid` |
+| contents a backup reader downloads at the same time, and `changes` answers it reads at the same time, each counted on its own (operator: `I3CM_BACKUP_DOWNLOADS`) | 8 per account and server process | a backup does not take the server's bandwidth or its database connections | 429 `backup.too_many` with `Retry-After` (`params.what`: `contents` or `changes`) |
 | WOPI session pass (`PASS_TTL_SECS`) | 10 hours | WOPI practice | 401 `wopi.session_expired` |
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
@@ -405,6 +408,12 @@ Errors: `worker.unknown`, `worker.busy`, `worker.changed` (package replaced sinc
 
 A generator runs, after a recurrence rule, an operation of a module or the cloning of its
 templates, in the identity it was made for, with that identity's rights at the time of each run.
+Generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`, see
+[types](types.md#generators-and-the-settings-of-the-tenant)) that only the kernel writes and no
+profile reads: these routes are the way to them, and every change and every run is a version with
+a commit number. A change through these routes waits at most 5 seconds for a run of the generator
+in progress (`409 generator.running`), and like any write of the tenant it can answer
+`409 tenant.busy` or `409 order.retry`; repeat the request.
 
 * **Origin decides who changes it**, not rights: `user` (an own routine) only its user, `tenant`
   only tenant administrators (accounts that may grant rights at the root room), `module` only its
@@ -420,34 +429,47 @@ templates, in the identity it was made for, with that identity's rights at the t
 * Rules (UTC): `FREQ=MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY` with `INTERVAL`, `BYDAY` (daily,
   weekly), `BYMONTHDAY` (monthly), `BYHOUR`, `BYMINUTE`; intervals count from 1970-01-01, weeks from
   Monday. Other parts are refused (`generator.bad_rrule`). A new or resumed generator first runs at
-  the next occurrence; missed occurrences are not made up, each occurrence runs exactly once even
-  with several main containers.
+  the next occurrence; missed occurrences are not made up (an occurrence still waiting when the
+  next one is due gives way to it), each occurrence runs exactly once even with several main
+  containers.
 * **Templates** (`"target": {"clone": true, "room": "<room id>"}`): `POST
   /v1/generators/{id}/templates {"types": {"ns:Type": {attributes}}, "texts": {"ns:text": "..."},
   "content": {"from": "<object id>"}, "links": [{"reference": "ns:Type.end", "to": "<id>"}]}`, `PUT`
-  and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: it is
-  no object and appears in no aspect, list, search, `grep`, FUSE view or export; required attributes
-  may be empty until a run. A run creates one object per template in the room, with the texts, the
-  same content (no copy of the file) and the links to objects outside the templates; hooks run as
-  for any order. `rules` at the generator set attributes per run: `{"due": "P3D"}` (an ISO
-  duration added to the run's date, for dates and date-times) or `{"title": "Closing {month}"}`
-  (`{date}`, `{month}`, `{year}`, `{run}`); a key `ns:Type.attr` limits a rule to one type.
+  and `DELETE /v1/generators/{id}/templates/{tid}`. A template belongs to its generator only: no
+  profile reads it, so it appears in no aspect, list, search, `grep`, FUSE view or export; required
+  attributes may be empty until a run. The object named in `content.from` must be readable by the
+  caller and by the account the generator runs as (`template.source_unreadable` otherwise). A run
+  creates one object per template in the room, with the texts, the content that object has at the
+  time of the run (no copy of the file) and the links to objects outside the templates; hooks run
+  as for any order. If that object has no content then, the run fails with `content.none`; if it
+  was deleted, with `template.source_gone`; if the generator's account can no longer read it, with
+  `rights.denied`. Each counts as a failure: after three in a row the generator rests. `rules` at
+  the generator set attributes per run: `{"due": "P3D"}` (an ISO duration added to the run's date,
+  for dates and date-times) or `{"title": "Closing {month}"}` (`{date}`, `{month}`, `{year}`,
+  `{run}`); a key `ns:Type.attr` limits a rule to one type.
 * `GET /v1/generators/{id}/preview[?count=5]` shows what the generator will do without writing:
   `next` (the next occurrences, at most 20), `run` (the number of the next run) and, for a
   generator that clones, `ops`: the operations of the next run with the rules applied (or
-  `{"error": …}` if the templates cannot be cloned). Rights are checked at the run, as its account.
+  `{"error": …}` if the templates cannot be cloned), with the rights of the account the generator
+  runs as, as the run will be.
 * `GET /v1/generators` lists what the caller may change or resume, `GET /v1/generators/{id}` adds
-  the templates, the last runs (`due`, `result`, `error`, `created`) and the open notice; `PATCH`
-  changes `name`, `rrule`, `target`, `rules` (never origin or identity); `DELETE` removes the
-  generator with its templates and log.
+  the templates (`content` with the current `sha256`, `mediaType`, `size` and `filename` of the
+  object named in `from`, for a caller who may read that object; otherwise, and when it has no
+  content, `from` alone), the last 100 runs (`due`, `doneAt`, `result`, `error`, `created`: the
+  clones' ids by their local names or `{"result": …}` with the operation's answer; read from the
+  generator's versions) and the open notice; `PATCH` changes `name`, `rrule`, `target`, `rules`
+  (never origin or identity); `DELETE` deletes the generator with its templates (a last version of
+  each, marked deleted).
 * **Errors**: a failed run is logged; the generator keeps one notice (`GET
   /v1/generators/notices`: own user generators, and for tenant administrators the tenant and module
   generators), updated by later failures; after three failures in a row it rests until `POST
   /v1/generators/{id}/resume` (rule, target and identity unchanged). A generator whose account is
   deactivated or deleted rests at its next run: user generators without a notice, the others with
   one for the tenant administrators. A run that meets a passing conflict (`lock.held`,
-  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) is logged with the result
-  `conflict` and does not count toward rest; the next occurrence tries again. Occurrences of a
+  `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) writes nothing and counts
+  nothing: the occurrence stays open, and a later scheduler pass runs it while it is still the due
+  one. A tenant administrator does not see the runs and failures of other users' generators.
+  Occurrences of a
   module that is not installed or not active in the tenant are logged as `skipped` (not run, not
   counted, no notice) until it is back; a user generator whose module went missing therefore
   stays silent: its log shows it.
@@ -574,7 +596,7 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   per request; a `Range` header that is not a single `bytes=` range is ignored and the whole content
   is sent (as HTTP allows), an unsatisfiable one gives 416.
 * Bytes are kept per tenant; the same content in two tenants is stored twice. Content no row names
-  any more (no object, buffer, template or valid ticket) is removed by the collector after a grace
+  any more (no object, buffer or valid ticket) is removed by the collector after a grace
   period (see the operator documentation, `gc-blobs`). An autosave buffer past its time is removed
   as well, and its content with it.
 
@@ -605,15 +627,15 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
-| `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
+| `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
-| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited |
+| `PUT /v1/tenant/time-zone` | `{"timeZone": "Europe/Berlin" \| null}`: the zone `today()` is the calendar day of (tenant administrators; others get `rights.denied`, an unknown name `tenant.bad_time_zone`); in force from the next query, audited; a version of the tenant's `base:TenantSettings` |
 | `GET /v1/search?q=` | full-text search over the objects the caller may read, see [Full-text search](#full-text-search) |
-| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search) |
+| `PUT /v1/tenant/search-configs` | `{"configs": ["simple", "german_compound"] \| null}`: the text search configurations of the tenant (tenant administrators; others get `rights.denied`); the index of the tenant is rebuilt with them, see [Full-text search](#full-text-search); a version of the tenant's `base:TenantSettings` |
 | `POST /v1/qr` | a QR code as SVG for a text or a SEPA credit transfer (EPC QR code, GiroCode), see [QR codes](#qr-codes) |
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
@@ -651,6 +673,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
 | `POST /v1/tools/{tool}`, `POST /v1/tools/exec` | the Unix tools on the data, see [tools.md](tools.md) |
+| `GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes` | backup readers only, see [Backup readers](#backup-readers) |
 
 ### Functions of a node
 
@@ -1433,8 +1456,9 @@ read.
   belongs to, so event-driven workers see it again.
 * A tenant without hidden objects pays nothing: neither lists nor reads by id ask, until an object
   is hidden. While it has hidden objects, a read by id asks once more, and a list builds the set
-  of hidden objects (parts of hidden wholes included) once per query and probes it as a hash per
-  row.
+  of hidden objects (parts of hidden wholes included) and probes it as a hash per row, once for
+  each branch of the query (a search has one per branch and configuration). The set is held in
+  memory, not limited by `work_mem`: roughly 300 bytes per hidden object and branch.
 
 ### Derived texts
 
@@ -1975,6 +1999,112 @@ the image sets them.
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database
 (exit 1 on an error).
 
+## Backup readers
+
+A backup reader is a drone account of the operator tenant with the profile `base:backupReader`.
+The profile carries the right `backup` on the root room of the operator tenant; the right counts
+only at the three routes below and gives nothing else (no `read`, no `write`). The joker `*` does
+not include it, and only the profile itself gives it: a module profile naming the art `backup`, or
+one that includes `base:backupReader`, gives nothing. The operator secret is refused at `GET /v1/backup/tenants`
+and its `changes` like any caller without the right (`403 backup.right_required`); at the content
+route it is no token of a tenant (the ordinary authentication error). A drone may hold other profiles beside it; they act as usual.
+
+The profile is assigned only in the operator tenant, at its root, by a person who holds
+`base:operator`, to a drone account (`404 grant.reserved`, `params.reason`: `tenant`, `root`,
+`operator`, `holder`), and only while every token of the drone expires within 90 days
+(`409 token.ttl_required`); every token issued for it later must do the same, the bridge's
+included (its tokens live 90 days), so a deployment's drone renews like any other.
+
+Which tenants a reader reads is its scope: an object `base:BackupScope` of the operator tenant
+with the drone, a list of tenant ids or `allTenants`. The operator sets it through
+`/v1/operator/backup-scopes` ([Operator surface](#operator-surface),
+[tokens-backup-fuse.md](../operator/tokens-backup-fuse.md#application-backup)); without a scope a
+reader reads nothing. Every request checks the token, the right and the scope again, so a revoked
+token, a deactivated drone, an ended assignment or an ended scope stops the next request. A
+running answer (the rows of `changes`, a content) checks the same before it sends a piece once 60
+seconds have passed since its last check, also when the piece itself took longer to come, and
+breaks off instead of sending it once one of them no longer holds (`changes` then lacks its end
+line): nothing leaves more than 60 seconds after the last check that passed. Minus and `block`
+rights on the art `backup` have no effect: end the assignment or the scope instead.
+
+| Call | Answer |
+|---|---|
+| `GET /v1/backup/tenants` | `{"tenants": [{"id", "name", "rootRoom", "createdAt", "development", "developmentSince", "operator", "timeZone", "seq", "lastSeqAt", "lifeId", "contentsPending"?}]}`: the tenants of the scope with their highest transaction number `seq` and its commit time `lastSeqAt`. `lifeId` is a UUID set anew when the tenant is created and at every restore: a reader that sees it change starts the tenant's chain anew. `contentsPending: true` while a restored tenant waits for its contents (absent otherwise). Tenants removed for good appear as `{"id", "name", "purged": true, "purgedAt"}`, once each, and not while a tenant restored under the same id lives |
+| `GET /v1/backup/tenants/{id}/changes?after=&maxRows=` | the rows of the transactions after `after` (default 0), as NDJSON (`application/x-ndjson`), followed by an end line |
+| `GET /v1/objects/{id}/content?tenant={tenant}&at={version}` | a content the rows name, also of a deleted object not yet removed for good |
+
+
+Errors: `403 backup.right_required` without the right, `404 backup.tenant_unknown` for a tenant
+outside the scope, `400 backup.after_invalid` for an `after` that is no number or lies beyond the
+tenant's highest `seq`, `400 backup.max_rows_invalid`, `429 backup.too_many` for a download beyond the
+limit (see [Limits](#limits)).
+
+### The rows of `changes`
+
+Each transaction of the tenant has a gapless number `seq`, starting at 1. An answer holds whole
+transactions in ascending order; it ends after the transaction that reached `maxRows`. A single
+transaction larger than `maxRows` still comes whole (the format has no way to continue within a
+transaction); the server streams it and never holds more than a small chunk of it in memory. The
+last line is `{"end": true, "seq": <last seq in the answer, or after>, "more": <true when more follow>}`;
+continue with `after` set to that `seq`. A line without `end` belongs to one transaction:
+
+- **head**, first line of a transaction: `{"seq": 7, "txn": {"id", "seq", "at", "account", "onBehalfOf", "module", "function", "tool", "tokenId", "tokenLabel", "audit": [...]}}`
+  (every column of the transaction, in camel case).
+  `onBehalfOf` names the person an agent acted for (null otherwise). `audit` holds the audit
+  lines of the transaction with every column of an audit line (`seq`, `depth`, `identity`,
+  `onBehalfOf`, `action`, `target`, …).
+- **row**: `{"seq": 7, "table": "t_f_file", "op": "opened", "row": {...}}`, with `op`:
+  - `object`: the object was created (`table` is `object`);
+  - `opened`: a version row begins (`validFrom` is this transaction); also index rows such as
+    `object_change`;
+  - `closed`: a version row ends (`validTo` is this transaction); `row` holds only its key;
+  - `state`: the row as it is now, in the transaction that wrote it last: the tenant's module
+    records (`module_*`). Tokens and invitations are objects (`base:Token`, `base:Invitation`,
+    with `hash`, a one-way hash of the secret) and come as their versions. A row that a later transaction writes again moves to that
+    transaction, so reading the same range again can give other `state` rows or none; a restore
+    keeps the last one of each key;
+  - `purged`: an object or tenant was removed for good (`table` is `purge_log`); its rows are no
+    longer served, and a restore removes the rows of earlier transactions;
+  - `redacted`: values of an object were replaced in place (`table` is `purge_log`, `row.kind` is
+    `redact`). `row.target` is the object's id; `row.summary.values` names per table the columns
+    (camel case) and the values that replace those of every earlier version of the object, for
+    example `{"t_f_file": {"title": "xxx"}, "content": {"sha256": "…", "size": 19}}`. A restore
+    applies them; a replaced content then names its replacement. This version of the kernel does
+    not write redactions yet.
+
+Examples, one per kind (shortened):
+
+```json
+{"seq": 7, "txn": {"id": 1042, "seq": 7, "at": "2026-12-07T10:00:00Z", "account": "…", "onBehalfOf": null, "module": null, "function": null, "tool": null, "audit": []}}
+{"seq": 7, "table": "object", "op": "object", "row": {"id": "…", "createdBy": "…", "createdAt": "…", "createdTxn": 1042}}
+{"seq": 7, "table": "t_f_file", "op": "opened", "row": {"objectId": "…", "title": "second", "validFrom": 1042, "validTo": null}}
+{"seq": 7, "table": "t_f_file", "op": "closed", "row": {"objectId": "…", "validFrom": 1017}}
+{"seq": 7, "table": "content", "op": "opened", "row": {"objectId": "…", "sha256": "…", "mediaType": "text/plain", "size": 19, "filename": "a.txt", "validFrom": 1042, "validTo": null}, "download": "/v1/objects/…/content?at=1042&tenant=…"}
+{"seq": 7, "table": "module_version", "op": "state", "row": {"name": "f", "version": "1.2.0", "txn": 1042}}
+{"seq": 9, "table": "purge_log", "op": "purged", "row": {"kind": "object", "target": "…", "who": "…", "at": "…", "summary": {"ids": ["…"]}, "txn": 1077}}
+{"seq": 9, "table": "purge_log", "op": "redacted", "row": {"kind": "redact", "target": "…", "summary": {"values": {"t_f_file": {"title": "xxx"}}}, "txn": 1077}}
+```
+
+Columns are named in camel case (`objectId`, `validFrom`); numbers keep every digit. Rows of a
+transaction come in a fixed order: by table in the order of the backup's table list (type and
+reference tables by name), then by key, `closed` before `opened`. A `content` row that opens carries `"download"`: the path of its bytes
+(`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`.
+Reading writes nothing.
+
+### A restored tenant waiting for its contents
+
+A tenant restored with `i3cm-server restore --phase rows` works at once, but its contents come
+later (`--phase contents`). Until the last contents run, a content not yet in place answers
+`GET /v1/objects/{id}/content` (and every other way to read a content) with
+`503 content.not_restored` and `Retry-After` (seconds; also `params.retryAfter`): the contents
+are loaded after the rows have been restored; repeat later. After the last run, a content that was
+not in the backup answers `404 content.lost`; the hashes of such contents are in the report file
+of the restore, not in the answer. Uploading the file again does not bring the old version back:
+the loss ends when the object is redacted with a replacement content or removed for good
+(`purge-object`). A content missing without such a record is a fault of the file store and is
+logged as an error. Both answers only to callers who may read the object; others get
+`object.not_found` as for any object they cannot read.
+
 ## Operator surface
 
 Separate from tenant tokens and off by default: with `I3CM_OPERATOR_TOKEN` (at least 32
@@ -1982,7 +2112,7 @@ characters) and a modules directory, the server also offers the operator calls,
 authenticated with that secret: the registry's entries and installing from it
 (`GET /v1/operator/registry`, `POST /v1/operator/modules/install`), the module sync of tenants
 (state, a forced sync and its result), removing one object for good, removing unreferenced
-blobs and the modules' operator pages (`GET /v1/operator/ui/pages`). The table of all calls is in
+blobs, the modules' operator pages (`GET /v1/operator/ui/pages`) and the scope of backup readers. The table of all calls is in
 [the operator documentation](../operator/tenants-and-modules.md#the-operator-surface-over-http);
 installing is also described in [modules.md](modules.md).
 
@@ -2007,6 +2137,10 @@ These routes take a person holding `base:operator`, and the operator secret wher
 | `DELETE /v1/operator/tenants/{id}/development` | always 409 `tenant.development_one_way` (404 `tenant.not_found` for an id that is not a UUID) |
 | `POST /v1/operator/tenants/{id}/redact` | `{"object", "reason", "attributes"?, "texts"?, "content"?, "freezeStructure"?}`: redact an object of the tenant ([Redaction](#redaction)). The operator tenant's audit has `operator.redact_requested` before it runs and `operator.redacted` or `operator.redact_refused` (with the error id) after; the tenant's line comes with the redaction |
 | `GET /v1/operator/ui/pages` | the modules' operator pages (above) |
+| `GET /v1/operator/backup-scopes` | the scopes of the backup readers: `[{"id", "drone", "tenants", "allTenants", "since"}]` (`since`: the transaction of the operator tenant that set it) ([Backup readers](#backup-readers)) |
+| `GET /v1/operator/backup-scopes/{drone}` | one scope (404 `backup.no_scope` without one) |
+| `PUT /v1/operator/backup-scopes/{drone}` | `{"tenants": [<tenant id>, …]}` or `{"allTenants": true}`: set the scope of a drone account of the operator tenant; answers `id`, `drone`, `scope`, `granted`, `ended` (the tenants gained and lost), `warnings`? (an audit line a tenant could not take). 400 `backup.bad_scope`, 400 `backup.not_a_drone`, 404 `backup.tenant_unknown` |
+| `DELETE /v1/operator/backup-scopes/{drone}` | end the scope (the object stays, without tenants); 404 `backup.no_scope` when there is none |
 
 * **Credentials.** `Authorization: Bearer` with an operator session, or with the person's own token
   issued on the command line or by a request made with such a token. The device cookie is never

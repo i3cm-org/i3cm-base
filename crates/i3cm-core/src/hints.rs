@@ -6,7 +6,7 @@
 
 /// Errors raised only by the operator's command line (`i3cm-server …`); their hints speak of
 /// commands, all others of requests and the user interface.
-pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists", "redact.bad_input", "redact.no_data_dir", "redact.reason_required", "redact.who_required", "redact.required", "redact.unknown_attribute", "redact.invalid_value", "redact.freeze_structure"];
+pub const OPERATOR: &[&str] = &["catalog.duplicate_reference", "catalog.duplicate_type", "catalog.format", "catalog.parse", "config.bad_value", "i18n.duplicate", "i18n.lang", "i18n.parse", "purge.not_confirmed", "purge.room_in_use", "purge.carrier_in_use", "module.not_installed", "module.no_sources", "module.development_only", "repair.not_a_room_end", "repair.reason_required", "repair.bad_room", "operator.exists", "upgrade.no_database", "upgrade.server_running", "upgrade.servers_unknown", "upgrade.running", "upgrade.not_finished", "upgrade.module_unresolved", "upgrade.no_data_dir", "upgrade.modules_not_ready", "restore.bad_input", "restore.export_missing", "restore.gap", "restore.module_missing", "restore.module_older", "restore.no_data_dir", "restore.not_pending", "restore.option_invalid", "restore.rows_conflict", "restore.tenant_exists", "restore.tenant_ambiguous", "restore.tenant_unknown", "restore.unknown_column", "restore.unknown_table", "restore.until_invalid", "redact.bad_input", "redact.no_data_dir", "redact.reason_required", "redact.who_required", "redact.required", "redact.unknown_attribute", "redact.invalid_value", "redact.freeze_structure"];
 
 /// The table: error id → next step.
 pub const HINTS: &[(&str, &str)] = &[
@@ -80,6 +80,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("create.no_rooms", "give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}"),
     ("create.one_room", "create a room or an assignment with room, in one room"),
     ("create.room_and_same_rooms", "give either room or sameRoomsAs"),
+    ("database.schema_busy", "try again when the servers of the database are idle, or stop them for the upgrade"),
     ("defaultView.bad_definition", "write @defaultView({ icon: \"file.svg\", iconRule: { attr, map }, views: [\"ns:aspect\"], provider: \"op\" }) with iconRule, views and provider optional"),
     ("defaultView.icon_rule", "name an enumeration of the type or a supertype in iconRule.attr, and only its values as keys of map"),
     ("defaultView.icon_weight", "give @iconWeight a whole number from 0 to 1000"),
@@ -116,6 +117,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("generator.identity_inactive", "reactivate the account, or delete the generator"),
     ("generator.no_templates", "add a template with POST /v1/generators/{id}/templates"),
     ("generator.not_found", "list the generators you may change with GET /v1/generators"),
+    ("generator.running", "repeat the request when the run is done"),
     ("generator.origin", "this generator belongs to its origin (module, tenant or user); only it changes it"),
     ("generator.tenant_limit", "delete a generator the tenant no longer needs, or ask the operator to raise the limit"),
     ("generator.too_frequent", "use FREQ=HOURLY or a coarser rule"),
@@ -366,6 +368,14 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.bad_assign", "write assign as person, account or data"),
     ("color.bad_start", "write color as { start: n } with an integer n from 0"),
     ("profile.unknown", "assign a profile of an active module; GET /v1/catalog lists them"),
+    ("upgrade.no_database", "point I3CM_DATABASE_URL at the database of the instance to upgrade"),
+    ("upgrade.server_running", "stop every server of the instance, then run upgrade-012 again (a server stopped without shutting down counts until its heartbeat is older than its I3CM_INSTANCE_ALIVE)"),
+    ("upgrade.servers_unknown", "the database records no heartbeats: stop every server of the instance yourself, then repeat with --servers-stopped"),
+    ("upgrade.running", "upgrade-012 is writing to this database: wait for it to end, then start the server or the next run"),
+    ("upgrade.not_finished", "run upgrade-012 and read notReady: --apply for pending tenants, --accept-dropped <tenant> for dropped profiles, empty the tables of unmoved rows, find the missing blobs"),
+    ("upgrade.module_unresolved", "install a version of the named module that loads, or deactivate or remove it in the tenant; --accept-dropped does not clear this"),
+    ("upgrade.no_data_dir", "set I3CM_DATA_DIR (or --data-dir) to the data directory of the instance"),
+    ("upgrade.modules_not_ready", "install a version of the module that loads (see modules.notLoaded), or run with --allow-not-loaded"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
     ("purge.room_in_use", "purge the objects inside the room, not the root room or a module room"),
     ("purge.carrier_in_use", "carriers belong to their module; remove the module from the tenant instead"),
@@ -439,6 +449,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("template.bad", "a template is {\"types\": {...}, \"texts\": {...}, \"content\": {\"from\": id}, \"links\": [...]}"),
     ("template.no_clone", "set the generator's target to {\"clone\": true, \"room\": \"<room id>\"}"),
     ("template.not_found", "list the generator's templates with GET /v1/generators/{id}"),
+    ("template.source_gone", "replace the template with one that takes its content from another object (PUT /v1/generators/{id}/templates/{tid})"),
+    ("template.source_unreadable", "give the generator's account read access to that object, or take the content from another one"),
     ("tenant.busy", "repeat the request in a moment"),
     ("tenant.development_not_allowed", "the operator allows development tenants on the instance with I3CM_ALLOW_DEVELOPMENT=true and a restart"),
     ("tenant.development_not_confirmed", "repeat with the tenant's name as confirmation: the switch to development mode cannot be undone"),
@@ -524,6 +536,32 @@ pub const HINTS: &[(&str, &str)] = &[
     ("wopi.session_expired", "open the document again"),
     ("wopi.view_only", "open the document for editing (mode `edit`)"),
     ("write.unchanged", "nothing to write: the values are already set"),
+    ("backup.after_invalid", "repeat with after set to 0 or to the seq of the last end line you received"),
+    ("backup.bad_scope", "send {\"tenants\": [<tenant id>, ...]} or {\"allTenants\": true}"),
+    ("backup.max_rows_invalid", "set maxRows between 1 and 100000, or leave it out for 10000"),
+    ("backup.no_scope", "this drone has no backup scope to end; set one first"),
+    ("backup.not_a_drone", "give the backup scope to a drone account of the operator tenant"),
+    ("backup.right_required", "use the token of a drone account of the operator tenant with the profile base:backupReader"),
+    ("backup.tenant_unknown", "use a tenant id that GET /v1/backup/tenants lists"),
+    ("backup.too_many", "wait until one of your running downloads or changes answers ends (Retry-After), then repeat"),
+    ("content.lost", "this version of the content is gone; an administrator ends the loss by redacting the object with a replacement content or removing it for good"),
+    ("content.not_restored", "repeat later: the contents are loaded after the rows of the tenant have been restored"),
+    ("token.ttl_required", "issue tokens of this account with a lifetime of at most 90 days"),
+    ("restore.bad_input", "check the directory: tenants.json, changes/<tenant id>/*.ndjson and blobs/ as the backup wrote them"),
+    ("restore.export_missing", "restore from a directory a backup reader wrote: it has export.json with an exportId"),
+    ("restore.gap", "fetch the missing transactions into the directory, or restore with --until before the gap"),
+    ("restore.module_missing", "install the module on this instance first, then repeat the restore"),
+    ("restore.module_older", "install the module in the recorded version or a newer one, then repeat the restore"),
+    ("restore.no_data_dir", "set I3CM_DATA_DIR to the data directory of the instance"),
+    ("restore.not_pending", "check --tenant and --as, and give --export-id when the directory replaces the one the rows came from"),
+    ("restore.option_invalid", "--export-id and --complete belong to --phase contents, --until to --phase rows or all; --as names a tenant once"),
+    ("restore.rows_conflict", "the instance holds rows with the same ids or token secrets: restore under another name with --as OLD=NEW"),
+    ("restore.tenant_ambiguous", "name the tenant by its id"),
+    ("restore.tenant_exists", "restore under another name with --as OLD=NEW, or purge the existing tenant first"),
+    ("restore.tenant_unknown", "name a tenant by the id or name it has in tenants.json"),
+    ("restore.unknown_column", "upgrade this instance or install the module version the backup was taken with"),
+    ("restore.unknown_table", "upgrade this instance or install the modules the backup was taken with"),
+    ("restore.until_invalid", "give --until between 1 and the last seq in the directory, for one tenant named with --tenant"),
 ];
 
 /// The table's hint for an error id.

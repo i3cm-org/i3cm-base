@@ -913,7 +913,25 @@ pub async fn install(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, key
 }
 
 /// Install a package: verify, check the merged catalog, create tables (one transaction), place files.
+/// A schema statement that does not get its table lock in time (a running server holds it) ends
+/// the transaction; the whole install is tried again after a pause without locks, at most
+/// `ATTEMPTS` times in all, then it fails with `database.schema_busy` and installs nothing.
 pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<Installed> {
+    use i3cm_store::schema_ensure::{is_retryable, ATTEMPTS};
+    let mut attempt = 1;
+    loop {
+        match Box::pin(install_once(db_url, base, dir, pkg_path, trust)).await {
+            Err(e) if attempt < ATTEMPTS && e.downcast_ref::<i3cm_core::BaseError>().is_some_and(is_retryable) => {
+                tracing::warn!(attempt, of = ATTEMPTS, error = %e, "the install waited too long for a table lock; trying again");
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
+                attempt += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<Installed> {
     let pkg = std::fs::read(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
     let sig_path = PathBuf::from(format!("{}.sig", pkg_path.display()));
     let sig = match std::fs::read_to_string(&sig_path) {
@@ -943,13 +961,36 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(&part, &[&cat]) {
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
     }
+    // the catalog as it was installed before, to take over a database an earlier version set up
+    let before = Model::new(cat.clone()).ok();
     add_part(&mut cat, part.clone());
     let model = Model::new(cat).map_err(|e| anyhow::anyhow!("catalog check failed: {}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
     // tables of the new catalog in one transaction (PostgreSQL DDL is transactional)
     let (mut client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls).await?;
     tokio::spawn(conn);
     let tx = client.transaction().await?;
-    tx.batch_execute(i3cm_store::schema::SYSTEM).await?;
+    // only statements not applied before run (see `i3cm_store::schema_ensure`): on a current
+    // schema the install runs no DDL, so it neither waits for nor deadlocks with a running server.
+    // When some are due, the advisory lock of migrations is taken before this transaction reads
+    // any other table.
+    use i3cm_store::schema_ensure::{self as ensure, Mode};
+    let be = anyhow::Error::new;
+    let system = i3cm_store::schema::statements(i3cm_store::schema::SYSTEM);
+    let ddl = i3cm_store::schema::catalog_ddl(&model);
+    let all: Vec<String> = system.iter().chain(&ddl).cloned().collect();
+    if ensure::due(&tx, &all).await.map_err(be)? {
+        ensure::lock_xact(&tx).await.map_err(be)?;
+        // a database set up by an earlier version for the catalog installed so far is taken over
+        // as it is: then only the new module's statements run
+        if let Some(before) = &before {
+            let old_ddl = i3cm_store::schema::catalog_ddl(before);
+            let old: Vec<String> = system.iter().chain(&old_ddl).cloned().collect();
+            if ensure::due(&tx, &old).await.map_err(be)? {
+                ensure::adopt(&tx, &ensure::whole_hash(i3cm_store::schema::SYSTEM, &old_ddl), &old).await.map_err(be)?;
+            }
+        }
+    }
+    Box::pin(ensure::ensure(&tx, &system, Mode::Transaction)).await.map_err(be)?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
     let version = pkg_path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&format!("{module}-"))).and_then(|f| f.strip_suffix(".tar.gz")).unwrap_or("0.0.0").to_string();
@@ -972,10 +1013,7 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
             );
         }
     }
-    let ddl = i3cm_store::schema::catalog_ddl(&model);
-    for stmt in &ddl {
-        tx.batch_execute(stmt).await?;
-    }
+    Box::pin(ensure::ensure(&tx, &ddl, Mode::Transaction)).await.map_err(be)?;
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],
