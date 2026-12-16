@@ -415,6 +415,11 @@ async fn seq_of(store: &Store, tenant: Uuid) -> i64 {
     store.client().await.unwrap().query_one("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0)
 }
 
+/// The number in its tenant of a transaction (its id as an order answers it).
+async fn seq_of_txn(store: &Store, tenant: Uuid, txn: i64) -> i64 {
+    store.client().await.unwrap().query_one("SELECT seq FROM txn WHERE tenant_id=$1 AND id=$2", &[&tenant, &txn]).await.unwrap().get(0)
+}
+
 fn opts(dir: &Path, tenants: &[&str], renames: &[(&str, &str)], until: Option<i64>, phase: Phase) -> RestoreOptions {
     RestoreOptions {
         from: dir.to_path_buf(),
@@ -1067,17 +1072,18 @@ async fn a_large_transaction_streams_whole() {
     let (src, base) = served(&urls().0).await;
     let t = tenant(&src, &base).await;
     let (_d, token) = reader(&src, &base, &[t.id]).await;
-    let before = seq_of(&src, t.id).await;
-    // one transaction with several thousand rows
+    // one transaction with several thousand rows, then a small one; other tests may write
+    // transactions of their own into every tenant in between (an audit line for a scope that
+    // takes in all tenants), so the transactions under test are named by their numbers
     let mut o = Order::new();
     for i in 0..1200 {
         o.create(&format!("f{i}"), None, json!({"f:File": {"title": format!("file {i}")}}));
     }
-    t.admin.order(&o).await.unwrap();
-    let big = seq_of(&src, t.id).await;
+    let big = seq_of_txn(&src, t.id, t.admin.order(&o).await.unwrap().txn).await;
     let mut o = Order::new();
     o.create("after", None, json!({"f:File": {"title": "after"}}));
-    t.admin.order(&o).await.unwrap();
+    let next = seq_of_txn(&src, t.id, t.admin.order(&o).await.unwrap().txn).await;
+    let before = big - 1;
     let http = reqwest::Client::new();
     // maxRows far below the size of the transaction: the transaction comes whole, then the end
     let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=5", t.id), &token)
@@ -1095,7 +1101,8 @@ async fn a_large_transaction_streams_whole() {
     assert!(rows.len() > 5000, "{}", rows.len());
     assert!(rows.iter().all(|r| r["seq"] == big));
     assert_eq!(rows.iter().filter(|r| r["table"] == "object").count(), 1200);
-    // the same rows as from an answer without a small limit, in the same order
+    // the same rows as from an answer without a small limit, in the same order, which goes on
+    // with the next transactions
     let all = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=100000", t.id), &token)
         .send()
         .await
@@ -1105,14 +1112,29 @@ async fn a_large_transaction_streams_whole() {
         .unwrap();
     let all: Vec<Value> = all.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(&all[..rows.len()], rows);
-    assert_eq!(all.last().unwrap()["seq"], big + 1);
-    // and they restore
+    assert!(all[rows.len()]["seq"].as_i64().unwrap() > big, "{}", all[rows.len()]);
+    assert!(all.iter().any(|r| r["seq"] == next && r["table"] == "object"), "the small transaction follows");
+    // and the answer reaches the end of the tenant's transactions
+    let end = all.last().unwrap();
+    assert!(end["end"] == true && end["more"] != true && end["seq"].as_i64().unwrap() >= next, "{end}");
+    // and they restore, compared up to the last transaction the directory holds
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 3).await;
+    let last = walk(&dir.join("changes").join(t.id.to_string()))
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap()["seq"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .max()
+        .unwrap();
+    assert!(last >= next, "{last} {next}");
     let (dst, _dbase) = served(&urls().1).await;
     let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
     assert_eq!(r["failed"], 0, "{r:#}");
-    let last = seq_of(&src, t.id).await;
     assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
 }
 
