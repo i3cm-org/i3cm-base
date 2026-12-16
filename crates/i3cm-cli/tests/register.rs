@@ -41,7 +41,12 @@ fn register_without_a_token_writes_server_and_tenant_and_ignores_the_directory()
     std::fs::write(r.join(".gitignore"), "target/").unwrap();
     std::fs::create_dir_all(r.join("i3cm/types")).unwrap();
     // from below the repository root, with -C
-    let out = env.run("i3cm", &["-C", s(&r), "-C", "i3cm/types", "studio", "register", "--server", &format!("{}/", env.url), "--tenant", "dev"], &[], None);
+    let out = env.run(
+        "i3cm",
+        &["-C", s(&r), "-C", "i3cm/types", "studio", "register", "--server", &format!("{}/", env.url), "--tenant", "dev"],
+        &[],
+        None,
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let f = std::fs::read_to_string(r.join(".i3cm/studio.toml")).unwrap();
     assert!(f.contains(&format!("server = \"{}\"", env.url)) && f.contains("tenant = \"dev\"") && !f.contains("token ="), "{f}");
@@ -68,18 +73,33 @@ fn register_checks_and_stores_the_token_per_server_and_tenant() {
 
     // not a development tenant: refused, nothing written
     let r = repo(&env, "p");
-    let out = env.run("i3cm", &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", &prod, "--token-file", s(&prod_token)], &[], None);
+    let out = env.run(
+        "i3cm",
+        &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", &prod, "--token-file", s(&prod_token)],
+        &[],
+        None,
+    );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(err(&out).contains("not a development tenant"), "{out:?}");
     assert!(!r.join(".i3cm").exists() && !r.join(".gitignore").exists());
     // a token of another tenant than the one named: refused
-    let out = env.run("i3cm", &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", "other", "--token-file", s(&dev_token)], &[], None);
+    let out = env.run(
+        "i3cm",
+        &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", "other", "--token-file", s(&dev_token)],
+        &[],
+        None,
+    );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(err(&out).contains(&format!("belongs to tenant {dev}")), "{out:?}");
     assert!(!r.join(".i3cm").exists());
 
     let r = repo(&env, "d");
-    let out = env.run("i3cm", &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", &dev, "--token-file", s(&dev_token)], &[], None);
+    let out = env.run(
+        "i3cm",
+        &["-C", s(&r), "studio", "register", "--server", &env.url, "--tenant", &dev, "--token-file", s(&dev_token)],
+        &[],
+        None,
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let tf = env.home.join("config/i3cm/tokens").join(host(&env.url)).join(&dev);
     assert_eq!(std::fs::read_to_string(&tf).unwrap(), std::fs::read_to_string(&dev_token).unwrap());

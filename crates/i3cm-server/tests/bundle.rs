@@ -4,9 +4,9 @@
 //! named by `I3CM_TEST_BUNDLE`. They fetch nothing themselves and are ignored by default; run them
 //! with `I3CM_TEST_BUNDLE=<dir> cargo test -p i3cm-server --test bundle -- --ignored`.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -56,7 +56,14 @@ fn bundle() -> PathBuf {
 /// The kernel catalog, as the image builds it.
 fn kernel() -> PathBuf {
     let out = std::env::temp_dir().join(format!("i3cm-bundle-kernel-{}.json", std::process::id()));
-    let st = Command::new("node").arg(root().join("tools/typecat/typecat.mjs")).arg(root().join("types")).arg("--out").arg(&out).stdout(std::process::Stdio::null()).status().unwrap();
+    let st = Command::new("node")
+        .arg(root().join("tools/typecat/typecat.mjs"))
+        .arg(root().join("types"))
+        .arg("--out")
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
     assert!(st.success());
     out
 }
@@ -137,7 +144,12 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
         let c = store.client().await.unwrap();
         let version = |t: uuid::Uuid, m: &'static str| {
             let c = &c;
-            async move { c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&t, &m]).await.unwrap().and_then(|r| r.get::<_, Option<String>>(0)) }
+            async move {
+                c.query_opt("SELECT version FROM module_version WHERE tenant_id=$1 AND name=$2", &[&t, &m])
+                    .await
+                    .unwrap()
+                    .and_then(|r| r.get::<_, Option<String>>(0))
+            }
         };
         let package = |m: &str| store.model.catalog.modules.iter().find(|x| x.name == m).and_then(|x| x.version.clone());
         assert!(package("dms").is_some() && package("mail").is_some(), "the packages name their versions");
@@ -152,7 +164,15 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
             }
         }
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let docs: Value = http.get(format!("http://{addr}/v1/types/dms:Document/objects")).bearer_auth(old.token.to_string()).send().await.unwrap().json().await.unwrap();
+        let docs: Value = http
+            .get(format!("http://{addr}/v1/types/dms:Document/objects"))
+            .bearer_auth(old.token.to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(docs.as_array().is_some_and(|a| a.len() == 1), "the document of the copied dms is kept: {docs}");
         for token in [new.token.to_string(), old.token.to_string()] {
             order(addr, token.clone(), "Minutes").await;

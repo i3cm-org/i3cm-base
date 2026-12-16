@@ -3,8 +3,8 @@
 //! with a running server. A due schema change fails fast against a busy server and runs when it is
 //! idle; a database an earlier version set up is taken over without DDL.
 
-use i3cm_server::install::{install_with, Trust};
 use i3cm_server::EmbeddedDb;
+use i3cm_server::install::{Trust, install_with};
 use i3cm_store::schema_ensure::{self as ensure, Mode};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -169,7 +169,8 @@ fn opening_and_installing_on_a_current_schema_take_no_lock_beside_the_index_buil
         assert_eq!(waits, 0, "opening a current schema waits for no lock");
         // and installs a module: only its new tables are made
         let (url, c2, m2, p2) = (db.clone(), cat.clone(), mods.clone(), pkg.clone());
-        let (r, waits) = beside_build(&db, async move { install_with(&url, &c2, &m2, &p2, &dev()).await.map_err(|e| format!("{e:#}")) }).await;
+        let (r, waits) =
+            beside_build(&db, async move { install_with(&url, &c2, &m2, &p2, &dev()).await.map_err(|e| format!("{e:#}")) }).await;
         assert!(!r.unwrap().unchanged);
         assert_eq!(waits, 0, "installing a module waits for no lock");
         // the install recorded its statements: opening with the module runs nothing
@@ -251,8 +252,15 @@ fn failed_superseded_and_left_out_statements() {
         let c = raw_client(&db).await;
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let cr = &c;
-        let recorded = move |stmt: &'static str| async move { cr.query_one("SELECT EXISTS (SELECT 1 FROM schema_state WHERE hash=$1)", &[&ensure::hash(stmt)]).await.unwrap().get::<_, bool>(0) };
-        let index = move |name: &'static str| async move { cr.query_one("SELECT to_regclass($1) IS NOT NULL", &[&name]).await.unwrap().get::<_, bool>(0) };
+        let recorded = move |stmt: &'static str| async move {
+            cr.query_one("SELECT EXISTS (SELECT 1 FROM schema_state WHERE hash=$1)", &[&ensure::hash(stmt)])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        };
+        let index = move |name: &'static str| async move {
+            cr.query_one("SELECT to_regclass($1) IS NOT NULL", &[&name]).await.unwrap().get::<_, bool>(0)
+        };
         // a statement that fails is not recorded; the ones before it are
         let e = ensure::ensure(&c, &s(&["CREATE TABLE t_ok (x int);", "SELECT 1/0;"]), Mode::Locked).await.unwrap_err();
         assert!(e.description.contains("division by zero"), "{e:?}");
@@ -270,7 +278,8 @@ fn failed_superseded_and_left_out_statements() {
         assert!(recorded("CREATE INDEX IF NOT EXISTS ix_a ON t_ok (x) WHERE x > 0;").await);
         // an index left out by an exception handler is not recorded, and made once it can be
         c.batch_execute("CREATE TABLE t_dup (x int); INSERT INTO t_dup VALUES (1), (1);").await.unwrap();
-        const GUARDED: &str = "DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS config_one_t ON t_dup (x); EXCEPTION WHEN unique_violation THEN NULL; END $$";
+        const GUARDED: &str =
+            "DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS config_one_t ON t_dup (x); EXCEPTION WHEN unique_violation THEN NULL; END $$";
         assert_eq!(ensure::ensure(&c, &s(&[GUARDED]), Mode::Locked).await.unwrap(), 1);
         assert!(!index("config_one_t").await && !recorded(GUARDED).await);
         c.batch_execute("DELETE FROM t_dup; INSERT INTO t_dup VALUES (1);").await.unwrap();
@@ -302,10 +311,13 @@ fn a_due_change_fails_fast_against_the_index_build_and_runs_when_it_is_idle() {
             cr.execute("DELETE FROM schema_state WHERE hash=$1", &[hr]).await.unwrap();
         };
         let column = move || async move {
-            cr.query_one("SELECT count(*) FROM information_schema.columns WHERE table_name='search_state' AND column_name='last_error'", &[])
-                .await
-                .unwrap()
-                .get::<_, i64>(0)
+            cr.query_one(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name='search_state' AND column_name='last_error'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
                 == 1
         };
         let busy = |e: &anyhow::Error| e.downcast_ref::<i3cm_core::BaseError>().map(|b| b.error_id.clone());

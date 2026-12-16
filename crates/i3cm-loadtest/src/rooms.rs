@@ -16,9 +16,9 @@
 //!   queries), the parts cases, `GET /v1/ui/pages` (0.12 on), the write cases with the split of
 //!   the time per order into the database and the rest; one JSON line appended to `--out`.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use i3cm_client::{Client, Order};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -267,7 +267,12 @@ fn id(v: &Value) -> Option<String> {
 }
 
 /// Walks a keyset-paged list to page `pages.max()`, noting the `after` of each wanted page.
-async fn cursors(c: &Client, path: &str, extra: &[(&str, &str)], pages: &[usize]) -> Result<(BTreeMap<usize, Option<String>>, BTreeMap<usize, usize>)> {
+async fn cursors(
+    c: &Client,
+    path: &str,
+    extra: &[(&str, &str)],
+    pages: &[usize],
+) -> Result<(BTreeMap<usize, Option<String>>, BTreeMap<usize, usize>)> {
     let mut out = BTreeMap::new();
     let mut rows = BTreeMap::new();
     let mut after: Option<String> = None;
@@ -303,7 +308,14 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     let per_case = move |c: usize| items_total / size.cases + usize::from(c < items_total % size.cases);
     // one note on every NOTE_EVERY-th item of each case
     let notes_total: usize = (0..size.cases).map(|c| per_case(c).div_ceil(NOTE_EVERY)).sum();
-    println!("building {} ({} cases, {} rooms, {items_total} items, {notes_total} notes, {} users), kernel {}", size.name, size.cases, size.rooms(), size.users, env!("CARGO_PKG_VERSION"));
+    println!(
+        "building {} ({} cases, {} rooms, {items_total} items, {notes_total} notes, {} users), kernel {}",
+        size.name,
+        size.cases,
+        size.rooms(),
+        size.users,
+        env!("CARGO_PKG_VERSION")
+    );
 
     // users: 0 is the member of 3 cases, 1 the member of 200, the others share the cases
     let t = Instant::now();
@@ -446,10 +458,11 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     // at a time, so two orders never link the same case
     let t = Instant::now();
     let wanted: std::collections::BTreeSet<usize> = r3.iter().chain(r200.iter().take(3)).copied().chain(0..3.min(size.cases)).collect();
-    let kept: Arc<Mutex<BTreeMap<usize, (Vec<(Uuid, usize)>, Vec<Uuid>)>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let kept: Arc<Mutex<BTreeMap<usize, Kept>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let done = Arc::new(AtomicUsize::new(0));
     {
-        let (a, cs, cr, kept, wanted, done) = (admin.clone(), Arc::new(cases.clone()), Arc::new(case_rooms.clone()), kept.clone(), Arc::new(wanted), done.clone());
+        let (a, cs, cr, kept, wanted, done) =
+            (admin.clone(), Arc::new(cases.clone()), Arc::new(case_rooms.clone()), kept.clone(), Arc::new(wanted), done.clone());
         parallel(size.cases, 16, move |c| {
             let (a, cs, cr, kept, wanted, done) = (a.clone(), cs.clone(), cr.clone(), kept.clone(), wanted.clone(), done.clone());
             async move {
@@ -518,7 +531,13 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
         ("member3", users[0], r3.clone(), admin.create_token(users[0]).await?),
         ("member200", users[1], r200.clone(), admin.create_token(users[1]).await?),
     ] {
-        let mut r = Reader { token, account, cases: if name == "admin" { vec![] } else { rcases.clone() }, home_case: cases[rcases[0]], ..Default::default() };
+        let mut r = Reader {
+            token,
+            account,
+            cases: if name == "admin" { vec![] } else { rcases.clone() },
+            home_case: cases[rcases[0]],
+            ..Default::default()
+        };
         for c in rcases.iter().take(3) {
             r.rooms.extend(case_rooms[*c]);
             let base = r.rooms.len() - ROOMS_PER_CASE;
@@ -538,7 +557,13 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
             r.list_after.insert(format!("aspect_p{p}"), cur[&p].clone());
             r.rows.insert(format!("aspect_p{p}"), rows[&p]);
         }
-        println!("  reader {name}: {} cases, {} items and {} notes kept, list rows {:?}", r.cases.len(), r.items.len(), r.notes.len(), r.rows);
+        println!(
+            "  reader {name}: {} cases, {} items and {} notes kept, list rows {:?}",
+            r.cases.len(),
+            r.items.len(),
+            r.notes.len(),
+            r.rows
+        );
         readers.insert(name.to_string(), r);
     }
     let mut counts = BTreeMap::new();
@@ -548,13 +573,24 @@ pub async fn build(admin: &Client, store: &i3cm_server::i3cm_store::Store, size:
     counts.insert("notes".into(), notes_total);
     counts.insert("users".into(), size.users);
     counts.insert("memberships".into(), pairs.len());
-    Ok(State { kernel: env!("CARGO_PKG_VERSION").into(), size: size.name.into(), tenant: tenant.into(), aspect, counts, readers, build_seconds: t_all.elapsed().as_secs_f64() })
+    Ok(State {
+        kernel: env!("CARGO_PKG_VERSION").into(),
+        size: size.name.into(),
+        tenant: tenant.into(),
+        aspect,
+        counts,
+        readers,
+        build_seconds: t_all.elapsed().as_secs_f64(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
 // measuring
 
 /// What one read or write case does once.
+/// What the build keeps of a case: its items with their room, and its notes.
+type Kept = (Vec<(Uuid, usize)>, Vec<Uuid>);
+
 type Op = Arc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>> + Send + Sync>;
 
 fn op<F, Fut>(f: F) -> Op
@@ -595,12 +631,20 @@ fn pct(v: &mut [Duration], p: f64) -> f64 {
 async fn db_time(store: &i3cm_server::i3cm_store::Store) -> Result<(f64, i64, String)> {
     let db = store.client().await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let filter = "dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' AND query NOT LIKE '%pg_sleep%'";
-    let row = db.query_one(&format!("SELECT COALESCE(sum(total_exec_time), 0)::float8, COALESCE(sum(calls), 0)::int8 FROM pg_stat_statements WHERE {filter}"), &[]).await?;
+    let row = db
+        .query_one(
+            &format!(
+                "SELECT COALESCE(sum(total_exec_time), 0)::float8, COALESCE(sum(calls), 0)::int8 FROM pg_stat_statements WHERE {filter}"
+            ),
+            &[],
+        )
+        .await?;
     let (ms, calls): (f64, i64) = (row.get(0), row.get(1));
     let top = db
         .query(&format!("SELECT left(regexp_replace(query, '\\s+', ' ', 'g'), 300), round(total_exec_time::numeric / greatest(calls, 1), 3)::float8, calls FROM pg_stat_statements WHERE {filter} ORDER BY total_exec_time DESC LIMIT 1"), &[])
         .await?;
-    let top = top.first().map(|r| format!("{} ms x {}: {}", r.get::<_, f64>(1), r.get::<_, i64>(2), r.get::<_, String>(0))).unwrap_or_default();
+    let top =
+        top.first().map(|r| format!("{} ms x {}: {}", r.get::<_, f64>(1), r.get::<_, i64>(2), r.get::<_, String>(0))).unwrap_or_default();
     Ok((ms, calls, top))
 }
 
@@ -619,7 +663,12 @@ async fn run_case(key: &str, f: Op, o: &Opts, store: &i3cm_server::i3cm_store::S
             op(move |i| {
                 let (inner, store) = (inner.clone(), store.clone());
                 async move {
-                    store.client().await.map_err(|e| anyhow::anyhow!("{e}"))?.batch_execute(&format!("SELECT pg_sleep({})", ms / 1000.0)).await?;
+                    store
+                        .client()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .batch_execute(&format!("SELECT pg_sleep({})", ms / 1000.0))
+                        .await?;
                     inner(i).await
                 }
             })
@@ -685,7 +734,11 @@ async fn run_case(key: &str, f: Op, o: &Opts, store: &i3cm_server::i3cm_store::S
             let n = v.len().max(1);
             let mean = v.iter().map(|d| d.as_secs_f64() * 1e3).sum::<f64>() / n as f64;
             let (p50, p95, p99) = (pct(&mut v, 0.5), pct(&mut v, 0.95), pct(&mut v, 0.99));
-            println!("  {key:<34} p50 {p50:>8.2}  p95 {p95:>8.2}  p99 {p99:>8.2} ms  rows {:>4}  db {:>6.2} ms/req  err {errors}", rows.load(Ordering::Relaxed), db_ms / n as f64);
+            println!(
+                "  {key:<34} p50 {p50:>8.2}  p95 {p95:>8.2}  p99 {p99:>8.2} ms  rows {:>4}  db {:>6.2} ms/req  err {errors}",
+                rows.load(Ordering::Relaxed),
+                db_ms / n as f64
+            );
             out = json!({"p50_ms": p50, "p95_ms": p95, "p99_ms": p99, "mean_ms": mean, "per_s": n as f64 / secs, "n": n, "cut_by_budget": n + errors < count, "errors": errors,
                 "rows": rows.load(Ordering::Relaxed), "db_ms_per_req": db_ms / n as f64, "db_calls_per_req": calls as f64 / n as f64, "top_statement": top});
             if let Some(ms) = sleep {
@@ -732,7 +785,15 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
         let r = st.readers.get(n).with_context(|| format!("reader {n} missing in the state"))?.clone();
         Ok((Client::new(base, &r.token), r))
     };
-    println!("measuring {} on kernel {} (state built with {}), {} requests after {} with {} clients", st.size, env!("CARGO_PKG_VERSION"), st.kernel, o.requests, o.warmup, o.conc);
+    println!(
+        "measuring {} on kernel {} (state built with {}), {} requests after {} with {} clients",
+        st.size,
+        env!("CARGO_PKG_VERSION"),
+        st.kernel,
+        o.requests,
+        o.warmup,
+        o.conc
+    );
     for name in ["admin", "member3", "member200"] {
         let (c, r) = reader(name)?;
         let item = r.items.first().context("reader without items")?.0;
@@ -751,9 +812,30 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
             ("list_p1", get_op(&c, "/types/bench:Item/objects".into(), paged("100", &r.list_after["list_p1"]))),
             ("list_p10", get_op(&c, "/types/bench:Item/objects".into(), paged("100", &r.list_after["list_p10"]))),
             ("list_p100", get_op(&c, "/types/bench:Item/objects".into(), paged("100", &r.list_after["list_p100"]))),
-            ("list_where", get_op(&c, "/types/bench:Item/objects".into(), vec![("where".into(), "status = 'open'".into()), ("limit".into(), "100".into())])),
-            ("aspect_p1", get_op(&c, format!("/aspects/{a}/children"), [vec![("node".to_string(), String::new())], paged("100", &r.list_after["aspect_p1"])].concat())),
-            ("aspect_p10", get_op(&c, format!("/aspects/{a}/children"), [vec![("node".to_string(), String::new())], paged("100", &r.list_after["aspect_p10"])].concat())),
+            (
+                "list_where",
+                get_op(
+                    &c,
+                    "/types/bench:Item/objects".into(),
+                    vec![("where".into(), "status = 'open'".into()), ("limit".into(), "100".into())],
+                ),
+            ),
+            (
+                "aspect_p1",
+                get_op(
+                    &c,
+                    format!("/aspects/{a}/children"),
+                    [vec![("node".to_string(), String::new())], paged("100", &r.list_after["aspect_p1"])].concat(),
+                ),
+            ),
+            (
+                "aspect_p10",
+                get_op(
+                    &c,
+                    format!("/aspects/{a}/children"),
+                    [vec![("node".to_string(), String::new())], paged("100", &r.list_after["aspect_p10"])].concat(),
+                ),
+            ),
             ("room_objects", get_op(&c, format!("/rooms/{room}/objects"), vec![("limit".into(), "100".into())])),
             ("ends", get_op(&c, format!("/objects/{}/ends/items", r.home_case), vec![("limit".into(), "100".into())])),
         ];
@@ -817,7 +899,11 @@ pub async fn measure(base: &str, store: &i3cm_server::i3cm_store::Store, st: &St
                     let c = c.clone();
                     async move {
                         let mut o = Order::new();
-                        o.create("x", Some(home_room), json!({"bench:Item": {"title": format!("written {i}"), "status": "open", "n": i as i64}}));
+                        o.create(
+                            "x",
+                            Some(home_room),
+                            json!({"bench:Item": {"title": format!("written {i}"), "status": "open", "n": i as i64}}),
+                        );
                         order_once(&c, &o).await
                     }
                 })

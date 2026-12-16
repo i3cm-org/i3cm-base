@@ -10,11 +10,11 @@
 
 use i3cm_core::{BaseError, Result as IResult};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter};
@@ -138,27 +138,37 @@ pub struct Manifest {
 impl Manifest {
     /// Parse and check a manifest: name, version, world.
     pub fn parse(bytes: &[u8]) -> IResult<Manifest> {
-        let m: Manifest = serde_json::from_slice(bytes).map_err(|e| {
-            BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string())
-        })?;
-        let name_ok = !m.name.is_empty() && m.name.len() <= 64 && m.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !m.name.starts_with('-');
+        let m: Manifest = serde_json::from_slice(bytes)
+            .map_err(|e| BaseError::invalid("worker.bad_manifest", "worker.json is not a valid manifest").with("reason", e.to_string()))?;
+        let name_ok = !m.name.is_empty()
+            && m.name.len() <= 64
+            && m.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !m.name.starts_with('-');
         if !name_ok {
-            return Err(BaseError::invalid("worker.bad_manifest", "a worker name has lower-case letters, digits and hyphens").with("name", m.name.clone()));
+            return Err(BaseError::invalid("worker.bad_manifest", "a worker name has lower-case letters, digits and hyphens")
+                .with("name", m.name.clone()));
         }
         if m.version.is_empty() || m.version.len() > 64 || !m.version.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
-            return Err(BaseError::invalid("worker.bad_manifest", "the version of a worker is like 1.2.3").with("version", m.version.clone()));
+            return Err(
+                BaseError::invalid("worker.bad_manifest", "the version of a worker is like 1.2.3").with("version", m.version.clone())
+            );
         }
         if !same_minor(&m.world, WORLD) {
-            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world").with("world", m.world.clone()).with("expected", WORLD));
+            return Err(BaseError::invalid("worker.bad_world", "the worker is built against another world")
+                .with("world", m.world.clone())
+                .with("expected", WORLD));
         }
         for i in &m.inputs {
             if !input_role_ok(i) {
-                return Err(BaseError::invalid("worker.bad_manifest", "an input is `content` or the name of a text").with("input", i.clone()));
+                return Err(
+                    BaseError::invalid("worker.bad_manifest", "an input is `content` or the name of a text").with("input", i.clone())
+                );
             }
         }
         for t in &m.tools {
             if t.is_empty() || t.len() > 64 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
-                return Err(BaseError::invalid("worker.bad_manifest", "a tool is named with letters, digits, `-`, `_` and `.`").with("tool", t.clone()));
+                return Err(BaseError::invalid("worker.bad_manifest", "a tool is named with letters, digits, `-`, `_` and `.`")
+                    .with("tool", t.clone()));
             }
         }
         Ok(m)
@@ -167,7 +177,11 @@ impl Manifest {
 
 /// An input role: `content`, or a text name like `md` or `dms:md`.
 pub fn input_role_ok(r: &str) -> bool {
-    !r.is_empty() && r.len() <= 100 && r.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && r.chars().all(|c| c.is_ascii_alphanumeric() || "_-:.".contains(c)) && r.matches(':').count() <= 1
+    !r.is_empty()
+        && r.len() <= 100
+        && r.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && r.chars().all(|c| c.is_ascii_alphanumeric() || "_-:.".contains(c))
+        && r.matches(':').count() <= 1
 }
 
 /// `pkg:name@major.minor.patch`: same package, same major and minor.
@@ -328,7 +342,14 @@ impl wit::i3cm::worker::host::Host for State {
         // checked; there is no check before the copy. What caps it is the guest's memory: at most
         // MAX_MEMORY_BYTES (256 MiB) through `PreviewLimits`, so one call copies at most that much.
         // Everything beyond the output limit is refused here and never kept or stored.
-        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name == "." || name == ".." || name.chars().any(char::is_control) {
+        if name.is_empty()
+            || name.len() > 200
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+            || name.chars().any(char::is_control)
+        {
             return Ok(Err(werr("worker.bad_output", "an output name is a plain file name", None)));
         }
         let replaced = self.outputs.iter().position(|(n, _, _)| *n == name);
@@ -356,7 +377,15 @@ impl wit::i3cm::worker::host::Host for State {
         Ok(())
     }
 
-    async fn run_tool(&mut self, tool: String, _cmd: String, _args: Vec<String>, _env: Vec<(String, String)>, _files: Vec<ToolFile>, _timeout_s: u32) -> wasmtime::Result<Result<ToolResult, WError>> {
+    async fn run_tool(
+        &mut self,
+        tool: String,
+        _cmd: String,
+        _args: Vec<String>,
+        _env: Vec<(String, String)>,
+        _files: Vec<ToolFile>,
+        _timeout_s: u32,
+    ) -> wasmtime::Result<Result<ToolResult, WError>> {
         self.wanted_tool = Some(tool);
         Ok(Err(werr("worker.needs_tools", "the preview offers no tools", Some("run this worker in a drone with a runner for the tool"))))
     }
@@ -376,18 +405,21 @@ fn engine() -> IResult<Engine> {
 fn linker(engine: &Engine) -> IResult<Linker<State>> {
     let mut l: Linker<State> = Linker::new(engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut l).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
-    wit::Worker::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut l, |s| s).map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+    wit::Worker::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut l, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
     Ok(l)
 }
 
 /// Check that `wasm` is a component of the worker world this kernel offers.
 pub fn check_component(wasm: &[u8]) -> IResult<()> {
     let engine = engine()?;
-    let comp = Component::new(&engine, wasm).map_err(|e| BaseError::invalid("worker.bad_component", "worker.wasm is not a WebAssembly component").with("reason", format!("{e:#}")))?;
-    linker(&engine)?
-        .instantiate_pre(&comp)
-        .and_then(wit::WorkerPre::new)
-        .map_err(|e| BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel").with("reason", format!("{e:#}")))?;
+    let comp = Component::new(&engine, wasm).map_err(|e| {
+        BaseError::invalid("worker.bad_component", "worker.wasm is not a WebAssembly component").with("reason", format!("{e:#}"))
+    })?;
+    linker(&engine)?.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| {
+        BaseError::invalid("worker.bad_component", "the component does not fit the worker world of this kernel")
+            .with("reason", format!("{e:#}"))
+    })?;
     Ok(())
 }
 
@@ -421,7 +453,8 @@ impl Workers {
         // packages whose signature check failed or that are no longer trusted: their cache files
         // go at once, whatever their age
         let mut revoked: Vec<String> = vec![];
-        let mut names: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+        let mut names: Vec<PathBuf> =
+            std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
         names.sort();
         for d in names {
             let Some(name) = d.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
@@ -434,7 +467,9 @@ impl Workers {
                 if manifest.name != name {
                     return Err(format!("worker.json names {}", manifest.name));
                 }
-                let record: InstallRecord = serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?).map_err(|e| format!("installed.json: {e}"))?;
+                let record: InstallRecord =
+                    serde_json::from_slice(&std::fs::read(d.join("installed.json")).map_err(|e| format!("installed.json: {e}"))?)
+                        .map_err(|e| format!("installed.json: {e}"))?;
                 let wasm = std::fs::read(d.join("worker.wasm")).map_err(|e| format!("worker.wasm: {e}"))?;
                 let pkg = std::fs::read(d.join("package.tar.gz")).map_err(|e| format!("package.tar.gz: {e}"))?;
                 if pkg.len() > MAX_PACKAGE_BYTES {
@@ -447,7 +482,11 @@ impl Workers {
                     (None, None) => !record.signed,
                     _ => false,
                 };
-                if sha256_hex(&pkg) != record.sha256 || sha256_hex(&wasm) != record.wasm_sha256 || sha256_hex(&manifest_bytes) != record.manifest_sha256 || !sig_ok {
+                if sha256_hex(&pkg) != record.sha256
+                    || sha256_hex(&wasm) != record.wasm_sha256
+                    || sha256_hex(&manifest_bytes) != record.manifest_sha256
+                    || !sig_ok
+                {
                     revoked.extend([record.sha256.clone(), sha256_hex(&pkg)]);
                     return Err("files changed since the installation (checksum mismatch); install the package again".into());
                 }
@@ -473,7 +512,10 @@ impl Workers {
                 // and only after the checks above (an untrusted package never loads from it)
                 let started = Instant::now();
                 let (comp, fresh) = cache.component(&record.sha256, &pkg_wasm).map_err(|e| format!("worker.wasm: {e:#}"))?;
-                let pre = linker.instantiate_pre(&comp).and_then(wit::WorkerPre::new).map_err(|e| format!("does not fit the worker world: {e:#}"))?;
+                let pre = linker
+                    .instantiate_pre(&comp)
+                    .and_then(wit::WorkerPre::new)
+                    .map_err(|e| format!("does not fit the worker world: {e:#}"))?;
                 tracing::info!(worker = %name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "worker loaded");
                 Ok((Loaded { manifest, record, sig, key, pre, dir: d.clone() }, fresh))
             };
@@ -527,7 +569,11 @@ impl Workers {
                 })
             })
             .collect();
-        out.extend(self.broken.iter().map(|(n, why)| json!({"name": n, "version": null, "tools": [], "previewable": false, "signature": null, "loadError": why})));
+        out.extend(
+            self.broken.iter().map(
+                |(n, why)| json!({"name": n, "version": null, "tools": [], "previewable": false, "signature": null, "loadError": why}),
+            ),
+        );
         out
     }
 
@@ -536,9 +582,12 @@ impl Workers {
     /// replaced since the start is not handed out until the next start.
     pub fn package(&self, name: &str) -> IResult<(Vec<u8>, Option<String>, bool, String)> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
-        let pkg = std::fs::read(l.dir.join("package.tar.gz")).map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
+        let pkg = std::fs::read(l.dir.join("package.tar.gz"))
+            .map_err(|e| BaseError::internal(format!("worker package: {e}")).with("worker", name.to_string()))?;
         if sha256_hex(&pkg) != l.record.sha256 {
-            return Err(BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string()));
+            return Err(
+                BaseError::conflict("worker.changed", "the installed package changed since the start").with("worker", name.to_string())
+            );
         }
         // the signature and trust as checked at load, whatever the files say now
         Ok((pkg, l.sig.clone(), l.key.is_some(), l.manifest.version.clone()))
@@ -588,13 +637,23 @@ impl Workers {
     /// Run a worker without tools within `limits`.
     /// `permit`: the slot; it moves into the worker's thread and is given back only when that
     /// thread ends, also when the caller went away meanwhile (a cancelled request).
-    async fn run(&self, name: &str, task: &str, inputs: Vec<Input>, limits: RunLimits, permit: tokio::sync::OwnedSemaphorePermit) -> IResult<RunOut> {
+    async fn run(
+        &self,
+        name: &str,
+        task: &str,
+        inputs: Vec<Input>,
+        limits: RunLimits,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> IResult<RunOut> {
         let l = self.loaded.get(name).ok_or_else(|| unknown(name))?;
         if !l.manifest.tools.is_empty() {
             return Err(needs_tools(name, &l.manifest.tools.join(", ")));
         }
         check_inputs(&inputs)?;
-        let refs: Vec<InputRef> = inputs.iter().map(|i| InputRef { name: i.name.clone(), media_type: i.media_type.clone(), size: i.bytes.len() as u64 }).collect();
+        let refs: Vec<InputRef> = inputs
+            .iter()
+            .map(|i| InputRef { name: i.name.clone(), media_type: i.media_type.clone(), size: i.bytes.len() as u64 })
+            .collect();
         let state = State {
             table: ResourceTable::new(),
             wasi: WasiCtx::builder().build(),
@@ -617,7 +676,10 @@ impl Workers {
         let joined = tokio::task::spawn_blocking(move || {
             // held by this thread until it ends
             let _slot = permit;
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| BaseError::internal(format!("worker runtime: {e}")))?;
             let mut store = wasmtime::Store::new(&engine, state);
             store.limiter(|s| &mut s.limits);
             store.set_epoch_deadline((timeout.as_millis() as u64 / TICK_MS).max(1));
@@ -644,22 +706,36 @@ impl Workers {
         if let Some(t) = &st.wanted_tool {
             return Err(needs_tools(name, t));
         }
-        let too_large = |what: &str| BaseError::invalid("worker.too_large", "the outputs exceed the limits").with("what", what.to_string()).with("maxBytes", limits.max_output).with("maxFiles", MAX_OUTPUT_FILES);
+        let too_large = |what: &str| {
+            BaseError::invalid("worker.too_large", "the outputs exceed the limits")
+                .with("what", what.to_string())
+                .with("maxBytes", limits.max_output)
+                .with("maxFiles", MAX_OUTPUT_FILES)
+        };
         if let Some(what) = st.too_large {
             return Err(too_large(what));
         }
         let out = match res {
             Err(trap) => {
-                if trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt) || ms >= timeout.as_millis() as u64 {
+                if trap.downcast_ref::<wasmtime::Trap>().is_some_and(|t| *t == wasmtime::Trap::Interrupt)
+                    || ms >= timeout.as_millis() as u64
+                {
                     return Err(timed_out());
                 }
                 if st.limits.refused {
-                    return Err(BaseError::invalid("worker.out_of_memory", "the worker needed more memory than allowed").with("worker", name.to_string()).with("maxBytes", MAX_MEMORY_BYTES));
+                    return Err(BaseError::invalid("worker.out_of_memory", "the worker needed more memory than allowed")
+                        .with("worker", name.to_string())
+                        .with("maxBytes", MAX_MEMORY_BYTES));
                 }
-                return Err(BaseError::invalid("worker.trap", "the worker failed").with("worker", name.to_string()).with("detail", format!("{trap:#}")));
+                return Err(BaseError::invalid("worker.trap", "the worker failed")
+                    .with("worker", name.to_string())
+                    .with("detail", format!("{trap:#}")));
             }
             Ok(Err(e)) => {
-                let mut err = BaseError::new(i3cm_core::ErrorKind::Unprocessable, "worker.failed", "the worker refused the task").with("worker", name.to_string()).with("workerErrorId", e.error_id).with("workerDescription", e.description);
+                let mut err = BaseError::new(i3cm_core::ErrorKind::Unprocessable, "worker.failed", "the worker refused the task")
+                    .with("worker", name.to_string())
+                    .with("workerErrorId", e.error_id)
+                    .with("workerDescription", e.description);
                 if let Some(h) = e.hint {
                     err = err.with("workerHint", h);
                 }
@@ -734,7 +810,8 @@ fn verdict_name(v: Verdict) -> &'static str {
 }
 
 fn busy(name: &str) -> BaseError {
-    BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time").with("worker", name.to_string())
+    BaseError::new(i3cm_core::ErrorKind::Unavailable, "worker.busy", "too many workers run at the same time")
+        .with("worker", name.to_string())
 }
 
 fn unknown(name: &str) -> BaseError {
@@ -742,7 +819,9 @@ fn unknown(name: &str) -> BaseError {
 }
 
 fn needs_tools(name: &str, tools: &str) -> BaseError {
-    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none").with("worker", name.to_string()).with("tools", tools.to_string())
+    BaseError::invalid("worker.needs_tools", "the worker runs tools, the preview offers none")
+        .with("worker", name.to_string())
+        .with("tools", tools.to_string())
 }
 
 /// Count, size and names of the inputs of a preview.
@@ -752,7 +831,9 @@ pub fn check_inputs(inputs: &[Input]) -> IResult<()> {
     }
     let total: usize = inputs.iter().map(|i| i.bytes.len()).sum();
     if total > MAX_INPUT_BYTES {
-        return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview").with("what", "inputs").with("maxBytes", MAX_INPUT_BYTES));
+        return Err(BaseError::invalid("worker.too_large", "the inputs exceed the limits of the preview")
+            .with("what", "inputs")
+            .with("maxBytes", MAX_INPUT_BYTES));
     }
     let mut seen = std::collections::BTreeSet::new();
     for i in inputs {
@@ -771,11 +852,28 @@ mod tests {
     fn manifests_are_checked() {
         assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","tools":[]}"#).is_ok());
         assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.7"}"#).is_ok());
-        assert!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["md","content","dms:md"]}"#).is_ok());
-        assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["Md File"]}"#).unwrap_err().error_id, "worker.bad_manifest");
-        assert_eq!(Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#).unwrap_err().error_id, "worker.bad_world");
-        assert_eq!(Manifest::parse(br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#).unwrap_err().error_id, "worker.bad_manifest");
-        assert_eq!(Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#).unwrap_err().error_id, "worker.bad_manifest");
+        assert!(
+            Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["md","content","dms:md"]}"#)
+                .is_ok()
+        );
+        assert_eq!(
+            Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.1.0","inputs":["Md File"]}"#)
+                .unwrap_err()
+                .error_id,
+            "worker.bad_manifest"
+        );
+        assert_eq!(
+            Manifest::parse(br#"{"name":"mdplain","version":"0.1.0","world":"i3cm:worker@0.2.0"}"#).unwrap_err().error_id,
+            "worker.bad_world"
+        );
+        assert_eq!(
+            Manifest::parse(br#"{"name":"Md Plain","version":"0.1.0","world":"i3cm:worker@0.1.0"}"#).unwrap_err().error_id,
+            "worker.bad_manifest"
+        );
+        assert_eq!(
+            Manifest::parse(br#"{"name":"x","version":"1","world":"i3cm:worker@0.1.0","extra":1}"#).unwrap_err().error_id,
+            "worker.bad_manifest"
+        );
     }
 
     #[test]

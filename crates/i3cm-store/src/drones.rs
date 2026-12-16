@@ -1,15 +1,15 @@
 //! Drone accounts, events on named filters, and what module code reads and writes beyond
 //! orders (content, texts and uploads by handle, the rooms of its module).
 
-use crate::context::{db, Ctx};
+use crate::context::{Ctx, db};
 use crate::read::{anc_path, state_of, types_of};
-use i3cm_core::rights::{one, Places};
 use crate::schema::type_table;
 use crate::{Auth, Store};
-use i3cm_core::catalog::{Art, RequireMode, ANY};
+use i3cm_core::catalog::{ANY, Art, RequireMode};
+use i3cm_core::rights::{Places, one};
 use i3cm_core::{BaseError, Result};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -42,7 +42,19 @@ pub const QUEUE_CACHE_SECS: u64 = 30;
 /// word (`dbpassword`, `clientapikey`); `secret` and `token` at the end of a word (`jwtsecret`,
 /// `accessToken`, not `secretary`, `tokenizer`); the short words only as a whole word; two
 /// neighbouring words also count joined (`api_key`, `Pass-Word`).
-const STRONG_WORDS: &[&str] = &["password", "passwort", "passwd", "passphrase", "credential", "apikey", "accesskey", "secretkey", "privatekey", "authorization", "bearer"];
+const STRONG_WORDS: &[&str] = &[
+    "password",
+    "passwort",
+    "passwd",
+    "passphrase",
+    "credential",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "authorization",
+    "bearer",
+];
 const END_WORDS: &[&str] = &["secret", "secrets", "token", "tokens"];
 const WHOLE_WORDS: &[&str] = &["pass", "pwd", "pin", "cookie"];
 
@@ -90,7 +102,7 @@ fn base64_like(w: &str) -> bool {
     use base64::Engine as _;
     let body = w.trim_end_matches('=');
     let pad = w.len() - body.len();
-    if w.len() < 8 || w.len() % 4 != 0 || pad > 2 || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
+    if w.len() < 8 || !w.len().is_multiple_of(4) || pad > 2 || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
         return false;
     }
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(w) else { return false };
@@ -113,7 +125,8 @@ fn secret_value(v: &str) -> bool {
         || lower.contains("cookie:")
         || words.windows(2).any(|w| {
             let first = w[0].to_ascii_lowercase();
-            ((first == "bearer" || first.ends_with(":bearer")) && w[1].len() >= 8) || (first == "basic" && base64_like(w[1].trim_end_matches(['\'', '"'])))
+            ((first == "bearer" || first.ends_with(":bearer")) && w[1].len() >= 8)
+                || (first == "basic" && base64_like(w[1].trim_end_matches(['\'', '"'])))
         })
     {
         return true;
@@ -138,7 +151,9 @@ pub(crate) fn check_drone_settings(content: &str) -> Result<()> {
         BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", e.to_string())
     })?;
     if !v.is_object() {
-        return Err(BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", "not an object"));
+        return Err(
+            BaseError::invalid("droneconfig.bad_settings", "the settings of a drone are a JSON object").with("reason", "not an object")
+        );
     }
     fn walk(v: &Value, at: &str) -> Option<String> {
         match v {
@@ -214,7 +229,6 @@ fn too_large(what: &str, size: usize) -> BaseError {
         .hint("hand larger files to a drone that uploads them in parts and passes handles")
 }
 
-
 /// What `create@ns:Type` (and `create@A+B`) in `may` asks on an object that is not a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreateOn {
@@ -274,11 +288,20 @@ impl Store {
     /// What lies directly in room `room` and what the caller may read: objects (keyset by id after
     /// `after`, at most `limit`) and child rooms (all, on the first page only). `next` names the
     /// cursor for the next page, `null` at the end. A room the caller cannot read is unknown.
-    pub async fn room_children_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, room: Uuid, limit: u32, cursor: &str) -> Result<serde_json::Value> {
+    pub async fn room_children_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        room: Uuid,
+        limit: u32,
+        cursor: &str,
+    ) -> Result<serde_json::Value> {
         use base64::Engine as _;
         let unknown = || BaseError::not_found("object.not_found", "no such room").with("id", room.to_string());
         if !(1..=500).contains(&limit) {
-            return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 500").with("limit", limit.to_string()).hint("ask for at most 500 children per call and page with `next`"));
+            return Err(BaseError::invalid("value.out_of_range", "limit is 1 to 500")
+                .with("limit", limit.to_string())
+                .hint("ask for at most 500 children per call and page with `next`"));
         }
         // the cursor is opaque to callers: the last id of the previous page, encoded
         let after: Option<Uuid> = if cursor.is_empty() {
@@ -399,10 +422,7 @@ impl Store {
             return Ok(false);
         }
         for x in fresh.iter().filter(|x| x.as_str() != t) {
-            let required = self
-                .model
-                .type_def(x)
-                .is_some_and(|d| d.attributes.iter().any(|a| a.required));
+            let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
             if required && !self.may_place(c, ctx, art_of(x), x, at).await? {
                 return Ok(false);
             }
@@ -413,7 +433,14 @@ impl Store {
     /// The rooms an object created like model `m` (`sameRoomsAs`) would lie in, each as its
     /// path: the rooms `m` lies in of its own, else `fallback`, which must be a live room. `None`
     /// when an order would refuse: no room, a room or an assignment in several rooms.
-    async fn like_rooms<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: Uuid, fallback: Option<Uuid>, closure: &BTreeSet<String>) -> Result<Option<Vec<Vec<Vec<Uuid>>>>> {
+    async fn like_rooms<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        m: Uuid,
+        fallback: Option<Uuid>,
+        closure: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Vec<Vec<Uuid>>>>> {
         let mut rooms: Vec<Uuid> = c
             .query("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND origin='' AND valid_to IS NULL ORDER BY valid_from, room_id", &[&ctx.tenant, &m])
             .await
@@ -457,8 +484,17 @@ impl Store {
     /// write on the holder end where the object lies by then (the rooms of the wholes linked
     /// before count), write on the whole, which is not frozen, and parts of the same type
     /// within four levels.
-    async fn may_join_wholes<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: Uuid, closure: &BTreeSet<String>, mut places: Vec<Vec<Uuid>>) -> Result<bool> {
-        let candidates = |need: &str, set: &BTreeSet<String>| -> Vec<String> { if need == ANY { self.model.table_types(set).into_iter().collect() } else { vec![need.to_string()] } };
+    async fn may_join_wholes<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        m: Uuid,
+        closure: &BTreeSet<String>,
+        mut places: Vec<Vec<Uuid>>,
+    ) -> Result<bool> {
+        let candidates = |need: &str, set: &BTreeSet<String>| -> Vec<String> {
+            if need == ANY { self.model.table_types(set).into_iter().collect() } else { vec![need.to_string()] }
+        };
         for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
             let sql = format!(
                 "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
@@ -478,7 +514,12 @@ impl Store {
                         .catalog
                         .references
                         .iter()
-                        .filter(|x| x.part_of && x.target.type_name != ANY && self.model.set_is_a(closure.iter(), &x.holder.type_name) && self.model.set_is_a(theirs.iter(), &x.target.type_name))
+                        .filter(|x| {
+                            x.part_of
+                                && x.target.type_name != ANY
+                                && self.model.set_is_a(closure.iter(), &x.holder.type_name)
+                                && self.model.set_is_a(theirs.iter(), &x.target.type_name)
+                        })
                         .collect();
                     match cands.as_slice() {
                         [one] => *one,
@@ -486,7 +527,10 @@ impl Store {
                     }
                 };
                 // the new object's end: create or write on the holder type where it lies
-                if !candidates(&def.holder.type_name, closure).iter().any(|x| ctx.subject.may(Art::Create, x, &places) || ctx.subject.may(Art::Write, x, &places)) {
+                if !candidates(&def.holder.type_name, closure)
+                    .iter()
+                    .any(|x| ctx.subject.may(Art::Create, x, &places) || ctx.subject.may(Art::Write, x, &places))
+                {
                     return Ok(false);
                 }
                 // the whole's end is a datum of a part reference: write on it, not frozen
@@ -502,7 +546,10 @@ impl Store {
                     return Ok(false);
                 }
                 let frozen = c
-                    .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &w])
+                    .query_opt(
+                        "SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                        &[&ctx.tenant, &w],
+                    )
                     .await
                     .map_err(db)?
                     .is_some_and(|r| r.get::<_, bool>(0));
@@ -544,6 +591,7 @@ impl Store {
     /// along. A create right under a `_room` condition counts for the room; under any other
     /// condition it is not counted (conservative, as for one type): the order decides at its end
     /// state.
+    #[allow(clippy::too_many_arguments)] // one struct for them would touch every caller
     async fn may_create_together<C: GenericClient>(
         &self,
         c: &C,
@@ -608,11 +656,7 @@ impl Store {
             _ => vec![path.to_vec()],
         };
         let art_of = |x: &str| {
-            if x == crate::order::GROUP_MEMBERSHIP {
-                Art::Grant
-            } else {
-                Art::Create
-            }
+            if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create }
         };
         let fresh = self.model.table_types(&closure);
         let mut places: Vec<Vec<Uuid>> = vec![];
@@ -623,10 +667,7 @@ impl Store {
                 }
             }
             for x in fresh.iter().filter(|x| !explicit.contains(*x)) {
-                let required = self
-                    .model
-                    .type_def(x)
-                    .is_some_and(|d| d.attributes.iter().any(|a| a.required));
+                let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
                 if required && !self.may_place(c, ctx, art_of(x), x, &at).await? {
                     return Ok(false);
                 }
@@ -652,7 +693,15 @@ impl Store {
 
     /// As [`Self::may_on`]; `on` says what `create@ns:Type` asks on an object that is not a
     /// room (see [`CreateOn`]).
-    pub async fn may_on_with<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>, on: CreateOn) -> Result<bool> {
+    pub async fn may_on_with<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        art: Art,
+        only: Option<&str>,
+        on: CreateOn,
+    ) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
@@ -668,7 +717,12 @@ impl Store {
                 return Ok(false);
             }
             return match only {
-                Some(t) if !self.model.table_types(&types.keys().cloned().collect()).contains(t) || ctx.inactive.contains(i3cm_core::Model::module_of(t)) => Ok(false),
+                Some(t)
+                    if !self.model.table_types(&types.keys().cloned().collect()).contains(t)
+                        || ctx.inactive.contains(i3cm_core::Model::module_of(t)) =>
+                {
+                    Ok(false)
+                }
                 Some(t) => self.may_obj_raw(c, ctx, Art::Hide, t, &path, id).await,
                 None => self.may_hide(c, ctx, id, &path, &types).await,
             };
@@ -691,11 +745,7 @@ impl Store {
                 return Ok(false);
             }
             let art_of = |x: &str| {
-                if x == crate::order::GROUP_MEMBERSHIP {
-                    Art::Grant
-                } else {
-                    Art::Create
-                }
+                if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create }
             };
             // a type of its own on a room: as an order creating it there decides, also when the
             // room is not readable (the order does not read it either)
@@ -734,14 +784,15 @@ impl Store {
                     return Ok(false);
                 }
                 // what the object carries counts as far as the identity can read it
-                let explicit: BTreeSet<String> = types.iter().filter(|(x, imp)| !**imp && readable.contains(x.as_str())).map(|(x, _)| x.clone()).chain([t.to_string()]).collect();
-                let old = readable.clone();
-                let fresh: BTreeSet<String> = self
-                    .model
-                    .table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive))
-                    .difference(&old)
-                    .cloned()
+                let explicit: BTreeSet<String> = types
+                    .iter()
+                    .filter(|(x, imp)| !**imp && readable.contains(x.as_str()))
+                    .map(|(x, _)| x.clone())
+                    .chain([t.to_string()])
                     .collect();
+                let old = readable.clone();
+                let fresh: BTreeSet<String> =
+                    self.model.table_types(&self.model.implied_closure_in(&explicit, &ctx.inactive)).difference(&old).cloned().collect();
                 return self.creates_at(c, ctx, t, &fresh, &path, art_of).await;
             }
             // a type of its own beside an object: as a create with `sameRoomsAs` and
@@ -864,10 +915,8 @@ impl Store {
                         return Ok(false);
                     }
                     let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
-                    if ex.is_empty() {
-                        if !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
-                            return Ok(false);
-                        }
+                    if ex.is_empty() && !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
+                        return Ok(false);
                     }
                     for t in ex {
                         if !ctx.subject.may(Art::Remove, t, &p) && !self.may_obj(c, ctx, Art::Remove, t, &p, x).await? {
@@ -875,7 +924,8 @@ impl Store {
                         }
                     }
                     for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                        let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
+                        let sql =
+                            format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
                         for row in c.query(&sql, &[&ctx.tenant, &x]).await.map_err(db)? {
                             todo.push(row.get(0));
                         }
@@ -891,8 +941,10 @@ impl Store {
     /// and supertypes included.
     pub(crate) async fn blocked_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, id: Uuid, path: &Places) -> Result<Option<String>> {
         let types = types_of(c, ctx.tenant, id, None).await?;
-        let all: std::collections::BTreeSet<String> =
-            types.keys().flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone()))).collect();
+        let all: std::collections::BTreeSet<String> = types
+            .keys()
+            .flat_map(|t| self.model.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone())))
+            .collect();
         for t in all {
             if matches!(ctx.subject.decide(art, &t, path), i3cm_core::rights::Decision::Blocked { .. }) {
                 return Ok(Some(t));
@@ -929,20 +981,32 @@ impl Store {
     /// `desk/archive`) and its park room (`park`, and the rooms it declares below it). Module
     /// code resolves a declared room by its path with it.
     pub async fn module_rooms_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<BTreeMap<String, Uuid>> {
-        let mut paths: Vec<String> = self.model.catalog.modules.iter().find(|m| m.name == module).map(|m| m.rooms.clone()).unwrap_or_default();
+        let mut paths: Vec<String> =
+            self.model.catalog.modules.iter().find(|m| m.name == module).map(|m| m.rooms.clone()).unwrap_or_default();
         if !paths.iter().any(|p| p == "park") {
             paths.push("park".into());
         }
         let keys: Vec<String> = paths.iter().map(|p| crate::tenant::room_key(module, p)).collect();
-        let by_key: std::collections::HashMap<String, Uuid> =
-            c.query("SELECT name, room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &keys]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let by_key: std::collections::HashMap<String, Uuid> = c
+            .query("SELECT name, room_id FROM module_room WHERE tenant_id=$1 AND name = ANY($2)", &[&tenant, &keys])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         Ok(paths.into_iter().zip(keys).filter_map(|(p, k)| by_key.get(&k).map(|id| (p, *id))).collect())
     }
 
     /// Content of an object for module code, inside the open order.
     /// `pending` names content this order staged but has not moved into the store yet
     /// (`(staging id, sha256)`).
-    pub async fn content_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
+    pub async fn content_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        pending: &[(String, String)],
+    ) -> Result<(Vec<u8>, String, Option<String>)> {
         self.content_readable_on(c, ctx, id).await?;
         self.content_bytes_on(c, ctx, id, pending).await
     }
@@ -954,7 +1018,9 @@ impl Store {
         let types = types_of(c, ctx.tenant, id, None).await?;
         let mut ok = false;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
-            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) || !self.model.type_def(&t).map(|d| d.content.is_some()).unwrap_or(false) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t))
+                || !self.model.type_def(&t).map(|d| d.content.is_some()).unwrap_or(false)
+            {
                 continue;
             }
             if self.may_obj(c, ctx, Art::Read, &t, &path, id).await? {
@@ -968,9 +1034,18 @@ impl Store {
         Ok(())
     }
 
-    async fn content_bytes_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pending: &[(String, String)]) -> Result<(Vec<u8>, String, Option<String>)> {
+    async fn content_bytes_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        pending: &[(String, String)],
+    ) -> Result<(Vec<u8>, String, Option<String>)> {
         let r = c
-            .query_opt("SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+            .query_opt(
+                "SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&ctx.tenant, &id],
+            )
             .await
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
@@ -988,14 +1063,20 @@ impl Store {
         }
         let data = match self.body_of(c, ctx.tenant, &sha, size as u64).await? {
             crate::uploads::ContentBody::Bytes(b) => b,
-            crate::uploads::ContentBody::File { path, .. } => tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?,
+            crate::uploads::ContentBody::File { path, .. } => {
+                tokio::fs::read(&path).await.map_err(|e| BaseError::internal(format!("file store: read: {e}")))?
+            }
         };
         Ok((data, r.get(1), r.get(2)))
     }
 
     /// A text of an object for module code, inside the open order.
     pub async fn text_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<(String, String)> {
-        let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?.clone();
+        let def = self
+            .model
+            .text_type(text_type)
+            .ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type))?
+            .clone();
         if ctx.inactive.contains(i3cm_core::Model::module_of(&def.owner)) {
             return Err(denied());
         }
@@ -1006,7 +1087,10 @@ impl Store {
             return Err(denied());
         }
         let r = c
-            .query_opt("SELECT content, media_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL", &[&ctx.tenant, &id, &text_type])
+            .query_opt(
+                "SELECT content, media_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL",
+                &[&ctx.tenant, &id, &text_type],
+            )
             .await
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("text.none", "the object has no such text"))?;
@@ -1029,7 +1113,8 @@ impl Store {
         // state and rights first: what texts an unreadable object has is not told
         let path = Self::live_places(c, ctx.tenant, id).await?.ok_or_else(denied)?;
         let types = types_of(c, ctx.tenant, id, None).await?;
-        let set: std::collections::BTreeSet<String> = types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
+        let set: std::collections::BTreeSet<String> =
+            types.keys().filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))).cloned().collect();
         // only the types the caller may read take part in the search: an unreadable type neither
         // tells that it is attached nor hides a readable text of the same short name
         let mut readable = std::collections::BTreeSet::new();
@@ -1082,7 +1167,10 @@ impl Store {
         self.files()?;
         self.content_readable_on(c, ctx, id).await?;
         let r = c
-            .query_opt("SELECT sha256, size, media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+            .query_opt(
+                "SELECT sha256, size, media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&ctx.tenant, &id],
+            )
             .await
             .map_err(db)?
             .ok_or_else(|| BaseError::not_found("content.none", "the object has no content"))?;
@@ -1097,20 +1185,50 @@ impl Store {
     pub fn event_filter(&self, name: &str) -> Result<(String, String)> {
         let n = name.strip_prefix('@').unwrap_or(name);
         if !n.contains(':') {
-            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name").with("filter", name).hint("use the qualified name, for example dms:needsMd"));
+            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
+                .with("filter", name)
+                .hint("use the qualified name, for example dms:needsMd"));
         }
-        let def = self.model.named_filter(n, "").ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
+        let def = self
+            .model
+            .named_filter(n, "")
+            .ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
         let ns = def.name.split(':').next().unwrap_or_default();
-        let f = i3cm_core::paths::filter_in(&self.model, &def.type_name, &def.filter, i3cm_core::paths::Origin::Catalog, ns, &Default::default())?;
+        let f = i3cm_core::paths::filter_in(
+            &self.model,
+            &def.type_name,
+            &def.filter,
+            i3cm_core::paths::Origin::Catalog,
+            ns,
+            &Default::default(),
+        )?;
         if let Some(why) = f.not_bindable() {
-            return Err(BaseError::invalid("filter.not_bindable", "events need a filter without %me, now(), today() or paths over references").with("filter", n).with("reason", why));
+            return Err(BaseError::invalid(
+                "filter.not_bindable",
+                "events need a filter without %me, now(), today() or paths over references",
+            )
+            .with("filter", n)
+            .with("reason", why));
         }
         Ok((def.name.clone(), def.type_name.clone()))
     }
 
     /// An event of the running order, written with its commit number (gone if it rolls back).
-    pub async fn pending_filter_event<C: GenericClient>(&self, _c: &C, _tenant: Uuid, filter: &str, id: Uuid, kind: &str, type_name: &str) -> Result<crate::session::PendingEvent> {
-        Ok(crate::session::PendingEvent { filter: filter.to_string(), object: id, kind: kind.to_string(), type_name: type_name.to_string() })
+    pub async fn pending_filter_event<C: GenericClient>(
+        &self,
+        _c: &C,
+        _tenant: Uuid,
+        filter: &str,
+        id: Uuid,
+        kind: &str,
+        type_name: &str,
+    ) -> Result<crate::session::PendingEvent> {
+        Ok(crate::session::PendingEvent {
+            filter: filter.to_string(),
+            object: id,
+            kind: kind.to_string(),
+            type_name: type_name.to_string(),
+        })
     }
 
     /// A named filter whose events the caller may follow: its module is active in the tenant and
@@ -1134,14 +1252,18 @@ impl Store {
     pub fn named_filters_for(&self, ctx: &Ctx) -> Vec<serde_json::Value> {
         let mut out = vec![];
         for f in self.model.catalog.modules.iter().flat_map(|m| m.filters.iter()) {
-            if ctx.inactive.contains(i3cm_core::Model::module_of(&f.name)) || ctx.inactive.contains(i3cm_core::Model::module_of(&f.type_name)) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&f.name))
+                || ctx.inactive.contains(i3cm_core::Model::module_of(&f.type_name))
+            {
                 continue;
             }
             let Ok(a) = self.access(ctx, Art::Read, &f.type_name) else { continue };
             if a.is_empty() {
                 continue;
             }
-            out.push(serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}));
+            out.push(
+                serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}),
+            );
         }
         out
     }
@@ -1195,12 +1317,16 @@ impl Store {
             let (seq, id, kind, t): (i64, Uuid, String, String) = (r.get(0), r.get(1), r.get(2), r.get(3));
             last = seq;
             let mut show = self.readable_on(&**c, ctx, id).await? && self.listed(&**c, ctx, id).await?;
-            if !show && kind == "leave"
+            if !show
+                && kind == "leave"
                 && let Some(st) = state_of(&**c, ctx.tenant, id, None).await?
                 && st.deleted.is_some()
             {
                 // a deleted object keeps its placements: the rooms it lay in decide
-                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && ctx.subject.may(Art::Read, &t, &st.places) && self.hidden_seen(&**c, ctx, id, &st.places).await? && self.listed(&**c, ctx, id).await?;
+                show = !ctx.inactive.contains(i3cm_core::Model::module_of(&t))
+                    && ctx.subject.may(Art::Read, &t, &st.places)
+                    && self.hidden_seen(&**c, ctx, id, &st.places).await?
+                    && self.listed(&**c, ctx, id).await?;
             }
             if show {
                 out.push(FilterEvent { seq, filter: filter.to_string(), id, kind });
@@ -1212,15 +1338,14 @@ impl Store {
     /// The newest event id of a filter (where a fresh subscriber starts).
     pub async fn filter_event_head(&self, ctx: &Ctx, filter: &str) -> Result<i64> {
         let c = self.client().await?;
-        Ok(c
-            .query_one(
-                "SELECT greatest((SELECT coalesce(max(seq), 0) FROM filter_event WHERE tenant_id=$1 AND filter=$2), \
+        Ok(c.query_one(
+            "SELECT greatest((SELECT coalesce(max(seq), 0) FROM filter_event WHERE tenant_id=$1 AND filter=$2), \
                                  (SELECT coalesce(max(upto), 0) FROM filter_event_gone WHERE tenant_id=$1 AND filter=$2))",
-                &[&ctx.tenant, &filter],
-            )
-            .await
-            .map_err(db)?
-            .get(0))
+            &[&ctx.tenant, &filter],
+        )
+        .await
+        .map_err(db)?
+        .get(0))
     }
 
     /// Drop events older than the retention time and remember up to where per tenant.
@@ -1259,14 +1384,22 @@ impl Store {
             let c = self.client().await?;
             for p in profiles {
                 if c.query_opt("SELECT 1 FROM profile WHERE tenant_id=$1 AND name=$2", &[&ctx.tenant, &p]).await.map_err(db)?.is_none() {
-                    return Err(BaseError::not_found("profile.unknown", "no such profile").with("profile", p.clone()).hint("list profiles with GET /v1/profiles"));
+                    return Err(BaseError::not_found("profile.unknown", "no such profile")
+                        .with("profile", p.clone())
+                        .hint("list profiles with GET /v1/profiles"));
                 }
             }
         }
         let mut attrs = serde_json::Map::new();
         attrs.insert("login".into(), json!(format!("drone:{name}")));
         attrs.insert("purpose".into(), json!("drone"));
-        let op = crate::order::Op::Create { local: Some("d".into()), room: None, types: [("base:DroneAccount".to_string(), attrs)].into(), same_rooms_as: None, same_whole_as: None };
+        let op = crate::order::Op::Create {
+            local: Some("d".into()),
+            room: None,
+            types: [("base:DroneAccount".to_string(), attrs)].into(),
+            same_rooms_as: None,
+            same_whole_as: None,
+        };
         let mut c2 = ctx.clone();
         let res = self.execute(&mut c2, &crate::order::Order { dry_run: false, ops: vec![op], ..Default::default() }).await?;
         let id = *res.created.get("d").ok_or_else(|| BaseError::internal("drone account not created"))?;
@@ -1282,7 +1415,12 @@ impl Store {
             Err(e) => {
                 // no half-made drone: the account goes again (its assignments end with it)
                 let mut c3 = ctx.clone();
-                let _ = self.execute(&mut c3, &crate::order::Order { ops: vec![crate::order::Op::Delete { id: id.to_string() }], ..Default::default() }).await;
+                let _ = self
+                    .execute(
+                        &mut c3,
+                        &crate::order::Order { ops: vec![crate::order::Op::Delete { id: id.to_string() }], ..Default::default() },
+                    )
+                    .await;
                 return Err(e);
             }
         };
@@ -1350,7 +1488,10 @@ impl Store {
             .map_err(db)?;
         let Some(r) = row else { return Ok(None) };
         let settings: Option<String> = c
-            .query_opt("SELECT content FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type='base:settings' AND valid_to IS NULL", &[&tenant, &id])
+            .query_opt(
+                "SELECT content FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type='base:settings' AND valid_to IS NULL",
+                &[&tenant, &id],
+            )
             .await
             .map_err(db)?
             .map(|r| r.get(0));
@@ -1421,8 +1562,11 @@ impl Store {
                 _ => "idle",
             }
         };
-        let filters: Vec<String> =
-            config.as_ref().and_then(|v| v["filters"].as_array()).map(|fs| fs.iter().filter_map(|f| f.as_str().map(str::to_string)).take(MAX_QUEUE_FILTERS).collect()).unwrap_or_default();
+        let filters: Vec<String> = config
+            .as_ref()
+            .and_then(|v| v["filters"].as_array())
+            .map(|fs| fs.iter().filter_map(|f| f.as_str().map(str::to_string)).take(MAX_QUEUE_FILTERS).collect())
+            .unwrap_or_default();
         let queue = self.drone_queues(ctx.tenant, id, &filters).await;
         Ok(json!({
             "id": id,
@@ -1467,7 +1611,7 @@ impl Store {
             }
             let n = match view.as_ref().expect("set above") {
                 Err(e) => Err(e.clone()),
-                Ok((c, dctx)) => self.queue_count(&**c, dctx, f).await.map_err(|e| (e.error_id, e.description)),
+                Ok((c, dctx)) => self.queue_count(c, dctx, f).await.map_err(|e| (e.error_id, e.description)),
             };
             let mut m = self.queue_cache.lock().unwrap_or_else(|e| e.into_inner());
             if m.len() > 10_000 {
@@ -1485,7 +1629,12 @@ impl Store {
     async fn queue_count(&self, c: &tokio_postgres::Client, dctx: &Ctx, filter: &str) -> Result<i64> {
         let name = filter.trim_start_matches('@');
         let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", filter.to_string());
-        let def = self.model.named_filter(name, "").filter(|d| !dctx.inactive.contains(i3cm_core::Model::module_of(&d.name))).ok_or_else(unknown)?.clone();
+        let def = self
+            .model
+            .named_filter(name, "")
+            .filter(|d| !dctx.inactive.contains(i3cm_core::Model::module_of(&d.name)))
+            .ok_or_else(unknown)?
+            .clone();
         if dctx.inactive.contains(i3cm_core::Model::module_of(&def.type_name)) || self.access(dctx, Art::Read, &def.type_name)?.is_empty() {
             return Err(unknown());
         }
@@ -1518,7 +1667,9 @@ impl Store {
         // revoked, or nothing happened
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-rotate:' || $1::text, 0))", &[&id.to_string()]).await.map_err(db)?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-rotate:' || $1::text, 0))", &[&id.to_string()])
+            .await
+            .map_err(db)?;
         // the account's row locked as orders lock the objects they change: a deletion or
         // deactivation of the drone waits for this rotation or comes first
         tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
@@ -1529,19 +1680,24 @@ impl Store {
         // the drone of an approved or running deployment gets its tokens on the host: a new token
         // here would strand it
         if let Some(d) = self.active_deployment_of(&*tx, ctx.tenant, Some(id)).await? {
-            return Err(crate::hosts::deployment_active(d).hint("the operator of the instance lets the controller fetch a new token (recoverAllowed on the deployment)"));
+            return Err(crate::hosts::deployment_active(d)
+                .hint("the operator of the instance lets the controller fetch a new token (recoverAllowed on the deployment)"));
         }
         use crate::credentials::{self as cr, CredWrite};
         let mut w = CredWrite::new(ctx.tenant, ctx.me());
         let old: Vec<Uuid> = tx
-            .query(&format!("SELECT t.id FROM {} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.revoked_at IS NULL", cr::TOKENS), &[&ctx.tenant, &id])
+            .query(
+                &format!("SELECT t.id FROM {} t WHERE t.tenant_id=$1 AND t.account=$2 AND t.revoked_at IS NULL", cr::TOKENS),
+                &[&ctx.tenant, &id],
+            )
             .await
             .map_err(db)?
             .iter()
             .map(|r| r.get(0))
             .collect();
         w.lock(&*tx, &old).await?;
-        let vals = cr::values([("account", cr::id(id)), ("kind", json!("bearer")), ("label", json!("drone")), ("expiresAt", cr::ts(expires))]);
+        let vals =
+            cr::values([("account", cr::id(id)), ("kind", json!("bearer")), ("label", json!("drone")), ("expiresAt", cr::ts(expires))]);
         let new_id = w.create(&*tx, &self.model, cr::TOKEN, &crate::tenant::hash_token(&token), vals).await?;
         let revoked = w.revoke_tokens(&*tx, &self.model, &old).await?;
         tx.commit().await.map_err(db)?;
@@ -1605,7 +1761,10 @@ impl Store {
         }
         if let Ok(c) = self.client().await {
             let _ = c
-                .execute("INSERT INTO drone_error (tenant_id, account, error_id, description) VALUES ($1,$2,$3,$4)", &[&ctx.tenant, &ctx.me(), &e.error_id, &e.description])
+                .execute(
+                    "INSERT INTO drone_error (tenant_id, account, error_id, description) VALUES ($1,$2,$3,$4)",
+                    &[&ctx.tenant, &ctx.me(), &e.error_id, &e.description],
+                )
                 .await;
         }
     }
@@ -1614,7 +1773,13 @@ impl Store {
     pub(crate) async fn is_drone<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
         let Some(d) = self.model.type_def("base:DroneAccount") else { return Ok(false) };
         let t = type_table(d);
-        Ok(c.query_opt(&format!("SELECT 1 FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"), &[&tenant, &account]).await.map_err(db)?.is_some())
+        Ok(c.query_opt(
+            &format!("SELECT 1 FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"),
+            &[&tenant, &account],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
     }
 }
 
@@ -1623,7 +1788,10 @@ mod settings_tests {
     use super::check_drone_settings;
 
     fn refused(s: &str) -> Option<String> {
-        check_drone_settings(s).err().filter(|e| e.error_id == "droneconfig.secret").map(|e| e.params["key"].as_str().unwrap_or_default().to_string())
+        check_drone_settings(s)
+            .err()
+            .filter(|e| e.error_id == "droneconfig.secret")
+            .map(|e| e.params["key"].as_str().unwrap_or_default().to_string())
     }
 
     #[test]
@@ -1678,7 +1846,25 @@ mod secret_tests {
 
     #[test]
     fn credential_keys_are_found_as_whole_words() {
-        for k in ["password", "Pass-Word", "smtp_password", "accessToken", "api_key", "apiKey", "imapPin", "PRIVATE_KEY", "credentials", "Authorization", "cookie", "pwd", "dbpassword", "clientsecret", "jwtsecret", "password1", "auth_tokens"] {
+        for k in [
+            "password",
+            "Pass-Word",
+            "smtp_password",
+            "accessToken",
+            "api_key",
+            "apiKey",
+            "imapPin",
+            "PRIVATE_KEY",
+            "credentials",
+            "Authorization",
+            "cookie",
+            "pwd",
+            "dbpassword",
+            "clientsecret",
+            "jwtsecret",
+            "password1",
+            "auth_tokens",
+        ] {
             assert!(secret_key(k), "{k}");
         }
         for k in ["tokenizer", "cookies_allowed", "spinner", "passive", "compass", "pinned", "batch", "secretary_name"] {

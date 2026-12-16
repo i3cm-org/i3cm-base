@@ -4,15 +4,15 @@
 //! A module declares its pages in `module.ts` (`pages`, see the catalog's `PageDef`); the frame
 //! adds its own. The server decides who sees a page, the frame only places it.
 
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use i3cm_core::catalog::{Art, Module, ANY};
-use i3cm_core::i18n::{I18n, DEFAULT_LANG};
-use i3cm_core::pages::{PageDef, PageRequires, PAGE_LEVELS};
 use i3cm_core::Model;
-use i3cm_store::pages::PageFacts;
+use i3cm_core::catalog::{ANY, Art, Module};
+use i3cm_core::i18n::{DEFAULT_LANG, I18n};
+use i3cm_core::pages::{PAGE_LEVELS, PageDef, PageRequires};
 use i3cm_store::Ctx;
-use serde_json::{json, Value};
+use i3cm_store::pages::PageFacts;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Who sees a page of the frame.
@@ -128,15 +128,22 @@ fn sees_module(model: &Model, ctx: &Ctx, facts: &PageFacts, m: &Module) -> bool 
     if ctx.subject.guardian || m.profiles.iter().any(|p| ctx.subject.profiles.contains(&p.name)) {
         return true;
     }
-    let reads_aspect = model.aspects().filter(|a| Model::module_of(&a.name) == m.name).any(|a| !ctx.subject.room_sets(Art::Read, &a.entry.type_name).is_empty());
+    let reads_aspect = model
+        .aspects()
+        .filter(|a| Model::module_of(&a.name) == m.name)
+        .any(|a| !ctx.subject.room_sets(Art::Read, &a.entry.type_name).is_empty());
     reads_aspect
-        || m.rooms.iter().filter_map(|r| facts.rooms.get(r)).any(|path| ctx.subject.assigned_rooms.contains(&path[0]) || ctx.subject.may(Art::Read, "base:Room", std::slice::from_ref(path)))
+        || m.rooms.iter().filter_map(|r| facts.rooms.get(r)).any(|path| {
+            ctx.subject.assigned_rooms.contains(&path[0]) || ctx.subject.may(Art::Read, "base:Room", std::slice::from_ref(path))
+        })
 }
 
 /// Every condition of `requires` holds for the caller.
 fn holds(ctx: &Ctx, facts: &PageFacts, r: &PageRequires) -> bool {
     (r.profiles.is_empty() || r.profiles.iter().any(|p| ctx.subject.profiles.contains(p)))
-        && r.may.as_ref().is_none_or(|may| facts.rooms.get(&may.room).is_some_and(|path| ctx.subject.may(may.art, &may.type_name, std::slice::from_ref(path))))
+        && r.may.as_ref().is_none_or(|may| {
+            facts.rooms.get(&may.room).is_some_and(|path| ctx.subject.may(may.art, &may.type_name, std::slice::from_ref(path)))
+        })
         && (!r.tenant_admin || tenant_admin(ctx))
 }
 
@@ -166,7 +173,8 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
             continue;
         }
         let entry = |i: usize, name: &str, level: &str, title: String, key: Option<&str>| {
-            let mut v = json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": name, "level": level, "title": title});
+            let mut v =
+                json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": name, "level": level, "title": title});
             if let Some(k) = key {
                 v["titleKey"] = json!(k);
             }
@@ -179,7 +187,12 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
             if let Some(l) = legacy.get(&m.name)
                 && (!m.aspects.is_empty() || m.ui.is_some())
             {
-                let title = l.title_key.as_deref().and_then(|k| text(i18n, lang, k)).or_else(|| l.title.clone().filter(|t| !t.trim().is_empty())).unwrap_or_else(|| m.name.clone());
+                let title = l
+                    .title_key
+                    .as_deref()
+                    .and_then(|k| text(i18n, lang, k))
+                    .or_else(|| l.title.clone().filter(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| m.name.clone());
                 out.push(entry(0, "main", "work", title, l.title_key.as_deref()));
             }
             continue;
@@ -231,7 +244,12 @@ pub fn etag(body: &[u8]) -> String {
 
 /// `If-None-Match` names this tag (or `*`); weak tags compare by their value.
 pub fn none_match(h: &HeaderMap, tag: &str) -> bool {
-    h.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
+    h.get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 /// The list as JSON with its tag, or `304 Not Modified` when the caller has it already. The list
@@ -259,7 +277,11 @@ mod tests {
 <template data-title='Gantt' data-title-key=t-page-gantt data-page="t">d</template>"#;
         assert_eq!(legacy_page("t", html), Some(LegacyPage { title: Some("Gantt".into()), title_key: Some("t-page-gantt".into()) }));
         assert_eq!(legacy_page("t", r#"<template data-page="t">x</template>"#), Some(LegacyPage::default()));
-        assert_eq!(legacy_page("t", r#"<template data-page="t" data-name="main">x</template>"#), None, "a named page is declared, not legacy");
+        assert_eq!(
+            legacy_page("t", r#"<template data-page="t" data-name="main">x</template>"#),
+            None,
+            "a named page is declared, not legacy"
+        );
         assert_eq!(legacy_page("t", ""), None);
     }
 

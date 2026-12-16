@@ -5,7 +5,7 @@
 
 use i3cm_server::EmbeddedDb;
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -261,7 +261,8 @@ async fn the_check_of_a_0_11_3_stock_writes_nothing() {
     }
     // the generator tables are renamed only once every tenant is moved
     assert!(!strs(&r["startPending"]).contains(&"generator-tables".to_string()), "{r}");
-    let legacy = r["modules"]["notLoaded"].as_array().unwrap().iter().find(|m| m["module"] == json!("legacy")).unwrap_or_else(|| panic!("{r}"));
+    let legacy =
+        r["modules"]["notLoaded"].as_array().unwrap().iter().find(|m| m["module"] == json!("legacy")).unwrap_or_else(|| panic!("{r}"));
     assert_eq!(legacy["errorId"], json!("module.conditions_unsupported"));
     assert_eq!(strs(&legacy["activeIn"]), vec!["acme", "beta"]);
     assert_eq!(r["ready"], json!(false));
@@ -279,7 +280,11 @@ async fn the_check_of_a_0_11_3_stock_writes_nothing() {
         // the profile with the condition blocks too: its assignment gives nothing, and what it
         // blocked is open to others
         let d = t["dropped"].as_array().unwrap().iter().find(|d| d["profile"] == json!("legacy:limited")).unwrap_or_else(|| panic!("{t}"));
-        assert_eq!((d["reason"].clone(), d["blocks"].clone(), d["needsAcceptance"].clone()), (json!("module_not_loaded"), json!(true), json!(true)), "{d}");
+        assert_eq!(
+            (d["reason"].clone(), d["blocks"].clone(), d["needsAcceptance"].clone()),
+            (json!("module_not_loaded"), json!(true), json!(true)),
+            "{d}"
+        );
     }
     // content files of the shared layout, none of a tenant yet
     assert!(r["blobs"]["sharedFiles"].as_u64().unwrap() > 0, "{r}");
@@ -304,12 +309,14 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     let (url, data) = stock("upgrade_apply").await;
     let modules = modules_dir(false);
     let c = client(&url).await;
-    let ids: Vec<(String, Uuid)> = c.query("SELECT name, id FROM tenant ORDER BY name", &[]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+    let ids: Vec<(String, Uuid)> =
+        c.query("SELECT name, id FROM tenant ORDER BY name", &[]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
     assert_eq!(ids.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["acme", "beta"]);
     // the first transactions of each tenant as an earlier version wrote them: without a number
     let mut uncounted: Vec<(Uuid, Vec<i64>)> = vec![];
     for (_, t) in &ids {
-        let first: Vec<i64> = c.query("SELECT id FROM txn WHERE tenant_id=$1 ORDER BY seq LIMIT 4", &[t]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let first: Vec<i64> =
+            c.query("SELECT id FROM txn WHERE tenant_id=$1 ORDER BY seq LIMIT 4", &[t]).await.unwrap().iter().map(|r| r.get(0)).collect();
         c.execute("UPDATE txn SET seq=NULL WHERE tenant_id=$1 AND id = ANY($2)", &[t, &first]).await.unwrap();
         uncounted.push((*t, first));
     }
@@ -323,8 +330,13 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     let widened = json!({"part": "legacy:Sheet", "end": "folder", "whole": "legacy:Folder", "reference": "legacy:Sheet.folder"});
     assert!(acme["partsWidened"].as_array().unwrap().contains(&widened), "{acme}");
     assert!(r["partsWidened"].as_array().unwrap().contains(&widened), "{r}");
-    let d = acme["dropped"].as_array().unwrap().iter().find(|d| d["profile"] == json!("legacy:limited")).unwrap_or_else(|| panic!("{acme}"));
-    assert_eq!((d["reason"].clone(), d["afterSync"].clone(), d["needsAcceptance"].clone()), (json!("condition"), json!("acts_without_condition"), json!(true)), "{d}");
+    let d =
+        acme["dropped"].as_array().unwrap().iter().find(|d| d["profile"] == json!("legacy:limited")).unwrap_or_else(|| panic!("{acme}"));
+    assert_eq!(
+        (d["reason"].clone(), d["afterSync"].clone(), d["needsAcceptance"].clone()),
+        (json!("condition"), json!("acts_without_condition"), json!(true)),
+        "{d}"
+    );
 
     // the server started first (the start migration, with the same modules), as on an instance
     // that runs 0.12 already; its schema changes would wait for the lock held below
@@ -370,7 +382,13 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert!(r["startPending"].as_array().unwrap().is_empty(), "{r}");
     assert!(r["secondsPerMillionObjects"].as_f64().is_some(), "{r}");
     for (t, first) in &uncounted {
-        let seqs: Vec<(i64, Option<i64>)> = c.query("SELECT id, seq FROM txn WHERE tenant_id=$1 ORDER BY seq", &[t]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+        let seqs: Vec<(i64, Option<i64>)> = c
+            .query("SELECT id, seq FROM txn WHERE tenant_id=$1 ORDER BY seq", &[t])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         assert!(seqs.iter().enumerate().all(|(i, (_, s))| *s == Some(i as i64 + 1)), "1..n without gaps: {seqs:?}");
         let mut want = first.clone();
         want.sort();
@@ -402,7 +420,11 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert_eq!(code, 0, "{again}");
     for name in ["acme", "beta"] {
         let a = &tenant(&again, name)["applied"];
-        assert_eq!((a["seqNumbered"].clone(), a["objectChangeAdded"].clone(), a["sync"]["ran"].clone()), (json!(0), json!(0), json!(false)), "{a}");
+        assert_eq!(
+            (a["seqNumbered"].clone(), a["objectChangeAdded"].clone(), a["sync"]["ran"].clone()),
+            (json!(0), json!(0), json!(false)),
+            "{a}"
+        );
     }
     // --finish waits for the consent
     let (code, e) = upgrade(&url, &modules, &data, &["--finish", "--json"]);
@@ -413,11 +435,19 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     assert!(r["oldTables"].as_array().unwrap().iter().any(|t| t["table"] == json!("token_moved")), "{r}");
     // a generator table the start renamed with a time stamp (its plain name was taken) goes too;
     // a table whose name only looks like one stays
-    c.batch_execute("CREATE TABLE generator_run_moved_20261209120000 (x int); CREATE TABLE generator_run_moved_2026 (x int)").await.unwrap();
+    c.batch_execute("CREATE TABLE generator_run_moved_20261209120000 (x int); CREATE TABLE generator_run_moved_2026 (x int)")
+        .await
+        .unwrap();
     let (code, r) = upgrade(&url, &modules, &data, &[]);
     assert_eq!(code, 0, "{r}");
     let old: Vec<&str> = r["oldTables"].as_array().unwrap().iter().filter_map(|t| t["table"].as_str()).collect();
-    for t in ["generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved", "generator_run_moved_20261209120000"] {
+    for t in [
+        "generator_moved",
+        "generator_template_moved",
+        "generator_run_moved",
+        "generator_notice_moved",
+        "generator_run_moved_20261209120000",
+    ] {
         assert!(old.contains(&t), "{t}: {r}");
     }
     assert!(!old.contains(&"generator_run_moved_2026"), "{r}");
@@ -429,7 +459,14 @@ async fn a_0_11_3_stock_is_upgraded_with_an_abort_and_a_rerun() {
     // a type whose table ends like a kept table is no kept table
     let live: bool = c.query_one("SELECT to_regclass('t_legacy_moved') IS NOT NULL", &[]).await.unwrap().get(0);
     assert!(live, "the table of the type legacy:Moved stays");
-    let gone: bool = c.query_one("SELECT to_regclass('token_moved') IS NULL AND to_regclass('invitation_moved') IS NULL AND to_regclass('assignment') IS NULL", &[]).await.unwrap().get(0);
+    let gone: bool = c
+        .query_one(
+            "SELECT to_regclass('token_moved') IS NULL AND to_regclass('invitation_moved') IS NULL AND to_regclass('assignment') IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     assert!(gone, "{r}");
     let gone: bool = c
         .query_one(
@@ -462,7 +499,8 @@ async fn numbers_move_when_numbered_and_uncounted_transactions_mix() {
     let modules = modules_dir(false);
     let c = client(&url).await;
     let acme: Uuid = c.query_one("SELECT id FROM tenant WHERE name='acme'", &[]).await.unwrap().get(0);
-    let before: Vec<i64> = c.query("SELECT id FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let before: Vec<i64> =
+        c.query("SELECT id FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme]).await.unwrap().iter().map(|r| r.get(0)).collect();
     assert!(before.len() > 12, "{before:?}");
     // numbered before and after: the 5th to 8th lose their number
     let mut middle: Vec<i64> = before[4..8].to_vec();
@@ -479,7 +517,13 @@ async fn numbers_move_when_numbered_and_uncounted_transactions_mix() {
     assert_eq!((a["seqNumbered"].clone(), a["seqOrder"].clone()), (json!(4), json!("id")), "{a}");
     // the start wrote transactions of its own (with numbers) before the numbering: they move too
     assert!(a["seqShifted"].as_i64().unwrap() >= numbered.len() as i64, "{a}");
-    let after: Vec<(i64, i64)> = c.query("SELECT id, seq FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+    let after: Vec<(i64, i64)> = c
+        .query("SELECT id, seq FROM txn WHERE tenant_id=$1 ORDER BY seq", &[&acme])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     assert!(after.iter().enumerate().all(|(i, (_, s))| *s == i as i64 + 1), "1..n without gaps: {after:?}");
     middle.sort();
     let ids: Vec<i64> = after.iter().map(|(i, _)| *i).collect();
@@ -543,7 +587,11 @@ async fn finish_stops_at_missing_or_damaged_blobs_and_completes_after_an_abort()
     let mut child = cmd(&url, &modules, &data, &["--finish"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let mut waited = false;
     for _ in 0..2400 {
-        let n: i64 = c.query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DROP TABLE%'", &[]).await.unwrap().get(0);
+        let n: i64 = c
+            .query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DROP TABLE%'", &[])
+            .await
+            .unwrap()
+            .get(0);
         if n > 0 {
             waited = true;
             break;
@@ -562,7 +610,8 @@ async fn finish_stops_at_missing_or_damaged_blobs_and_completes_after_an_abort()
     assert!(!kept(&c).await, "{r}");
     assert!(r["oldTables"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(r["ready"], json!(true), "{r}");
-    let file = fs.tenant_blob_path(c.query_one("SELECT tenant_id FROM tenant_blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0), &sha, size);
+    let file =
+        fs.tenant_blob_path(c.query_one("SELECT tenant_id FROM tenant_blob WHERE sha256=$1", &[&sha]).await.unwrap().get(0), &sha, size);
     assert_eq!(std::fs::read(file).unwrap(), bytes);
 }
 

@@ -55,11 +55,7 @@ pub enum Mode {
 
 /// The statement as its fingerprint sees it: without comment lines, whitespace collapsed.
 pub fn normalize(stmt: &str) -> String {
-    stmt.lines()
-        .filter(|l| !l.trim_start().starts_with("--"))
-        .flat_map(str::split_whitespace)
-        .collect::<Vec<_>>()
-        .join(" ")
+    stmt.lines().filter(|l| !l.trim_start().starts_with("--")).flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ")
 }
 
 /// The fingerprint a statement is recorded under.
@@ -81,9 +77,16 @@ pub fn whole_hash(system: &str, ddl: &[String]) -> String {
 /// The index a plain `CREATE [UNIQUE] INDEX` or `DROP INDEX` statement creates or drops.
 pub fn index_key(stmt: &str) -> Option<String> {
     let n = normalize(stmt);
-    let rest = ["CREATE UNIQUE INDEX IF NOT EXISTS ", "CREATE INDEX IF NOT EXISTS ", "CREATE UNIQUE INDEX ", "CREATE INDEX ", "DROP INDEX IF EXISTS ", "DROP INDEX "]
-        .iter()
-        .find_map(|p| n.strip_prefix(p))?;
+    let rest = [
+        "CREATE UNIQUE INDEX IF NOT EXISTS ",
+        "CREATE INDEX IF NOT EXISTS ",
+        "CREATE UNIQUE INDEX ",
+        "CREATE INDEX ",
+        "DROP INDEX IF EXISTS ",
+        "DROP INDEX ",
+    ]
+    .iter()
+    .find_map(|p| n.strip_prefix(p))?;
     let name = rest.split([' ', ';', ',']).next()?.trim_matches('"');
     (!name.is_empty() && !name.eq_ignore_ascii_case("CONCURRENTLY")).then(|| name.to_string())
 }
@@ -125,7 +128,8 @@ async fn plan<C: GenericClient>(c: &C, stmts: &[String]) -> Result<Plan> {
         if applied.contains(h) {
             continue;
         }
-        let later = index_key(stmt).is_some_and(|k| all[i + 1..].iter().any(|(s, lh)| applied.contains(lh) && index_key(s).as_deref() == Some(k.as_str())));
+        let later = index_key(stmt)
+            .is_some_and(|k| all[i + 1..].iter().any(|(s, lh)| applied.contains(lh) && index_key(s).as_deref() == Some(k.as_str())));
         if later {
             superseded.push(h.clone());
         } else {
@@ -202,7 +206,9 @@ pub async fn ensure<C: GenericClient>(c: &C, stmts: &[String], mode: Mode) -> Re
             return Ok(0);
         }
     }
-    c.batch_execute("CREATE TABLE IF NOT EXISTS schema_state (hash text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())").await.map_err(db)?;
+    c.batch_execute("CREATE TABLE IF NOT EXISTS schema_state (hash text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+        .await
+        .map_err(db)?;
     if !superseded.is_empty() {
         c.execute("INSERT INTO schema_state (hash) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", &[&superseded]).await.map_err(db)?;
     }
@@ -262,7 +268,8 @@ async fn run_alone<C: GenericClient>(c: &C, stmt: &str, h: &str) -> Result<()> {
 /// the index exists (it may have left it out; the next open tries again).
 async fn record<C: GenericClient>(c: &C, stmt: &str, h: &str) -> Result<()> {
     if let Some(ix) = guarded_index(stmt) {
-        let made: bool = c.query_one("SELECT to_regclass(current_schema() || '.' || quote_ident($1)) IS NOT NULL", &[&ix]).await.map_err(db)?.get(0);
+        let made: bool =
+            c.query_one("SELECT to_regclass(current_schema() || '.' || quote_ident($1)) IS NOT NULL", &[&ix]).await.map_err(db)?.get(0);
         if !made {
             return Ok(());
         }
@@ -311,7 +318,10 @@ mod tests {
 
     #[test]
     fn index_statements_name_their_index() {
-        assert_eq!(index_key("CREATE INDEX IF NOT EXISTS object_state_room ON object_state (tenant_id);").as_deref(), Some("object_state_room"));
+        assert_eq!(
+            index_key("CREATE INDEX IF NOT EXISTS object_state_room ON object_state (tenant_id);").as_deref(),
+            Some("object_state_room")
+        );
         assert_eq!(index_key("-- c\nCREATE UNIQUE INDEX x_cur ON x (a)").as_deref(), Some("x_cur"));
         assert_eq!(index_key("DROP INDEX IF EXISTS object_state_room;").as_deref(), Some("object_state_room"));
         assert_eq!(index_key("CREATE TABLE t (x int)"), None);

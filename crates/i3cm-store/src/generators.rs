@@ -26,16 +26,16 @@
 //!   generator (updated on later failures) for the user or the tenant administrators; three
 //!   failures in a row put the generator to rest until it is resumed.
 
-use crate::context::{db, Ctx};
-use crate::credentials::{values, CredWrite};
+use crate::Store;
+use crate::context::{Ctx, db};
+use crate::credentials::{CredWrite, values};
 use crate::order::Op;
 use crate::session::Session;
-use crate::Store;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
-use i3cm_core::catalog::{Art, ValueType, ANY};
+use i3cm_core::catalog::{ANY, Art, ValueType};
 use i3cm_core::{BaseError, Result};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -128,7 +128,14 @@ impl Rule {
                         _ => return Err(bad_rrule(rrule, "FREQ")),
                     })
                 }
-                "INTERVAL" => r.interval = v.trim().parse::<i64>().ok().filter(|n| (1..=1000).contains(n)).ok_or_else(|| bad_rrule(rrule, "INTERVAL is 1 to 1000"))?,
+                "INTERVAL" => {
+                    r.interval = v
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|n| (1..=1000).contains(n))
+                        .ok_or_else(|| bad_rrule(rrule, "INTERVAL is 1 to 1000"))?
+                }
                 "BYDAY" => {
                     for d in v.split(',') {
                         let n = match d.trim().to_ascii_uppercase().as_str() {
@@ -156,7 +163,9 @@ impl Rule {
         let by_any = !r.byday.is_empty() || !r.bymonthday.is_empty() || !r.byhour.is_empty() || !r.byminute.is_empty();
         match r.freq {
             Freq::Minutely if by_any => return Err(bad_rrule(rrule, "MINUTELY takes no BY parts")),
-            Freq::Hourly if !r.byday.is_empty() || !r.bymonthday.is_empty() || !r.byhour.is_empty() => return Err(bad_rrule(rrule, "HOURLY takes only BYMINUTE")),
+            Freq::Hourly if !r.byday.is_empty() || !r.bymonthday.is_empty() || !r.byhour.is_empty() => {
+                return Err(bad_rrule(rrule, "HOURLY takes only BYMINUTE"));
+            }
             Freq::Daily | Freq::Weekly if !r.bymonthday.is_empty() => return Err(bad_rrule(rrule, "BYMONTHDAY belongs to MONTHLY")),
             Freq::Monthly if !r.byday.is_empty() => return Err(bad_rrule(rrule, "MONTHLY takes BYMONTHDAY, not BYDAY")),
             _ => {}
@@ -291,7 +300,8 @@ impl Rule {
         match self.freq {
             Freq::Minutely => 60 * self.interval,
             Freq::Hourly => {
-                let mins: Vec<i64> = if self.byminute.is_empty() { vec![0] } else { self.byminute.iter().map(|m| *m as i64 * 60).collect() };
+                let mins: Vec<i64> =
+                    if self.byminute.is_empty() { vec![0] } else { self.byminute.iter().map(|m| *m as i64 * 60).collect() };
                 closest(&mins, 3600 * self.interval)
             }
             _ => {
@@ -483,7 +493,17 @@ fn from_text(v: Option<&Value>) -> Value {
 
 /// The attributes of a new generator.
 #[allow(clippy::too_many_arguments)]
-fn new_values(origin: Origin, module: Option<&str>, name: Option<&str>, identity: Uuid, owner: Option<Uuid>, rrule: &str, target: &Value, rules: &Map<String, Value>, since: Value) -> Map<String, Value> {
+fn new_values(
+    origin: Origin,
+    module: Option<&str>,
+    name: Option<&str>,
+    identity: Uuid,
+    owner: Option<Uuid>,
+    rrule: &str,
+    target: &Value,
+    rules: &Map<String, Value>,
+    since: Value,
+) -> Map<String, Value> {
     values([
         ("origin", Value::String(origin.as_str().into())),
         ("module", module.map(|m| Value::String(m.into())).unwrap_or(Value::Null)),
@@ -541,7 +561,9 @@ fn schedule_owned() -> BaseError {
 }
 
 fn not_found(id: Uuid) -> BaseError {
-    BaseError::not_found("generator.not_found", "no such generator").with("id", id.to_string()).hint("list your generators with GET /v1/generators")
+    BaseError::not_found("generator.not_found", "no such generator")
+        .with("id", id.to_string())
+        .hint("list your generators with GET /v1/generators")
 }
 
 fn origin_error(g: &Generator) -> BaseError {
@@ -573,19 +595,29 @@ fn may_resume(ctx: &Ctx, g: &Generator) -> bool {
 
 /// Check and normalize a target: an operation of an active module, or cloning (with a room).
 async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value> {
-    let o = target.as_object().ok_or_else(|| BaseError::invalid("generator.bad_target", "the target is an object").hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))?;
+    let o = target.as_object().ok_or_else(|| {
+        BaseError::invalid("generator.bad_target", "the target is an object")
+            .hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}")
+    })?;
     if let Some(op) = o.get("op").and_then(Value::as_str) {
-        let (m, name) = op.split_once(':').ok_or_else(|| BaseError::invalid("generator.bad_target", "an operation is named ns:op").with("op", op))?;
+        let (m, name) =
+            op.split_once(':').ok_or_else(|| BaseError::invalid("generator.bad_target", "an operation is named ns:op").with("op", op))?;
         let def = store.model.catalog.modules.iter().find(|md| md.name == m).and_then(|md| md.operations.iter().find(|x| x.name == name));
         if def.is_none() || ctx.inactive.contains(m) {
             return Err(BaseError::not_found("module.unknown_operation", "no such operation in an active module").with("op", op));
         }
         if def.is_some_and(|d| d.hook_only) {
-            return Err(BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module").with("op", op).hint("the operation runs only as a hook of its module; call the operation the module offers for this instead"));
+            return Err(BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module")
+                .with("op", op)
+                .hint("the operation runs only as a hook of its module; call the operation the module offers for this instead"));
         }
         // an operation only a request starts: no generator runs it
         if def.is_some_and(|d| d.direct()) {
-            return Err(BaseError::conflict("operation.direct_only", "the operation runs only when an account starts it with a request of its own").with("op", op));
+            return Err(BaseError::conflict(
+                "operation.direct_only",
+                "the operation runs only when an account starts it with a request of its own",
+            )
+            .with("op", op));
         }
         let params = o.get("params").cloned().unwrap_or(json!({}));
         if !params.is_object() {
@@ -597,7 +629,8 @@ async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value>
         let room = match o.get("room") {
             None | Some(Value::Null) => None,
             Some(Value::String(r)) => {
-                let id = Uuid::parse_str(r).map_err(|_| BaseError::invalid("generator.bad_target", "room is a room id").with("room", r.clone()))?;
+                let id = Uuid::parse_str(r)
+                    .map_err(|_| BaseError::invalid("generator.bad_target", "room is a room id").with("room", r.clone()))?;
                 crate::read::anc_path(&**store.client().await?, ctx.tenant, id).await?;
                 Some(id.to_string())
             }
@@ -605,15 +638,18 @@ async fn check_target(store: &Store, ctx: &Ctx, target: &Value) -> Result<Value>
         };
         return Ok(json!({"clone": true, "room": room}));
     }
-    Err(BaseError::invalid("generator.bad_target", "the target names an operation or cloning").hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))
+    Err(BaseError::invalid("generator.bad_target", "the target names an operation or cloning")
+        .hint("{\"op\": \"ns:op\", \"params\": {}} or {\"clone\": true, \"room\": \"<room id>\"}"))
 }
 
 /// A tenant generator runs as a carrier of one module: it may only run operations of that module.
 fn same_module(target: &Value, module: &str) -> Result<()> {
     match target.get("op").and_then(Value::as_str).and_then(|op| op.split_once(':')) {
-        Some((m, _)) if m != module => Err(BaseError::invalid("generator.bad_target", "a tenant generator runs operations of the module whose carrier it uses")
-            .with("op", target["op"].clone())
-            .with("module", module)),
+        Some((m, _)) if m != module => {
+            Err(BaseError::invalid("generator.bad_target", "a tenant generator runs operations of the module whose carrier it uses")
+                .with("op", target["op"].clone())
+                .with("module", module))
+        }
         _ => Ok(()),
     }
 }
@@ -635,7 +671,11 @@ fn check_rrule(rrule: &str, origin: Origin) -> Result<()> {
 fn check_rules(rules: &Map<String, Value>) -> Result<()> {
     for (k, v) in rules {
         if !v.is_string() {
-            return Err(BaseError::invalid("generator.bad_rule", "a rule is a text: an ISO duration (P3D) or a text with {date}, {month}, {year}, {run}").with("rule", k.clone()));
+            return Err(BaseError::invalid(
+                "generator.bad_rule",
+                "a rule is a text: an ISO duration (P3D) or a text with {date}, {month}, {year}, {run}",
+            )
+            .with("rule", k.clone()));
         }
     }
     Ok(())
@@ -647,7 +687,12 @@ const GEN_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('generator
 
 /// The templates of the generator `gid` (ids in order).
 async fn template_ids<C: GenericClient>(c: &C, tenant: Uuid, gid: Uuid) -> Result<Vec<Uuid>> {
-    Ok(c.query(&format!("SELECT t.id FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&tenant, &gid]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+    Ok(c.query(&format!("SELECT t.id FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&tenant, &gid])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
 }
 
 /// Lock the generator `id` for a change through a route, waiting at most
@@ -657,7 +702,9 @@ async fn route_lock<C: GenericClient>(c: &C, w: &mut CredWrite, id: Uuid) -> Res
     let tenant = w.tenant();
     if let Err(e) = c.query("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &id]).await {
         if e.as_db_error().is_some_and(|d| d.code().code() == "55P03") {
-            return Err(BaseError::conflict("generator.running", "the generator is running right now").with("id", id.to_string()).hint("repeat the request when the run is done"));
+            return Err(BaseError::conflict("generator.running", "the generator is running right now")
+                .with("id", id.to_string())
+                .hint("repeat the request when the run is done"));
         }
         return Err(db(e));
     }
@@ -667,26 +714,47 @@ async fn route_lock<C: GenericClient>(c: &C, w: &mut CredWrite, id: Uuid) -> Res
 
 /// Whether `id` is content the kernel keeps for a template (not an object of the tenant's).
 async fn kept_content<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
-    Ok(c.query_opt("SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND valid_to IS NULL", &[&tenant, &id, &TEMPLATE_CONTENT]).await.map_err(db)?.is_some())
+    Ok(c.query_opt(
+        "SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND valid_to IS NULL",
+        &[&tenant, &id, &TEMPLATE_CONTENT],
+    )
+    .await
+    .map_err(db)?
+    .is_some())
 }
 
 /// Delete the content the kernel kept for a template, if `from` is such content.
-async fn drop_kept<C: GenericClient>(c: &C, m: &i3cm_core::catalog::Model, w: &mut CredWrite, tenant: Uuid, from: Option<Uuid>) -> Result<()> {
-    if let Some(f) = from {
-        if kept_content(c, tenant, f).await? {
-            w.delete(c, m, TEMPLATE_CONTENT, f).await?;
-        }
+async fn drop_kept<C: GenericClient>(
+    c: &C,
+    m: &i3cm_core::catalog::Model,
+    w: &mut CredWrite,
+    tenant: Uuid,
+    from: Option<Uuid>,
+) -> Result<()> {
+    if let Some(f) = from
+        && kept_content(c, tenant, f).await?
+    {
+        w.delete(c, m, TEMPLATE_CONTENT, f).await?;
     }
     Ok(())
 }
 
 /// The object a template takes its content from.
 async fn content_from_of<C: GenericClient>(c: &C, tenant: Uuid, tid: Uuid) -> Result<Option<Uuid>> {
-    Ok(c.query_opt(&format!("SELECT t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.id=$2"), &[&tenant, &tid]).await.map_err(db)?.and_then(|r| r.get(0)))
+    Ok(c.query_opt(&format!("SELECT t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.id=$2"), &[&tenant, &tid])
+        .await
+        .map_err(db)?
+        .and_then(|r| r.get(0)))
 }
 
 /// Delete the template `tid` with the content the kernel kept for it.
-async fn delete_template_obj<C: GenericClient>(c: &C, m: &i3cm_core::catalog::Model, w: &mut CredWrite, tenant: Uuid, tid: Uuid) -> Result<()> {
+async fn delete_template_obj<C: GenericClient>(
+    c: &C,
+    m: &i3cm_core::catalog::Model,
+    w: &mut CredWrite,
+    tenant: Uuid,
+    tid: Uuid,
+) -> Result<()> {
     let from = content_from_of(c, tenant, tid).await?;
     w.delete(c, m, TEMPLATE, tid).await?;
     drop_kept(c, m, w, tenant, from).await
@@ -727,12 +795,19 @@ async fn template_view<C: GenericClient>(store: &Store, c: &C, ctx: &Ctx, data: 
     if let Some(from) = content_from {
         let may = kept_content(c, ctx.tenant, from).await? || store.readable_on(c, ctx, from).await?;
         let row = if may {
-            c.query_opt("SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &from]).await.map_err(db)?
+            c.query_opt(
+                "SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&ctx.tenant, &from],
+            )
+            .await
+            .map_err(db)?
         } else {
             None
         };
         let content = match row {
-            Some(r) => json!({"from": from, "sha256": r.get::<_, String>(0), "mediaType": r.get::<_, String>(1), "size": r.get::<_, i64>(2), "filename": r.get::<_, Option<String>>(3)}),
+            Some(r) => {
+                json!({"from": from, "sha256": r.get::<_, String>(0), "mediaType": r.get::<_, String>(1), "size": r.get::<_, i64>(2), "filename": r.get::<_, Option<String>>(3)})
+            }
             None => json!({"from": from}),
         };
         out.insert("content".into(), content);
@@ -742,7 +817,10 @@ async fn template_view<C: GenericClient>(store: &Store, c: &C, ctx: &Ctx, data: 
 
 impl Store {
     async fn gen_on<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Generator>> {
-        Ok(c.query_opt(&format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 AND id=$2"), &[&tenant, &id]).await.map_err(db)?.map(|r| row_gen(&r)))
+        Ok(c.query_opt(&format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 AND id=$2"), &[&tenant, &id])
+            .await
+            .map_err(db)?
+            .map(|r| row_gen(&r)))
     }
 
     /// A generator the caller may see (change or resume); else `generator.not_found`.
@@ -766,12 +844,19 @@ impl Store {
     /// tenant generator under a carrier the module offers for it.
     pub async fn create_generator(&self, ctx: &Ctx, b: &NewGenerator) -> Result<Value> {
         if ctx.subject.drone {
-            return Err(BaseError::invalid("generator.drone", "drone accounts own no generators").hint("create the generator with a person's or the tenant's account"));
+            return Err(BaseError::invalid("generator.drone", "drone accounts own no generators")
+                .hint("create the generator with a person's or the tenant's account"));
         }
         let origin = match b.origin.as_deref() {
             None | Some("user") => Origin::User,
             Some("tenant") => Origin::Tenant,
-            Some(o) => return Err(BaseError::invalid("generator.bad_origin", "origin is user or tenant (module generators come from module code)").with("origin", o)),
+            Some(o) => {
+                return Err(BaseError::invalid(
+                    "generator.bad_origin",
+                    "origin is user or tenant (module generators come from module code)",
+                )
+                .with("origin", o));
+            }
         };
         check_rrule(&b.rrule, origin)?;
         check_rules(&b.rules)?;
@@ -780,20 +865,31 @@ impl Store {
         let (identity, owner) = match origin {
             Origin::User => {
                 if b.carrier.is_some() {
-                    return Err(BaseError::invalid("generator.identity", "a user generator runs as its user, not as a carrier").hint("leave out carrier, or let a tenant administrator create a tenant generator"));
+                    return Err(BaseError::invalid("generator.identity", "a user generator runs as its user, not as a carrier")
+                        .hint("leave out carrier, or let a tenant administrator create a tenant generator"));
                 }
                 (ctx.me(), Some(ctx.me()))
             }
             _ => {
                 if !admin(ctx) {
-                    return Err(BaseError::not_found("rights.denied", "only tenant administrators create tenant generators").with("art", "grant"));
+                    return Err(
+                        BaseError::not_found("rights.denied", "only tenant administrators create tenant generators").with("art", "grant")
+                    );
                 }
-                let name = b.carrier.as_deref().ok_or_else(|| BaseError::invalid("generator.identity", "a tenant generator names the carrier it runs as").hint("set carrier to a carrier a module offers with forTenantGenerators"))?;
+                let name = b.carrier.as_deref().ok_or_else(|| {
+                    BaseError::invalid("generator.identity", "a tenant generator names the carrier it runs as")
+                        .hint("set carrier to a carrier a module offers with forTenantGenerators")
+                })?;
                 let found = self.model.catalog.modules.iter().find_map(|m| {
-                    m.carriers.iter().find(|c| c.name == name || format!("{}:{}", m.name, c.name) == name).map(|c| (m.name.clone(), c.clone()))
+                    m.carriers
+                        .iter()
+                        .find(|c| c.name == name || format!("{}:{}", m.name, c.name) == name)
+                        .map(|c| (m.name.clone(), c.clone()))
                 });
                 let Some((module, carrier)) = found.filter(|(m, c)| c.for_tenant_generators && !ctx.inactive.contains(m.as_str())) else {
-                    return Err(BaseError::invalid("generator.identity", "this carrier is not offered for tenant generators").with("carrier", name).hint("a module offers a carrier with forTenantGenerators: true"));
+                    return Err(BaseError::invalid("generator.identity", "this carrier is not offered for tenant generators")
+                        .with("carrier", name)
+                        .hint("a module offers a carrier with forTenantGenerators: true"));
                 };
                 same_module(&target, &module)?;
                 let account = self.module_carrier(ctx.tenant, &module, &carrier.name).await?;
@@ -807,14 +903,32 @@ impl Store {
         // counting and creating under one lock per tenant: parallel creates cannot both pass
         c.execute(GEN_LOCK, &[&ctx.tenant]).await.map_err(db)?;
         if origin == Origin::User {
-            let n: i64 = c.query_one(&format!("SELECT count(*) FROM {GENS} g WHERE tenant_id=$1 AND origin='user' AND owner=$2"), &[&ctx.tenant, &ctx.me()]).await.map_err(db)?.get(0);
+            let n: i64 = c
+                .query_one(
+                    &format!("SELECT count(*) FROM {GENS} g WHERE tenant_id=$1 AND origin='user' AND owner=$2"),
+                    &[&ctx.tenant, &ctx.me()],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
             if n >= MAX_PER_USER {
-                return Err(BaseError::invalid("generator.too_many", "you own the largest number of generators").with("limit", MAX_PER_USER).hint("delete a generator you no longer need"));
+                return Err(BaseError::invalid("generator.too_many", "you own the largest number of generators")
+                    .with("limit", MAX_PER_USER)
+                    .hint("delete a generator you no longer need"));
             }
         }
-        let n: i64 = c.query_one(&format!("SELECT count(*) FROM {GENS} g WHERE tenant_id=$1 AND origin <> 'module'"), &[&ctx.tenant]).await.map_err(db)?.get(0);
+        let n: i64 = c
+            .query_one(&format!("SELECT count(*) FROM {GENS} g WHERE tenant_id=$1 AND origin <> 'module'"), &[&ctx.tenant])
+            .await
+            .map_err(db)?
+            .get(0);
         if n >= limit {
-            return Err(BaseError::invalid("generator.tenant_limit", "the tenant has the largest number of generators the operator allows").with("limit", limit).hint("delete a generator the tenant no longer needs, or ask the operator to raise the limit"));
+            return Err(BaseError::invalid(
+                "generator.tenant_limit",
+                "the tenant has the largest number of generators the operator allows",
+            )
+            .with("limit", limit)
+            .hint("delete a generator the tenant no longer needs, or ask the operator to raise the limit"));
         }
         let id = Uuid::new_v4();
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
@@ -839,7 +953,10 @@ impl Store {
     /// `GET /v1/generators`: the generators the caller may change or resume.
     pub async fn generators(&self, ctx: &Ctx) -> Result<Vec<Value>> {
         let c = self.client().await?;
-        let rows = c.query(&format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 ORDER BY origin, module, name, id"), &[&ctx.tenant]).await.map_err(db)?;
+        let rows = c
+            .query(&format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 ORDER BY origin, module, name, id"), &[&ctx.tenant])
+            .await
+            .map_err(db)?;
         Ok(rows.iter().map(row_gen).filter(|g| may_resume(ctx, g)).map(|g| Self::gen_view(&g, ctx)).collect())
     }
 
@@ -850,7 +967,16 @@ impl Store {
         let c = self.client().await?;
         let mut v = Self::gen_view(&g, ctx);
         let mut templates = vec![];
-        for r in c.query(&format!("SELECT t.id, t.data, t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&ctx.tenant, &id]).await.map_err(db)? {
+        for r in c
+            .query(
+                &format!(
+                    "SELECT t.id, t.data, t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"
+                ),
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+        {
             let view = template_view(self, &**c, ctx, &r.get::<_, Value>(1), r.get(2)).await?;
             templates.push(json!({"id": r.get::<_, Uuid>(0), "template": view}));
         }
@@ -874,7 +1000,10 @@ impl Store {
             })
             .collect();
         let notice = c
-            .query_opt(&format!("SELECT g.notice FROM {GENS} g WHERE g.tenant_id=$1 AND g.id=$2 AND g.notice IS NOT NULL"), &[&ctx.tenant, &id])
+            .query_opt(
+                &format!("SELECT g.notice FROM {GENS} g WHERE g.tenant_id=$1 AND g.id=$2 AND g.notice IS NOT NULL"),
+                &[&ctx.tenant, &id],
+            )
             .await
             .map_err(db)?
             .map(|r| notice_view(&r.get::<_, Value>(0)));
@@ -916,7 +1045,9 @@ impl Store {
             },
             _ => Value::Null,
         };
-        Ok(json!({"id": id, "state": g.state, "next": next.iter().map(|d| d.to_rfc3339()).collect::<Vec<_>>(), "run": runs + 1, "ops": ops}))
+        Ok(
+            json!({"id": id, "state": g.state, "next": next.iter().map(|d| d.to_rfc3339()).collect::<Vec<_>>(), "run": runs + 1, "ops": ops}),
+        )
     }
 
     /// `PATCH /v1/generators/{id}` (origin decides; identity and origin never change).
@@ -991,7 +1122,15 @@ impl Store {
         let mut w = CredWrite::new(ctx.tenant, ctx.me()).function("generator");
         route_lock(&*tx, &mut w, id).await?;
         let now = w.now(&*tx).await?;
-        w.set(&*tx, &self.model, GENERATOR, id, values([("state", json!("active")), ("failures", json!(0)), ("since", at(now)), ("notice", Value::Null)])).await.map_err(gone(id))?;
+        w.set(
+            &*tx,
+            &self.model,
+            GENERATOR,
+            id,
+            values([("state", json!("active")), ("failures", json!(0)), ("since", at(now)), ("notice", Value::Null)]),
+        )
+        .await
+        .map_err(gone(id))?;
         tx.commit().await.map_err(db)?;
         self.generator(ctx, id).await
     }
@@ -1024,26 +1163,42 @@ impl Store {
     /// object the caller may read, links to existing objects. Required attributes may be empty.
     /// Returns the parts to keep and the object the content is taken from.
     async fn check_template(&self, ctx: &Ctx, g: &Generator, data: &Value) -> Result<(Value, Option<Uuid>)> {
-        let o = data.as_object().ok_or_else(|| BaseError::invalid("template.bad", "a template is an object").hint("{\"types\": {\"ns:Type\": {attributes}}, \"texts\": {}, \"content\": {\"from\": \"<object id>\"}, \"links\": []}"))?;
+        let o = data.as_object().ok_or_else(|| {
+            BaseError::invalid("template.bad", "a template is an object")
+                .hint("{\"types\": {\"ns:Type\": {attributes}}, \"texts\": {}, \"content\": {\"from\": \"<object id>\"}, \"links\": []}")
+        })?;
         for k in o.keys() {
             if !matches!(k.as_str(), "types" | "texts" | "content" | "links") {
-                return Err(BaseError::invalid("template.bad", "unknown part of a template").with("part", k.clone()).hint("parts: types, texts, content, links"));
+                return Err(BaseError::invalid("template.bad", "unknown part of a template")
+                    .with("part", k.clone())
+                    .hint("parts: types, texts, content, links"));
             }
         }
-        let types = o.get("types").and_then(Value::as_object).filter(|t| !t.is_empty()).ok_or_else(|| BaseError::invalid("template.bad", "a template names at least one type with its attributes"))?;
+        let types = o
+            .get("types")
+            .and_then(Value::as_object)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| BaseError::invalid("template.bad", "a template names at least one type with its attributes"))?;
         for (t, attrs) in types {
             let def = self.model.type_def(t).ok_or_else(|| BaseError::not_found("type.unknown", "unknown type").with("type", t.clone()))?;
             if def.is_abstract {
-                return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()).hint("name a concrete subtype in the template"));
+                return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached")
+                    .with("type", t.clone())
+                    .hint("name a concrete subtype in the template"));
             }
             if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
                 return Err(BaseError::not_found("type.unknown", "unknown type").with("type", t.clone()));
             }
-            let a = attrs.as_object().ok_or_else(|| BaseError::invalid("template.bad", "the attributes of a type are an object").with("type", t.clone()))?;
+            let a = attrs
+                .as_object()
+                .ok_or_else(|| BaseError::invalid("template.bad", "the attributes of a type are an object").with("type", t.clone()))?;
             for k in a.keys() {
                 // inherited attributes of supertypes count as the type's own
                 if self.model.defining_type(t, k).is_none() {
-                    return Err(BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t.clone()).with("attribute", k.clone()).hint("use an attribute of the type or one of its supertypes"));
+                    return Err(BaseError::invalid("attribute.unknown", "unknown attribute")
+                        .with("type", t.clone())
+                        .with("attribute", k.clone())
+                        .hint("use an attribute of the type or one of its supertypes"));
                 }
             }
         }
@@ -1051,17 +1206,23 @@ impl Store {
         if let Some(texts) = o.get("texts") {
             let ok = texts.as_object().map(|m| m.values().all(Value::is_string)).unwrap_or(false);
             if !ok {
-                return Err(BaseError::invalid("template.bad", "texts map a text type to its text").hint("{\"texts\": {\"ns:textType\": \"text\"}}"));
+                return Err(BaseError::invalid("template.bad", "texts map a text type to its text")
+                    .hint("{\"texts\": {\"ns:textType\": \"text\"}}"));
             }
             for tt in texts.as_object().into_iter().flat_map(|m| m.keys()) {
                 if self.model.text_type(tt).is_none() {
-                    return Err(BaseError::invalid("text.unknown_type", "unknown text type").with("textType", tt.clone()).hint("use a text type the catalog defines"));
+                    return Err(BaseError::invalid("text.unknown_type", "unknown text type")
+                        .with("textType", tt.clone())
+                        .hint("use a text type the catalog defines"));
                 }
             }
         }
         let mut from_obj = None;
         if let Some(content) = o.get("content") {
-            let from = content.get("from").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("template.bad", "content names the object to take it from").hint("{\"content\": {\"from\": \"<object id>\"}}"))?;
+            let from = content.get("from").and_then(Value::as_str).ok_or_else(|| {
+                BaseError::invalid("template.bad", "content names the object to take it from")
+                    .hint("{\"content\": {\"from\": \"<object id>\"}}")
+            })?;
             let id = Uuid::parse_str(from).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID"))?;
             // readable by the caller, with content
             self.content_info(ctx, id).await?;
@@ -1070,10 +1231,13 @@ impl Store {
                 let c = self.client().await?;
                 let ictx = self.ctx(ctx.tenant, g.identity).await?;
                 if !self.readable_on(&**c, &ictx, id).await? {
-                    return Err(BaseError::not_found("template.source_unreadable", "the account this generator runs as cannot read the object the content is taken from")
-                        .with("id", id.to_string())
-                        .with("identity", g.identity.to_string())
-                        .hint("give the generator's account read access to that object, or take the content from another one"));
+                    return Err(BaseError::not_found(
+                        "template.source_unreadable",
+                        "the account this generator runs as cannot read the object the content is taken from",
+                    )
+                    .with("id", id.to_string())
+                    .with("identity", g.identity.to_string())
+                    .hint("give the generator's account read access to that object, or take the content from another one"));
                 }
             }
             out.remove("content");
@@ -1083,11 +1247,17 @@ impl Store {
             let arr = links.as_array().ok_or_else(|| BaseError::invalid("template.bad", "links is a list"))?;
             let c = self.client().await?;
             for l in arr {
-                let r = l.get("reference").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("template.bad", "a link names its reference").hint("{\"reference\": \"ns:Type.end\", \"to\": \"<id>\"} or with \"from\""))?;
+                let r = l.get("reference").and_then(Value::as_str).ok_or_else(|| {
+                    BaseError::invalid("template.bad", "a link names its reference")
+                        .hint("{\"reference\": \"ns:Type.end\", \"to\": \"<id>\"} or with \"from\"")
+                })?;
                 if self.model.ref_def(r).is_none() {
                     return Err(BaseError::not_found("reference.unknown", "unknown reference").with("reference", r));
                 }
-                let other = l.get("to").or_else(|| l.get("from")).and_then(Value::as_str).ok_or_else(|| BaseError::invalid("template.bad", "a link names the object outside the template with to or from"))?;
+                let other =
+                    l.get("to").or_else(|| l.get("from")).and_then(Value::as_str).ok_or_else(|| {
+                        BaseError::invalid("template.bad", "a link names the object outside the template with to or from")
+                    })?;
                 let oid = Uuid::parse_str(other).map_err(|_| BaseError::invalid("object.bad_id", "not a UUID"))?;
                 if !self.readable_on(&**c, ctx, oid).await? {
                     return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("id", other));
@@ -1101,7 +1271,8 @@ impl Store {
     pub async fn add_template(&self, ctx: &Ctx, id: Uuid, data: &Value) -> Result<Value> {
         let g = self.changeable_gen(ctx, id).await?;
         if g.target.get("clone").and_then(Value::as_bool) != Some(true) {
-            return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
+            return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates")
+                .hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
         }
         let (data, from) = self.check_template(ctx, &g, data).await?;
         let mut c = self.client().await?;
@@ -1113,13 +1284,15 @@ impl Store {
             None => return Err(not_found(id)),
             // changed meanwhile to a target that does not clone
             Some(now) if now.target.get("clone").and_then(Value::as_bool) != Some(true) => {
-                return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates").hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
+                return Err(BaseError::invalid("template.no_clone", "only a generator that clones takes templates")
+                    .hint("set the target to {\"clone\": true, \"room\": \"<room id>\"}"));
             }
             Some(_) => {}
         }
         let n = template_ids(&*c, ctx.tenant, id).await?.len() as i64;
         if n >= MAX_TEMPLATES {
-            return Err(BaseError::invalid("generator.too_many_templates", "this generator has the largest number of templates").with("limit", MAX_TEMPLATES));
+            return Err(BaseError::invalid("generator.too_many_templates", "this generator has the largest number of templates")
+                .with("limit", MAX_TEMPLATES));
         }
         let tid = Uuid::new_v4();
         let vals = values([
@@ -1178,7 +1351,10 @@ impl Store {
         let action = req.get("action").and_then(Value::as_str).unwrap_or("");
         let own = |g: &Generator| g.origin == Origin::Module && g.module.as_deref() == Some(module);
         let get_id = || -> Result<Uuid> {
-            req.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| BaseError::invalid("generator.bad_request", "the request names the generator by id"))
+            req.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| BaseError::invalid("generator.bad_request", "the request names the generator by id"))
         };
         let check_op = |op: &str| -> Result<()> {
             match op.split_once(':') {
@@ -1192,10 +1368,16 @@ impl Store {
                 if ctx.subject.drone {
                     return Err(BaseError::invalid("generator.drone", "drone accounts own no generators"));
                 }
-                let rrule = req.get("rrule").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("generator.bad_request", "create needs rrule"))?;
+                let rrule = req
+                    .get("rrule")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BaseError::invalid("generator.bad_request", "create needs rrule"))?;
                 check_rrule(rrule, Origin::Module)?;
                 let target = check_target(self, ctx, req.get("target").unwrap_or(&Value::Null)).await?;
-                let op = target.get("op").and_then(Value::as_str).ok_or_else(|| BaseError::invalid("generator.bad_target", "module code schedules operations"))?;
+                let op = target
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BaseError::invalid("generator.bad_target", "module code schedules operations"))?;
                 check_op(op)?;
                 let rules = req.get("rules").and_then(Value::as_object).cloned().unwrap_or_default();
                 check_rules(&rules)?;
@@ -1208,14 +1390,19 @@ impl Store {
                 let taken = match &name {
                     Some(n) => sess
                         .client()
-                        .query_opt(&format!("SELECT 1 FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3"), &[&tenant, &module, n])
+                        .query_opt(
+                            &format!("SELECT 1 FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3"),
+                            &[&tenant, &module, n],
+                        )
                         .await
                         .map_err(db)?
                         .is_some(),
                     None => false,
                 };
                 if taken {
-                    return Err(BaseError::conflict("generator.exists", "this module already has a generator of this name").with("name", name.clone().unwrap_or_default()).hint("update it with action update, or choose another name"));
+                    return Err(BaseError::conflict("generator.exists", "this module already has a generator of this name")
+                        .with("name", name.clone().unwrap_or_default())
+                        .hint("update it with action update, or choose another name"));
                 }
                 let id = Uuid::new_v4();
                 let txn = sess.kernel_lock(tenant, &[], false).await?.unwrap_or(sess.txn);
@@ -1296,7 +1483,10 @@ impl Store {
             "list" => {
                 let rows = sess
                     .client()
-                    .query(&format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 ORDER BY name, id"), &[&tenant, &module])
+                    .query(
+                        &format!("SELECT {COLS} FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 ORDER BY name, id"),
+                        &[&tenant, &module],
+                    )
                     .await
                     .map_err(db)?;
                 Ok(Value::Array(rows.iter().map(row_gen).map(|g| json!({"id": g.id, "name": g.name, "identity": g.identity, "rrule": g.rrule, "target": g.target, "state": g.state, "failures": g.failures})).collect()))
@@ -1336,7 +1526,8 @@ impl Store {
         // nothing to do (the common case): no transaction
         let mut work = have_rows.len() != want.len();
         for r in &have_rows {
-            let (module, name, rrule, identity, target): (String, String, String, Uuid, Value) = (r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
+            let (module, name, rrule, identity, target): (String, String, String, Uuid, Value) =
+                (r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
             match want.get(&(module.clone(), name.clone())) {
                 Some((w, acc)) if &rrule == w && &identity == acc && target == declared(&module, &name) => {}
                 _ => work = true,
@@ -1346,7 +1537,11 @@ impl Store {
             return Ok(());
         }
         let tx = c.transaction().await.map_err(db)?;
-        let got: bool = tx.query_one("SELECT pg_try_advisory_xact_lock(hashtextextended('generator:' || $1::uuid::text, 0))", &[&tenant]).await.map_err(db)?.get(0);
+        let got: bool = tx
+            .query_one("SELECT pg_try_advisory_xact_lock(hashtextextended('generator:' || $1::uuid::text, 0))", &[&tenant])
+            .await
+            .map_err(db)?
+            .get(0);
         if !got {
             return Ok(());
         }
@@ -1357,7 +1552,8 @@ impl Store {
             .map_err(db)?;
         let mut seen = std::collections::BTreeSet::new();
         for r in have {
-            let (id, module, name, rrule, identity, target): (Uuid, String, String, String, Uuid, Value) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
+            let (id, module, name, rrule, identity, target): (Uuid, String, String, String, Uuid, Value) =
+                (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
             match want.get(&(module.clone(), name.clone())) {
                 // a second generator of the same schedule (two passes before this lock existed)
                 Some(_) if seen.contains(&(module.clone(), name.clone())) => delete_gen(&*tx, &self.model, &mut w, tenant, id).await?,
@@ -1365,7 +1561,14 @@ impl Store {
                     // the declared operation is restored as well, whatever changed it
                     let decl = declared(&module, &name);
                     if &rrule != wr || &identity != acc || target != decl {
-                        w.set(&*tx, &self.model, GENERATOR, id, values([("rrule", json!(wr)), ("identity", json!(acc.to_string())), ("target", json_text(&decl))])).await?;
+                        w.set(
+                            &*tx,
+                            &self.model,
+                            GENERATOR,
+                            id,
+                            values([("rrule", json!(wr)), ("identity", json!(acc.to_string())), ("target", json_text(&decl))]),
+                        )
+                        .await?;
                     }
                     seen.insert((module, name));
                 }
@@ -1381,7 +1584,17 @@ impl Store {
             }
             let target = declared(&module, &name);
             // schedules ran from the first due period on; keep that (no wait for the next one)
-            let vals = new_values(Origin::Module, Some(&module), Some(&name), account, None, &rrule, &target, &Map::new(), json!("1970-01-01T00:00:00Z"));
+            let vals = new_values(
+                Origin::Module,
+                Some(&module),
+                Some(&name),
+                account,
+                None,
+                &rrule,
+                &target,
+                &Map::new(),
+                json!("1970-01-01T00:00:00Z"),
+            );
             w.create_object(&*tx, &self.model, GENERATOR, Uuid::new_v4(), vals).await?;
         }
         tx.commit().await.map_err(db)?;
@@ -1398,7 +1611,10 @@ impl Store {
             return Ok(vec![]);
         }
         let now = Utc::now();
-        let rows = c.query(&format!("SELECT {COLS}, (last_run->>'due')::timestamptz FROM {GENS} g WHERE state='active'"), &[]).await.map_err(db)?;
+        let rows = c
+            .query(&format!("SELECT {COLS}, (last_run->>'due')::timestamptz FROM {GENS} g WHERE state='active'"), &[])
+            .await
+            .map_err(db)?;
         let mut out = vec![];
         for r in rows {
             let g = row_gen(&r);
@@ -1417,10 +1633,13 @@ impl Store {
 
     /// The generator of the module's declared schedule `name` (`schedule:<op>`), if it has one.
     pub async fn schedule_generator<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str, name: &str) -> Result<Option<Uuid>> {
-        Ok(c.query_opt(&format!("SELECT id FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 ORDER BY id LIMIT 1"), &[&tenant, &module, &name])
-            .await
-            .map_err(db)?
-            .map(|r| r.get(0)))
+        Ok(c.query_opt(
+            &format!("SELECT id FROM {GENS} g WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 ORDER BY id LIMIT 1"),
+            &[&tenant, &module, &name],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0)))
     }
 
     /// Like [`Self::identity_active`], inside the run's own order (no gap to a deactivation).
@@ -1469,7 +1688,12 @@ impl Store {
             &self.model,
             GENERATOR,
             g.id,
-            values([("lastRun", json!({"due": at(due), "doneAt": at(now), "result": "ok"})), ("runs", json!(run)), ("failures", json!(0)), ("notice", Value::Null)]),
+            values([
+                ("lastRun", json!({"due": at(due), "doneAt": at(now), "result": "ok"})),
+                ("runs", json!(run)),
+                ("failures", json!(0)),
+                ("notice", Value::Null),
+            ]),
         )
         .await?;
         sess.run_of = Some(g.id);
@@ -1480,10 +1704,20 @@ impl Store {
     /// transaction of its own, if the occurrence is still open. `change` adds what else changes
     /// (failures, state, notice) from the failures and the count of notices as they are under
     /// the lock. A generator another container holds (running it) is left to that container.
-    async fn note_run(&self, g: &Generator, due: DateTime<Utc>, result: &str, e: &BaseError, change: impl Fn(i32, i64, &mut Map<String, Value>)) -> Result<()> {
+    async fn note_run(
+        &self,
+        g: &Generator,
+        due: DateTime<Utc>,
+        result: &str,
+        e: &BaseError,
+        change: impl Fn(i32, i64, &mut Map<String, Value>),
+    ) -> Result<()> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let held = tx.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED", &[&g.tenant, &g.id]).await.map_err(db)?;
+        let held = tx
+            .query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED", &[&g.tenant, &g.id])
+            .await
+            .map_err(db)?;
         if held.is_none() {
             return Ok(());
         }
@@ -1512,7 +1746,14 @@ impl Store {
     /// A failed run: logged, a notice (one per generator, updated on later failures), and rest
     /// after three failures in a row. `notify` false: rest without a notice (inactive account
     /// of a user generator).
-    pub async fn note_generator_failure(&self, g: &Generator, due: DateTime<Utc>, e: &BaseError, notify: bool, rest_now: bool) -> Result<()> {
+    pub async fn note_generator_failure(
+        &self,
+        g: &Generator,
+        due: DateTime<Utc>,
+        e: &BaseError,
+        notify: bool,
+        rest_now: bool,
+    ) -> Result<()> {
         let err = json!({"error_id": e.error_id, "description": e.description, "params": e.params}).to_string();
         self.note_run(g, due, &e.error_id, e, |failures, count, ch| {
             let failures = failures + 1;
@@ -1531,9 +1772,16 @@ impl Store {
     /// the run's own order (after its claim: the templates as they are at that moment, the
     /// content as the object it is taken from holds it then).
     pub async fn clone_ops<C: GenericClient>(&self, c: &C, ctx: &Ctx, g: &Generator, due: DateTime<Utc>, run: i64) -> Result<Vec<Op>> {
-        let rows = c.query(&format!("SELECT t.data, t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"), &[&g.tenant, &g.id]).await.map_err(db)?;
+        let rows = c
+            .query(
+                &format!("SELECT t.data, t.content_from FROM {TEMPLATES} t WHERE t.tenant_id=$1 AND t.generator=$2 ORDER BY t.ord, t.id"),
+                &[&g.tenant, &g.id],
+            )
+            .await
+            .map_err(db)?;
         if rows.is_empty() {
-            return Err(BaseError::invalid("generator.no_templates", "this generator clones but has no templates").hint("add one with POST /v1/generators/{id}/templates"));
+            return Err(BaseError::invalid("generator.no_templates", "this generator clones but has no templates")
+                .hint("add one with POST /v1/generators/{id}/templates"));
         }
         let room = g.target.get("room").and_then(Value::as_str).map(str::to_string);
         let mut ops = vec![];
@@ -1554,7 +1802,10 @@ impl Store {
             if let Some(f) = from {
                 // the object the content is taken from was deleted
                 let live = c
-                    .query_opt("SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL", &[&g.tenant, &f])
+                    .query_opt(
+                        "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                        &[&g.tenant, &f],
+                    )
                     .await
                     .map_err(db)?
                     .is_some();
@@ -1566,16 +1817,33 @@ impl Store {
                 // the run's identity must still read it (content the kernel keeps for the
                 // template is the template's own)
                 if !kept_content(c, g.tenant, f).await? && !self.readable_on(c, ctx, f).await? {
-                    return Err(BaseError::not_found("rights.denied", "the account this generator runs as cannot read the object the template takes its content from")
-                        .with("id", f.to_string())
-                        .hint("give the generator's account read access to that object, or replace the template"));
+                    return Err(BaseError::not_found(
+                        "rights.denied",
+                        "the account this generator runs as cannot read the object the template takes its content from",
+                    )
+                    .with("id", f.to_string())
+                    .hint("give the generator's account read access to that object, or replace the template"));
                 }
                 let ct = c
-                    .query_opt("SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&g.tenant, &f])
+                    .query_opt(
+                        "SELECT sha256, media_type, size, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                        &[&g.tenant, &f],
+                    )
                     .await
                     .map_err(db)?
-                    .ok_or_else(|| BaseError::not_found("content.none", "the object the template takes its content from has no content").with("id", f.to_string()).hint("give that object a content, or replace the template"))?;
-                ops.push(Op::SetContent { id: local.clone(), sha256: ct.get(0), media_type: ct.get(1), size: ct.get(2), filename: ct.get(3), staged: None });
+                    .ok_or_else(|| {
+                        BaseError::not_found("content.none", "the object the template takes its content from has no content")
+                            .with("id", f.to_string())
+                            .hint("give that object a content, or replace the template")
+                    })?;
+                ops.push(Op::SetContent {
+                    id: local.clone(),
+                    sha256: ct.get(0),
+                    media_type: ct.get(1),
+                    size: ct.get(2),
+                    filename: ct.get(3),
+                    staged: None,
+                });
             }
             for l in data.get("links").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let reference = l.get("reference").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1616,7 +1884,9 @@ impl Store {
 /// A row of the former tables that cannot become an object: copied to `generators_unmoved` and
 /// logged; it stays in its table (renamed `*_moved` later) and is not tried again.
 async fn keep_unmoved<C: GenericClient>(c: &C, tenant: Uuid, kind: &str, row: &Value, why: &str) -> Result<()> {
-    c.execute("INSERT INTO generators_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row]).await.map_err(db)?;
+    c.execute("INSERT INTO generators_unmoved (tenant_id, kind, reason, row) VALUES ($1,$2,$3,$4)", &[&tenant, &kind, &why, row])
+        .await
+        .map_err(db)?;
     tracing::warn!(tenant = %tenant, kind, id = ?row.get("id"), reason = why, "a row of the former generator tables could not become an object; kept in generators_unmoved");
     Ok(())
 }
@@ -1673,7 +1943,13 @@ impl Store {
             return Ok(());
         }
         let tenants: Vec<Uuid> = c
-            .query(&format!("{} AND EXISTS (SELECT 1 FROM module_room r WHERE r.tenant_id=t.id AND r.name='base:park') ORDER BY t.id", Self::UNMOVED_TENANTS), &[])
+            .query(
+                &format!(
+                    "{} AND EXISTS (SELECT 1 FROM module_room r WHERE r.tenant_id=t.id AND r.name='base:park') ORDER BY t.id",
+                    Self::UNMOVED_TENANTS
+                ),
+                &[],
+            )
             .await
             .map_err(db)?
             .iter()
@@ -1754,7 +2030,13 @@ impl Store {
         let mut w = CredWrite::upgrade(tenant);
         let mut n = 0;
         let mut moved: std::collections::BTreeSet<Uuid> = Default::default();
-        let gens: Vec<Value> = c.query("SELECT to_jsonb(x) FROM generator x WHERE x.tenant_id=$1 ORDER BY x.created_at, x.id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let gens: Vec<Value> = c
+            .query("SELECT to_jsonb(x) FROM generator x WHERE x.tenant_id=$1 ORDER BY x.created_at, x.id", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         for v in &gens {
             let Some(id) = v.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) else {
                 keep_unmoved(c, tenant, "generator", v, "no id").await?;
@@ -1802,11 +2084,22 @@ impl Store {
                 ("notice", notice.unwrap_or(Value::Null)),
             ]);
             w.create_object(c, m, GENERATOR, id, vals).await?;
-            c.execute("UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2", &[&tenant, &id, v]).await.map_err(db)?;
+            c.execute(
+                "UPDATE object SET created_at=coalesce(($3::jsonb)->>'created_at', now()::text)::timestamptz WHERE tenant_id=$1 AND id=$2",
+                &[&tenant, &id, v],
+            )
+            .await
+            .map_err(db)?;
             moved.insert(id);
             n += 1;
         }
-        let templates: Vec<Value> = c.query("SELECT to_jsonb(x) FROM generator_template x WHERE x.tenant_id=$1 ORDER BY x.generator_id, x.ord, x.id", &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let templates: Vec<Value> = c
+            .query("SELECT to_jsonb(x) FROM generator_template x WHERE x.tenant_id=$1 ORDER BY x.generator_id, x.ord, x.id", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         for v in &templates {
             let id = v.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
             let gid = v.get("generator_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
@@ -1845,7 +2138,15 @@ impl Store {
     /// that still holds the same content; else content the kernel keeps for the template, made
     /// from what the template was given (the blob is still the tenant's), so that no run takes
     /// other content than before. Each such case is logged.
-    async fn template_source<C: GenericClient>(&self, c: &C, w: &mut CredWrite, tenant: Uuid, gid: Uuid, tid: Uuid, ct: &Value) -> Result<Option<Uuid>> {
+    async fn template_source<C: GenericClient>(
+        &self,
+        c: &C,
+        w: &mut CredWrite,
+        tenant: Uuid,
+        gid: Uuid,
+        tid: Uuid,
+        ct: &Value,
+    ) -> Result<Option<Uuid>> {
         let from = ct.get("from").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
         let (Some(sha), Some(size)) = (ct.get("sha256").and_then(Value::as_str), ct.get("size").and_then(Value::as_i64)) else {
             return Ok(from);
@@ -1865,14 +2166,19 @@ impl Store {
         if same {
             return Ok(from);
         }
-        let have_blob = c.query_opt("SELECT 1 FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, &sha, &size]).await.map_err(db)?.is_some();
+        let have_blob = c
+            .query_opt("SELECT 1 FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, &sha, &size])
+            .await
+            .map_err(db)?
+            .is_some();
         if !have_blob {
             tracing::warn!(tenant = %tenant, generator = %gid, template = %tid, from = ?from, "the content a template was given is gone; its runs take the content of the object it was taken from as it is then");
             return Ok(from);
         }
         let kept = Uuid::new_v4();
         w.create_object(c, &self.model, TEMPLATE_CONTENT, kept, values([("template", Value::String(tid.to_string()))])).await?;
-        let txn: i64 = c.query_one("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &kept]).await.map_err(db)?.get(0);
+        let txn: i64 =
+            c.query_one("SELECT created_txn FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &kept]).await.map_err(db)?.get(0);
         let media = ct.get("mediaType").and_then(Value::as_str).unwrap_or("application/octet-stream");
         let filename = ct.get("filename").and_then(Value::as_str);
         c.execute(

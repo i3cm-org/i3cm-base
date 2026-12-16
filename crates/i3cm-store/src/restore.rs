@@ -144,9 +144,15 @@ fn blob_path(dir: &Path, sha: &str) -> Option<PathBuf> {
 /// tenants by it.
 fn dir_origin(dir: &Path) -> Result<String> {
     let p = dir.join("export.json");
-    let text = std::fs::read_to_string(&p).map_err(|e| invalid("restore.export_missing", format!("the directory has no readable export.json: {e}")).with("path", p.display().to_string()))?;
+    let text = std::fs::read_to_string(&p).map_err(|e| {
+        invalid("restore.export_missing", format!("the directory has no readable export.json: {e}")).with("path", p.display().to_string())
+    })?;
     let v: Value = serde_json::from_str(&text).map_err(|e| invalid("restore.export_missing", format!("export.json: {e}")))?;
-    let id = v.get("exportId").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| invalid("restore.export_missing", "export.json without an exportId (a UUID)"))?;
+    let id = v
+        .get("exportId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| invalid("restore.export_missing", "export.json without an exportId (a UUID)"))?;
     Ok(id.to_string())
 }
 
@@ -156,7 +162,8 @@ fn pick(all: &[Value], sel: &str) -> Result<Value> {
     match found.len() {
         0 => Err(invalid("restore.tenant_unknown", "no such tenant in tenants.json").with("tenant", sel.to_string())),
         1 => Ok(found[0].clone()),
-        _ => Err(invalid("restore.tenant_ambiguous", "the name or id names more than one tenant in tenants.json; give the id").with("tenant", sel.to_string())),
+        _ => Err(invalid("restore.tenant_ambiguous", "the name or id names more than one tenant in tenants.json; give the id")
+            .with("tenant", sel.to_string())),
     }
 }
 
@@ -166,7 +173,11 @@ impl Store {
     /// error in its report and counts in `failed`; the others go on.
     pub async fn restore(&self, opt: &RestoreOptions) -> Result<Value> {
         // options that only one phase knows
-        let only = |flag: &str, phases: &str| invalid("restore.option_invalid", format!("{flag} applies to --phase {phases} only")).with("option", flag.to_string()).with("phase", opt.phase.as_str());
+        let only = |flag: &str, phases: &str| {
+            invalid("restore.option_invalid", format!("{flag} applies to --phase {phases} only"))
+                .with("option", flag.to_string())
+                .with("phase", opt.phase.as_str())
+        };
         if opt.phase != Phase::Contents {
             if opt.export_id.is_some() {
                 return Err(only("--export-id", "contents"));
@@ -203,18 +214,25 @@ impl Store {
                 return Err(invalid("restore.tenant_unknown", "the tenant to rename is not restored").with("tenant", old.clone()));
             }
             if renames.iter().any(|(id, _)| *id == t["id"]) {
-                return Err(invalid("restore.option_invalid", "--as names this tenant twice").with("option", "--as").with("tenant", old.clone()));
+                return Err(invalid("restore.option_invalid", "--as names this tenant twice")
+                    .with("option", "--as")
+                    .with("tenant", old.clone()));
             }
             // a name as a new tenant takes it: trimmed, 1 to 100 characters, no control characters
             if new.trim() != new || new.is_empty() || new.chars().count() > 100 || new.chars().any(char::is_control) {
-                return Err(invalid("restore.option_invalid", "--as gives a tenant name of 1 to 100 characters, without spaces around it or control characters")
-                    .with("option", "--as")
-                    .with("name", new.chars().take(120).collect::<String>()));
+                return Err(invalid(
+                    "restore.option_invalid",
+                    "--as gives a tenant name of 1 to 100 characters, without spaces around it or control characters",
+                )
+                .with("option", "--as")
+                .with("name", new.chars().take(120).collect::<String>()));
             }
             renames.push((t["id"].clone(), new.clone()));
         }
         if opt.until.is_some() && chosen.len() > 1 {
-            return Err(invalid("restore.until_invalid", "--until restores one tenant: name it with --tenant").with("tenants", chosen.len()));
+            return Err(
+                invalid("restore.until_invalid", "--until restores one tenant: name it with --tenant").with("tenants", chosen.len())
+            );
         }
         if opt.phase == Phase::Contents {
             return self.restore_contents_run(opt, &chosen, &renames, &origin).await;
@@ -246,11 +264,19 @@ impl Store {
     /// Phase `contents` alone: the tenants phase `rows` restored from this directory and whose
     /// contents are not complete yet, found by the directory's origin. `--tenant` and `--as`
     /// narrow the choice; they are not needed.
-    async fn restore_contents_run(&self, opt: &RestoreOptions, chosen: &[Value], renames: &[(Value, String)], origin: &str) -> Result<Value> {
+    async fn restore_contents_run(
+        &self,
+        opt: &RestoreOptions,
+        chosen: &[Value],
+        renames: &[(Value, String)],
+        origin: &str,
+    ) -> Result<Value> {
         let pending = {
             let c = self.client().await?;
             // markers of tenants removed in the meantime go
-            c.execute("DELETE FROM restore_pending p WHERE NOT EXISTS (SELECT 1 FROM tenant t WHERE t.id=p.tenant_id)", &[]).await.map_err(db)?;
+            c.execute("DELETE FROM restore_pending p WHERE NOT EXISTS (SELECT 1 FROM tenant t WHERE t.id=p.tenant_id)", &[])
+                .await
+                .map_err(db)?;
             c.query("SELECT p.tenant_id, t.name, p.origin_tenant FROM restore_pending p JOIN tenant t ON t.id=p.tenant_id WHERE p.origin=$1 ORDER BY t.name", &[&origin]).await.map_err(db)?
         };
         let mut reports = vec![];
@@ -267,7 +293,9 @@ impl Store {
                 continue;
             }
             match self.restore_contents(&opt.from, tenant, opt.complete).await {
-                Ok(c) => reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "lost": c["lost"], "contents": c})),
+                Ok(c) => {
+                    reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "lost": c["lost"], "contents": c}))
+                }
                 Err(e) => {
                     failed += 1;
                     reports.push(json!({"tenant": name, "id": tenant, "from": src, "phase": "contents", "error": e}));
@@ -275,19 +303,28 @@ impl Store {
             }
         }
         if reports.is_empty() {
-            return Err(invalid("restore.not_pending", "no tenant restored from this export (and named by --tenant or --as) waits for its contents").with("exportId", origin.to_string()));
+            return Err(invalid(
+                "restore.not_pending",
+                "no tenant restored from this export (and named by --tenant or --as) waits for its contents",
+            )
+            .with("exportId", origin.to_string()));
         }
         let lost: i64 = reports.iter().map(|r| r["lost"].as_i64().unwrap_or(0)).sum();
         Ok(json!({"phase": "contents", "tenants": reports, "failed": failed, "lost": lost}))
     }
 
     async fn restore_tenant(&self, opt: &RestoreOptions, t: &Value, rename: Option<&str>, origin: &str) -> Result<Value> {
-        let src: Uuid = t["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| invalid("restore.bad_input", "tenants.json: a tenant without id"))?;
+        let src: Uuid = t["id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| invalid("restore.bad_input", "tenants.json: a tenant without id"))?;
         let src_name = t["name"].as_str().ok_or_else(|| invalid("restore.bad_input", "tenants.json: a tenant without name"))?.to_string();
         let name = rename.unwrap_or(&src_name).to_string();
         let mut report = json!({"tenant": src_name, "id": src, "as": rename.map(|n| json!({"name": n})), "phase": opt.phase.as_str()});
         let (tenant, rows) = self.restore_rows(opt, t, src, &name, rename.is_some(), origin).await?;
-        report.as_object_mut().map(|o| o.extend(rows.as_object().cloned().unwrap_or_default()));
+        if let Some(o) = report.as_object_mut() {
+            o.extend(rows.as_object().cloned().unwrap_or_default());
+        }
         if rename.is_some() {
             report["as"]["id"] = json!(tenant);
         }
@@ -307,10 +344,19 @@ impl Store {
 
     /// Phase `rows`: the tenant with every row up to `--until`; nothing is written when a check
     /// fails. Returns the tenant's id and the report.
-    async fn restore_rows(&self, opt: &RestoreOptions, t: &Value, src: Uuid, name: &str, renamed: bool, origin: &str) -> Result<(Uuid, Value)> {
+    async fn restore_rows(
+        &self,
+        opt: &RestoreOptions,
+        t: &Value,
+        src: Uuid,
+        name: &str,
+        renamed: bool,
+        origin: &str,
+    ) -> Result<(Uuid, Value)> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let clash = tx.query_opt("SELECT id, name FROM tenant WHERE name=$1 OR ($2 AND id=$3)", &[&name, &!renamed, &src]).await.map_err(db)?;
+        let clash =
+            tx.query_opt("SELECT id, name FROM tenant WHERE name=$1 OR ($2 AND id=$3)", &[&name, &!renamed, &src]).await.map_err(db)?;
         if let Some(r) = clash {
             return Err(BaseError::conflict("restore.tenant_exists", "the instance has a tenant with this id or name already")
                 .with("tenant", r.get::<_, String>(1))
@@ -327,7 +373,9 @@ impl Store {
         let (last, later, switched) = self.stage(&tx, &opt.from, src, opt.until, &cols).await?;
         let until = opt.until.unwrap_or(last);
         if until > last || until < 1 {
-            return Err(invalid("restore.until_invalid", "--until lies outside the transactions of the directory").with("until", until).with("last", last));
+            return Err(invalid("restore.until_invalid", "--until lies outside the transactions of the directory")
+                .with("until", until)
+                .with("last", last));
         }
         tx.batch_execute(
             "CREATE INDEX ON restore_row (tbl, key); \
@@ -351,10 +399,13 @@ impl Store {
             .map_err(db)?
         {
             let (seq, sha, size): (i64, Option<String>, Option<String>) = (r.get(0), r.get(1), r.get(2));
-            return Err(invalid("restore.bad_input", "a content row names its file with a hash that is not 64 lowercase hex digits, or with no size of 0 or more")
-                .with("seq", seq)
-                .with("sha256", sha.unwrap_or_default().chars().take(80).collect::<String>())
-                .with("size", size.unwrap_or_default()));
+            return Err(invalid(
+                "restore.bad_input",
+                "a content row names its file with a hash that is not 64 lowercase hex digits, or with no size of 0 or more",
+            )
+            .with("seq", seq)
+            .with("sha256", sha.unwrap_or_default().chars().take(80).collect::<String>())
+            .with("size", size.unwrap_or_default()));
         }
         // purges up to --until: the rows of the purged objects go
         let mut purges = vec![];
@@ -377,7 +428,10 @@ impl Store {
         // same in every version of an object): the original keeps working and its hashes stay
         // unique in the instance; the copy's are revoked below
         if renamed {
-            let tables: Vec<String> = [crate::credentials::TOKEN, crate::credentials::INVITATION].iter().map(|t| self.model.require_type(t).map(crate::schema::type_table)).collect::<Result<_>>()?;
+            let tables: Vec<String> = [crate::credentials::TOKEN, crate::credentials::INVITATION]
+                .iter()
+                .map(|t| self.model.require_type(t).map(crate::schema::type_table))
+                .collect::<Result<_>>()?;
             tx.execute(
                 "UPDATE restore_row SET data = data || jsonb_build_object('hash', 'restored:' || md5((data->>'object_id') || $1::text)) WHERE tbl = ANY($2) AND data ? 'hash'",
                 &[&name, &tables],
@@ -387,18 +441,24 @@ impl Store {
         }
         self.check_modules(&tx).await?;
         // with both phases in one run, contents need a data directory (missing files do not stop it)
-        if opt.phase == Phase::All && self.files_opt().is_none() && tx.query_one("SELECT EXISTS (SELECT 1 FROM restore_row WHERE tbl='content')", &[]).await.map_err(db)?.get::<_, bool>(0) {
+        if opt.phase == Phase::All
+            && self.files_opt().is_none()
+            && tx.query_one("SELECT EXISTS (SELECT 1 FROM restore_row WHERE tbl='content')", &[]).await.map_err(db)?.get::<_, bool>(0)
+        {
             return Err(invalid("restore.no_data_dir", "contents need the data directory of the instance"));
         }
         let ts = |k: &str| t.get(k).cloned().unwrap_or(Value::Null);
         let root: Option<Uuid> = ts("rootRoom").as_str().and_then(|s| Uuid::parse_str(s).ok());
-        let created: Option<chrono::DateTime<chrono::Utc>> = ts("createdAt").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        let created: Option<chrono::DateTime<chrono::Utc>> =
+            ts("createdAt").as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
         // development mode is one way: on when the tenant had it at the time of the backup
         // (tenants.json) or switched it on in any transaction of the directory, also one after
         // --until; it never comes back off
-        let parse_at = |v: &Value| v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+        let parse_at =
+            |v: &Value| v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
         let development = ts("development").as_bool().unwrap_or(false) || switched.is_some();
-        let since: Option<chrono::DateTime<chrono::Utc>> = parse_at(&ts("developmentSince")).or_else(|| switched.as_ref().and_then(parse_at));
+        let since: Option<chrono::DateTime<chrono::Utc>> =
+            parse_at(&ts("developmentSince")).or_else(|| switched.as_ref().and_then(parse_at));
         let zone: Option<String> = ts("timeZone").as_str().map(String::from);
         // the operator tenant comes back as such only while the instance has none
         let was_operator = ts("operator").as_bool().unwrap_or(false);
@@ -444,16 +504,29 @@ impl Store {
             None => false,
         };
         if !root_ok {
-            return Err(invalid("restore.bad_input", "rootRoom in tenants.json names no room of the tenant's rows").with("rootRoom", ts("rootRoom")));
+            return Err(invalid("restore.bad_input", "rootRoom in tenants.json names no room of the tenant's rows")
+                .with("rootRoom", ts("rootRoom")));
         }
         if operator
-            && tx.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND profile=$2 LIMIT 1", &[&tenant, &crate::operator::OPERATOR_PROFILE]).await.map_err(db)?.is_none()
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM room_grant WHERE tenant_id=$1 AND profile=$2 LIMIT 1",
+                    &[&tenant, &crate::operator::OPERATOR_PROFILE],
+                )
+                .await
+                .map_err(db)?
+                .is_none()
         {
             return Err(invalid("restore.bad_input", "tenants.json names an operator tenant whose rows assign base:operator to nobody"));
         }
         // contents follow in phase contents; until then they answer `content.not_restored`
         if rows.get("content").copied().unwrap_or(0) > 0 {
-            tx.execute("INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)", &[&tenant, &until, &src, &origin]).await.map_err(db)?;
+            tx.execute(
+                "INSERT INTO restore_pending (tenant_id, until, origin_tenant, origin) VALUES ($1,$2,$3,$4)",
+                &[&tenant, &until, &src, &origin],
+            )
+            .await
+            .map_err(db)?;
         }
         // tokens, devices and invitations come back with the rows (objects). Revoked by this
         // restore, in a transaction of its own after the restored ones: every token and open
@@ -487,7 +560,17 @@ impl Store {
             .map(|r| r.get(0))
             .collect();
         let invitations: Vec<Uuid> = if all_credentials {
-            tx.query(&format!("SELECT i.id FROM {INVITATIONS} i WHERE i.tenant_id=$1 AND i.used_at IS NULL AND i.revoked_at IS NULL ORDER BY i.id"), &[&tenant]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+            tx.query(
+                &format!(
+                    "SELECT i.id FROM {INVITATIONS} i WHERE i.tenant_id=$1 AND i.used_at IS NULL AND i.revoked_at IS NULL ORDER BY i.id"
+                ),
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
         } else {
             vec![]
         };
@@ -498,15 +581,29 @@ impl Store {
             withdrawn = w.revoke_invitations(&*tx, &self.model, &invitations).await?;
             if let Some(txn) = w.txn() {
                 let target = json!({"tokens": revoked, "invitations": withdrawn, "reason": reason}).to_string();
-                crate::session::audit_line(&*tx, tenant, txn, 0, Some("base"), Some("restore"), Uuid::nil(), "restore.tokens_revoked", Some(&target)).await?;
+                crate::session::audit_line(
+                    &*tx,
+                    tenant,
+                    txn,
+                    0,
+                    Some("base"),
+                    Some("restore"),
+                    Uuid::nil(),
+                    "restore.tokens_revoked",
+                    Some(&target),
+                )
+                .await?;
             }
         }
         // the index of hashes from the objects as they are now
         let (hashes, _, conflicts) = self.rebuild_token_hash_on(&*tx, Some(tenant)).await?;
         if conflicts > 0 {
-            return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance").with("table", "token_hash").with("skipped", conflicts as i64));
+            return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance")
+                .with("table", "token_hash")
+                .with("skipped", conflicts as i64));
         }
-        let restored: i64 = tx.query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1"), &[&tenant]).await.map_err(db)?.get(0);
+        let restored: i64 =
+            tx.query_one(&format!("SELECT count(*) FROM {TOKENS} k WHERE k.tenant_id=$1"), &[&tenant]).await.map_err(db)?.get(0);
         // who can act in the tenant after the restore: the tokens that work, and the holders of
         // the profiles that rule it (to compare with what the operator expects)
         let usable: i64 = tx
@@ -621,9 +718,21 @@ impl Store {
     /// column names of this instance. Stage the rows of the directory up to `until`; returns the last transaction of the
     /// directory, the purges and redactions after `until`, and the time of the first switch to
     /// development mode in any transaction of the directory.
-    async fn stage(&self, tx: &tokio_postgres::Transaction<'_>, dir: &Path, src: Uuid, until: Option<i64>, cols: &HashMap<String, Vec<String>>) -> Result<(i64, Vec<Value>, Option<Value>)> {
+    async fn stage(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        dir: &Path,
+        src: Uuid,
+        until: Option<i64>,
+        cols: &HashMap<String, Vec<String>>,
+    ) -> Result<(i64, Vec<Value>, Option<Value>)> {
         let base = dir.join("changes").join(src.to_string());
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&base).map_err(|e| io(&base, e))?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ndjson")).collect();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&base)
+            .map_err(|e| io(&base, e))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ndjson"))
+            .collect();
         files.sort();
         let maps: HashMap<String, BTreeMap<String, String>> = cols.iter().map(|(t, c)| (t.clone(), camel_map(c))).collect();
         let mut buf: Vec<Staged> = vec![];
@@ -631,7 +740,11 @@ impl Store {
         let mut last: i64 = 0;
         let mut cur_txn: Option<i64> = None;
         let mut switched: Option<Value> = None;
-        let gap = |expected: i64, found: i64| invalid("restore.gap", "the transactions of the directory are not complete and ascending").with("expected", expected).with("found", found);
+        let gap = |expected: i64, found: i64| {
+            invalid("restore.gap", "the transactions of the directory are not complete and ascending")
+                .with("expected", expected)
+                .with("found", found)
+        };
         for f in &files {
             let reader = std::io::BufReader::new(std::fs::File::open(f).map_err(|e| io(f, e))?);
             for (i, l) in reader.lines().enumerate() {
@@ -666,7 +779,8 @@ impl Store {
                     cur_txn = Some(id);
                     buf.push(staged(&maps, "txn", "txn", seq, id, m, &["id"])?);
                     if let Some(a) = audit {
-                        let list: Vec<BTreeMap<String, Box<RawValue>>> = serde_json::from_str(a.get()).map_err(|e| bad(format!("audit: {e}")))?;
+                        let list: Vec<BTreeMap<String, Box<RawValue>>> =
+                            serde_json::from_str(a.get()).map_err(|e| bad(format!("audit: {e}")))?;
                         for mut row in list {
                             row.insert("txn".into(), RawValue::from_string(id.to_string()).map_err(|e| bad(e.to_string()))?);
                             buf.push(staged(&maps, "txn_audit", "audit", seq, id, row, &["txn", "seq"])?);
@@ -687,8 +801,9 @@ impl Store {
                         }
                         continue;
                     };
-                    let spec =
-                        spec_of(table).filter(|s| s.part != Part::Txn).ok_or_else(|| invalid("restore.unknown_table", "a row names a table this instance does not back up").with("table", table))?;
+                    let spec = spec_of(table).filter(|s| s.part != Part::Txn).ok_or_else(|| {
+                        invalid("restore.unknown_table", "a row names a table this instance does not back up").with("table", table)
+                    })?;
                     if !["opened", "closed", "object", "state", "purged", "redacted"].contains(&op) {
                         return Err(bad(format!("unknown op {op}")));
                     }
@@ -749,17 +864,19 @@ impl Store {
             let mut tables = vec![];
             for (table, patch) in d["summary"]["values"].as_object().into_iter().flatten() {
                 let spec = spec_of(table).filter(|s| matches!(s.part, Part::PerObject | Part::TypeTables));
-                let map = cols
-                    .get(table)
-                    .filter(|_| spec.is_some())
-                    .map(|c| camel_map(c))
-                    .ok_or_else(|| invalid("restore.unknown_table", "a redaction names a table this instance cannot redact").with("table", table.clone()))?;
+                let map = cols.get(table).filter(|_| spec.is_some()).map(|c| camel_map(c)).ok_or_else(|| {
+                    invalid("restore.unknown_table", "a redaction names a table this instance cannot redact").with("table", table.clone())
+                })?;
                 let mut set = serde_json::Map::new();
                 for (k, v) in patch.as_object().into_iter().flatten() {
                     let col = map
                         .get(k)
                         .filter(|c| !["tenant_id", "object_id", "valid_from", "valid_to"].contains(&c.as_str()))
-                        .ok_or_else(|| invalid("restore.unknown_column", "a redaction names a column this instance does not have").with("table", table.clone()).with("column", k.clone()))?;
+                        .ok_or_else(|| {
+                            invalid("restore.unknown_column", "a redaction names a column this instance does not have")
+                                .with("table", table.clone())
+                                .with("column", k.clone())
+                        })?;
                     set.insert(col.clone(), v.clone());
                 }
                 let n = tx
@@ -779,14 +896,23 @@ impl Store {
 
     /// Write the staged rows into the tables, per table and set of columns.
     async fn write_rows(&self, tx: &tokio_postgres::Transaction<'_>, tenant: Uuid) -> Result<BTreeMap<String, u64>> {
-        let groups: Vec<(String, String)> = tx.query("SELECT DISTINCT tbl, cols FROM restore_row ORDER BY 1, 2", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let groups: Vec<(String, String)> = tx
+            .query("SELECT DISTINCT tbl, cols FROM restore_row ORDER BY 1, 2", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for (tbl, cols) in groups {
             // entries of `purge_log` get a number of this instance
             let list: Vec<&str> = cols.split(',').filter(|c| !c.is_empty() && !(tbl == "purge_log" && *c == "id")).collect();
             let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
             let target = std::iter::once("tenant_id".to_string()).chain(list.iter().map(|c| q(c))).collect::<Vec<_>>().join(", ");
-            let values = std::iter::once("$1".to_string()).chain(list.iter().map(|c| if *c == "valid_to" { "r.valid_to".to_string() } else { format!("p.{}", q(c)) })).collect::<Vec<_>>().join(", ");
+            let values = std::iter::once("$1".to_string())
+                .chain(list.iter().map(|c| if *c == "valid_to" { "r.valid_to".to_string() } else { format!("p.{}", q(c)) }))
+                .collect::<Vec<_>>()
+                .join(", ");
             let sql = format!(
                 "INSERT INTO {t} ({target}) SELECT {values} FROM restore_row r, jsonb_populate_record(NULL::{t}, r.data) p WHERE r.tbl=$2 AND r.cols=$3 ORDER BY r.n ON CONFLICT DO NOTHING",
                 t = q(&tbl)
@@ -794,9 +920,12 @@ impl Store {
             let n = tx.execute(&sql, &[&tenant, &tbl, &cols]).await.map_err(db)?;
             // a row that meets one already there (ids and secrets unique in the instance) is
             // never dropped in silence: the tenant is refused, nothing written
-            let staged: i64 = tx.query_one("SELECT count(*) FROM restore_row WHERE tbl=$1 AND cols=$2", &[&tbl, &cols]).await.map_err(db)?.get(0);
+            let staged: i64 =
+                tx.query_one("SELECT count(*) FROM restore_row WHERE tbl=$1 AND cols=$2", &[&tbl, &cols]).await.map_err(db)?.get(0);
             if (n as i64) < staged {
-                return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance").with("table", tbl.clone()).with("skipped", staged - n as i64));
+                return Err(BaseError::conflict("restore.rows_conflict", "rows of the backup meet rows already in this instance")
+                    .with("table", tbl.clone())
+                    .with("skipped", staged - n as i64));
             }
             *counts.entry(tbl).or_default() += n;
         }
@@ -805,7 +934,13 @@ impl Store {
 
     /// What follows from the rows: ancestors of rooms, versions of objects, the tenant's clock,
     /// the numbers of the instance.
-    async fn derive(&self, tx: &tokio_postgres::Transaction<'_>, tenant: Uuid, until: i64, cols: &HashMap<String, Vec<String>>) -> Result<Value> {
+    async fn derive(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        tenant: Uuid,
+        until: i64,
+        cols: &HashMap<String, Vec<String>>,
+    ) -> Result<Value> {
         let rooms = tx
             .execute(
                 "INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) \
@@ -851,15 +986,24 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1,$2) ON CONFLICT (tenant_id) DO UPDATE SET seq=EXCLUDED.seq", &[&tenant, &until]).await.map_err(db)?;
+        tx.execute(
+            "INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1,$2) ON CONFLICT (tenant_id) DO UPDATE SET seq=EXCLUDED.seq",
+            &[&tenant, &until],
+        )
+        .await
+        .map_err(db)?;
         let top: i64 = tx.query_one("SELECT coalesce(max(id), 0) FROM txn WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.get(0);
         advance_seq(tx, "txn_seq", top).await?;
         // reference tables as the schema has them (the serial `seq` of their rows)
-        let mut refs: Vec<&String> = cols.iter().filter(|(t, c)| t.starts_with("r_") && c.iter().any(|c| c == "seq")).map(|(t, _)| t).collect();
+        let mut refs: Vec<&String> =
+            cols.iter().filter(|(t, c)| t.starts_with("r_") && c.iter().any(|c| c == "seq")).map(|(t, _)| t).collect();
         refs.sort();
         for tb in refs {
             let q = format!("\"{}\"", tb.replace('"', "\"\""));
-            let r = tx.query_one(&format!("SELECT pg_get_serial_sequence($1, 'seq'), (SELECT coalesce(max(seq), 0) FROM {q})"), &[&q]).await.map_err(db)?;
+            let r = tx
+                .query_one(&format!("SELECT pg_get_serial_sequence($1, 'seq'), (SELECT coalesce(max(seq), 0) FROM {q})"), &[&q])
+                .await
+                .map_err(db)?;
             if let Some(name) = r.get::<_, Option<String>>(0) {
                 advance_seq(tx, &name, r.get(1)).await?;
             }
@@ -884,17 +1028,32 @@ async fn advance_seq(tx: &tokio_postgres::Transaction<'_>, seq: &str, target: i6
 
 /// A row with its column names of this instance, its key and its set of columns; unknown
 /// columns refuse the restore before anything is written.
-fn staged(maps: &HashMap<String, BTreeMap<String, String>>, table: &str, op: &str, seq: i64, txn: i64, row: BTreeMap<String, Box<RawValue>>, key: &[&str]) -> Result<Staged> {
-    let map = maps.get(table).ok_or_else(|| invalid("restore.unknown_table", "a row names a table this instance does not have").with("table", table))?;
+fn staged(
+    maps: &HashMap<String, BTreeMap<String, String>>,
+    table: &str,
+    op: &str,
+    seq: i64,
+    txn: i64,
+    row: BTreeMap<String, Box<RawValue>>,
+    key: &[&str],
+) -> Result<Staged> {
+    let map = maps
+        .get(table)
+        .ok_or_else(|| invalid("restore.unknown_table", "a row names a table this instance does not have").with("table", table))?;
     let mut out: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
     for (k, v) in row {
-        let col = map.get(&k).ok_or_else(|| invalid("restore.unknown_column", "a row names a column this instance does not have").with("table", table).with("column", k.clone()))?;
+        let col = map.get(&k).ok_or_else(|| {
+            invalid("restore.unknown_column", "a row names a column this instance does not have")
+                .with("table", table)
+                .with("column", k.clone())
+        })?;
         if col == "tenant_id" {
             continue;
         }
         out.insert(col.clone(), v);
     }
-    let key_text = key.iter().map(|k| out.get(*k).map(|v| v.get().to_string()).unwrap_or_else(|| "null".into())).collect::<Vec<_>>().join("|");
+    let key_text =
+        key.iter().map(|k| out.get(*k).map(|v| v.get().to_string()).unwrap_or_else(|| "null".into())).collect::<Vec<_>>().join("|");
     let cols = out.keys().cloned().collect::<Vec<_>>().join(",");
     let data = serde_json::to_string(&out).map_err(|e| BaseError::internal(e.to_string()))?;
     Ok(Staged { seq, txn, tbl: table.to_string(), op: op.to_string(), key: key_text, cols, data })

@@ -20,12 +20,12 @@
 //! * [`Store::upgrade_accept`] records the operator's consent to profiles whose assignments give
 //!   another set of rights than before (`--accept-dropped`).
 
+use crate::Store;
 use crate::context::db;
 use crate::schema::{ref_table, type_table};
-use crate::Store;
 use i3cm_core::catalog::Side;
 use i3cm_core::{BaseError, ErrorKind, Model, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,7 +43,8 @@ const MOVED_AT_START: &[(&str, &str)] = &[("token", "base:Token"), ("invitation"
 /// The tables the start renamed after moving their rows into objects, kept for one release to
 /// look rows up: by exact name (and the generator tables renamed with a time stamp, by the strict
 /// pattern of [`stamped_generator_table`]); nothing else is ever dropped.
-const KEPT_TABLES: &[&str] = &["token_moved", "invitation_moved", "generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved"];
+const KEPT_TABLES: &[&str] =
+    &["token_moved", "invitation_moved", "generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved"];
 
 /// The tables of rows a move could not take, by exact name.
 const UNMOVED_TABLES: &[&str] = &["credentials_unmoved", "generators_unmoved"];
@@ -56,7 +57,9 @@ const GENERATOR_TYPE: &str = "base:Generator";
 /// exactly `^generator(_template|_run|_notice)?_moved_[0-9]{14}$`.
 fn stamped_generator_table(name: &str) -> bool {
     crate::generators::OLD_TABLES.iter().any(|t| {
-        name.strip_prefix(t).and_then(|r| r.strip_prefix("_moved_")).is_some_and(|stamp| stamp.len() == 14 && stamp.bytes().all(|b| b.is_ascii_digit()))
+        name.strip_prefix(t)
+            .and_then(|r| r.strip_prefix("_moved_"))
+            .is_some_and(|stamp| stamp.len() == 14 && stamp.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
@@ -193,7 +196,12 @@ fn before_012(have: &BTreeSet<String>) -> &'static str {
 /// of an earlier version, by object and transaction alone).
 async fn changes_missing<C: GenericClient>(c: &C, model: &Model, have: &BTreeSet<String>, kind: bool, tenant: Uuid) -> Result<i64> {
     if !have.contains("object_change") {
-        return count(c, &format!("SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL AND {}", change_sources(model, have), before_012(have)), &[&tenant]).await;
+        return count(
+            c,
+            &format!("SELECT count(*) FROM ({}) x WHERE x.t IS NOT NULL AND {}", change_sources(model, have), before_012(have)),
+            &[&tenant],
+        )
+        .await;
     }
     let k = if kind { " AND c.kind=x.k" } else { "" };
     count(
@@ -218,7 +226,14 @@ pub async fn serving<C: GenericClient>(c: &C, have: &BTreeSet<String>) -> Result
     }
     let default = crate::sync_gate::ALIVE_SECS as f64;
     let alive = if has_column(c, "server_instance", "alive_secs").await? { "coalesce(alive_secs::float8, $1)" } else { "$1" };
-    Ok(Some(count(c, &format!("SELECT count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => {alive})"), &[&default]).await?))
+    Ok(Some(
+        count(
+            c,
+            &format!("SELECT count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => {alive})"),
+            &[&default],
+        )
+        .await?,
+    ))
 }
 
 /// Whether a writing run of `upgrade-012` holds the upgrade lock now.
@@ -231,7 +246,8 @@ pub async fn running<C: GenericClient>(c: &C) -> Result<bool> {
 }
 
 fn upgrade_running() -> BaseError {
-    BaseError::new(ErrorKind::Conflict, RUNNING, "upgrade-012 is running on this database").hint("wait for upgrade-012 to end, then start the server")
+    BaseError::new(ErrorKind::Conflict, RUNNING, "upgrade-012 is running on this database")
+        .hint("wait for upgrade-012 to end, then start the server")
 }
 
 /// Refuse a server start while a writing run of `upgrade-012` holds its lock (a connection of
@@ -262,7 +278,8 @@ pub async fn lock(url: &str) -> Result<UpgradeLock> {
     let task = tokio::spawn(conn);
     let got: bool = client.query_one("SELECT pg_try_advisory_lock($1)", &[&LOCK_KEY]).await.map_err(db)?.get(0);
     if !got {
-        return Err(BaseError::new(ErrorKind::Conflict, RUNNING, "another upgrade-012 run holds the upgrade lock").hint("wait for the other run to end"));
+        return Err(BaseError::new(ErrorKind::Conflict, RUNNING, "another upgrade-012 run holds the upgrade lock")
+            .hint("wait for the other run to end"));
     }
     Ok(UpgradeLock { _client: client, _task: task })
 }
@@ -288,11 +305,24 @@ struct ProfileRows {
 /// `afterSync` (`acts_without_condition` when the loaded package defines it without the
 /// condition, `replaced` when a sync did so already, `gives_nothing` otherwise),
 /// `needsAcceptance` (it blocked, or its assignments act without the condition), `accepted`.
-async fn dropped_profiles<C: GenericClient>(c: &C, model: &Model, have: &BTreeSet<String>, migrated: bool, tenant: Uuid) -> Result<Vec<Value>> {
+async fn dropped_profiles<C: GenericClient>(
+    c: &C,
+    model: &Model,
+    have: &BTreeSet<String>,
+    migrated: bool,
+    tenant: Uuid,
+) -> Result<Vec<Value>> {
     let assigned: Vec<(String, i64)> = if migrated && have.contains("room_grant") {
-        c.query("SELECT profile, count(*) FROM room_grant WHERE tenant_id=$1 GROUP BY profile ORDER BY profile", &[&tenant]).await.map_err(db)?
+        c.query("SELECT profile, count(*) FROM room_grant WHERE tenant_id=$1 GROUP BY profile ORDER BY profile", &[&tenant])
+            .await
+            .map_err(db)?
     } else if have.contains("assignment") {
-        c.query("SELECT profile, count(*) FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL GROUP BY profile ORDER BY profile", &[&tenant]).await.map_err(db)?
+        c.query(
+            "SELECT profile, count(*) FROM assignment WHERE tenant_id=$1 AND valid_to IS NULL GROUP BY profile ORDER BY profile",
+            &[&tenant],
+        )
+        .await
+        .map_err(db)?
     } else {
         vec![]
     }
@@ -317,7 +347,12 @@ async fn dropped_profiles<C: GenericClient>(c: &C, model: &Model, have: &BTreeSe
         }
     }
     let includes: Vec<(String, String)> = if have.contains("profile_include") {
-        c.query("SELECT profile, includes FROM profile_include WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect()
+        c.query("SELECT profile, includes FROM profile_include WHERE tenant_id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
     } else {
         vec![]
     };
@@ -327,7 +362,12 @@ async fn dropped_profiles<C: GenericClient>(c: &C, model: &Model, have: &BTreeSe
         BTreeSet::new()
     };
     let replaced: BTreeMap<String, (String, bool)> = if have.contains("profile_replaced") {
-        c.query("SELECT profile, reason, blocks FROM profile_replaced WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect()
+        c.query("SELECT profile, reason, blocks FROM profile_replaced WHERE tenant_id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), (r.get(1), r.get(2))))
+            .collect()
     } else {
         BTreeMap::new()
     };
@@ -342,7 +382,8 @@ async fn dropped_profiles<C: GenericClient>(c: &C, model: &Model, have: &BTreeSe
     for (p, n) in &assigned {
         let mut set: BTreeSet<String> = [p.clone()].into();
         loop {
-            let more: Vec<String> = includes.iter().filter(|(a, b)| set.contains(a) && !off(a) && !set.contains(b)).map(|(_, b)| b.clone()).collect();
+            let more: Vec<String> =
+                includes.iter().filter(|(a, b)| set.contains(a) && !off(a) && !set.contains(b)).map(|(_, b)| b.clone()).collect();
             if more.is_empty() {
                 break;
             }
@@ -378,14 +419,21 @@ async fn pending_upgrades<C: GenericClient>(c: &C, model: &Model, have: &BTreeSe
     if !have.contains("module_version") {
         return Ok(vec![]);
     }
-    let recorded: BTreeMap<String, Option<String>> =
-        c.query("SELECT name, version FROM module_version WHERE tenant_id=$1", &[&tenant]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let recorded: BTreeMap<String, Option<String>> = c
+        .query("SELECT name, version FROM module_version WHERE tenant_id=$1", &[&tenant])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     Ok(model
         .catalog
         .modules
         .iter()
         .filter(|m| match recorded.get(&m.name) {
-            Some(v) if *v != m.version => !matches!(crate::tenant::version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater)),
+            Some(v) if *v != m.version => {
+                !matches!(crate::tenant::version_order(v.as_deref(), m.version.as_deref()), Some(std::cmp::Ordering::Greater))
+            }
             _ => false,
         })
         .map(|m| m.name.clone())
@@ -495,7 +543,8 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
     stmts.extend(ddl.iter().cloned());
     let whole = crate::schema_ensure::whole_hash(crate::schema::SYSTEM, &ddl);
     let schema_current = have.contains("schema_state")
-        && (count(c, "SELECT count(*) FROM schema_state WHERE hash=$1", &[&whole]).await? > 0 || !Box::pin(crate::schema_ensure::due(c, &stmts)).await?);
+        && (count(c, "SELECT count(*) FROM schema_state WHERE hash=$1", &[&whole]).await? > 0
+            || !Box::pin(crate::schema_ensure::due(c, &stmts)).await?);
     let mut migrations = Map::new();
     let done_names: BTreeSet<String> = if have.contains("kern_migration") {
         c.query("SELECT name FROM kern_migration", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
@@ -506,8 +555,10 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         migrations.insert(m.to_string(), json!(done_names.contains(*m)));
     }
     let assignments_moved = done_names.contains("assignment-objects");
-    let legacy_whole = have.contains("object_room") && count(c, "SELECT count(*) FROM object_room WHERE origin='whole' AND valid_to IS NULL", &[]).await? > 0;
-    let waiting_tables: Vec<&str> = MOVED_AT_START.iter().filter(|(tb, ty)| have.contains(*tb) && model.type_def(ty).is_some()).map(|(tb, _)| *tb).collect();
+    let legacy_whole = have.contains("object_room")
+        && count(c, "SELECT count(*) FROM object_room WHERE origin='whole' AND valid_to IS NULL", &[]).await? > 0;
+    let waiting_tables: Vec<&str> =
+        MOVED_AT_START.iter().filter(|(tb, ty)| have.contains(*tb) && model.type_def(ty).is_some()).map(|(tb, _)| *tb).collect();
     let mut start_pending: Vec<String> = vec![];
     if !schema_current {
         start_pending.push("schema".into());
@@ -548,10 +599,12 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
     let mut active: BTreeSet<(Uuid, String)> = BTreeSet::new();
     for t in ["module_active", "module_version"] {
         if have.contains(t) {
-            active.extend(c.query(&format!("SELECT tenant_id, name FROM {t}"), &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))));
+            active
+                .extend(c.query(&format!("SELECT tenant_id, name FROM {t}"), &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))));
         }
     }
-    let names: BTreeMap<Uuid, String> = c.query("SELECT id, name FROM tenant", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let names: BTreeMap<Uuid, String> =
+        c.query("SELECT id, name FROM tenant", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
     // the former generator tables: tenants with rows and no record of their move wait for it
     // (at the start, or after the tenant's sync when it has no park room yet); once none waits,
     // the start renames the tables
@@ -576,7 +629,8 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         .iter()
         .filter(|n| !loaded.contains(n.name.as_str()))
         .map(|n| {
-            let mut ts: Vec<&str> = active.iter().filter(|(_, m)| *m == n.name).filter_map(|(t, _)| names.get(t).map(String::as_str)).collect();
+            let mut ts: Vec<&str> =
+                active.iter().filter(|(_, m)| *m == n.name).filter_map(|(t, _)| names.get(t).map(String::as_str)).collect();
             ts.sort();
             json!({"module": n.name, "errorId": n.error_id, "hint": n.hint, "activeIn": ts})
         })
@@ -604,7 +658,8 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
         let objects = if have.contains("object") { count(c, "SELECT count(*) FROM object WHERE tenant_id=$1", &[id]).await? } else { 0 };
         objects_total += objects;
         let txns = if have.contains("txn") { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1", &[id]).await? } else { 0 };
-        let without_seq = if seq_col { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[id]).await? } else { txns };
+        let without_seq =
+            if seq_col { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq IS NULL", &[id]).await? } else { txns };
         // numbering the old ones first moves the numbers the others have
         let seq_shifted = if without_seq > 0 { txns - without_seq } else { 0 };
         let missing = changes_missing(c, model, &have, kind_col, *id).await?;
@@ -798,12 +853,22 @@ pub fn summary(r: &Value) -> String {
     }
     for m in r["modules"]["notLoaded"].as_array().into_iter().flatten() {
         let active = m["activeIn"].as_array().map(|a| a.len()).unwrap_or(0);
-        out.push(format!("  module {} not loaded ({}), active in {active} tenant(s)", m["module"].as_str().unwrap_or(""), m["errorId"].as_str().unwrap_or("")));
+        out.push(format!(
+            "  module {} not loaded ({}), active in {active} tenant(s)",
+            m["module"].as_str().unwrap_or(""),
+            m["errorId"].as_str().unwrap_or("")
+        ));
     }
     for t in &tenants {
         let name = t["tenant"].as_str().unwrap_or("");
         let mut bits: Vec<String> = vec![];
-        let steps: Vec<&str> = t["outstanding"].as_array().into_iter().flatten().chain(t["attention"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+        let steps: Vec<&str> = t["outstanding"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(t["attention"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
         if !steps.is_empty() {
             bits.push(steps.join(", "));
         }
@@ -825,9 +890,14 @@ pub fn summary(r: &Value) -> String {
         if let Some(a) = t.get("applied") {
             bits.push(format!("{:.2} s", a["seconds"].as_f64().unwrap_or(0.0)));
         }
-        out.push(format!("  {name}: {}{}", t["state"].as_str().unwrap_or(""), if bits.is_empty() { String::new() } else { format!(" ({})", bits.join("; ")) }));
+        out.push(format!(
+            "  {name}: {}{}",
+            t["state"].as_str().unwrap_or(""),
+            if bits.is_empty() { String::new() } else { format!(" ({})", bits.join("; ")) }
+        ));
     }
-    let old: Vec<String> = r["oldTables"].as_array().into_iter().flatten().filter_map(|t| t["table"].as_str().map(str::to_string)).collect();
+    let old: Vec<String> =
+        r["oldTables"].as_array().into_iter().flatten().filter_map(|t| t["table"].as_str().map(str::to_string)).collect();
     if !old.is_empty() {
         out.push(format!("  kept for one release: {} (removed by --finish)", old.join(", ")));
     }
@@ -978,7 +1048,9 @@ impl Store {
         let c = self.client().await?;
         let have = tables(&**c).await?;
         if let Some(n) = serving(&**c, &have).await?.filter(|n| *n > 0) {
-            return Err(refused(SERVER_RUNNING, "a server of this database is running").with("instances", n.to_string()).hint("stop every server of the instance first, then run upgrade-012 again"));
+            return Err(refused(SERVER_RUNNING, "a server of this database is running")
+                .with("instances", n.to_string())
+                .hint("stop every server of the instance first, then run upgrade-012 again"));
         }
         Ok(())
     }
@@ -996,7 +1068,8 @@ impl Store {
     pub async fn upgrade_apply(&self, scope: &Scope, progress: &(dyn Fn(&str) + Sync)) -> Result<Value> {
         self.upgrade_alone().await?;
         let c = self.client().await?;
-        let mut list: Vec<(Uuid, String)> = c.query("SELECT id, name FROM tenant ORDER BY name", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let mut list: Vec<(Uuid, String)> =
+            c.query("SELECT id, name FROM tenant ORDER BY name", &[]).await.map_err(db)?.iter().map(|r| (r.get(0), r.get(1))).collect();
         drop(c);
         if let Some(want) = &scope.tenant {
             list.retain(|(_, n)| n == want);
@@ -1035,7 +1108,10 @@ impl Store {
             }
             entry.insert("objectChangeSeconds".into(), json!(b0.elapsed().as_secs_f64()));
             let complete: bool = c
-                .query_opt("SELECT 1 FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2 AND state IN ('complete','held_modules')", &[&id, &self.gate.catalog])
+                .query_opt(
+                    "SELECT 1 FROM tenant_sync WHERE tenant_id=$1 AND catalog=$2 AND state IN ('complete','held_modules')",
+                    &[&id, &self.gate.catalog],
+                )
                 .await
                 .map_err(db)?
                 .is_some();
@@ -1066,7 +1142,13 @@ impl Store {
                     "tenant {name}: {numbered} transaction(s) numbered ({:.2} s), {added} history row(s) added ({:.2} s), sync {} ({sync_secs:.2} s); {secs:.2} s",
                     entry["seqSeconds"].as_f64().unwrap_or(0.0),
                     entry["objectChangeSeconds"].as_f64().unwrap_or(0.0),
-                    if complete { "not needed" } else if sync_failed { "failed" } else { "ran" }
+                    if complete {
+                        "not needed"
+                    } else if sync_failed {
+                        "failed"
+                    } else {
+                        "ran"
+                    }
                 ),
             };
             progress(&line);
@@ -1133,7 +1215,8 @@ impl Store {
     /// a module is unresolved, there is no data directory, or a server runs.
     pub async fn upgrade_finish(&self, report: &Value) -> Result<Value> {
         let Some(fs) = self.files_opt() else {
-            return Err(BaseError::invalid(NO_DATA_DIR, "--finish needs the data directory of the instance").hint("set I3CM_DATA_DIR (or --data-dir) to the instance's data directory"));
+            return Err(BaseError::invalid(NO_DATA_DIR, "--finish needs the data directory of the instance")
+                .hint("set I3CM_DATA_DIR (or --data-dir) to the instance's data directory"));
         };
         self.upgrade_alone().await?;
         let unresolved = unresolved_modules(report);
@@ -1182,7 +1265,9 @@ impl Store {
                         continue;
                     }
                     Err(e) => {
-                        damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": old.display().to_string(), "error": e.to_string()}));
+                        damaged.push(
+                            json!({"tenant": t, "sha256": sha, "size": size, "file": old.display().to_string(), "error": e.to_string()}),
+                        );
                         continue;
                     }
                 }
@@ -1196,8 +1281,11 @@ impl Store {
                 Ok((h, n)) if h == *sha && n as i64 == *size => {
                     verified.insert(sha.clone());
                 }
-                Ok((h, n)) => damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "fileSha256": h, "fileSize": n})),
-                Err(e) => damaged.push(json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "error": e.to_string()})),
+                Ok((h, n)) => damaged.push(
+                    json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "fileSha256": h, "fileSize": n}),
+                ),
+                Err(e) => damaged
+                    .push(json!({"tenant": t, "sha256": sha, "size": size, "file": dst.display().to_string(), "error": e.to_string()})),
             }
         }
         let stopped = !missing.is_empty() || !damaged.is_empty();
@@ -1248,7 +1336,8 @@ impl Store {
                 drop_list.push(t);
             }
         }
-        let assignments_moved: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM kern_migration WHERE name='assignment-objects')", &[]).await.map_err(db)?.get(0);
+        let assignments_moved: bool =
+            c.query_one("SELECT EXISTS (SELECT 1 FROM kern_migration WHERE name='assignment-objects')", &[]).await.map_err(db)?.get(0);
         if assignments_moved && have.contains("assignment") && legacy("assignment", &mapped) {
             drop_list.push("assignment".into());
         }
@@ -1279,7 +1368,9 @@ impl Store {
             dropped.push(json!({"table": t, "rows": rows}));
         }
         out.insert("droppedTables".into(), json!(dropped));
-        c.execute("INSERT INTO kern_migration (name) VALUES ('upgrade-012-finish') ON CONFLICT (name) DO UPDATE SET done_at=now()", &[]).await.map_err(db)?;
+        c.execute("INSERT INTO kern_migration (name) VALUES ('upgrade-012-finish') ON CONFLICT (name) DO UPDATE SET done_at=now()", &[])
+            .await
+            .map_err(db)?;
         Ok(Value::Object(out))
     }
 }
@@ -1313,7 +1404,15 @@ mod tests {
         .collect();
         assert_eq!(
             moved_tables(&have, &mapped),
-            vec!["token_moved", "invitation_moved", "generator_moved", "generator_template_moved", "generator_run_moved", "generator_notice_moved", "generator_run_moved_20261209120000"]
+            vec![
+                "token_moved",
+                "invitation_moved",
+                "generator_moved",
+                "generator_template_moved",
+                "generator_run_moved",
+                "generator_notice_moved",
+                "generator_run_moved_20261209120000"
+            ]
         );
         assert_eq!(unmoved_tables(&have, &mapped), vec!["credentials_unmoved", "generators_unmoved"]);
         assert!(!legacy("t_sample_moved", &mapped) && !legacy("r_sample_foo_moved", &mapped) && legacy("token_moved", &mapped));
@@ -1322,7 +1421,12 @@ mod tests {
 
     #[test]
     fn generator_tables_with_a_stamp_match_strictly() {
-        for yes in ["generator_moved_20261209120000", "generator_template_moved_20261209120000", "generator_run_moved_00000000000000", "generator_notice_moved_99991231235959"] {
+        for yes in [
+            "generator_moved_20261209120000",
+            "generator_template_moved_20261209120000",
+            "generator_run_moved_00000000000000",
+            "generator_notice_moved_99991231235959",
+        ] {
             assert!(stamped_generator_table(yes), "{yes}");
         }
         for no in [

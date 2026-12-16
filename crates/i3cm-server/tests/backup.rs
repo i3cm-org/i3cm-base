@@ -232,7 +232,11 @@ async fn fetch(base: &str, token: &str, dir: &Path, page: i64) {
     let tenants: Value = get(&http, &format!("{base}/v1/backup/tenants"), token).send().await.unwrap().json().await.unwrap();
     std::fs::write(dir.join("tenants.json"), serde_json::to_vec_pretty(&tenants).unwrap()).unwrap();
     if !dir.join("export.json").exists() {
-        std::fs::write(dir.join("export.json"), json!({"exportId": Uuid::new_v4(), "createdAt": chrono::Utc::now().to_rfc3339()}).to_string()).unwrap();
+        std::fs::write(
+            dir.join("export.json"),
+            json!({"exportId": Uuid::new_v4(), "createdAt": chrono::Utc::now().to_rfc3339()}).to_string(),
+        )
+        .unwrap();
     }
     for t in tenants["tenants"].as_array().unwrap() {
         let id = t["id"].as_str().unwrap();
@@ -240,11 +244,23 @@ async fn fetch(base: &str, token: &str, dir: &Path, page: i64) {
         std::fs::create_dir_all(&cdir).unwrap();
         let mut after = walk(&cdir)
             .iter()
-            .flat_map(|f| std::fs::read_to_string(f).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["seq"].as_i64().unwrap()).collect::<Vec<_>>())
+            .flat_map(|f| {
+                std::fs::read_to_string(f)
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str::<Value>(l).unwrap()["seq"].as_i64().unwrap())
+                    .collect::<Vec<_>>()
+            })
             .max()
             .unwrap_or(0);
         loop {
-            let text = get(&http, &format!("{base}/v1/backup/tenants/{id}/changes?after={after}&maxRows={page}"), token).send().await.unwrap().text().await.unwrap();
+            let text = get(&http, &format!("{base}/v1/backup/tenants/{id}/changes?after={after}&maxRows={page}"), token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
             let lines: Vec<&str> = text.lines().collect();
             let end: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
             assert_eq!(end["end"], true, "{text}");
@@ -284,11 +300,17 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
         .map(|r| r.get(0))
         .filter(|t: &String| i3cm_store::backup::spec_of(t).is_some() || ["room_anc", "txn_audit"].contains(&t.as_str()))
         .collect();
-    let max_txn: i64 = c.query_one("SELECT coalesce(max(id), 0) FROM txn WHERE tenant_id=$1 AND seq <= $2", &[&tenant, &last]).await.unwrap().get(0);
+    let max_txn: i64 =
+        c.query_one("SELECT coalesce(max(id), 0) FROM txn WHERE tenant_id=$1 AND seq <= $2", &[&tenant, &last]).await.unwrap().get(0);
     let mut out = BTreeMap::new();
     for t in tables {
-        let cols: Vec<String> =
-            c.query("SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1", &[&t]).await.unwrap().iter().map(|r| r.get(0)).collect();
+        let cols: Vec<String> = c
+            .query("SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1", &[&t])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         let has = |n: &str| cols.iter().any(|c| c == n);
         let (drop, cond) = match t.as_str() {
             "txn" => ("", format!("AND seq <= {last}")),
@@ -300,7 +322,11 @@ async fn dump(store: &Store, tenant: Uuid, last: i64) -> BTreeMap<String, Vec<St
             _ => ("", String::new()),
         };
         // a version closed after `last` was open then
-        let open = if has("valid_to") { format!(" || CASE WHEN x.valid_to > {max_txn} THEN '{{\"valid_to\": null}}'::jsonb ELSE '{{}}'::jsonb END") } else { String::new() };
+        let open = if has("valid_to") {
+            format!(" || CASE WHEN x.valid_to > {max_txn} THEN '{{\"valid_to\": null}}'::jsonb ELSE '{{}}'::jsonb END")
+        } else {
+            String::new()
+        };
         let mut rows: Vec<String> = c
             .query(&format!("SELECT (((to_jsonb(x) - 'tenant_id'){drop}){open})::text FROM {t} x WHERE tenant_id=$1 {cond}"), &[&tenant])
             .await
@@ -349,8 +375,13 @@ fn assert_same_but_credentials(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<S
 /// The rows a tenant has in a derived table, sorted (columns `cols`).
 async fn derived(store: &Store, tenant: Uuid, table: &str, cols: &str) -> Vec<String> {
     let c = store.client().await.unwrap();
-    let mut v: Vec<String> =
-        c.query(&format!("SELECT jsonb_build_array({cols})::text FROM {table} WHERE tenant_id=$1"), &[&tenant]).await.unwrap().iter().map(|r| serde_json::from_str::<Value>(r.get(0)).unwrap().to_string()).collect();
+    let mut v: Vec<String> = c
+        .query(&format!("SELECT jsonb_build_array({cols})::text FROM {table} WHERE tenant_id=$1"), &[&tenant])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(r.get(0)).unwrap().to_string())
+        .collect();
     v.sort();
     v
 }
@@ -358,7 +389,12 @@ async fn derived(store: &Store, tenant: Uuid, table: &str, cols: &str) -> Vec<St
 /// The audit lines of a tenant with an action.
 async fn audits(store: &Store, tenant: Uuid, action: &str) -> Vec<String> {
     let c = store.client().await.unwrap();
-    c.query("SELECT target FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&tenant, &action]).await.unwrap().iter().map(|r| r.get(0)).collect()
+    c.query("SELECT target FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&tenant, &action])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
 }
 
 async fn seq_of(store: &Store, tenant: Uuid) -> i64 {
@@ -387,8 +423,16 @@ fn sha(b: &[u8]) -> String {
 async fn every_table_of_the_schema_is_listed() {
     let store = Store::connect(&urls().0, model(), 2).await.unwrap();
     let c = store.client().await.unwrap();
-    let tables: Vec<String> =
-        c.query("SELECT table_name::text FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let tables: Vec<String> = c
+        .query(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     let missing = i3cm_store::restore::unlisted(tables.iter().map(String::as_str));
     assert!(missing.is_empty(), "tables neither in the backup nor named as left out (crates/i3cm-store/src/backup.rs): {missing:?}");
 }
@@ -425,7 +469,13 @@ async fn the_routes_of_a_backup_reader() {
     let mut paged = vec![];
     let mut after = 0;
     loop {
-        let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={after}&maxRows=1", t.id), &token).send().await.unwrap().text().await.unwrap();
+        let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={after}&maxRows=1", t.id), &token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         let ls: Vec<String> = text.lines().map(String::from).collect();
         let end: Value = serde_json::from_str(ls.last().unwrap()).unwrap();
         // whole transactions: a page starts with a head
@@ -466,7 +516,13 @@ async fn the_routes_of_a_backup_reader() {
     assert_eq!(&first.bytes().await.unwrap()[..], b"version one");
 
     // after = the highest seq: only the end line; beyond or no number: refused
-    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={highest}", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={highest}", t.id), &token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert_eq!(text.trim(), json!({"end": true, "seq": highest, "more": false}).to_string());
     for (q, id) in [
         (format!("after={}", highest + 1), "backup.after_invalid"),
@@ -586,11 +642,17 @@ async fn restore_round_trip() {
     assert_eq!(rt["tokens"]["revoked"], 0, "{rt:#}");
     assert_eq!(rt["tokens"]["invitationsRevoked"], 0);
     assert!(audits(&dst, t.id, "restore.tokens_revoked").await.is_empty());
-    assert_eq!(derived(&src, t.id, "token_hash", "hash, kind, object_id, account").await, derived(&dst, t.id, "token_hash", "hash, kind, object_id, account").await);
+    assert_eq!(
+        derived(&src, t.id, "token_hash", "hash, kind, object_id, account").await,
+        derived(&dst, t.id, "token_hash", "hash, kind, object_id, account").await
+    );
     assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
     // the derived tables: grants, own rooms, hidden objects (without the reason, which is not
     // in the backup)
-    assert_eq!(derived(&src, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await, derived(&dst, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await);
+    assert_eq!(
+        derived(&src, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await,
+        derived(&dst, t.id, "room_grant", "assignment_id, holder, room_id, profile, profile_rooms").await
+    );
     let own = derived(&src, t.id, "person_room", "account, room_id").await;
     assert_eq!(own.len(), 1);
     assert_eq!(own, derived(&dst, t.id, "person_room", "account, room_id").await);
@@ -663,7 +725,14 @@ async fn restore_round_trip() {
     assert!(list[0].get("purged").is_none());
     let tid = t.id;
     let entries = move |s: Store| async move {
-        let n: i64 = s.client().await.unwrap().query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tid]).await.unwrap().get(0);
+        let n: i64 = s
+            .client()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tid])
+            .await
+            .unwrap()
+            .get(0);
         n
     };
     assert_eq!(entries(dst.clone()).await, entries(src.clone()).await);
@@ -703,7 +772,11 @@ async fn restore_until_purges_and_phases() {
     let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &name2)], Some(middle), Phase::All)).await.unwrap();
     let id2: Uuid = serde_json::from_value(r["tenants"][0]["as"]["id"].clone()).unwrap();
     assert!(c.query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2", &[&id2, &p]).await.unwrap().is_none());
-    let title: String = c.query_one("SELECT title FROM t_f_file WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&id2, &f]).await.unwrap().get(0);
+    let title: String = c
+        .query_one("SELECT title FROM t_f_file WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&id2, &f])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(title, "second");
     let txns: i64 = c.query_one("SELECT count(*) FROM txn WHERE tenant_id=$1 AND seq <= $2", &[&id2, &middle]).await.unwrap().get(0);
     assert_eq!(txns, middle);
@@ -768,7 +841,11 @@ async fn restore_until_purges_and_phases() {
     assert_eq!(r["lost"], 2);
     assert_eq!(r["tenants"][0]["contents"]["problems"][0]["problem"], "size");
     let id3 = dst.tenant_by_name(&name3).await.unwrap();
-    let audit: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&id3]).await.unwrap().get(0);
+    let audit: i64 = c
+        .query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&id3])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(audit, 1);
     for a in audits(&dst, id3, "restore.contents_missing").await {
         assert!(!a.contains(&sha(b"version one")) && a.contains(&f.to_string()), "no hashes in the audit: {a}");
@@ -815,7 +892,11 @@ async fn contents_follow_the_export() {
     let tok = dst.create_token_unchecked(copy, t.admin_account, None).await.unwrap().token;
     assert_eq!(Client::new(&dbase, &tok).get_content(f).await.unwrap(), b"version two, longer");
     let c = dst.client().await.unwrap();
-    let at: i64 = c.query_one("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 AND sha256=$3", &[&copy, &f, &first]).await.unwrap().get(0);
+    let at: i64 = c
+        .query_one("SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 AND sha256=$3", &[&copy, &f, &first])
+        .await
+        .unwrap()
+        .get(0);
     let http = reqwest::Client::new();
     let r = get(&http, &format!("{dbase}/v1/objects/{f}/content?at={at}"), &tok).send().await.unwrap();
     assert_eq!(r.status(), 503, "still waiting");
@@ -831,11 +912,18 @@ async fn contents_follow_the_export() {
     let e = dst.restore(&opts(&again, &[], &[], None, Phase::Contents)).await.unwrap_err();
     assert_eq!(e.error_id, "restore.not_pending", "another export");
     // complete: the missing content is lost, written to the audit
-    let r = dst.restore(&RestoreOptions { complete: true, export_id: Some(export_id), ..opts(&again, &[], &[], None, Phase::Contents) }).await.unwrap();
+    let r = dst
+        .restore(&RestoreOptions { complete: true, export_id: Some(export_id), ..opts(&again, &[], &[], None, Phase::Contents) })
+        .await
+        .unwrap();
     assert_eq!(r["tenants"][0]["contents"]["missing"], 1, "{r:#}");
     assert_eq!(r["tenants"][0]["lost"], 1);
     assert_eq!(r["lost"], 1);
-    let audit: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&copy]).await.unwrap().get(0);
+    let audit: i64 = c
+        .query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='restore.contents_missing'", &[&copy])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(audit, 1);
     let r = get(&http, &format!("{dbase}/v1/objects/{f}/content?at={at}"), &tok).send().await.unwrap();
     assert_eq!(r.status(), 404);
@@ -880,9 +968,21 @@ async fn redactions_are_applied() {
     assert_eq!(r["tenants"][0]["contents"]["missing"], 0, "only the replacement is needed: {r:#}");
     let id = dst.tenant_by_name(&new).await.unwrap();
     let c = dst.client().await.unwrap();
-    let titles: Vec<Option<String>> = c.query("SELECT title FROM t_f_file WHERE tenant_id=$1 AND object_id=$2", &[&id, &f]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let titles: Vec<Option<String>> = c
+        .query("SELECT title FROM t_f_file WHERE tenant_id=$1 AND object_id=$2", &[&id, &f])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     assert!(titles.len() >= 2 && titles.iter().all(|t| t.as_deref() == Some("xxx")), "{titles:?}");
-    let shas: Vec<String> = c.query("SELECT sha256 FROM content WHERE tenant_id=$1 AND object_id=$2", &[&id, &f]).await.unwrap().iter().map(|r| r.get(0)).collect();
+    let shas: Vec<String> = c
+        .query("SELECT sha256 FROM content WHERE tenant_id=$1 AND object_id=$2", &[&id, &f])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     assert_eq!(shas, vec![second.clone(), second]);
     let logged: i64 = c.query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND kind='redact'", &[&id]).await.unwrap().get(0);
     assert_eq!(logged, 1);
@@ -919,7 +1019,13 @@ async fn a_large_transaction_streams_whole() {
     t.admin.order(&o).await.unwrap();
     let http = reqwest::Client::new();
     // maxRows far below the size of the transaction: the transaction comes whole, then the end
-    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=5", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=5", t.id), &token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let end = lines.last().unwrap();
     assert_eq!(end["seq"], big, "{end}");
@@ -929,7 +1035,13 @@ async fn a_large_transaction_streams_whole() {
     assert!(rows.iter().all(|r| r["seq"] == big));
     assert_eq!(rows.iter().filter(|r| r["table"] == "object").count(), 1200);
     // the same rows as from an answer without a small limit, in the same order
-    let all = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=100000", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let all = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}&maxRows=100000", t.id), &token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     let all: Vec<Value> = all.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(&all[..rows.len()], rows);
     assert_eq!(all.last().unwrap()["seq"], big + 1);
@@ -955,16 +1067,18 @@ async fn rows_without_their_transaction_are_stamped() {
     store.stamp_unnumbered().await.unwrap();
     let after = seq_of(&store, t.id).await;
     assert!(after > before);
-    let open: i64 = c
-        .query_one("SELECT count(*) FROM module_version WHERE tenant_id=$1 AND txn IS NULL", &[&t.id])
-        .await
-        .unwrap()
-        .get(0);
+    let open: i64 = c.query_one("SELECT count(*) FROM module_version WHERE tenant_id=$1 AND txn IS NULL", &[&t.id]).await.unwrap().get(0);
     assert_eq!(open, 0);
     // the stamped rows come with the next transaction of the tenant
     let (_d, token) = reader(&store, &base, &[t.id]).await;
     let http = reqwest::Client::new();
-    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}", t.id), &token).send().await.unwrap().text().await.unwrap();
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}", t.id), &token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(text.lines().any(|l| l.contains("\"table\":\"module_version\"") && l.contains(&format!("\"seq\":{after}"))), "{text}");
 }
 
@@ -979,7 +1093,8 @@ async fn the_right_backup_is_reserved() {
     let reason = |v: &Value| (v["error_id"].as_str().map(String::from), v["params"]["reason"].as_str().map(String::from));
     // not in an ordinary tenant, also not when a drone is made there
     let d = t.admin.post_value("/drones", &json!({"name": format!("d-{}", short()), "profiles": []})).await.unwrap();
-    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": d["id"]})), t.admin.token()).await;
+    let (st, v) =
+        call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": d["id"]})), t.admin.token()).await;
     assert_eq!((st, reason(&v)), (404, (Some("grant.reserved".into()), Some("tenant".into()))), "{v}");
     let e = t.admin.post_value("/drones", &json!({"name": format!("d-{}", short()), "profiles": ["base:backupReader"]})).await.unwrap_err();
     assert_eq!(e.error_id(), Some("grant.reserved"));
@@ -992,12 +1107,15 @@ async fn the_right_backup_is_reserved() {
     ord.create("r", None, json!({"base:Room": {"name": format!("room-{}", short())}}));
     let room = oc.order(&ord).await.unwrap().created["r"];
     let (drone, _) = ops_drone(&store, &base, &[], None).await;
-    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone, "room": room})), &o.token).await;
+    let (st, v) =
+        call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone, "room": room})), &o.token)
+            .await;
     assert_eq!((st, reason(&v)), (404, (Some("grant.reserved".into()), Some("root".into()))), "{v}");
     // not by an administrator of the operator tenant without base:operator (here a drone, which
     // grants nothing at all)
     let (_, admin_token) = ops_drone(&store, &base, &["base:admin"], None).await;
-    let (st, v) = call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone})), &admin_token).await;
+    let (st, v) =
+        call(&base, "POST", "/v1/assignments", Some(json!({"profile": "base:backupReader", "carrier": drone})), &admin_token).await;
     assert_eq!(st, 404, "{v}");
     // the joker `*` gives no `backup`: neither the operator tenant's administrator nor the tenant's
     for tok in [o.token.as_str(), t.admin.token(), admin_token.as_str()] {
@@ -1165,9 +1283,17 @@ async fn a_backup_reader_renews_through_the_bridge() {
     let dep_id = dep["id"].as_str().unwrap();
     let (st, v) = call(&base, "PATCH", &format!("/v1/operator/deployments/{dep_id}"), Some(json!({"state": "approved"})), &o.token).await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = call(&base, "POST", &format!("/v1/operator/hosts/me/deployments/{dep_id}/token"), Some(json!({"reason": "start"})), &host).await;
+    let (st, v) =
+        call(&base, "POST", &format!("/v1/operator/hosts/me/deployments/{dep_id}/token"), Some(json!({"reason": "start"})), &host).await;
     assert_eq!(st, 200, "{v}");
-    let (st, a) = call(&base, "POST", &format!("/v1/operator/hosts/me/deployments/{dep_id}/token/ack"), Some(json!({"tokenId": v["tokenId"]})), &host).await;
+    let (st, a) = call(
+        &base,
+        "POST",
+        &format!("/v1/operator/hosts/me/deployments/{dep_id}/token/ack"),
+        Some(json!({"tokenId": v["tokenId"]})),
+        &host,
+    )
+    .await;
     assert_eq!(st, 200, "{a}");
     let token = v["token"].as_str().unwrap();
     let (st, list) = call(&base, "GET", "/v1/backup/tenants", None, token).await;
@@ -1191,7 +1317,8 @@ async fn development_mode_survives_a_restore_to_before_the_switch() {
     src.set_development_allowed(true);
     src.switch_to_development(i3cm_store::development::SwitchBy::Cli { user: "test" }, t.id, true, Some(&t.name)).await.unwrap();
     let since = |s: Store, id: Uuid| async move {
-        let v: Option<chrono::DateTime<chrono::Utc>> = s.client().await.unwrap().query_one("SELECT development_since FROM tenant WHERE id=$1", &[&id]).await.unwrap().get(0);
+        let v: Option<chrono::DateTime<chrono::Utc>> =
+            s.client().await.unwrap().query_one("SELECT development_since FROM tenant WHERE id=$1", &[&id]).await.unwrap().get(0);
         v
     };
     let want = since(src.clone(), t.id).await;

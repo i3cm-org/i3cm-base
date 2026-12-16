@@ -13,15 +13,15 @@
 //! The configuration of a module is an object of its subtype of `base:ModuleConfig`, at most one
 //! live object per tenant (`config.exists`, a unique index on the subtype's table).
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::order::Op;
 use crate::read::types_of;
 use crate::schema::type_table;
-use crate::Store;
 use i3cm_core::catalog::{PERSON_SETTINGS, SELF_PROFILE};
 use i3cm_core::rights::Subject;
 use i3cm_core::{BaseError, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -46,7 +46,10 @@ impl Store {
 
     /// The person's own room, if it was made.
     pub async fn personal_room_on<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Option<Uuid>> {
-        Ok(c.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&tenant, &account]).await.map_err(db)?.map(|r| r.get(0)))
+        Ok(c.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&tenant, &account])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0)))
     }
 
     /// The modules whose settings the caller can have: active, with a subtype of
@@ -173,7 +176,10 @@ impl Store {
         let (tenant, account) = (ctx.tenant, ctx.me());
         let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("settings".into()), tool: None }).await?;
         let prepared: Result<(Ctx, crate::order::Order)> = async {
-            sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")]).await.map_err(db)?;
+            sess.client()
+                .execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")])
+                .await
+                .map_err(db)?;
             let room = match self.personal_room_on(sess.client(), tenant, account).await? {
                 Some(r) => r,
                 None => {
@@ -197,7 +203,10 @@ impl Store {
                         token: None,
                     };
                     let room = self.create_outside_room(&mut sess, tenant, "self").await?;
-                    sess.client().execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room]).await.map_err(db)?;
+                    sess.client()
+                        .execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room])
+                        .await
+                        .map_err(db)?;
                     for op in crate::order::assignment_ops("self", SELF_PROFILE, account, Some(room)) {
                         sess.apply(self, &mut kctx, &op).await?;
                     }
@@ -217,10 +226,23 @@ impl Store {
                 }
                 None => {
                     if let Some(v) = expect.filter(|v| *v != 0) {
-                        return Err(BaseError::conflict("version.changed", "the object was changed since it was read").with("expected", v.to_string()).with("current", "0"));
+                        return Err(BaseError::conflict("version.changed", "the object was changed since it was read")
+                            .with("expected", v.to_string())
+                            .with("current", "0"));
                     }
-                    order.ops.push(Op::Create { local: Some("settings".into()), room: Some(room.to_string()), same_rooms_as: None, same_whole_as: None, types: BTreeMap::from([(t.to_string(), values)]) });
-                    order.ops.push(Op::Link { reference: SETTINGS_PERSON.into(), from: "settings".into(), to: account.to_string(), rank: None });
+                    order.ops.push(Op::Create {
+                        local: Some("settings".into()),
+                        room: Some(room.to_string()),
+                        same_rooms_as: None,
+                        same_whole_as: None,
+                        types: BTreeMap::from([(t.to_string(), values)]),
+                    });
+                    order.ops.push(Op::Link {
+                        reference: SETTINGS_PERSON.into(),
+                        from: "settings".into(),
+                        to: account.to_string(),
+                        rank: None,
+                    });
                 }
             }
             Ok((pctx, order))
@@ -241,12 +263,29 @@ impl Store {
         let txn = sess.txn;
         let c = sess.client();
         c.execute("INSERT INTO object (tenant_id, id, created_txn) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
-        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
         c.execute("INSERT INTO room_anc (tenant_id, room_id, anc_id, depth) VALUES ($1,$2,$2,0)", &[&tenant, &id]).await.map_err(db)?;
-        c.execute("INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute(
+            "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'base:Room',false,$3)",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
-        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"), &[&tenant, &id, &txn, &name]).await.map_err(db)?;
-        c.execute("INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING", &[&tenant, &id, &txn]).await.map_err(db)?;
+        c.execute(
+            &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"),
+            &[&tenant, &id, &txn, &name],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO object_change (tenant_id, object_id, txn, kind) VALUES ($1,$2,$3,0) ON CONFLICT DO NOTHING",
+            &[&tenant, &id, &txn],
+        )
+        .await
+        .map_err(db)?;
         sess.mark_wrote();
         Ok(id)
     }
@@ -256,7 +295,8 @@ impl Store {
     /// `config.no_type` for a module that is unknown, not active or declares none.
     pub async fn module_config(&self, ctx: &Ctx, module: &str, lang: &str) -> Result<crate::read::ObjectView> {
         let Some(t) = self.model.config_type(module).filter(|_| !ctx.inactive.contains(module)) else {
-            return Err(BaseError::not_found("config.no_type", "the module is unknown, not active or declares no configuration").with("module", module.to_string()));
+            return Err(BaseError::not_found("config.no_type", "the module is unknown, not active or declares no configuration")
+                .with("module", module.to_string()));
         };
         let c = self.client().await?;
         let tb = type_table(self.model.require_type(t)?);
@@ -281,7 +321,9 @@ impl Store {
                 break;
             }
         }
-        let Some(id) = readable else { return Err(BaseError::not_found("object.not_found", "object not found").with("module", module.to_string())) };
+        let Some(id) = readable else {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("module", module.to_string()));
+        };
         self.view(&**c, ctx, id, None, lang).await
     }
 }

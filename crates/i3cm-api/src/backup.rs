@@ -71,12 +71,11 @@ const RETRY_SECS: u64 = 5;
 pub fn downloads_limit() -> Result<u32, BaseError> {
     match std::env::var("I3CM_BACKUP_DOWNLOADS") {
         Err(_) => Ok(8),
-        Ok(v) => v
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| BaseError::invalid("config.bad_value", "I3CM_BACKUP_DOWNLOADS must be a whole number above 0").with("setting", "I3CM_BACKUP_DOWNLOADS").with("value", v)),
+        Ok(v) => v.trim().parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            BaseError::invalid("config.bad_value", "I3CM_BACKUP_DOWNLOADS must be a whole number above 0")
+                .with("setting", "I3CM_BACKUP_DOWNLOADS")
+                .with("value", v)
+        }),
     }
 }
 
@@ -137,7 +136,12 @@ fn refuse_secret(st: &Bk, h: &HeaderMap) -> R<()> {
         && b.len() == s.len()
         && b.bytes().zip(s.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
     {
-        return Err(BaseError::new(ErrorKind::Forbidden, "backup.right_required", "only an account with the right to read backups may use this route").into());
+        return Err(BaseError::new(
+            ErrorKind::Forbidden,
+            "backup.right_required",
+            "only an account with the right to read backups may use this route",
+        )
+        .into());
     }
     Ok(())
 }
@@ -147,8 +151,12 @@ async fn tenants(State(st): State<Bk>, h: HeaderMap) -> R<Response> {
     let s = st.store;
     let r = auth(&s, &h).await?;
     let scope = s.backup_right(&r.ctx).await?;
-    let list: Vec<serde_json::Value> =
-        s.backup_tenants().await?.into_iter().filter(|t| t.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).is_some_and(|id| scope.covers(id))).collect();
+    let list: Vec<serde_json::Value> = s
+        .backup_tenants()
+        .await?
+        .into_iter()
+        .filter(|t| t.get("id").and_then(|v| v.as_str()).and_then(|v| Uuid::parse_str(v).ok()).is_some_and(|id| scope.covers(id)))
+        .collect();
     Ok(axum::Json(json!({ "tenants": list })).into_response())
 }
 
@@ -171,11 +179,16 @@ async fn changes(State(st): State<Bk>, h: HeaderMap, Path(id): Path<String>, Que
     }
     let after = match q.after.as_deref() {
         None => 0,
-        Some(a) => a.trim().parse::<i64>().map_err(|_| BaseError::invalid("backup.after_invalid", "after must be a whole number").with("after", a.to_string()))?,
+        Some(a) => a
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| BaseError::invalid("backup.after_invalid", "after must be a whole number").with("after", a.to_string()))?,
     };
     let max_rows = match q.max_rows.as_deref() {
         None => i3cm_store::backup::DEFAULT_ROWS,
-        Some(m) => m.trim().parse::<i64>().map_err(|_| BaseError::invalid("backup.max_rows_invalid", "maxRows must lie between 1 and 100000").with("maxRows", m.to_string()))?,
+        Some(m) => m.trim().parse::<i64>().map_err(|_| {
+            BaseError::invalid("backup.max_rows_invalid", "maxRows must lie between 1 and 100000").with("maxRows", m.to_string())
+        })?,
     };
     let slot = take_slot(r.ctx.me(), &CHANGES, "changes")?;
     let lines = s.backup_changes(tenant, after, max_rows).await?;
@@ -197,7 +210,14 @@ async fn changes(State(st): State<Bk>, h: HeaderMap, Path(id): Path<String>, Que
 
 /// A content of another tenant for a caller with the right `backup` and the tenant in its
 /// scope: `None` when the caller is not such a reader (the ordinary route answers).
-pub(crate) async fn content(s: &Store, h: &HeaderMap, ctx: &i3cm_store::Ctx, id: Uuid, tenant: Uuid, at: Option<i64>) -> R<Option<Response>> {
+pub(crate) async fn content(
+    s: &Store,
+    h: &HeaderMap,
+    ctx: &i3cm_store::Ctx,
+    id: Uuid,
+    tenant: Uuid,
+    at: Option<i64>,
+) -> R<Option<Response>> {
     // not a reader: the ordinary route answers; any other failure (the database) is an error
     let scope = match s.backup_right(ctx).await {
         Ok(sc) => sc,

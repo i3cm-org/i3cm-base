@@ -55,11 +55,7 @@ pub(crate) async fn recorded_hash<C: GenericClient>(
     module: &str,
 ) -> Result<Option<Option<String>>> {
     let names = [module.to_string()];
-    Ok(recorded_hashes(c, m, tenant, Some(&names))
-        .await?
-        .into_iter()
-        .next()
-        .map(|(_, h)| h))
+    Ok(recorded_hashes(c, m, tenant, Some(&names)).await?.into_iter().next().map(|(_, h)| h))
 }
 
 impl Store {
@@ -68,16 +64,7 @@ impl Store {
     /// order of the kernel of its own (`function` `rules`).
     pub(crate) async fn record_hash(&self, tenant: Uuid, module: &str, hash: &str) -> Result<()> {
         let mut ctx = self.kernel_ctx(tenant).await?;
-        let mut sess = self
-            .begin(
-                &ctx,
-                &Audit {
-                    module: Some(module.to_string()),
-                    function: Some("rules".into()),
-                    tool: None,
-                },
-            )
-            .await?;
+        let mut sess = self.begin(&ctx, &Audit { module: Some(module.to_string()), function: Some("rules".into()), tool: None }).await?;
         let res = async {
             let tb = crate::schema::type_table(self.model.require_type(crate::registry::MODULE)?);
             let row = sess
@@ -136,12 +123,7 @@ impl Store {
     /// the module and recorded the hash of other rules (none recorded counts as no rules). A
     /// module whose new version has no rules left waits too, until its rules' placements are
     /// taken back.
-    pub async fn rules_pending_on<C: GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-        module: &str,
-    ) -> Result<bool> {
+    pub async fn rules_pending_on<C: GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
         let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == module) else {
             return Ok(false);
         };
@@ -159,20 +141,14 @@ impl Store {
     }
 
     /// [`Store::pending_rules`] on a given connection.
-    pub(crate) async fn pending_rules_on<C: GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-    ) -> Result<Vec<String>> {
+    pub(crate) async fn pending_rules_on<C: GenericClient>(&self, c: &C, tenant: Uuid) -> Result<Vec<String>> {
         let inactive = self.inactive_modules(c, tenant).await?;
         let mut out = vec![];
         for (name, hash) in recorded_hashes(c, &self.model, tenant, None).await? {
             let Some(m) = self.model.catalog.modules.iter().find(|m| m.name == name) else {
                 continue;
             };
-            if !inactive.contains(&name)
-                && !crate::order::recorded_is_current(m, hash.as_deref())
-            {
+            if !inactive.contains(&name) && !crate::order::recorded_is_current(m, hash.as_deref()) {
                 out.push(name);
             }
         }
@@ -182,11 +158,7 @@ impl Store {
 
     /// Run the rules of every module of the tenant that waits for its run; the changes as for a
     /// module sync, failures with their module.
-    pub async fn run_pending_rules(
-        &self,
-        tenant: Uuid,
-        skip: &[String],
-    ) -> (Vec<String>, Vec<BaseError>) {
+    pub async fn run_pending_rules(&self, tenant: Uuid, skip: &[String]) -> (Vec<String>, Vec<BaseError>) {
         let (mut changes, mut failed) = (vec![], vec![]);
         let pending = match self.pending_rules(tenant).await {
             Ok(p) => p,
@@ -210,24 +182,12 @@ impl Store {
             .modules
             .iter()
             .find(|m| m.name == module)
-            .ok_or_else(|| {
-                BaseError::not_found("module.not_found", "no such module").with("module", module)
-            })?;
+            .ok_or_else(|| BaseError::not_found("module.not_found", "no such module").with("module", module))?;
         let hash = crate::order::rules_hash(m);
         // a version without rules only takes back what its rules placed: as the kernel (the
         // module may have no carrier left)
-        let mut ctx = if hash.is_empty() {
-            self.kernel_ctx(tenant).await?
-        } else {
-            self.carrier_of(tenant, module).await?
-        };
-        let rules: Vec<_> = self
-            .model
-            .rules()
-            .rules
-            .iter()
-            .filter(|r| r.module == module)
-            .collect();
+        let mut ctx = if hash.is_empty() { self.kernel_ctx(tenant).await? } else { self.carrier_of(tenant, module).await? };
+        let rules: Vec<_> = self.model.rules().rules.iter().filter(|r| r.module == module).collect();
         let mut seen = 0u64;
         // 1. placements of the module's rules: those that no longer hold are taken back
         let prefix = format!("rule:{module}:");
@@ -240,19 +200,13 @@ impl Store {
             .catalog
             .types
             .iter()
-            .filter(|t| {
-                rules
-                    .iter()
-                    .any(|r| self.model.set_is_a([&t.name], &r.def.type_name))
-            })
+            .filter(|t| rules.iter().any(|r| self.model.set_is_a([&t.name], &r.def.type_name)))
             .map(|t| t.name.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         if !types.is_empty() {
-            seen += self
-                .rules_sweep_types(&mut ctx, module, &types, RulesMode::Full)
-                .await?;
+            seen += self.rules_sweep_types(&mut ctx, module, &types, RulesMode::Full).await?;
         }
         // 3. the assurances, over every object of their types
         let per: Vec<String> = self
@@ -260,31 +214,28 @@ impl Store {
             .catalog
             .types
             .iter()
-            .filter(|t| {
-                self.model
-                    .rules()
-                    .assurances
-                    .iter()
-                    .any(|a| a.module == module && self.model.set_is_a([&t.name], &a.def.per))
-            })
+            .filter(|t| self.model.rules().assurances.iter().any(|a| a.module == module && self.model.set_is_a([&t.name], &a.def.per)))
             .map(|t| t.name.clone())
             .collect();
-        if !per.is_empty() {
-            if let Err(e) = self.assure_sweep(&mut ctx, module, &per).await {
-                let c = self.client().await?;
-                if e.error_id == "assurance.violated" {
-                    c.execute(
+        if !per.is_empty()
+            && let Err(e) = self.assure_sweep(&mut ctx, module, &per).await
+        {
+            let c = self.client().await?;
+            if e.error_id == "assurance.violated" {
+                c.execute(
                         "INSERT INTO module_held (tenant_id, catalog, module, error_id) VALUES ($1,$2,$3,'module.assurance_failed') ON CONFLICT DO NOTHING",
                         &[&tenant, &self.gate.catalog, &module],
                     )
                     .await
                     .map_err(db)?;
-                    return Err(BaseError::conflict("module.assurance_failed", "the tenant's stock breaks an assurance of the module; it stays held until a sync finds it kept")
-                        .with("module", module)
-                        .with("cause", serde_json::to_value(&e).unwrap_or_default()));
-                }
-                return Err(e);
+                return Err(BaseError::conflict(
+                    "module.assurance_failed",
+                    "the tenant's stock breaks an assurance of the module; it stays held until a sync finds it kept",
+                )
+                .with("module", module)
+                .with("cause", serde_json::to_value(&e).unwrap_or_default()));
             }
+            return Err(e);
         }
         self.record_hash(tenant, module, &hash).await?;
         Ok(seen)
@@ -298,15 +249,10 @@ impl Store {
             .modules
             .iter()
             .find(|m| m.name == module)
-            .ok_or_else(|| {
-                BaseError::not_found("module.not_found", "no such module").with("module", module)
-            })?;
+            .ok_or_else(|| BaseError::not_found("module.not_found", "no such module").with("module", module))?;
         let c = m.carriers.first().ok_or_else(|| {
-            BaseError::invalid(
-                "module.no_carrier",
-                "placement rules act as a carrier of their module, and the module has none",
-            )
-            .with("module", module)
+            BaseError::invalid("module.no_carrier", "placement rules act as a carrier of their module, and the module has none")
+                .with("module", module)
         })?;
         let account = self.module_carrier(tenant, module, &c.name).await?;
         let client = self.client().await?;
@@ -316,13 +262,7 @@ impl Store {
     }
 
     /// Objects of `types` in batches, each batch one order applying the module's rules.
-    async fn rules_sweep_types(
-        &self,
-        ctx: &mut Ctx,
-        module: &str,
-        types: &[String],
-        mode: RulesMode,
-    ) -> Result<u64> {
+    async fn rules_sweep_types(&self, ctx: &mut Ctx, module: &str, types: &[String], mode: RulesMode) -> Result<u64> {
         let mut last = Uuid::nil();
         let mut n = 0u64;
         loop {
@@ -334,12 +274,7 @@ impl Store {
         }
     }
 
-    async fn batch_of_types(
-        &self,
-        tenant: Uuid,
-        types: &[String],
-        after: Uuid,
-    ) -> Result<Vec<Uuid>> {
+    async fn batch_of_types(&self, tenant: Uuid, types: &[String], after: Uuid) -> Result<Vec<Uuid>> {
         let c = self.client().await?;
         Ok(c.query(
             "SELECT DISTINCT t.object_id FROM object_type t JOIN object_state s ON s.tenant_id=t.tenant_id AND s.object_id=t.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
@@ -355,25 +290,13 @@ impl Store {
 
     /// Objects found by `sql` (`$1` tenant, `$2` the argument, `$3` the last id, `$4` the batch
     /// size) in batches, each one order applying the module's rules.
-    async fn rules_sweep(
-        &self,
-        ctx: &mut Ctx,
-        module: &str,
-        sql: &str,
-        arg: Option<&String>,
-        mode: RulesMode,
-    ) -> Result<u64> {
+    async fn rules_sweep(&self, ctx: &mut Ctx, module: &str, sql: &str, arg: Option<&String>, mode: RulesMode) -> Result<u64> {
         let mut last = Uuid::nil();
         let mut n = 0u64;
         loop {
             let ids: Vec<Uuid> = {
                 let c = self.client().await?;
-                c.query(sql, &[&ctx.tenant, &arg, &last, &BATCH])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect()
+                c.query(sql, &[&ctx.tenant, &arg, &last, &BATCH]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
             };
             let Some(&end) = ids.last() else { return Ok(n) };
             self.rules_order(ctx, module, &ids, mode).await?;
@@ -384,13 +307,7 @@ impl Store {
 
     /// One order of a rules run, under the tenant's sync lock (taken per batch: a waiting sync
     /// gets its turn between two batches).
-    async fn rules_order(
-        &self,
-        ctx: &mut Ctx,
-        module: &str,
-        ids: &[Uuid],
-        mode: RulesMode,
-    ) -> Result<()> {
+    async fn rules_order(&self, ctx: &mut Ctx, module: &str, ids: &[Uuid], mode: RulesMode) -> Result<()> {
         let mut lc = self.client().await?;
         let lock = lc.transaction().await.map_err(db)?;
         self.take_sync_lock(&lock, ctx.tenant).await?;
@@ -399,23 +316,8 @@ impl Store {
         r
     }
 
-    async fn rules_order_locked(
-        &self,
-        ctx: &mut Ctx,
-        module: &str,
-        ids: &[Uuid],
-        mode: RulesMode,
-    ) -> Result<()> {
-        let mut sess = self
-            .begin(
-                ctx,
-                &Audit {
-                    module: Some(module.to_string()),
-                    function: Some("rules".into()),
-                    tool: None,
-                },
-            )
-            .await?;
+    async fn rules_order_locked(&self, ctx: &mut Ctx, module: &str, ids: &[Uuid], mode: RulesMode) -> Result<()> {
+        let mut sess = self.begin(ctx, &Audit { module: Some(module.to_string()), function: Some("rules".into()), tool: None }).await?;
         sess.mark_lifecycle();
         if let Err(e) = sess.rules_batch(self, ctx, module, ids, mode).await {
             sess.abort().await;
@@ -437,16 +339,7 @@ impl Store {
             let Some(&end) = ids.last() else {
                 return Ok(());
             };
-            let mut sess = self
-                .begin(
-                    ctx,
-                    &Audit {
-                        module: Some(module.to_string()),
-                        function: Some("rules".into()),
-                        tool: None,
-                    },
-                )
-                .await?;
+            let mut sess = self.begin(ctx, &Audit { module: Some(module.to_string()), function: Some("rules".into()), tool: None }).await?;
             sess.mark_lifecycle();
             let r = sess.assure_batch(self, ctx, module, &ids).await;
             sess.abort().await;
@@ -486,22 +379,12 @@ impl Store {
         if !live {
             return Err(bad("not a room"));
         }
-        let root: Uuid = c
-            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .get(0);
+        let root: Uuid = c.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         if room == root {
             return Err(bad("root"));
         }
         let parks = |sql: &'static str, id: Uuid| async move {
-            let mut v: Vec<String> = c
-                .query(sql, &[&tenant, &id])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|r| r.get(0))
-                .collect();
+            let mut v: Vec<String> = c.query(sql, &[&tenant, &id]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
             v.sort();
             Ok::<_, BaseError>(v)
         };
@@ -509,19 +392,13 @@ impl Store {
         let of_object = parks("SELECT DISTINCT r.name FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id AND r.name LIKE '%:park' \
              WHERE a.tenant_id=$1 AND a.room_id IN (SELECT p.room_id FROM object_room p WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL UNION SELECT $2)", object).await?;
         if of_room != of_object {
-            return Err(BaseError::conflict(
-                "room.park_boundary",
-                "an object does not cross between the tree and a park room",
-            )
-            .with("id", object.to_string())
-            .with("room", room.to_string()));
+            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
+                .with("id", object.to_string())
+                .with("room", room.to_string()));
         }
         for rule in self.model.rules().rules.iter().filter(|r| {
             r.reparent
-                && r.room.as_ref().is_some_and(|e| {
-                    e.reference == reference
-                        && (e.side == i3cm_core::catalog::Side::Holder) == from_holder
-                })
+                && r.room.as_ref().is_some_and(|e| e.reference == reference && (e.side == i3cm_core::catalog::Side::Holder) == from_holder)
         }) {
             let mut paths: Vec<&String> = rule.fallback.iter().collect();
             if let i3cm_core::placement::RoomExpr::Room(p) = &rule.target {
@@ -550,11 +427,7 @@ impl Store {
     /// The kernel's own context in a tenant (rules runs without rules, repairs).
     pub(crate) async fn kernel_ctx(&self, tenant: Uuid) -> Result<Ctx> {
         let c = self.client().await?;
-        let root: Uuid = c
-            .query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant])
-            .await
-            .map_err(db)?
-            .get(0);
+        let root: Uuid = c.query_one("SELECT root_room FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
         let inactive = self.inactive_modules(&**c, tenant).await?;
         let (development, operator): (bool, bool) = c
             .query_opt("SELECT development, operator FROM tenant WHERE id=$1", &[&tenant])
@@ -622,24 +495,11 @@ impl Store {
         reason: &str,
     ) -> Result<RoomEndRepair> {
         if who.trim().is_empty() || reason.trim().is_empty() {
-            return Err(BaseError::invalid(
-                "repair.reason_required",
-                "a repair names who does it and why",
-            )
-            .hint("give --who and --reason"));
+            return Err(BaseError::invalid("repair.reason_required", "a repair names who does it and why").hint("give --who and --reason"));
         }
         let tenant = self.tenant_by_name(tenant).await?;
         let mut ctx = self.kernel_ctx(tenant).await?;
-        let mut sess = self
-            .begin(
-                &ctx,
-                &Audit {
-                    module: None,
-                    function: Some("repair".into()),
-                    tool: Some("i3cm-server".into()),
-                },
-            )
-            .await?;
+        let mut sess = self.begin(&ctx, &Audit { module: None, function: Some("repair".into()), tool: Some("i3cm-server".into()) }).await?;
         let res = async {
             let types = crate::read::types_of(sess.client(), tenant, object, None).await?;
             if types.is_empty() {
@@ -647,13 +507,17 @@ impl Store {
             }
             let st = crate::read::end_step(&self.model, types.keys(), end, None)?;
             if !self.model.rules().reserved.contains_key(&st.reference) {
-                return Err(BaseError::invalid("repair.not_a_room_end", "the end is not a room end of a placement rule or assurance").with("end", end));
+                return Err(BaseError::invalid("repair.not_a_room_end", "the end is not a room end of a placement rule or assurance")
+                    .with("end", end));
             }
             let def = self.model.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?;
             let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
             let before: Vec<Uuid> = sess
                 .client()
-                .query(&format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND valid_to IS NULL", crate::schema::ref_table(def)), &[&tenant, &object])
+                .query(
+                    &format!("SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND valid_to IS NULL", crate::schema::ref_table(def)),
+                    &[&tenant, &object],
+                )
                 .await
                 .map_err(db)?
                 .iter()
@@ -662,14 +526,30 @@ impl Store {
             if let Some(r) = room {
                 self.repair_target_ok(sess.client(), tenant, object, &st.reference, st.from_holder, r).await?;
             }
-            let detail = serde_json::json!({ "object": object, "end": end, "before": before, "room": room, "who": who, "reason": reason }).to_string();
+            let detail = serde_json::json!({ "object": object, "end": end, "before": before, "room": room, "who": who, "reason": reason })
+                .to_string();
             sess.audit(&ctx, 0, None, Some("repair"), "repair.room_end", Some(&detail)).await?;
             if !before.is_empty() {
-                sess.apply(self, &mut ctx, &crate::order::Op::Unlink { reference: Some(st.reference.clone()), id: object.to_string(), end: Some(end.to_string()), target: None }).await?;
+                sess.apply(
+                    self,
+                    &mut ctx,
+                    &crate::order::Op::Unlink {
+                        reference: Some(st.reference.clone()),
+                        id: object.to_string(),
+                        end: Some(end.to_string()),
+                        target: None,
+                    },
+                )
+                .await?;
             }
             if let Some(r) = room {
                 let (from, to) = if st.from_holder { (object, r) } else { (r, object) };
-                sess.apply(self, &mut ctx, &crate::order::Op::Link { reference: st.reference.clone(), from: from.to_string(), to: to.to_string(), rank: None }).await?;
+                sess.apply(
+                    self,
+                    &mut ctx,
+                    &crate::order::Op::Link { reference: st.reference.clone(), from: from.to_string(), to: to.to_string(), rank: None },
+                )
+                .await?;
             }
             Ok(before)
         }
@@ -683,13 +563,6 @@ impl Store {
         };
         let txn = sess.txn;
         let r = sess.finish(self, &mut ctx, true).await?;
-        Ok(RoomEndRepair {
-            txn: r.txn.max(txn),
-            object,
-            end: end.to_string(),
-            before,
-            room,
-            movements: r.movements,
-        })
+        Ok(RoomEndRepair { txn: r.txn.max(txn), object, end: end.to_string(), before, room, movements: r.movements })
     }
 }

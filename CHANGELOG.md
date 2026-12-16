@@ -55,6 +55,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   [0043](docs/decisions/0043-redaction-replaces-in-place-and-always-freezes.md)).
 - **`purge-object` is a numbered transaction** of the tenant (`function` `purge`); its entry in
   `purge_log` names it (new column `txn`).
+- **Build:** the workspace is formatted with rustfmt (`rustfmt.toml`: width 140) and clippy-clean;
+  CI checks both again (`cargo fmt --check`, `cargo clippy -- -D warnings`). No behaviour change.
 
 ### Upgrade notes
 

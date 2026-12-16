@@ -15,15 +15,15 @@
 
 use super::{ApiError, R};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use i3cm_core::{BaseError, ErrorKind};
+use i3cm_store::Store;
 use i3cm_store::development::SwitchBy;
 use i3cm_store::operator::OperatorCaller;
-use i3cm_store::Store;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct St {
@@ -78,7 +78,12 @@ async fn caller(st: &St, h: &HeaderMap) -> R<OperatorCaller> {
             Ok(st.store.operator_person(t).await?)
         }
         None if super::session::cookie_token(h).is_some() => Err(i3cm_store::operator::session_required().into()),
-        None => Err(BaseError::new(ErrorKind::Unauthenticated, "auth.missing_token", "an operator session, a token of your own or the operator secret is required").into()),
+        None => Err(BaseError::new(
+            ErrorKind::Unauthenticated,
+            "auth.missing_token",
+            "an operator session, a token of your own or the operator secret is required",
+        )
+        .into()),
     }
 }
 
@@ -118,10 +123,18 @@ struct NewClaim {
 
 /// `POST /v1/operator/tenants/{id}/claim` (`{"adminClaim"}`): a new claim for a tenant whose
 /// claim nobody redeemed; the open ones end.
-async fn reissue_claim(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<NewClaim>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn reissue_claim(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<NewClaim>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
-    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::from(BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", id.clone())))?;
-    let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"adminClaim\"}").with("detail", e.body_text())))?;
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError::from(BaseError::not_found("tenant.unknown", "no such tenant").with("tenant", id.clone())))?;
+    let Json(b) = body.map_err(|e| {
+        ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"adminClaim\"}").with("detail", e.body_text()))
+    })?;
     let made = st.store.operator_reissue_claim(&c, id, &b.admin_claim).await?;
     Ok(Json(json!(made)))
 }
@@ -141,10 +154,20 @@ fn tenant_id(id: &str) -> R<uuid::Uuid> {
 /// `PUT /v1/operator/tenants/{id}/development` (`{"development": true, "confirm": "<name>"}`):
 /// switch the tenant to development mode, for good; only where the instance allows development
 /// tenants. `"development": false` is `tenant.development_one_way`.
-async fn set_development(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Development>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn set_development(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Development>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let id = tenant_id(&id)?;
-    let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"development\": true, \"confirm\": \"<tenant name>\"}").with("detail", e.body_text())))?;
+    let Json(b) = body.map_err(|e| {
+        ApiError::from(
+            BaseError::invalid("operator.bad_request", "the body is {\"development\": true, \"confirm\": \"<tenant name>\"}")
+                .with("detail", e.body_text()),
+        )
+    })?;
     let made = st.store.switch_to_development(SwitchBy::Operator(&c), id, b.development, b.confirm.as_deref()).await?;
     Ok(Json(json!(made)))
 }
@@ -165,7 +188,12 @@ async fn unset_development(State(st): State<St>, h: HeaderMap, Path(id): Path<St
 /// `operator.redact_refused` with the error id): a redaction that cannot be undone is never left
 /// without a line, and one that failed is not recorded as done. The tenant's own line comes with
 /// the redaction's transaction.
-async fn redact(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn redact(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let id = tenant_id(&id)?;
     let mut b = object_body(body, "{\"object\", \"reason\", \"attributes\"?, \"texts\"?, \"content\"?, \"freezeStructure\"?}")?;
@@ -180,7 +208,9 @@ async fn redact(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body
     match st.store.redact(id, &r, confirm, &c.actor()).await {
         Ok(made) => {
             // the redaction is in force: a failed line is logged, never turned into an error
-            if let Err(e) = st.store.operator_audit(&c, "operator.redacted", &format!("{target} txn {}", made["redacted"]["txn"]), None).await {
+            if let Err(e) =
+                st.store.operator_audit(&c, "operator.redacted", &format!("{target} txn {}", made["redacted"]["txn"]), None).await
+            {
                 tracing::error!(error = %e.description, "the operator tenant's line for a redaction that is in force could not be written");
             }
             Ok(Json(made))
@@ -205,9 +235,18 @@ struct NewTenant {
 /// `POST /v1/operator/tenants` (`{"name", "adminLogin", "adminClaim", "timeZone"?}`): create a
 /// tenant whose administrator redeems the claim; the answer names id and the claim's expiry,
 /// never a secret.
-async fn create_tenant(State(st): State<St>, h: HeaderMap, body: Result<Json<NewTenant>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn create_tenant(
+    State(st): State<St>,
+    h: HeaderMap,
+    body: Result<Json<NewTenant>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
-    let Json(b) = body.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the body is {\"name\", \"adminLogin\", \"adminClaim\", \"timeZone\"?}").with("detail", e.body_text())))?;
+    let Json(b) = body.map_err(|e| {
+        ApiError::from(
+            BaseError::invalid("operator.bad_request", "the body is {\"name\", \"adminLogin\", \"adminClaim\", \"timeZone\"?}")
+                .with("detail", e.body_text()),
+        )
+    })?;
     let made = st.store.operator_create_tenant(&c, &b.name, &b.admin_login, &b.admin_claim, b.time_zone.as_deref()).await?;
     Ok(Json(json!(made)))
 }
@@ -218,7 +257,6 @@ async fn ui_pages(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
     let lang = st.store.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
     Ok(Json(json!(super::pages::operator_pages(&st.store.model, &st.store.i18n, &lang))))
 }
-
 
 /// A JSON object body, or `operator.bad_request` naming the expected form.
 fn object_body(body: Result<Json<Value>, axum::extract::rejection::JsonRejection>, form: &str) -> R<serde_json::Map<String, Value>> {
@@ -246,7 +284,11 @@ async fn hosts(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
 /// `POST /v1/operator/hosts` (`{"name", "restartWindow"?, "confirmGeneration"?, "memoryBudgetMb"?,
 /// "diskBudgetMb"?, "maxDeployments"?}`): the host and its controller's account; the answer holds
 /// that account's token once (`token`).
-async fn create_host(State(st): State<St>, h: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<axum::response::Response> {
+async fn create_host(
+    State(st): State<St>,
+    h: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<axum::response::Response> {
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"name\", \"restartWindow\"?, …}")?;
     let (host, issued) = st.store.operator_create_host(&c, &b).await?;
@@ -260,7 +302,12 @@ async fn host(State(st): State<St>, h: HeaderMap, Path(id): Path<String>) -> R<J
 }
 
 /// `PATCH /v1/operator/hosts/{id}`: `restartWindow`, `confirmGeneration`, the budgets.
-async fn patch_host(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn patch_host(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"restartWindow\"?, \"confirmGeneration\"?, …}")?;
     Ok(Json(st.store.operator_patch_host(&c, &id, &b).await?))
@@ -282,7 +329,11 @@ async fn deployments(State(st): State<St>, h: HeaderMap) -> R<Json<Value>> {
 }
 
 /// `POST /v1/operator/deployments` (`{"tenant", "drone", "module", "form", "host"?}`).
-async fn create_deployment(State(st): State<St>, h: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn create_deployment(
+    State(st): State<St>,
+    h: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"tenant\", \"drone\", \"module\", \"form\", \"host\"?}")?;
     Ok(Json(st.store.operator_create_deployment(&c, &b).await?))
@@ -296,7 +347,12 @@ async fn deployment(State(st): State<St>, h: HeaderMap, Path(id): Path<String>) 
 
 /// `PATCH /v1/operator/deployments/{id}`: `state` (`approved`, `stopped`), `host`, `egress`,
 /// `recoverAllowed`.
-async fn patch_deployment(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn patch_deployment(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"state\"?, \"host\"?, \"egress\"?, \"recoverAllowed\"?}")?;
     Ok(Json(st.store.operator_patch_deployment(&c, &id, &b).await?))
@@ -316,7 +372,12 @@ async fn backup_scope(State(st): State<St>, h: HeaderMap, Path(drone): Path<Stri
 
 /// `PUT /v1/operator/backup-scopes/{drone}` (`{"tenants": [...]}` or `{"allTenants": true}`):
 /// set the tenants a drone account of the operator tenant with `base:backupReader` reads.
-async fn set_backup_scope(State(st): State<St>, h: HeaderMap, Path(drone): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn set_backup_scope(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(drone): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = caller(&st, &h).await?;
     let b = object_body(body, "{\"tenants\": [<tenant id>, …]} or {\"allTenants\": true}")?;
     Ok(Json(st.store.operator_set_backup_scope(&c, &drone, Some(&b)).await?))
@@ -362,15 +423,27 @@ struct EventsQuery {
 /// `GET /v1/operator/hosts/me/events?after=<generation>&wait=<seconds>`: the long poll. Answers
 /// `{"host", "generation", "changed"}` once the desired state's generation is above `after`, or
 /// after `wait` seconds with `changed: false`.
-async fn host_events(State(st): State<St>, h: HeaderMap, q: Result<axum::extract::Query<EventsQuery>, axum::extract::rejection::QueryRejection>) -> R<Json<Value>> {
+async fn host_events(
+    State(st): State<St>,
+    h: HeaderMap,
+    q: Result<axum::extract::Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
+) -> R<Json<Value>> {
     let c = host_caller(&st, &h).await?;
-    let axum::extract::Query(q) = q.map_err(|e| ApiError::from(BaseError::invalid("operator.bad_request", "the query is ?after=<generation>&wait=<seconds>").with("detail", e.body_text())))?;
+    let axum::extract::Query(q) = q.map_err(|e| {
+        ApiError::from(
+            BaseError::invalid("operator.bad_request", "the query is ?after=<generation>&wait=<seconds>").with("detail", e.body_text()),
+        )
+    })?;
     let wait = q.wait.unwrap_or(i3cm_store::hosts::MAX_EVENTS_WAIT_SECS);
     Ok(Json(st.store.host_events(&c, q.after, wait).await?))
 }
 
 /// `POST /v1/operator/hosts/me/report`: the host's report (never secrets).
-async fn host_report(State(st): State<St>, h: HeaderMap, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn host_report(
+    State(st): State<St>,
+    h: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = host_caller(&st, &h).await?;
     let b = object_body(body, "a report object")?;
     Ok(Json(st.store.host_report(&c, &Value::Object(b)).await?))
@@ -386,7 +459,12 @@ async fn host_token_renew(State(st): State<St>, h: HeaderMap) -> R<axum::respons
 /// `POST /v1/operator/hosts/me/deployments/{id}/token` (`{"reason", "note"?}`): the bridge. The
 /// answer (`{"token", "tokenId", "expires", "provisional": true, "provisionalUntil"}`) comes once;
 /// it is kept nowhere, also not for an `Idempotency-Key` (a repeat is a repeat, see the docs).
-async fn bridge_token(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<axum::response::Response> {
+async fn bridge_token(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<axum::response::Response> {
     let c = host_caller(&st, &h).await?;
     let b = object_body(body, "{\"reason\": \"start\" | \"due\" | \"replace\" | \"recover\", \"note\"?}")?;
     let reason = b.get("reason").and_then(Value::as_str).unwrap_or("");
@@ -395,7 +473,12 @@ async fn bridge_token(State(st): State<St>, h: HeaderMap, Path(id): Path<String>
 }
 
 /// `POST /v1/operator/hosts/me/deployments/{id}/token/ack` (`{"tokenId"}`).
-async fn bridge_ack(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn bridge_ack(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = host_caller(&st, &h).await?;
     let b = object_body(body, "{\"tokenId\"}")?;
     let token = b.get("tokenId").and_then(Value::as_str).unwrap_or("");
@@ -404,7 +487,12 @@ async fn bridge_ack(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, 
 
 /// `PUT /v1/operator/registry/{source}` (`{"listVersion", "entries"}`): the controller writes the
 /// list of a source.
-async fn registry_put(State(st): State<St>, h: HeaderMap, Path(source): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn registry_put(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(source): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let c = host_caller(&st, &h).await?;
     let b = object_body(body, "{\"listVersion\", \"entries\"}")?;
     Ok(Json(st.store.registry_put(&c, &source, &Value::Object(b)).await?))
@@ -425,7 +513,12 @@ async fn registry_offer(
 
 /// `PATCH /v1/operator/installs/{id}`: the controller moves an install on (`{"state", "error"?,
 /// "next"?}`), an operator confirms its restart (`{"confirmRestart": true}`).
-async fn install_patch(State(st): State<St>, h: HeaderMap, Path(id): Path<String>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> R<Json<Value>> {
+async fn install_patch(
+    State(st): State<St>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> R<Json<Value>> {
     let b = object_body(body, "{\"state\", \"error\"?, \"next\"?} or {\"confirmRestart\": true}")?;
     if b.contains_key("confirmRestart") {
         let c = caller(&st, &h).await?;

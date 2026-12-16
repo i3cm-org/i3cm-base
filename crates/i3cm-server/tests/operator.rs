@@ -3,10 +3,10 @@
 //! own: an instance has one operator tenant at most.
 
 use i3cm_client::{Client, Order};
-use i3cm_server::{serve, EmbeddedDb};
-use i3cm_store::tenant::hash_token;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use i3cm_store::tenant::hash_token;
+use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -83,9 +83,18 @@ impl Env {
         (st, v)
     }
 
-    async fn req_h(&self, method: &str, path: &str, body: Option<Value>, bearer: Option<&str>, cookie: Option<&str>) -> (u16, reqwest::header::HeaderMap, Value) {
+    async fn req_h(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (u16, reqwest::header::HeaderMap, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
-        let mut r = reqwest::Client::new().request(m, format!("{}{}", self.base, path)).header("x-real-ip", format!("10.7.{}.{}", rand_byte(), rand_byte()));
+        let mut r = reqwest::Client::new()
+            .request(m, format!("{}{}", self.base, path))
+            .header("x-real-ip", format!("10.7.{}.{}", rand_byte(), rand_byte()));
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -177,7 +186,9 @@ async fn the_operator_tenant_and_who_holds_base_operator() {
 
     // in another tenant: reserved, even for its administrator
     let plain = e.store.init_tenant("plain", "bob").await.unwrap();
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": plain.admin_account})), Some(&plain.token), None).await;
+    let (st, v) = e
+        .req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": plain.admin_account})), Some(&plain.token), None)
+        .await;
     assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
     assert!(!e.store.is_operator(plain.tenant, plain.admin_account).await.unwrap());
 
@@ -202,10 +213,12 @@ async fn the_operator_tenant_and_who_holds_base_operator() {
     o.create("m", None, json!({"base:GroupMembership": {}}));
     o.link("base:GroupMembership.group", "m", e.ops.admin_group).link("base:GroupMembership.member", "m", dave);
     a.order(&o).await.unwrap();
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&dave_token), None).await;
+    let (st, v) =
+        e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&dave_token), None).await;
     assert_eq!((st, err(&v)), (404, "grant.reserved"), "{v}");
     // alice, who holds it, gives it to carol at the root
-    let (st, v) = e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&e.ops.token), None).await;
+    let (st, v) =
+        e.req("POST", "/v1/assignments", Some(json!({"profile": "base:operator", "carrier": carol})), Some(&e.ops.token), None).await;
     assert_eq!(st, 200, "{v}");
     let carols = v["id"].as_str().unwrap().to_string();
     assert!(e.store.is_operator(e.ops.tenant, carol).await.unwrap());
@@ -220,7 +233,10 @@ async fn the_operator_tenant_and_who_holds_base_operator() {
     assert_eq!(st, 200, "{v}");
     assert!(!e.store.is_operator(e.ops.tenant, carol).await.unwrap());
     let (_, list) = e.req("GET", &format!("/v1/assignments?carrier={alice}"), None, Some(&e.ops.token), None).await;
-    let alices = list.as_array().unwrap().iter().find(|x| x["profile"] == "base:operator").unwrap_or_else(|| panic!("{list}"))["id"].as_str().unwrap().to_string();
+    let alices = list.as_array().unwrap().iter().find(|x| x["profile"] == "base:operator").unwrap_or_else(|| panic!("{list}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (st, v) = e.req("DELETE", &format!("/v1/assignments/{alices}"), None, Some(&e.ops.token), None).await;
     assert_eq!((st, err(&v)), (409, "operator.last"), "{v}");
     // nor does deactivating her account take the last one away
@@ -239,7 +255,15 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let secret = format!("clm_{}", Uuid::new_v4().simple());
     let hash = hash_token(&secret);
     // the operator secret is not set: the routes take the person
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "acme", "adminLogin": "boss", "adminClaim": hash})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "acme", "adminLogin": "boss", "adminClaim": hash})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     let text = v.to_string();
     assert!(!text.contains(&secret) && v.get("token").is_none() && v.get("secret").is_none(), "{v}");
@@ -249,9 +273,13 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let days = (expires - chrono::Utc::now()).num_hours();
     assert!((167..=168).contains(&days), "{days}");
     // a bad hash, a hash given before
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x1", "adminLogin": "a", "adminClaim": "abc"})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req("POST", "/v1/operator/tenants", Some(json!({"name": "x1", "adminLogin": "a", "adminClaim": "abc"})), Some(&e.ops.token), None)
+        .await;
     assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "{v}");
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x2", "adminLogin": "a", "adminClaim": hash})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req("POST", "/v1/operator/tenants", Some(json!({"name": "x2", "adminLogin": "a", "adminClaim": hash})), Some(&e.ops.token), None)
+        .await;
     assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "{v}");
     assert!(e.store.tenant_by_name("x2").await.is_err());
 
@@ -259,7 +287,15 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     let (_, carol_token) = e.person("carol").await;
     let plain = e.store.init_tenant("plain", "bob").await.unwrap();
     for t in [&carol_token, &plain.token] {
-        let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "nope", "adminLogin": "a", "adminClaim": hash_token("x")})), Some(t), None).await;
+        let (st, v) = e
+            .req(
+                "POST",
+                "/v1/operator/tenants",
+                Some(json!({"name": "nope", "adminLogin": "a", "adminClaim": hash_token("x")})),
+                Some(t),
+                None,
+            )
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
         let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(t), None).await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
@@ -286,7 +322,15 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     assert_eq!((st, err(&v)), (409, "claim.invalid"), "{v}");
     // after 7 days no more
     let late = format!("clm_{}", Uuid::new_v4().simple());
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "late", "adminLogin": "boss", "adminClaim": hash_token(&late)})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "late", "adminLogin": "boss", "adminClaim": hash_token(&late)})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     {
         let c = e.store.client().await.unwrap();
@@ -297,11 +341,28 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     // a new claim for the tenant nobody claimed; the lapsed one stays invalid
     let late_id = e.store.tenant_by_name("late").await.unwrap();
     let again = format!("clm_{}", Uuid::new_v4().simple());
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash})), Some(&e.ops.token), None).await;
+    let (st, v) =
+        e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash})), Some(&e.ops.token), None).await;
     assert_eq!((st, err(&v)), (400, "claim.bad_hash"), "a hash given before: {v}");
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash_token(&again)})), Some(&carol_token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            &format!("/v1/operator/tenants/{late_id}/claim"),
+            Some(json!({"adminClaim": hash_token(&again)})),
+            Some(&carol_token),
+            None,
+        )
+        .await;
     assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-    let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{late_id}/claim"), Some(json!({"adminClaim": hash_token(&again)})), Some(&e.ops.token), None).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            &format!("/v1/operator/tenants/{late_id}/claim"),
+            Some(json!({"adminClaim": hash_token(&again)})),
+            Some(&e.ops.token),
+            None,
+        )
+        .await;
     assert_eq!(st, 200, "{v}");
     assert!(!v.to_string().contains(&again) && v["claimExpiresAt"].is_string(), "{v}");
     let (st, _, v) = e.redeem(&late).await;
@@ -310,22 +371,42 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
     assert_eq!(st, 200, "{v}");
     // claimed now, created without a claim, unknown: no new claim
     let fresh = hash_token(&format!("clm_{}", Uuid::new_v4().simple()));
-    for (t, want) in [(late_id, (409, "claim.redeemed")), (acme, (409, "claim.redeemed")), (plain.tenant, (409, "claim.redeemed")), (Uuid::new_v4(), (404, "tenant.unknown"))] {
-        let (st, v) = e.req("POST", &format!("/v1/operator/tenants/{t}/claim"), Some(json!({"adminClaim": fresh})), Some(&e.ops.token), None).await;
+    for (t, want) in [
+        (late_id, (409, "claim.redeemed")),
+        (acme, (409, "claim.redeemed")),
+        (plain.tenant, (409, "claim.redeemed")),
+        (Uuid::new_v4(), (404, "tenant.unknown")),
+    ] {
+        let (st, v) =
+            e.req("POST", &format!("/v1/operator/tenants/{t}/claim"), Some(json!({"adminClaim": fresh})), Some(&e.ops.token), None).await;
         assert_eq!((st, err(&v)), want, "{t}: {v}");
     }
     let late_audit = e.audit(late_id).await;
-    assert!(late_audit.iter().any(|(_, action, target, _)| action == "operator.claim_reissued" && target.as_deref() == Some("operator:alice")), "{late_audit:?}");
+    assert!(
+        late_audit.iter().any(|(_, action, target, _)| action == "operator.claim_reissued" && target.as_deref() == Some("operator:alice")),
+        "{late_audit:?}"
+    );
 
     // the audit of both sides
     let alice = e.ops.admin_account;
-    assert!(audit_ops.iter().any(|(who, action, target, _)| *who == alice && action == "operator.tenant_created" && target.as_deref().is_some_and(|t| t.contains(&acme.to_string()))), "{audit_ops:?}");
-    assert!(audit_acme.iter().any(|(_, action, target, tool)| action == "operator.tenant_created" && target.as_deref() == Some("operator:alice") && tool.as_deref() == Some("operator:alice")), "{audit_acme:?}");
+    assert!(
+        audit_ops.iter().any(|(who, action, target, _)| *who == alice
+            && action == "operator.tenant_created"
+            && target.as_deref().is_some_and(|t| t.contains(&acme.to_string()))),
+        "{audit_ops:?}"
+    );
+    assert!(
+        audit_acme.iter().any(|(_, action, target, tool)| action == "operator.tenant_created"
+            && target.as_deref() == Some("operator:alice")
+            && tool.as_deref() == Some("operator:alice")),
+        "{audit_acme:?}"
+    );
 
     // the list of tenants
     let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&e.ops.token), None).await;
     assert_eq!(st, 200, "{v}");
-    let names: Vec<(&str, bool)> = v.as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["operator"].as_bool().unwrap())).collect();
+    let names: Vec<(&str, bool)> =
+        v.as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["operator"].as_bool().unwrap())).collect();
     assert!(names.contains(&("ops", true)) && names.contains(&("acme", false)) && names.contains(&("plain", false)), "{v}");
     assert!(v[0]["createdAt"].is_string() && v[0]["id"].is_string());
     // listing the tenants reads across the instance: audited in the operator tenant
@@ -349,7 +430,15 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
         let (st, v) = e.req(m, p, None, None, Some(&cookie)).await;
         assert_eq!((st, err(&v)), (401, "operator.session_required"), "{m} {p}: {v}");
     }
-    let (st, v) = e.req("POST", "/v1/operator/tenants", Some(json!({"name": "x", "adminLogin": "a", "adminClaim": hash_token("x")})), None, Some(&cookie)).await;
+    let (st, v) = e
+        .req(
+            "POST",
+            "/v1/operator/tenants",
+            Some(json!({"name": "x", "adminLogin": "a", "adminClaim": hash_token("x")})),
+            None,
+            Some(&cookie),
+        )
+        .await;
     assert_eq!((st, err(&v)), (401, "operator.session_required"), "{v}");
     // a token made with the cookie, or with such a token, is no way in either
     let (st, v) = e.req("POST", "/v1/tokens", Some(json!({"label": "page"})), None, Some(&cookie)).await;
@@ -395,7 +484,12 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     let alice2 = e.store.create_token_unchecked(e.ops.tenant, e.ops.admin_account, Some(1)).await.unwrap();
     {
         let c = e.store.client().await.unwrap();
-        c.execute("UPDATE t_base_token SET \"expiresAt\" = now() + interval '10 minutes' WHERE object_id=$1 AND valid_to IS NULL", &[&alice2.id]).await.unwrap();
+        c.execute(
+            "UPDATE t_base_token SET \"expiresAt\" = now() + interval '10 minutes' WHERE object_id=$1 AND valid_to IS NULL",
+            &[&alice2.id],
+        )
+        .await
+        .unwrap();
     }
     let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&alice2.token), None).await;
     assert_eq!(st, 200, "{v}");
@@ -580,7 +674,20 @@ async fn version_names_the_features() {
     let (addr, _t) = serve(s, "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let v: Value = reqwest::get(format!("http://{addr}/v1/version")).await.unwrap().json().await.unwrap();
     let f: Vec<&str> = v["features"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
-    for want in ["solo-http", "cli-out", "operator-tenant", "ui-pages", "audit-token", "cli-audit", "cli-json", "db-url-file", "events", "host-trust-audit", "keys-by-prefix", "keys-reload"] {
+    for want in [
+        "solo-http",
+        "cli-out",
+        "operator-tenant",
+        "ui-pages",
+        "audit-token",
+        "cli-audit",
+        "cli-json",
+        "db-url-file",
+        "events",
+        "host-trust-audit",
+        "keys-by-prefix",
+        "keys-reload",
+    ] {
         assert!(f.contains(&want), "{v}");
     }
     assert!(v["version"].is_string() && v["revision"].is_string());
@@ -650,7 +757,10 @@ async fn out_writes_the_secret_to_a_private_file_only() {
     names.sort();
     assert_eq!(names, ["admin.token", "invite.link", "second.token"]);
     // a new claim from the command line for a tenant nobody claimed
-    let made = s.operator_create_tenant(&i3cm_store::operator::OperatorCaller::Host, "claimed-late", "boss", &hash_token("clm_first"), None).await.unwrap();
+    let made = s
+        .operator_create_tenant(&i3cm_store::operator::OperatorCaller::Host, "claimed-late", "boss", &hash_token("clm_first"), None)
+        .await
+        .unwrap();
     let out = run(&["new-claim", "claimed-late", &hash_token("clm_second")]);
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -671,7 +781,13 @@ async fn cli_audits_labels_json_exit_codes_and_url_file() {
     // `how`: the URL in the environment, in a file, in both, or nowhere
     let run_with = |how: &str, args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_i3cm-server"));
-        c.args(args).env("I3CM_CATALOG", i3cm_server::test_catalog()).env("I3CM_PUBLIC_URL", "https://example.org").env("USER", "ops-test").env_remove("I3CM_ALLOW_DEVELOPMENT").env_remove("I3CM_DATABASE_URL").env_remove("I3CM_DATABASE_URL_FILE");
+        c.args(args)
+            .env("I3CM_CATALOG", i3cm_server::test_catalog())
+            .env("I3CM_PUBLIC_URL", "https://example.org")
+            .env("USER", "ops-test")
+            .env_remove("I3CM_ALLOW_DEVELOPMENT")
+            .env_remove("I3CM_DATABASE_URL")
+            .env_remove("I3CM_DATABASE_URL_FILE");
         match how {
             "env" => {
                 c.env("I3CM_DATABASE_URL", &url);
@@ -708,7 +824,10 @@ async fn cli_audits_labels_json_exit_codes_and_url_file() {
     // init-tenant with a label, the URL from a file: the token's id in the answer, the label on
     // the token, an audit line with id and label but not the token
     let f = dir.join("start.token");
-    let out = run_with("file", &["init-tenant", "cli-o", "--operator", "--admin", "root", "--label", "start of h1", "--out", f.to_str().unwrap(), "--json"]);
+    let out = run_with(
+        "file",
+        &["init-tenant", "cli-o", "--operator", "--admin", "root", "--label", "start of h1", "--out", f.to_str().unwrap(), "--json"],
+    );
     assert_eq!(code(&out), 0, "{out:?}");
     let v = json_of(&out);
     let token = std::fs::read_to_string(&f).unwrap().trim().to_string();
@@ -747,7 +866,10 @@ async fn cli_audits_labels_json_exit_codes_and_url_file() {
     // plain output: the token alone on stdout, its id on stderr
     let out = run(&["create-token", "cli-o", "root"]);
     assert_eq!(code(&out), 0, "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).trim().starts_with("bt_") && String::from_utf8_lossy(&out.stderr).contains("id: "), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().starts_with("bt_") && String::from_utf8_lossy(&out.stderr).contains("id: "),
+        "{out:?}"
+    );
     // invite: --json holds the link, the line names the invitation
     let out = run(&["invite", "cli-o", "root", "--json"]);
     assert_eq!(code(&out), 0, "{out:?}");
@@ -826,13 +948,21 @@ async fn the_operator_switches_a_tenant_to_development_for_good() {
     // switched
     let (st, v) = e.req("PUT", &path, Some(on(Some("acme"))), Some(&e.ops.token), None).await;
     assert_eq!(st, 200, "{v}");
-    assert_eq!((v["id"].as_str(), v["name"].as_str(), v["development"].as_bool(), v["unchanged"].as_bool()), (Some(acme.tenant.to_string().as_str()), Some("acme"), Some(true), Some(false)), "{v}");
+    assert_eq!(
+        (v["id"].as_str(), v["name"].as_str(), v["development"].as_bool(), v["unchanged"].as_bool()),
+        (Some(acme.tenant.to_string().as_str()), Some("acme"), Some(true), Some(false)),
+        "{v}"
+    );
     let since: chrono::DateTime<chrono::Utc> = v["developmentSince"].as_str().unwrap().parse().unwrap();
     assert!(e.store.tenant_is_development(acme.tenant).await.unwrap());
     // shown in the tenant's info: /v1/me and the operator's list
     let (_, me) = e.req("GET", "/v1/me", None, Some(&acme.token), None).await;
     assert_eq!(me["_tenant"]["development"].as_bool(), Some(true), "{me}");
-    assert_eq!(me["_tenant"]["developmentSince"].as_str().map(|s| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap()), Some(since), "{me}");
+    assert_eq!(
+        me["_tenant"]["developmentSince"].as_str().map(|s| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap()),
+        Some(since),
+        "{me}"
+    );
     let (_, list) = e.req("GET", "/v1/operator/tenants", None, Some(&e.ops.token), None).await;
     let row = |n: &str| list.as_array().unwrap().iter().find(|t| t["name"] == n).cloned().unwrap_or_else(|| panic!("{list}"));
     assert_eq!((row("acme")["development"].as_bool(), row("acme")["developmentSince"].is_string()), (Some(true), true), "{list}");
@@ -855,7 +985,8 @@ async fn the_operator_switches_a_tenant_to_development_for_good() {
     let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{}/development", dev.tenant), Some(on(None)), Some(&e.ops.token), None).await;
     assert_eq!((st, v["unchanged"].as_bool(), v["developmentSince"].is_string()), (200, Some(true), true), "{v}");
     // the operator tenant, an unknown tenant, a bad body
-    let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{}/development", e.ops.tenant), Some(on(Some("ops"))), Some(&e.ops.token), None).await;
+    let (st, v) =
+        e.req("PUT", &format!("/v1/operator/tenants/{}/development", e.ops.tenant), Some(on(Some("ops"))), Some(&e.ops.token), None).await;
     assert_eq!((st, err(&v)), (409, "tenant.development_operator"), "{v}");
     for id in [Uuid::new_v4().to_string(), "nope".to_string()] {
         let (st, v) = e.req("PUT", &format!("/v1/operator/tenants/{id}/development"), Some(on(Some("x"))), Some(&e.ops.token), None).await;
@@ -869,11 +1000,23 @@ async fn the_operator_switches_a_tenant_to_development_for_good() {
     let switched: Vec<_> = lines.iter().filter(|(_, a, _, _)| a == "tenant.development_on").collect();
     assert_eq!(switched.len(), 2, "the switch and the unchanged repeat: {lines:?}");
     assert_eq!((switched[0].2.as_deref(), switched[0].3.as_deref()), (Some(target.as_str()), Some("operator:alice")), "{lines:?}");
-    assert_eq!((switched[1].2.clone(), switched[1].3.as_deref()), (Some(format!("{target} unchanged")), Some("operator:alice")), "{lines:?}");
+    assert_eq!(
+        (switched[1].2.clone(), switched[1].3.as_deref()),
+        (Some(format!("{target} unchanged")), Some("operator:alice")),
+        "{lines:?}"
+    );
     let alice = e.ops.admin_account;
     let ops = e.audit(e.ops.tenant).await;
-    assert!(ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(target.as_str())), "{ops:?}");
-    assert!(ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(format!("{target} unchanged").as_str())), "{ops:?}");
+    assert!(
+        ops.iter().any(|(who, a, t, _)| *who == alice && a == "tenant.development_on" && t.as_deref() == Some(target.as_str())),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().any(|(who, a, t, _)| *who == alice
+            && a == "tenant.development_on"
+            && t.as_deref() == Some(format!("{target} unchanged").as_str())),
+        "{ops:?}"
+    );
 }
 
 /// `set-development` on the command line: the instance's switch, the confirmation, `--off`
@@ -885,7 +1028,12 @@ async fn set_development_on_the_command_line() {
     let plain = s.init_tenant("cli-plain", "root").await.unwrap();
     let run = |allow: bool, args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_i3cm-server"));
-        c.args(args).env("I3CM_CATALOG", i3cm_server::test_catalog()).env("USER", "ops-test").env("I3CM_DATABASE_URL", &url).env_remove("I3CM_DATABASE_URL_FILE").env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES");
+        c.args(args)
+            .env("I3CM_CATALOG", i3cm_server::test_catalog())
+            .env("USER", "ops-test")
+            .env("I3CM_DATABASE_URL", &url)
+            .env_remove("I3CM_DATABASE_URL_FILE")
+            .env_remove("I3CM_ALLOW_UNSIGNED_PACKAGES");
         if allow {
             c.env("I3CM_ALLOW_DEVELOPMENT", "true");
         } else {
@@ -911,7 +1059,11 @@ async fn set_development_on_the_command_line() {
     let out = run(true, &["set-development", "cli-plain", "--confirm", "cli-plain"]);
     assert_eq!(code(&out), 0, "{out:?}");
     let v = json_of(&out);
-    assert_eq!((v["development"].as_bool(), v["unchanged"].as_bool(), v["developmentSince"].is_string()), (Some(true), Some(false), true), "{v}");
+    assert_eq!(
+        (v["development"].as_bool(), v["unchanged"].as_bool(), v["developmentSince"].is_string()),
+        (Some(true), Some(false), true),
+        "{v}"
+    );
     assert!(s.tenant_is_development(plain.tenant).await.unwrap());
     // never back: --off is refused, with or without the instance's switch
     for allow in [true, false] {
@@ -937,7 +1089,13 @@ async fn set_development_on_the_command_line() {
         .collect();
     let target = format!("{} cli-plain", plain.tenant);
     let tool = "cli:ops-test".to_string();
-    assert_eq!(lines, vec![("tenant.development_on".to_string(), target.clone(), tool.clone()), ("tenant.development_on".to_string(), format!("{target} unchanged"), tool)]);
+    assert_eq!(
+        lines,
+        vec![
+            ("tenant.development_on".to_string(), target.clone(), tool.clone()),
+            ("tenant.development_on".to_string(), format!("{target} unchanged"), tool)
+        ]
+    );
 }
 
 /// Remove the settings object of `tenant` as a database of an earlier version had none.
@@ -993,15 +1151,36 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
         )
         .await
         .unwrap();
-        c.execute("INSERT INTO generator_notice (tenant_id, generator_id, error, count) VALUES ($1,$2,'{\"error_id\": \"rights.denied\"}',1)", &[&t.tenant, &gid]).await.unwrap();
-        let data = json!({"types": {"base:Person": {"lastName": "{run}"}}, "content": {"from": doc.to_string(), "sha256": "00", "size": 1}});
-        c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,$4)", &[&t.tenant, &gid, &tid, &data]).await.unwrap();
+        c.execute(
+            "INSERT INTO generator_notice (tenant_id, generator_id, error, count) VALUES ($1,$2,'{\"error_id\": \"rights.denied\"}',1)",
+            &[&t.tenant, &gid],
+        )
+        .await
+        .unwrap();
+        let data =
+            json!({"types": {"base:Person": {"lastName": "{run}"}}, "content": {"from": doc.to_string(), "sha256": "00", "size": 1}});
+        c.execute(
+            "INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,$4)",
+            &[&t.tenant, &gid, &tid, &data],
+        )
+        .await
+        .unwrap();
         // a template whose object is gone, but whose content is still the tenant's: kept for it
         c.execute("INSERT INTO tenant_blob (tenant_id, sha256, size, refs) VALUES ($1,'11',2,1)", &[&t.tenant]).await.unwrap();
         let data = json!({"types": {"base:Person": {"lastName": "kept"}}, "content": {"from": gone_doc.to_string(), "sha256": "11", "size": 2, "mediaType": "text/plain", "filename": "a.txt"}});
-        c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,1,$4)", &[&t.tenant, &gid, &kept_tid, &data]).await.unwrap();
+        c.execute(
+            "INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,1,$4)",
+            &[&t.tenant, &gid, &kept_tid, &data],
+        )
+        .await
+        .unwrap();
         // a template whose generator is not moved
-        c.execute("INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,'{}')", &[&t.tenant, &Uuid::new_v4(), &orphan]).await.unwrap();
+        c.execute(
+            "INSERT INTO generator_template (tenant_id, generator_id, id, ord, data) VALUES ($1,$2,$3,0,'{}')",
+            &[&t.tenant, &Uuid::new_v4(), &orphan],
+        )
+        .await
+        .unwrap();
     }
     drop(old);
     let s = store(&url).await;
@@ -1024,8 +1203,20 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
     // the templates of before no longer hold their blobs; the content kept for one does
     let refs: i64 = c.query_one("SELECT refs FROM tenant_blob WHERE tenant_id=$1 AND sha256='11'", &[&t.tenant]).await.unwrap().get(0);
     assert_eq!(refs, 1, "held by the content kept for the template");
-    let unmoved: Vec<(String, String)> = c.query("SELECT kind, reason FROM generators_unmoved WHERE tenant_id=$1 ORDER BY kind", &[&t.tenant]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
-    assert_eq!(unmoved, vec![("generator".to_string(), "an object has its id".to_string()), ("template".to_string(), "its generator was not moved".to_string())]);
+    let unmoved: Vec<(String, String)> = c
+        .query("SELECT kind, reason FROM generators_unmoved WHERE tenant_id=$1 ORDER BY kind", &[&t.tenant])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        unmoved,
+        vec![
+            ("generator".to_string(), "an object has its id".to_string()),
+            ("template".to_string(), "its generator was not moved".to_string())
+        ]
+    );
     // the generator, its template and its run as objects with their ids, each with a commit number
     let seqs: i64 = c
         .query_one("SELECT count(*) FROM object o JOIN txn x ON x.tenant_id=o.tenant_id AND x.id=o.created_txn WHERE o.tenant_id=$1 AND o.id = ANY($2) AND x.seq IS NOT NULL", &[&t.tenant, &vec![gid, tid]])
@@ -1035,26 +1226,48 @@ async fn generators_and_settings_of_an_earlier_version_become_objects() {
     assert_eq!(seqs, 2);
     let ctx = s.ctx(t.tenant, t.admin_account).await.unwrap();
     let g = s.generator(&ctx, gid).await.unwrap();
-    assert_eq!((g["name"].as_str(), g["failures"].as_i64(), g["rules"]["title"].as_str(), g["target"]["clone"].as_bool()), (Some("closing"), Some(1), Some("{month}"), Some(true)), "{g}");
+    assert_eq!(
+        (g["name"].as_str(), g["failures"].as_i64(), g["rules"]["title"].as_str(), g["target"]["clone"].as_bool()),
+        (Some("closing"), Some(1), Some("{month}"), Some(true)),
+        "{g}"
+    );
     assert_eq!(g["runs"].as_array().unwrap().len(), 1, "the latest run is kept: {g}");
     assert_eq!((g["runs"][0]["result"].as_str(), &g["runs"][0]["created"]), (Some("ok"), &json!({"t0": "x"})), "{g}");
     assert_eq!((g["notice"]["count"].as_i64(), g["notice"]["error"]["error_id"].as_str()), (Some(1), Some("rights.denied")), "{g}");
     assert_eq!(g["templates"][0]["id"], json!(tid), "{g}");
-    assert_eq!(g["templates"][0]["template"]["content"], json!({"from": doc}), "the content is the object it was taken from (gone, its blob too): {g}");
+    assert_eq!(
+        g["templates"][0]["template"]["content"],
+        json!({"from": doc}),
+        "the content is the object it was taken from (gone, its blob too): {g}"
+    );
     // the object the other one took its content from is gone: the content it was given is kept
     // for it, by the kernel, and its runs take that
     assert_eq!(g["templates"][1]["id"], json!(kept_tid), "{g}");
     let kept = &g["templates"][1]["template"]["content"];
-    assert_eq!((kept["sha256"].as_str(), kept["size"].as_i64(), kept["mediaType"].as_str(), kept["filename"].as_str()), (Some("11"), Some(2), Some("text/plain"), Some("a.txt")), "{g}");
+    assert_eq!(
+        (kept["sha256"].as_str(), kept["size"].as_i64(), kept["mediaType"].as_str(), kept["filename"].as_str()),
+        (Some("11"), Some(2), Some("text/plain"), Some("a.txt")),
+        "{g}"
+    );
     let kept_id = Uuid::parse_str(kept["from"].as_str().unwrap()).unwrap();
     assert_ne!(kept_id, gone_doc);
-    let ty: String = c.query_one("SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND NOT implied", &[&t.tenant, &kept_id]).await.unwrap().get(0);
+    let ty: String = c
+        .query_one(
+            "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND NOT implied",
+            &[&t.tenant, &kept_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(ty, "base:TemplateContent");
     let preview = s.generator_preview(&ctx, gid, 1).await.unwrap();
     assert_eq!(preview["run"], 3, "{preview}");
     // the settings of the tenant: an object from its columns, the columns derived from it
     let tz: Option<String> = c
-        .query_one("SELECT x.\"timeZone\" FROM t_base_tenantsettings x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL", &[&t.tenant])
+        .query_one(
+            "SELECT x.\"timeZone\" FROM t_base_tenantsettings x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL",
+            &[&t.tenant],
+        )
         .await
         .unwrap()
         .get(0);
@@ -1087,10 +1300,17 @@ async fn generators_and_settings_are_objects_with_versions() {
             (code, r.json::<Value>().await.unwrap_or(Value::Null))
         }
     };
-    let (code, g) = send(reqwest::Method::POST, "/v1/generators".into(), Some(json!({"name": "daily", "rrule": "FREQ=DAILY", "target": {"clone": true}}))).await;
+    let (code, g) = send(
+        reqwest::Method::POST,
+        "/v1/generators".into(),
+        Some(json!({"name": "daily", "rrule": "FREQ=DAILY", "target": {"clone": true}})),
+    )
+    .await;
     assert_eq!(code, 200, "{g}");
     let gid = Uuid::parse_str(g["id"].as_str().unwrap()).unwrap();
-    let (code, tpl) = send(reqwest::Method::POST, format!("/v1/generators/{gid}/templates"), Some(json!({"types": {"base:Person": {"lastName": "x"}}}))).await;
+    let (code, tpl) =
+        send(reqwest::Method::POST, format!("/v1/generators/{gid}/templates"), Some(json!({"types": {"base:Person": {"lastName": "x"}}})))
+            .await;
     assert_eq!(code, 200, "{tpl}");
     let tid = Uuid::parse_str(tpl["id"].as_str().unwrap()).unwrap();
     let (code, v) = send(reqwest::Method::PATCH, format!("/v1/generators/{gid}"), Some(json!({"rrule": "FREQ=WEEKLY"}))).await;
@@ -1134,12 +1354,23 @@ async fn generators_and_settings_are_objects_with_versions() {
         .get::<_, i32>(0) as i64;
     eprintln!("generator version: {bytes} bytes of rows (without indexes), {} KiB a day at one run a minute", bytes * 1440 / 1024);
     assert!(bytes < 2048, "{bytes}");
-    let sid: Uuid = c.query_one("SELECT object_id FROM t_base_tenantsettings WHERE tenant_id=$1 AND valid_to IS NULL", &[&t.tenant]).await.unwrap().get(0);
+    let sid: Uuid = c
+        .query_one("SELECT object_id FROM t_base_tenantsettings WHERE tenant_id=$1 AND valid_to IS NULL", &[&t.tenant])
+        .await
+        .unwrap()
+        .get(0);
     let sv = versions("t_base_tenantsettings", sid).await;
     assert_eq!(sv.len(), 2, "made with the tenant, changed by the route: {sv:?}");
     assert!(sv.iter().all(Option::is_some), "{sv:?}");
     // orders cannot write them
-    for (ty, attrs) in [("base:Generator", json!({"origin": "user", "identity": t.admin_account.to_string(), "rrule": "FREQ=DAILY", "target": "{}", "state": "active", "since": "2026-01-01T00:00:00Z"})), ("base:GeneratorTemplate", json!({"generator": gid.to_string(), "ord": 1, "data": "{}"})), ("base:TenantSettings", json!({}))] {
+    for (ty, attrs) in [
+        (
+            "base:Generator",
+            json!({"origin": "user", "identity": t.admin_account.to_string(), "rrule": "FREQ=DAILY", "target": "{}", "state": "active", "since": "2026-01-01T00:00:00Z"}),
+        ),
+        ("base:GeneratorTemplate", json!({"generator": gid.to_string(), "ord": 1, "data": "{}"})),
+        ("base:TenantSettings", json!({})),
+    ] {
         let mut o = Order::new();
         o.create("x", None, json!({ ty: attrs }));
         assert_eq!(admin.order(&o).await.unwrap_err().error_id(), Some("base.managed"), "{ty}");
@@ -1151,18 +1382,28 @@ async fn generators_and_settings_are_objects_with_versions() {
     // refused as managed; the generator and its template, which nobody reads through orders, are
     // refused without saying whether they exist
     let room = admin.order(Order::new().create("r", None, json!({"base:Room": {"name": "elsewhere"}}))).await.unwrap().created["r"];
-    let park: Uuid = c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&t.tenant]).await.unwrap().get(0);
+    let park: Uuid =
+        c.query_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&t.tenant]).await.unwrap().get(0);
     for id in [sid, gid, tid] {
         let mut remove = Order::new();
         remove.ops.push(json!({"op": "remove", "id": id, "room": park}));
-        for o in [Order::new().place(id, room).clone(), remove, Order::new().delete(id).clone(), Order::new().move_to(id, room).clone(), Order::new().link("base:Room.parent", id, room).clone()] {
+        for o in [
+            Order::new().place(id, room).clone(),
+            remove,
+            Order::new().delete(id).clone(),
+            Order::new().move_to(id, room).clone(),
+            Order::new().link("base:Room.parent", id, room).clone(),
+        ] {
             let e = admin.order(&o).await.unwrap_err();
             let want: &[&str] = if id == sid { &["base.managed"] } else { &["base.managed", "object.not_found", "rights.denied"] };
             assert!(want.contains(&e.error_id().unwrap_or("")), "{id} {o:?}: {e:?}");
         }
     }
     let still: i64 = c
-        .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NULL", &[&t.tenant, &vec![sid, gid, tid]])
+        .query_one(
+            "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NULL",
+            &[&t.tenant, &vec![sid, gid, tid]],
+        )
         .await
         .unwrap()
         .get(0);
@@ -1179,7 +1420,10 @@ async fn generators_and_settings_are_objects_with_versions() {
     let (code, v) = send(reqwest::Method::DELETE, format!("/v1/generators/{gid}"), None).await;
     assert_eq!(code, 200, "{v}");
     let deleted: i64 = c
-        .query_one("SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NOT NULL", &[&t.tenant, &vec![gid, tid]])
+        .query_one(
+            "SELECT count(*) FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND deleted_at IS NOT NULL",
+            &[&t.tenant, &vec![gid, tid]],
+        )
         .await
         .unwrap()
         .get(0);

@@ -1,6 +1,6 @@
 use anyhow::Result;
-use i3cm_server::{connect, connect_with, default_catalog, runtime, serve, serve_full, spawn_scheduler, EmbeddedDb, Operator};
 use clap::{Parser, Subcommand};
+use i3cm_server::{EmbeddedDb, Operator, connect, connect_with, default_catalog, runtime, serve, serve_full, spawn_scheduler};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -431,13 +431,24 @@ struct SecretFile {
 impl SecretFile {
     fn create(path: &std::path::Path) -> Result<SecretFile> {
         use std::os::unix::fs::OpenOptionsExt;
-        let exists = || exit::fail(exit::USAGE, "out.exists", format!("{} exists: it is not overwritten; name a new file or remove it first", path.display()));
+        let exists = || {
+            exit::fail(
+                exit::USAGE,
+                "out.exists",
+                format!("{} exists: it is not overwritten; name a new file or remove it first", path.display()),
+            )
+        };
         if path.symlink_metadata().is_ok() {
             return Err(exists());
         }
         let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{}: name a file", path.display()))?.to_string_lossy().to_string();
         let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| anyhow::anyhow!("cannot create a file beside {}: {e}", path.display()))?;
         Ok(SecretFile { path: path.to_path_buf(), tmp, file: Some(file) })
     }
 
@@ -455,7 +466,9 @@ impl SecretFile {
         })();
         match res {
             Ok(()) => Ok(self.path.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(anyhow::anyhow!("{} appeared meanwhile and is not overwritten; the secret was not saved: {again}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(anyhow::anyhow!("{} appeared meanwhile and is not overwritten; the secret was not saved: {again}", self.path.display()))
+            }
             Err(e) => Err(anyhow::anyhow!("writing {} failed ({e}); the secret was not saved: {again}", self.path.display())),
         }
     }
@@ -479,7 +492,9 @@ fn with_data(store: i3cm_store::Store, dir: &std::path::Path) -> Result<i3cm_sto
 fn blob_gc_at() -> Result<Option<chrono::NaiveTime>> {
     match std::env::var("I3CM_BLOB_GC_AT") {
         Ok(v) if v.trim().is_empty() => Ok(None),
-        Ok(v) => chrono::NaiveTime::parse_from_str(v.trim(), "%H:%M").map(Some).map_err(|_| anyhow::anyhow!("I3CM_BLOB_GC_AT={v}: give a time of day as HH:MM, or leave it empty to switch the schedule off")),
+        Ok(v) => chrono::NaiveTime::parse_from_str(v.trim(), "%H:%M")
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("I3CM_BLOB_GC_AT={v}: give a time of day as HH:MM, or leave it empty to switch the schedule off")),
         Err(_) => Ok(chrono::NaiveTime::from_hms_opt(3, 30, 0)),
     }
 }
@@ -523,7 +538,9 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
 /// search), rebuilds after changed configurations, then the background worker that runs them.
 async fn spawn_search_builds(store: &i3cm_store::Store) {
     if !store.compound {
-        tracing::warn!("the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)");
+        tracing::warn!(
+            "the German compound dictionary is not installed: tenants configured with german_compound search with german; see the operator documentation (full-text search)"
+        );
     }
     for w in store.default_config_warnings() {
         if w["id"] == "config.unknown" {
@@ -532,7 +549,9 @@ async fn spawn_search_builds(store: &i3cm_store::Store) {
     }
     match store.schedule_search_builds().await {
         Ok(0) => {}
-        Ok(n) => tracing::info!(tenants = n, "search index builds queued; searches answer complete: false until a tenant's first build is done"),
+        Ok(n) => {
+            tracing::info!(tenants = n, "search index builds queued; searches answer complete: false until a tenant's first build is done")
+        }
         Err(e) => tracing::warn!(error = %e.description, "queueing search index builds failed; run reindex-search"),
     }
     store.spawn_reindexer();
@@ -617,7 +636,16 @@ async fn main() {
     // with the JSON error (clap's help and version answers are no errors)
     let cli = match Cli::try_parse() {
         Ok(c) => c,
-        Err(e) if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) => e.exit(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayVersion
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            e.exit()
+        }
         Err(e) => {
             if std::env::args().any(|a| a == "--json") {
                 let text = e.render().to_string();
@@ -695,7 +723,12 @@ mod exit {
             let code = match b.error_id.as_str() {
                 "tenant.exists" | "operator.exists" => EXISTS,
                 // no connection (the pool), or a fault of the connection rather than of a statement
-                "internal" if b.description.starts_with("pool:") || (b.description.starts_with("database:") && !b.params.contains_key("sqlstate")) => DATABASE,
+                "internal"
+                    if b.description.starts_with("pool:")
+                        || (b.description.starts_with("database:") && !b.params.contains_key("sqlstate")) =>
+                {
+                    DATABASE
+                }
                 _ => match b.kind {
                     ErrorKind::NotFound => NOT_FOUND,
                     ErrorKind::Invalid | ErrorKind::Unprocessable => USAGE,
@@ -755,7 +788,13 @@ async fn audit_after(url: &str, catalog: &std::path::Path, action: &str, target:
 /// The audit line of a command (see `Store::cli_audit`). The command is done when this runs: a
 /// line that cannot be written is reported (stderr, and `auditFailed` in the answer), not
 /// hidden, and does not undo the command.
-async fn cli_audit(store: &i3cm_store::Store, tenant: Option<uuid::Uuid>, action: &str, target: &str, answer: Option<&mut serde_json::Value>) {
+async fn cli_audit(
+    store: &i3cm_store::Store,
+    tenant: Option<uuid::Uuid>,
+    action: &str,
+    target: &str,
+    answer: Option<&mut serde_json::Value>,
+) {
     let user = cli_user(std::env::var("USER").ok().as_deref());
     match store.cli_audit(tenant, &user, action, target).await {
         Ok(true) => {}
@@ -783,11 +822,15 @@ async fn run(cli: Cli) -> Result<()> {
             flag("I3CM_ALLOW_DEVELOPMENT")?;
             flag("I3CM_DEV_HTTP")?;
             if unsigned {
-                tracing::warn!("I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance");
+                tracing::warn!(
+                    "I3CM_ALLOW_UNSIGNED_PACKAGES is set: module and worker packages without a trusted signature are installed and loaded (marked untrusted); never on a production instance"
+                );
             }
             i3cm_api::backup::downloads_limit().map_err(|e| anyhow::anyhow!("{}", e.description))?;
             if i3cm_api::session::dev_http() {
-                tracing::warn!("I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance");
+                tracing::warn!(
+                    "I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance"
+                );
             }
             let solo = i3cm_api::session::solo();
             if solo.on {
@@ -838,14 +881,19 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let data_dir = cli.data_dir.clone().ok_or_else(|| {
-                anyhow::anyhow!("I3CM_DATA_DIR is not set: set it to a writable directory on a volume (content and uploads are stored there)")
+                anyhow::anyhow!(
+                    "I3CM_DATA_DIR is not set: set it to a writable directory on a volume (content and uploads are stored there)"
+                )
             })?;
             let bundled = std::env::var("I3CM_BUNDLED_MODULES").ok().filter(|b| !b.trim().is_empty()).map(std::path::PathBuf::from);
             let server_trust = i3cm_server::install::Trust::from_env(&[])?;
             // not while `upgrade-012` writes (checked again once this instance is recorded)
             i3cm_store::upgrade::refuse_while_running(&db()?).await.map_err(be)?;
             let store = match &cli.modules_dir {
-                Some(dir) => with_data(i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?, &data_dir)?,
+                Some(dir) => with_data(
+                    i3cm_server::connect_serving(&db()?, &catalog, dir, bundled.as_deref(), &server_trust, pool).await?,
+                    &data_dir,
+                )?,
                 None => with_data(connect_with(&db()?, &catalog, None, pool).await?, &data_dir)?,
             };
             // a serving instance: its generation orders its sync records against other instances'
@@ -858,7 +906,16 @@ async fn run(cli: Cli) -> Result<()> {
                 if !missing.is_empty() {
                     let (url, trust, reg) = (db()?, server_trust.clone(), std::env::var("I3CM_REGISTRY").ok());
                     tokio::spawn(async move {
-                        let lines = i3cm_server::install::fetch_missing_packages(&url, &dir, reg.as_deref(), &trust, &missing, std::time::Duration::from_secs(30), std::time::Duration::from_secs(300)).await;
+                        let lines = i3cm_server::install::fetch_missing_packages(
+                            &url,
+                            &dir,
+                            reg.as_deref(),
+                            &trust,
+                            &missing,
+                            std::time::Duration::from_secs(30),
+                            std::time::Duration::from_secs(300),
+                        )
+                        .await;
                         for l in lines {
                             tracing::warn!("module packages: {l}");
                         }
@@ -900,14 +957,19 @@ async fn run(cli: Cli) -> Result<()> {
             // yet synced answers `tenant.syncing` (503) and is synced ahead at its first request
             for gone in ["I3CM_MODULE_SYNC_BUDGET", "I3CM_MODULE_SYNC_PARALLEL"] {
                 if std::env::var_os(gone).is_some() {
-                    tracing::warn!(variable = gone, "no longer used: syncs run in the slots of I3CM_SYNC_PARALLEL, tenants asked for first");
+                    tracing::warn!(
+                        variable = gone,
+                        "no longer used: syncs run in the slots of I3CM_SYNC_PARALLEL, tenants asked for first"
+                    );
                 }
             }
             tokio::spawn(async move {
                 match sync_store.sync_modules_all_with(false).await {
                     Ok(all) => log_syncs(&all),
                     // a failed sync must not keep the instance down; the next start tries again
-                    Err(e) => tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed"),
+                    Err(e) => {
+                        tracing::error!(error = %e.description, params = %serde_json::Value::Object(e.params.clone()), "module sync failed")
+                    }
                 }
             });
             task.await?;
@@ -938,7 +1000,13 @@ async fn run(cli: Cli) -> Result<()> {
             let r = store
                 .switch_to_development(i3cm_store::development::SwitchBy::Cli { user: &user }, t, true, confirm.as_deref())
                 .await
-                .map_err(|e| if e.error_id == "tenant.development_not_confirmed" { be(e.hint(format!("repeat with --confirm {tenant}: the switch cannot be undone"))) } else { be(e) })?;
+                .map_err(|e| {
+                    if e.error_id == "tenant.development_not_confirmed" {
+                        be(e.hint(format!("repeat with --confirm {tenant}: the switch cannot be undone")))
+                    } else {
+                        be(e)
+                    }
+                })?;
             if r.unchanged {
                 eprintln!("{tenant}: unchanged (a development tenant already)");
             }
@@ -963,7 +1031,10 @@ async fn run(cli: Cli) -> Result<()> {
             // without the data directory no file could be removed: refused instead of reporting
             // removals that did not happen
             if cli.data_dir.is_none() && r.content.as_ref().is_some_and(|c| c.delete_blob) {
-                return Err(be(i3cm_core::BaseError::invalid("redact.no_data_dir", "deleteBlob needs the data directory of the instance (--data-dir)")));
+                return Err(be(i3cm_core::BaseError::invalid(
+                    "redact.no_data_dir",
+                    "deleteBlob needs the data directory of the instance (--data-dir)",
+                )));
             }
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
@@ -1008,7 +1079,9 @@ async fn run(cli: Cli) -> Result<()> {
             let failed = store.failed_rebuilds().await.map_err(err)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size, "failed": failed}))?
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"tenants": tenants.len(), "batches": batches, "seconds": started.elapsed().as_secs_f64(), "index": size, "failed": failed})
+                )?
             );
         }
         Cmd::GcBlobs { tenant, files } => {
@@ -1026,14 +1099,26 @@ async fn run(cli: Cli) -> Result<()> {
             let phase = i3cm_store::restore::Phase::parse(&phase).ok_or_else(|| usage("--phase: rows, contents or all".into()))?;
             let mut renames = vec![];
             for r in rename {
-                let (old, new) = r.split_once('=').filter(|(o, n)| !o.is_empty() && !n.is_empty()).ok_or_else(|| usage(format!("--as {r}: give OLD=NEW")))?;
+                let (old, new) = r
+                    .split_once('=')
+                    .filter(|(o, n)| !o.is_empty() && !n.is_empty())
+                    .ok_or_else(|| usage(format!("--as {r}: give OLD=NEW")))?;
                 renames.push((old.to_string(), new.to_string()));
             }
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
                 store = with_data(store, d)?;
             }
-            let opt = i3cm_store::restore::RestoreOptions { from, tenants: tenant, renames, until, phase, complete, export_id, revoke_credentials };
+            let opt = i3cm_store::restore::RestoreOptions {
+                from,
+                tenants: tenant,
+                renames,
+                until,
+                phase,
+                complete,
+                export_id,
+                revoke_credentials,
+            };
             let r = store.restore(&opt).await.map_err(be)?;
             // the report first: a failure to write the file must not hide what was restored
             let mut shown = r.clone();
@@ -1085,7 +1170,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Upgrade012 { check: _, apply, finish, servers_stopped, tenant, accept_dropped, allow_not_loaded } => {
             let url = db()?;
-            upgrade_012(&url, &catalog, cli.modules_dir.as_deref(), cli.data_dir.as_deref(), Upgrade { apply, finish, servers_stopped, tenant, accept_dropped, allow_not_loaded }).await?;
+            upgrade_012(
+                &url,
+                &catalog,
+                cli.modules_dir.as_deref(),
+                cli.data_dir.as_deref(),
+                Upgrade { apply, finish, servers_stopped, tenant, accept_dropped, allow_not_loaded },
+            )
+            .await?;
         }
         Cmd::MigrateBlobs => {
             let d = cli.data_dir.clone().ok_or_else(|| anyhow::anyhow!("--data-dir or I3CM_DATA_DIR required"))?;
@@ -1097,15 +1189,23 @@ async fn run(cli: Cli) -> Result<()> {
             let path = file.unwrap_or(catalog);
             let json = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
             match i3cm_core::Model::from_json(&json) {
-                Ok(m) => println!("{}", serde_json::json!({ "ok": true, "modules": m.catalog.modules.len(), "types": m.catalog.types.len() })),
+                Ok(m) => {
+                    println!("{}", serde_json::json!({ "ok": true, "modules": m.catalog.modules.len(), "types": m.catalog.types.len() }))
+                }
                 Err(e) => {
-                    println!("{}", serde_json::json!({ "ok": false, "error_id": e.error_id, "description": e.description, "params": e.params }));
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "error_id": e.error_id, "description": e.description, "params": e.params })
+                    );
                     std::process::exit(1);
                 }
             }
         }
         Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {
-            let dir = cli.modules_dir.clone().ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
+            let dir = cli
+                .modules_dir
+                .clone()
+                .ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             let server = i3cm_server::install::Trust::from_env(&[])?;
             let r = i3cm_server::install::install_worker_for(&dir, &package, &trust, &server)?;
@@ -1119,15 +1219,24 @@ async fn run(cli: Cli) -> Result<()> {
                     let target = format!("{} {} {}{}", r.worker, r.version, r.sha256, if r.unchanged { " unchanged" } else { "" });
                     audit_after(&url, &catalog, "cli.worker_install", &target, &mut v).await;
                 }
-                Err(_) => eprintln!("note: no database configured (I3CM_DATABASE_URL or I3CM_DATABASE_URL_FILE); the installation is not in an audit trail"),
+                Err(_) => eprintln!(
+                    "note: no database configured (I3CM_DATABASE_URL or I3CM_DATABASE_URL_FILE); the installation is not in an audit trail"
+                ),
             }
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::Module { cmd: ModuleCmd::Install { package, registry, trusted } } => {
-            let dir = cli.modules_dir.clone().ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
+            let dir = cli
+                .modules_dir
+                .clone()
+                .ok_or_else(|| exit::fail(exit::USAGE, "modules_dir.missing", "--modules-dir or I3CM_MODULES_DIR required"))?;
             let trust = i3cm_server::install::Trust::from_env(&trusted)?;
             if trust.keys.is_empty() && trust.bound.is_empty() && !trust.allow_unsigned {
-                return Err(exit::fail(exit::REFUSED, "module.untrusted", "no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)"));
+                return Err(exit::fail(
+                    exit::REFUSED,
+                    "module.untrusted",
+                    "no trusted keys (built-in key of i3cm-org, --trusted, I3CM_TRUSTED_KEYS or I3CM_TRUSTED_KEYS_FILE)",
+                ));
             }
             let r = match &registry {
                 Some(src) if !package.exists() => {
@@ -1148,17 +1257,13 @@ async fn run(cli: Cli) -> Result<()> {
             audit_after(&db()?, &catalog, "cli.module_install", &target, &mut v).await;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::InitTenant {
-            name,
-            admin,
-            development,
-            operator,
-            time_zone,
-            out,
-            label,
-        } => {
+        Cmd::InitTenant { name, admin, development, operator, time_zone, out, label } => {
             if development && !development_allowed()? {
-                return Err(exit::fail(exit::REFUSED, "tenant.development_not_allowed", "development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)"));
+                return Err(exit::fail(
+                    exit::REFUSED,
+                    "tenant.development_not_allowed",
+                    "development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)",
+                ));
             }
             let label = i3cm_store::tenant::check_label(label.as_deref()).map_err(be)?;
             let file = out.as_deref().map(SecretFile::create).transpose()?;
@@ -1167,7 +1272,8 @@ async fn run(cli: Cli) -> Result<()> {
                 store = with_data(store, d)?;
             }
             // a tenant of this name exists already: nothing changes, exit code 3 (tenant.exists)
-            let init = store.init_tenant_cli(&name, &admin, development, operator, time_zone.as_deref(), label.as_deref()).await.map_err(be)?;
+            let init =
+                store.init_tenant_cli(&name, &admin, development, operator, time_zone.as_deref(), label.as_deref()).await.map_err(be)?;
             let mut v = serde_json::to_value(&init)?;
             let kind = if operator {
                 " operator"
@@ -1179,7 +1285,12 @@ async fn run(cli: Cli) -> Result<()> {
             let target = format!("{name}{kind} {admin} token {} {}", init.token_id, label.as_deref().unwrap_or("command line"));
             cli_audit(&store, Some(init.tenant), "cli.init_tenant", &target, Some(&mut v)).await;
             if let Some(f) = file {
-                let path = f.write(&init.token, &format!("issue a token with `i3cm-server create-token {name} {admin}` or a link with `i3cm-server invite {name} {admin}`"))?;
+                let path = f.write(
+                    &init.token,
+                    &format!(
+                        "issue a token with `i3cm-server create-token {name} {admin}` or a link with `i3cm-server invite {name} {admin}`"
+                    ),
+                )?;
                 if let Some(o) = v.as_object_mut() {
                     o.remove("token");
                 }
@@ -1202,7 +1313,8 @@ async fn run(cli: Cli) -> Result<()> {
             cli_audit(&store, Some(t), "cli.create_token", &format!("{login} {} {label}", issued.id), Some(&mut v)).await;
             match file {
                 Some(f) => {
-                    let path = f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
+                    let path =
+                        f.write(&issued.token, "issue a new token with create-token and revoke the lost one (GET /v1/tokens lists it)")?;
                     v["tokenFile"] = serde_json::json!(path);
                     println!("{v}");
                 }
@@ -1221,7 +1333,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Offers { what } => match what {
             OffersCmd::List => i3cm_server::offers::list(),
-            OffersCmd::Enable { name, public_url, office_url, dir, key_uid } => i3cm_server::offers::enable(&dir, &name, &public_url, &office_url, key_uid)?,
+            OffersCmd::Enable { name, public_url, office_url, dir, key_uid } => {
+                i3cm_server::offers::enable(&dir, &name, &public_url, &office_url, key_uid)?
+            }
             OffersCmd::Check { name, dir, live, strict } => {
                 if live && name.is_some() {
                     eprintln!("--live checks the running office the server is set up for; the offer name is not used");
@@ -1244,7 +1358,10 @@ async fn run(cli: Cli) -> Result<()> {
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(be)?;
             let made = store.operator_reissue_claim(&i3cm_store::operator::OperatorCaller::Host, t, &hash).await.map_err(be)?;
-            println!("{}", serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at}));
+            println!(
+                "{}",
+                serde_json::json!({"id": made.id, "name": made.name, "adminAccount": made.admin_account, "claimExpiresAt": made.claim_expires_at})
+            );
         }
         Cmd::Invite { tenant, login, ttl, out } => {
             let file = out.as_deref().map(SecretFile::create).transpose()?;
@@ -1261,7 +1378,10 @@ async fn run(cli: Cli) -> Result<()> {
             cli_audit(&store, Some(t), "cli.invite", &format!("{login} {}", i.id), Some(&mut v)).await;
             match file {
                 Some(f) => {
-                    let path = f.write(&link, "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})")?;
+                    let path = f.write(
+                        &link,
+                        "issue a new invitation; the lost one lapses unused (or revoke it with DELETE /v1/invitations/{id})",
+                    )?;
                     v["linkFile"] = serde_json::json!(path);
                     println!("{v}");
                 }
@@ -1335,13 +1455,23 @@ struct Upgrade {
 /// Exit code 0 for a check (readiness is `ready` in the JSON) and for a writing run that did
 /// everything; `exit::INCOMPLETE` (7) after printing the report when a step failed in a tenant,
 /// a blob had no file or other bytes, or a shared file could not be removed.
-async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&std::path::Path>, data_dir: Option<&std::path::Path>, u: Upgrade) -> Result<()> {
+async fn upgrade_012(
+    url: &str,
+    catalog: &std::path::Path,
+    modules_dir: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+    u: Upgrade,
+) -> Result<()> {
     use i3cm_store::upgrade;
     if u.finish && u.tenant.is_some() {
         return Err(exit::fail(exit::USAGE, "usage", "--finish works on the whole instance: leave out --tenant"));
     }
     if u.finish && data_dir.is_none() {
-        return Err(exit::fail(exit::USAGE, upgrade::NO_DATA_DIR, "--finish needs the data directory of the instance: set I3CM_DATA_DIR (or --data-dir)"));
+        return Err(exit::fail(
+            exit::USAGE,
+            upgrade::NO_DATA_DIR,
+            "--finish needs the data directory of the instance: set I3CM_DATA_DIR (or --data-dir)",
+        ));
     }
     let writes = u.apply || u.finish || !u.accept_dropped.is_empty();
     // held until the end: a server does not start meanwhile, a second run is refused
@@ -1368,7 +1498,11 @@ async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&
         match report["servingInstances"].as_i64() {
             Some(n) if n > 0 => {
                 eprintln!("{}", upgrade::summary(&report));
-                return Err(exit::fail(exit::REFUSED, upgrade::SERVER_RUNNING, "a server of this database is running: stop every server of the instance first"));
+                return Err(exit::fail(
+                    exit::REFUSED,
+                    upgrade::SERVER_RUNNING,
+                    "a server of this database is running: stop every server of the instance first",
+                ));
             }
             None if !u.servers_stopped => {
                 eprintln!("{}", upgrade::summary(&report));
@@ -1385,14 +1519,27 @@ async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&
             .into_iter()
             .flatten()
             .filter(|m| m["activeIn"].as_array().is_some_and(|a| !a.is_empty()))
-            .map(|m| format!("{} ({}, active in {})", m["module"].as_str().unwrap_or(""), m["errorId"].as_str().unwrap_or(""), m["activeIn"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()))
+            .map(|m| {
+                format!(
+                    "{} ({}, active in {})",
+                    m["module"].as_str().unwrap_or(""),
+                    m["errorId"].as_str().unwrap_or(""),
+                    m["activeIn"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default()
+                )
+            })
             .collect();
         if (u.apply || u.finish) && !blocking.is_empty() && !u.allow_not_loaded {
             eprintln!("{}", upgrade::summary(&report));
             return Err(exit::fail(
                 exit::REFUSED,
                 upgrade::MODULES_NOT_READY,
-                format!("modules active in a tenant are not loaded: {}; install packages without conditions first, or go on with --allow-not-loaded", blocking.join("; ")),
+                format!(
+                    "modules active in a tenant are not loaded: {}; install packages without conditions first, or go on with --allow-not-loaded",
+                    blocking.join("; ")
+                ),
             ));
         }
         let mut store = i3cm_server::connect_model(url, model, 8).await?;
@@ -1464,7 +1611,13 @@ async fn upgrade_012(url: &str, catalog: &std::path::Path, modules_dir: Option<&
                 }
             }
         }
-        report["mode"] = serde_json::json!(if u.finish { "finish" } else if u.apply { "apply" } else { "accept" });
+        report["mode"] = serde_json::json!(if u.finish {
+            "finish"
+        } else if u.apply {
+            "apply"
+        } else {
+            "accept"
+        });
         if !applied.is_null() {
             report["applySeconds"] = applied["seconds"].clone();
             report["generatorMove"] = applied["generators"].clone();

@@ -14,7 +14,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -36,7 +36,12 @@ impl SendRetry for reqwest::RequestBuilder {
             let again = rb.try_clone();
             let resp = rb.send().await?;
             let wait = (resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
-                .then(|| resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()))
+                .then(|| {
+                    resp.headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
                 .flatten()
                 .map(|s| std::time::Duration::from_secs(s.clamp(1, 30)));
             match (wait, again) {
@@ -529,7 +534,12 @@ impl Client {
 
     /// Set the search configurations of the tenant (tenant administrators); the index is rebuilt.
     pub async fn set_search_configs(&self, configs: &[&str]) -> Result<Value> {
-        Ok(Self::check(self.req(reqwest::Method::PUT, "/tenant/search-configs").json(&serde_json::json!({ "configs": configs })).send_retry().await?).await?.json().await?)
+        Ok(Self::check(
+            self.req(reqwest::Method::PUT, "/tenant/search-configs").json(&serde_json::json!({ "configs": configs })).send_retry().await?,
+        )
+        .await?
+        .json()
+        .await?)
     }
 
     /// Send an order with a fresh `Idempotency-Key` (a retry after a network error does not
@@ -547,7 +557,12 @@ impl Client {
     /// Read an object with its version (for [`Client::save`]).
     pub async fn get_versioned(&self, id: Uuid) -> Result<i3cm_sdk::Versioned> {
         let v: Value = self.get(&format!("/objects/{id}")).await?;
-        i3cm_sdk::Versioned::from_json(v).ok_or_else(|| ClientError::Api { status: 200, error_id: "client.no_version".into(), description: "object without _id/_version".into(), params: Value::Null })
+        i3cm_sdk::Versioned::from_json(v).ok_or_else(|| ClientError::Api {
+            status: 200,
+            error_id: "client.no_version".into(),
+            description: "object without _id/_version".into(),
+            params: Value::Null,
+        })
     }
 
     /// Write `types` (as in an `update` operation) against the version that was read: written
@@ -558,9 +573,16 @@ impl Client {
         o.expect_versions.insert(obj.id.clone(), obj.version);
         match self.order(&o).await {
             Ok(r) => Ok(i3cm_sdk::Saved::Saved(r.txn)),
-            Err(ClientError::Api { error_id, params, .. }) if error_id == "version.changed" => i3cm_sdk::conflict_of_error(&json!({"error_id": error_id, "params": params}))
-                .map(i3cm_sdk::Saved::Conflict)
-                .ok_or_else(|| ClientError::Api { status: 409, error_id: "version.changed".into(), description: "conflict without versions".into(), params: Value::Null }),
+            Err(ClientError::Api { error_id, params, .. }) if error_id == "version.changed" => {
+                i3cm_sdk::conflict_of_error(&json!({"error_id": error_id, "params": params})).map(i3cm_sdk::Saved::Conflict).ok_or_else(
+                    || ClientError::Api {
+                        status: 409,
+                        error_id: "version.changed".into(),
+                        description: "conflict without versions".into(),
+                        params: Value::Null,
+                    },
+                )
+            }
             Err(e) => Err(e),
         }
     }
@@ -585,7 +607,11 @@ impl Client {
         const PART: usize = 8 << 20;
         let t = self.upload_token().await?;
         let (url, token) = (t["url"].as_str().unwrap_or_default().to_string(), t["token"].as_str().unwrap_or_default().to_string());
-        let name = filename.map(|f| f.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_ ".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>());
+        let name = filename.map(|f| {
+            f.bytes()
+                .map(|b| if b.is_ascii_alphanumeric() || b".-_ ".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect::<String>()
+        });
         if data.len() <= PART {
             let mut q = vec![("single", "1".to_string())];
             if let Some(m) = media_type {
@@ -597,10 +623,19 @@ impl Client {
             }
             return Ok(Self::check(r.send_retry().await?).await?.json().await?);
         }
-        let s: Value = Self::check(self.upload_req(reqwest::Method::POST, &format!("{url}/sessions"), &token).send_retry().await?).await?.json().await?;
+        let s: Value = Self::check(self.upload_req(reqwest::Method::POST, &format!("{url}/sessions"), &token).send_retry().await?)
+            .await?
+            .json()
+            .await?;
         let sid = s["id"].as_str().unwrap_or_default().to_string();
         for (i, chunk) in data.chunks(PART).enumerate() {
-            Self::check(self.upload_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/{}", i + 1), &token).body(chunk.to_vec()).send_retry().await?).await?;
+            Self::check(
+                self.upload_req(reqwest::Method::PUT, &format!("{url}/sessions/{sid}/parts/{}", i + 1), &token)
+                    .body(chunk.to_vec())
+                    .send_retry()
+                    .await?,
+            )
+            .await?;
         }
         let mut r = self
             .upload_req(reqwest::Method::POST, &format!("{url}/sessions/{sid}/complete"), &token)
@@ -637,12 +672,21 @@ impl Client {
 
     /// The content of an object at version `at`.
     pub async fn get_content_at(&self, id: Uuid, at: i64) -> Result<Vec<u8>> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).query(&[("at", at)]).send_retry().await?).await?.bytes().await?.to_vec())
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).query(&[("at", at)]).send_retry().await?)
+            .await?
+            .bytes()
+            .await?
+            .to_vec())
     }
 
     /// A text of an object at version `at` (a derived text as it is now).
     pub async fn get_text_at(&self, id: Uuid, text_type: &str, at: i64) -> Result<String> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).query(&[("at", at)]).send_retry().await?).await?.text().await?)
+        Ok(Self::check(
+            self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).query(&[("at", at)]).send_retry().await?,
+        )
+        .await?
+        .text()
+        .await?)
     }
 
     pub async fn versions(&self, id: Uuid) -> Result<Vec<Version>> {
@@ -657,7 +701,14 @@ impl Client {
         self.get_q(&format!("/types/{type_name}/objects"), q).await
     }
 
-    pub async fn group_counts(&self, type_name: &str, attr: &str, unit: &str, from: Option<&str>, to: Option<&str>) -> Result<Vec<GroupCount>> {
+    pub async fn group_counts(
+        &self,
+        type_name: &str,
+        attr: &str,
+        unit: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<GroupCount>> {
         let mut q = vec![("attr", attr.to_string()), ("unit", unit.to_string())];
         if let Some(f) = from {
             q.push(("from", f.to_string()));
@@ -692,7 +743,8 @@ impl Client {
     }
 
     pub async fn put_content(&self, id: Uuid, data: Vec<u8>, media_type: &str, filename: Option<&str>) -> Result<i64> {
-        let mut r = self.req(reqwest::Method::PUT, &format!("/objects/{id}/content")).header(reqwest::header::CONTENT_TYPE, media_type).body(data);
+        let mut r =
+            self.req(reqwest::Method::PUT, &format!("/objects/{id}/content")).header(reqwest::header::CONTENT_TYPE, media_type).body(data);
         if let Some(f) = filename {
             r = r.header("x-filename", f);
         }
@@ -701,7 +753,11 @@ impl Client {
     }
 
     pub async fn get_content(&self, id: Uuid) -> Result<Vec<u8>> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).send_retry().await?).await?.bytes().await?.to_vec())
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/content")).send_retry().await?)
+            .await?
+            .bytes()
+            .await?
+            .to_vec())
     }
 
     pub async fn put_text(&self, id: Uuid, text_type: &str, content: &str) -> Result<i64> {
@@ -711,7 +767,10 @@ impl Client {
     }
 
     pub async fn get_text(&self, id: Uuid, text_type: &str) -> Result<String> {
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).send_retry().await?).await?.text().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/objects/{id}/texts/{text_type}")).send_retry().await?)
+            .await?
+            .text()
+            .await?)
     }
 
     /// Evaluate a path (FHIRPath, profile views) on an object.
@@ -727,7 +786,11 @@ impl Client {
     }
     /// Children of a node, one page (built-in views page their long listings).
     pub async fn aspect_children_page(&self, aspect: &str, node: &str, offset: i64, limit: i64) -> Result<Vec<AspectNode>> {
-        self.get_q(&format!("/aspects/{aspect}/children"), &[("node", node), ("offset", &offset.to_string()), ("limit", &limit.to_string())]).await
+        self.get_q(
+            &format!("/aspects/{aspect}/children"),
+            &[("node", node), ("offset", &offset.to_string()), ("limit", &limit.to_string())],
+        )
+        .await
     }
     pub async fn aspect_node(&self, aspect: &str, node: &str) -> Result<Value> {
         self.get_q(&format!("/aspects/{aspect}/node"), &[("node", node)]).await
@@ -763,7 +826,8 @@ impl Client {
     }
     /// All rows of a tab as `csv` or `xlsx`: (bytes, content type, content disposition).
     pub async fn aspect_tab_export(&self, aspect: &str, node: &str, tab: &str, format: &str) -> Result<(Vec<u8>, String, String)> {
-        let r = self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/tab")).query(&[("node", node), ("tab", tab), ("format", format)]);
+        let r =
+            self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/tab")).query(&[("node", node), ("tab", tab), ("format", format)]);
         let r = Self::check(r.send_retry().await?).await?;
         let h = |k: reqwest::header::HeaderName| r.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
         let (ct, cd) = (h(reqwest::header::CONTENT_TYPE), h(reqwest::header::CONTENT_DISPOSITION));
@@ -819,7 +883,10 @@ impl Client {
         if let Some(n) = name {
             q.push(("name", n));
         }
-        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/index")).query(&q).send_retry().await?).await?.text().await?)
+        Ok(Self::check(self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/index")).query(&q).send_retry().await?)
+            .await?
+            .text()
+            .await?)
     }
     /// One node with metadata as in a listing.
     pub async fn aspect_entry(&self, aspect: &str, node: &str, name: Option<&str>) -> Result<AspectNode> {

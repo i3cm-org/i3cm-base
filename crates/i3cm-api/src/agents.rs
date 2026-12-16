@@ -53,20 +53,12 @@ pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
 
 /// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), before
 /// the handler runs. Other callers pass; a request that does not authenticate is the handler's.
-pub async fn delegated_guard(
-    State(s): State<Store>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+pub async fn delegated_guard(State(s): State<Store>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     if !denied_to_delegated(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     let h = req.headers();
-    let token = match h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
+    let token = match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
         Some(t) => Some(t.trim().to_string()),
         None => super::session::cookie_token(h),
     };
@@ -100,37 +92,23 @@ fn instance_url(h: &HeaderMap) -> String {
     {
         return u.trim().trim_end_matches('/').to_string();
     }
-    let host = h
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let local =
-        host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]");
-    let scheme = h
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(if local { "http" } else { "https" });
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let local = host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]");
+    let scheme = h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or(if local { "http" } else { "https" });
     format!("{scheme}://{host}")
 }
 
 fn no_store(v: Value) -> Response {
     let mut r = Json(v).into_response();
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 
 /// `POST /v1/agent-invitations`: invite an agent; the answer carries the secret once. No
 /// `Idempotency-Key`: the answer is never stored.
-pub async fn create(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Json(b): Json<InviteBody>,
-) -> R<Response> {
+pub async fn create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InviteBody>) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let mut v = s
-        .create_agent_invitation(&r.ctx, &b.label, &b.mode, b.ttl_minutes, b.token_days)
-        .await?;
+    let mut v = s.create_agent_invitation(&r.ctx, &b.label, &b.mode, b.ttl_minutes, b.token_days).await?;
     v["url"] = json!(instance_url(&h));
     Ok(no_store(v))
 }
@@ -160,33 +138,20 @@ pub struct RenewBody {
 }
 
 /// `POST /v1/agent-invitations/{id}/renew`.
-pub async fn renew(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Path(id): Path<Uuid>,
-    body: Option<Json<RenewBody>>,
-) -> R<Json<Value>> {
+pub async fn renew(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, body: Option<Json<RenewBody>>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let b = body.map(|Json(b)| b).unwrap_or_default();
     Ok(Json(s.renew_agent(&r.ctx, id, b.token_days).await?))
 }
 
 /// `POST /v1/agent-invitations/{id}/reactivate`.
-pub async fn reactivate(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> R<Json<Value>> {
+pub async fn reactivate(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.reactivate_agent(&r.ctx, id).await?))
 }
 
 /// `GET /v1/agent-invitations/{id}/assignments`.
-pub async fn assignments(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> R<Json<Value>> {
+pub async fn assignments(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.agent_assignments(&r.ctx, id).await?))
 }
@@ -202,32 +167,13 @@ pub struct AddBody {
 }
 
 /// `POST /v1/agent-invitations/{id}/assignments`.
-pub async fn add(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(b): Json<AddBody>,
-) -> R<Json<Value>> {
+pub async fn add(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<AddBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(
-        s.add_agent_assignment(
-            &r.ctx,
-            id,
-            &b.profile,
-            b.room,
-            b.profile_rooms,
-            b.mask.as_deref(),
-        )
-        .await?,
-    ))
+    Ok(Json(s.add_agent_assignment(&r.ctx, id, &b.profile, b.room, b.profile_rooms, b.mask.as_deref()).await?))
 }
 
 /// `DELETE /v1/agent-invitations/{id}/assignments/{a}`.
-pub async fn remove(
-    State(s): State<Store>,
-    h: HeaderMap,
-    Path((id, a)): Path<(Uuid, Uuid)>,
-) -> R<Json<Value>> {
+pub async fn remove(State(s): State<Store>, h: HeaderMap, Path((id, a)): Path<(Uuid, Uuid)>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.remove_agent_assignment(&r.ctx, id, a).await?))
 }

@@ -8,15 +8,15 @@
 //! - A device token lapses after 90 days without use and after one year at the latest.
 //! - Revoking a device or token keeps a valid way in for at least one active administrator.
 
-use crate::context::{db, Ctx};
+use crate::Store;
+use crate::context::{Ctx, db};
 use crate::credentials::{self as cr, CredWrite, HASH_INVITATION, INVITATION, INVITATIONS, TOKEN, TOKENS};
 use crate::tenant::hash_token;
-use crate::Store;
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use i3cm_core::{BaseError, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -101,7 +101,10 @@ fn check_invite_ttl(hours: Option<i64>) -> Result<i64> {
 }
 
 fn not_human() -> BaseError {
-    BaseError::invalid("invitation.not_human", "invitations are for active person accounts only; agents, drones and module carriers use tokens")
+    BaseError::invalid(
+        "invitation.not_human",
+        "invitations are for active person accounts only; agents, drones and module carriers use tokens",
+    )
 }
 
 fn state_of(used: bool, revoked: bool, expired: bool) -> &'static str {
@@ -128,7 +131,11 @@ impl Store {
             return Err(not_human());
         }
         if !self.account_active(c, tenant, account).await? {
-            return Err(BaseError::invalid("invitation.inactive", "the account is deactivated or deleted; an invitation would not let it in").with("account", account.to_string()));
+            return Err(BaseError::invalid(
+                "invitation.inactive",
+                "the account is deactivated or deleted; an invitation would not let it in",
+            )
+            .with("account", account.to_string()));
         }
         Ok(())
     }
@@ -146,7 +153,13 @@ impl Store {
     /// right to grant rights at the root room. A self-invitation never outlives the credential it
     /// was made with (`caller_expires`): neither the invitation nor the device it yields, as a
     /// token issued for oneself never outlives the token of the request.
-    pub async fn create_invitation(&self, ctx: &Ctx, account: Option<Uuid>, ttl_hours: Option<i64>, caller_expires: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
+    pub async fn create_invitation(
+        &self,
+        ctx: &Ctx,
+        account: Option<Uuid>,
+        ttl_hours: Option<i64>,
+        caller_expires: Option<DateTime<Utc>>,
+    ) -> Result<InvitationIssued> {
         if ctx.delegated.is_some() {
             // a second line behind the route guard: an agent a person invited makes no tokens or invitations
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
@@ -178,7 +191,15 @@ impl Store {
     }
 
     /// Record an invitation inside the open transaction `c`.
-    async fn insert_invitation<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid, by: Uuid, hours: i64, cap: Option<DateTime<Utc>>) -> Result<InvitationIssued> {
+    async fn insert_invitation<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        account: Uuid,
+        by: Uuid,
+        hours: i64,
+        cap: Option<DateTime<Utc>>,
+    ) -> Result<InvitationIssued> {
         let secret = new_secret()?;
         let mut expires_at = Utc::now() + Duration::hours(hours);
         if let Some(cap) = cap {
@@ -230,14 +251,25 @@ impl Store {
     /// Revoke an open invitation: one for the caller's account, or any with the right to grant rights.
     pub async fn revoke_invitation(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
         let mut c = self.client().await?;
-        let owner: Option<Uuid> = c.query_opt(&format!("SELECT account FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&ctx.tenant, &id]).await.map_err(db)?.map(|r| r.get(0));
+        let owner: Option<Uuid> = c
+            .query_opt(&format!("SELECT account FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
         match owner {
             Some(a) if a == ctx.me() || Self::may_grant_root(ctx) => {
                 let tx = c.transaction().await.map_err(db)?;
                 let mut w = CredWrite::new(ctx.tenant, ctx.me());
                 w.lock(&*tx, &[id]).await?;
                 // only an open one: a used invitation stays used
-                let open = tx.query_opt(&format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND used_at IS NULL AND revoked_at IS NULL"), &[&ctx.tenant, &id]).await.map_err(db)?.is_some();
+                let open = tx
+                    .query_opt(
+                        &format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND used_at IS NULL AND revoked_at IS NULL"),
+                        &[&ctx.tenant, &id],
+                    )
+                    .await
+                    .map_err(db)?
+                    .is_some();
                 if open {
                     w.revoke_invitations(&*tx, &self.model, &[id]).await?;
                 }
@@ -252,7 +284,9 @@ impl Store {
     pub async fn redeem_invitation(&self, secret: &str, device_name: Option<&str>) -> Result<Redeemed> {
         let name = device_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("device");
         if name.chars().count() > DEVICE_NAME_MAX {
-            return Err(BaseError::invalid("device.bad_name", "a device name has at most 100 characters").with("max", DEVICE_NAME_MAX as i64));
+            return Err(
+                BaseError::invalid("device.bad_name", "a device name has at most 100 characters").with("max", DEVICE_NAME_MAX as i64)
+            );
         }
         let hash = hash_token(secret.trim());
         let mut c = self.client().await?;
@@ -278,7 +312,10 @@ impl Store {
             // object is locked above)
             let used_agent = match found {
                 Some((tenant, _, id)) => tx
-                    .query_opt(&format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND used_at IS NOT NULL"), &[&tenant, &id])
+                    .query_opt(
+                        &format!("SELECT 1 FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND used_at IS NOT NULL"),
+                        &[&tenant, &id],
+                    )
                     .await
                     .map_err(db)?
                     .map(|_| (tenant, id)),
@@ -347,7 +384,12 @@ impl Store {
         // invitation unused)
         let now = w.now(&*tx).await?;
         w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("usedAt", cr::ts(now))])).await?;
-        let vals = cr::values([("account", cr::id(account)), ("kind", json!("device")), ("label", json!(name)), ("expiresAt", cr::ts(expires_at))]);
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("kind", json!("device")),
+            ("label", json!(name)),
+            ("expiresAt", cr::ts(expires_at)),
+        ]);
         let device = w.create(&*tx, &self.model, TOKEN, &hash_token(&token), vals).await?;
         w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("device", cr::id(device))])).await?;
         let development: bool = tx.query_one("SELECT development FROM tenant WHERE id=$1", &[&tenant]).await.map_err(db)?.get(0);
@@ -360,7 +402,16 @@ impl Store {
     /// invitation is used and the agent gets a bearer token (`tokenDays`, default 90). A failure
     /// leaves the invitation unused.
     #[allow(clippy::too_many_arguments)]
-    async fn redeem_agent(&self, tx: deadpool_postgres::Transaction<'_>, mut w: CredWrite, invitation: Uuid, tenant: Uuid, account: Uuid, sponsor: Uuid, days: Option<i32>) -> Result<Redeemed> {
+    async fn redeem_agent(
+        &self,
+        tx: deadpool_postgres::Transaction<'_>,
+        mut w: CredWrite,
+        invitation: Uuid,
+        tenant: Uuid,
+        account: Uuid,
+        sponsor: Uuid,
+        days: Option<i32>,
+    ) -> Result<Redeemed> {
         if !self.tenant_open_on(&*tx, tenant).await? {
             drop(tx);
             return Err(crate::sync_gate::syncing(tenant));
@@ -374,18 +425,33 @@ impl Store {
         // the person is still its sponsor
         let sponsored = match delegated {
             Some(d) => d.person == sponsor,
-            None => self.agent_origin(&*tx, tenant, account).await?.is_some() && self.sponsor_on(&*tx, tenant, account).await? == Some(sponsor),
+            None => {
+                self.agent_origin(&*tx, tenant, account).await?.is_some() && self.sponsor_on(&*tx, tenant, account).await? == Some(sponsor)
+            }
         };
         if !self.is_human(&*tx, tenant, sponsor).await? || !self.account_active(&*tx, tenant, account).await? || !sponsored {
-            return Err(BaseError::new(ErrorKind::Unauthenticated, "invitation.inactive", "the person who invited this agent, or the agent account, is deactivated; the invitation does not let it in"));
+            return Err(BaseError::new(
+                ErrorKind::Unauthenticated,
+                "invitation.inactive",
+                "the person who invited this agent, or the agent account, is deactivated; the invitation does not let it in",
+            ));
         }
         let days = days.map(i64::from).unwrap_or(crate::agents::TOKEN_DAYS_DEFAULT);
         let token = crate::tenant::new_token();
         let expires_at = Utc::now() + Duration::days(days);
-        let label: Option<String> = tx.query_one(&format!("SELECT label FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&tenant, &invitation]).await.map_err(db)?.get(0);
+        let label: Option<String> = tx
+            .query_one(&format!("SELECT label FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&tenant, &invitation])
+            .await
+            .map_err(db)?
+            .get(0);
         let now = w.now(&*tx).await?;
         w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("usedAt", cr::ts(now))])).await?;
-        let vals = cr::values([("account", cr::id(account)), ("kind", json!("bearer")), ("label", json!(label.map(|l| format!("agent: {l}")))), ("expiresAt", cr::ts(expires_at))]);
+        let vals = cr::values([
+            ("account", cr::id(account)),
+            ("kind", json!("bearer")),
+            ("label", json!(label.map(|l| format!("agent: {l}")))),
+            ("expiresAt", cr::ts(expires_at)),
+        ]);
         let id = w.create(&*tx, &self.model, TOKEN, &hash_token(&token), vals).await?;
         w.set(&*tx, &self.model, INVITATION, invitation, cr::values([("device", cr::id(id))])).await?;
         tx.commit().await.map_err(db)?;
@@ -413,7 +479,15 @@ impl Store {
             .map_err(db)?;
         Ok(rows
             .iter()
-            .map(|r| DeviceInfo { id: r.get(0), account: r.get(1), name: r.get(2), created_at: r.get(3), last_used: r.get(4), expires_at: r.get(5), revoked_at: r.get(6) })
+            .map(|r| DeviceInfo {
+                id: r.get(0),
+                account: r.get(1),
+                name: r.get(2),
+                created_at: r.get(3),
+                last_used: r.get(4),
+                expires_at: r.get(5),
+                revoked_at: r.get(6),
+            })
             .collect())
     }
 
@@ -428,7 +502,10 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let owner: Option<Uuid> = tx
-            .query_opt(&format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)"), &[&ctx.tenant, &id, &kind])
+            .query_opt(
+                &format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)"),
+                &[&ctx.tenant, &id, &kind],
+            )
             .await
             .map_err(db)?
             .map(|r| r.get(0));
@@ -453,7 +530,11 @@ impl Store {
     /// itself never blocks.
     pub(crate) async fn keeps_admin_access<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
         const VALID: &str = crate::admin::VALID_TOKEN;
-        let Some(row) = c.query_opt(&format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id]).await.map_err(db)? else {
+        let Some(row) = c
+            .query_opt(&format!("SELECT account FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2 AND {VALID}"), &[&tenant, &id])
+            .await
+            .map_err(db)?
+        else {
             return Ok(true);
         };
         let account: Uuid = row.get(0);
@@ -463,11 +544,13 @@ impl Store {
         if !admins.contains(&account) {
             return Ok(true);
         }
-        Ok(c
-            .query_opt(&format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND id<>$2 AND account = ANY($3) AND {VALID} LIMIT 1"), &[&tenant, &id, &admins])
-            .await
-            .map_err(db)?
-            .is_some())
+        Ok(c.query_opt(
+            &format!("SELECT 1 FROM {TOKENS} t WHERE tenant_id=$1 AND id<>$2 AND account = ANY($3) AND {VALID} LIMIT 1"),
+            &[&tenant, &id, &admins],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
     }
 }
 

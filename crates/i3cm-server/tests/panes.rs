@@ -3,9 +3,9 @@
 //! (`tests/modules/panes`) runs the example module's component under its own name; the example
 //! module is the other module that tries to call its operations.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -116,7 +116,8 @@ impl Env {
         let (cat, dir) = setup();
         let data = std::env::temp_dir().join(format!("i3cm-panes-data-{}", Uuid::new_v4()));
         let store = Store::connect(&db_url(), i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
+        let rt =
+            i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         let init = store.init_tenant(&format!("p-{}", Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let e = Env { base: format!("http://{addr}"), token: init.token, store, tenant: init.tenant, http: reqwest::Client::new() };
@@ -153,9 +154,15 @@ impl Env {
 
     /// A person with the given profiles (at the root) and a token.
     async fn person(&self, login: &str, profiles: &[&str]) -> (Uuid, String) {
-        let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
-        ]}))).await;
+        let (code, v) = self
+            .admin(
+                "POST",
+                "/v1/orders",
+                Some(json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
+                ]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["p"].as_str().unwrap()).unwrap();
         for p in profiles {
@@ -167,7 +174,13 @@ impl Env {
 
     /// An agent account with a token and the profile to register its own pane.
     async fn agent(&self, login: &str) -> (Uuid, String) {
-        let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]}))).await;
+        let (code, v) = self
+            .admin(
+                "POST",
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["a"].as_str().unwrap()).unwrap();
         let (code, v) = self.admin("POST", "/v1/assignments", Some(json!({"profile": "panes:agent", "carrier": id}))).await;
@@ -182,10 +195,17 @@ impl Env {
 
     /// A pane object linked to the agent by whoever holds `token`.
     async fn pane_by(&self, agent: Uuid, token: &str) -> Uuid {
-        let (code, v) = self.call("POST", token, "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "p", "types": {"panes:Pane": {"title": "agent pane"}}},
-            {"op": "link", "reference": "panes:Pane.agent", "from": "p", "to": agent}
-        ]}))).await;
+        let (code, v) = self
+            .call(
+                "POST",
+                token,
+                "/v1/orders",
+                Some(json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"panes:Pane": {"title": "agent pane"}}},
+                    {"op": "link", "reference": "panes:Pane.agent", "from": "p", "to": agent}
+                ]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         Uuid::parse_str(v["created"]["p"].as_str().unwrap()).unwrap()
     }
@@ -193,7 +213,12 @@ impl Env {
     /// The audit lines of the tenant with this action: (identity, target).
     async fn audit(&self, action: &str) -> Vec<(Uuid, Option<String>)> {
         let c = self.store.client().await.unwrap();
-        c.query("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action=$2 ORDER BY txn, seq", &[&self.tenant, &action]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect()
+        c.query("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action=$2 ORDER BY txn, seq", &[&self.tenant, &action])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
     }
 
     /// A device cookie for the holder of `token` (a self-invitation, redeemed).
@@ -215,7 +240,11 @@ impl Env {
     }
 
     async fn with_cookie(&self, method: &str, cookie: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base)).header("cookie", format!("i3cm_device={cookie}")).header("x-i3cm-request", "1");
+        let mut r = self
+            .http
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header("cookie", format!("i3cm_device={cookie}"))
+            .header("x-i3cm-request", "1");
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -245,7 +274,11 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
         // write: the provider's operation runs in the caller's identity, the input is audited as it came
         let (code, v) = e.call("POST", &typist_t, &keys_path, Some(json!({"keys": "ls -la | head \"x\"", "enter": true}))).await;
         assert_eq!(code, 200, "{v}");
-        assert_eq!((v["sent"].as_str(), v["enter"].as_bool(), v["me"].as_str()), (Some("ls -la | head \"x\""), Some(true), Some(typist.to_string().as_str())), "{v}");
+        assert_eq!(
+            (v["sent"].as_str(), v["enter"].as_bool(), v["me"].as_str()),
+            (Some("ls -la | head \"x\""), Some(true), Some(typist.to_string().as_str())),
+            "{v}"
+        );
         assert_eq!(v["object"].as_str(), Some(pane.to_string().as_str()), "{v}");
         assert!(v.get("_written").is_none(), "{v}");
         let lines = e.audit("pane.keys").await;
@@ -285,7 +318,13 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
         assert_eq!((code, v["error_id"].as_str()), (404, Some("pane.no_provider")), "a person has no pane: {v}");
 
         // another module's code calls the operation: refused, nothing typed
-        let (code, v) = e.admin("POST", "/v1/modules/example/ops/callAny", Some(json!({"op": "panes:paneKeys", "params": {"agent": agent, "object": pane, "keys": "whoami"}}))).await;
+        let (code, v) = e
+            .admin(
+                "POST",
+                "/v1/modules/example/ops/callAny",
+                Some(json!({"op": "panes:paneKeys", "params": {"agent": agent, "object": pane, "keys": "whoami"}})),
+            )
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.direct_only")), "{v}");
         assert_eq!(e.audit("pane.keys").await.len(), 2);
 
@@ -366,14 +405,18 @@ fn direct_and_human_only_operations_run_only_for_requests_of_the_right_accounts(
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.with_cookie("POST", &cookie, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (403, Some("pane.token_required")), "{v}");
-        let (code, v) = e.call("POST", &session_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
+        let (code, v) =
+            e.call("POST", &session_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
         assert_eq!((code, v["error_id"].as_str()), (403, Some("pane.token_required")), "{v}");
-        let (code, v) = e.call("POST", &person_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
+        let (code, v) =
+            e.call("POST", &person_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "date", "enter": true}))).await;
         assert_eq!(code, 200, "{v}");
         // a drone with read and write on the pane object types into it: it is an account's own request
         let (code, d) = e.admin("POST", "/v1/drones", Some(json!({"name": "drone-p", "profiles": ["panes:typist"]}))).await;
         assert_eq!(code, 200, "{d}");
-        let (code, v) = e.call("POST", d["token"]["token"].as_str().unwrap(), &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "uptime"}))).await;
+        let (code, v) = e
+            .call("POST", d["token"]["token"].as_str().unwrap(), &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "uptime"})))
+            .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(e.audit("pane.keys").await.len(), 2);
     });

@@ -15,7 +15,10 @@ pub const DEFAULT_LANG: &str = "en";
 
 pub fn parse_check(module: &str, lang: &str, src: &str) -> Result<()> {
     FluentResource::try_new(src.to_string()).map(|_| ()).map_err(|(_, errs)| {
-        BaseError::invalid("i18n.parse", "Fluent file cannot be parsed").with("module", module).with("lang", lang).with("errors", format!("{errs:?}"))
+        BaseError::invalid("i18n.parse", "Fluent file cannot be parsed")
+            .with("module", module)
+            .with("lang", lang)
+            .with("errors", format!("{errs:?}"))
     })?;
     lang.parse::<LanguageIdentifier>()
         .map(|_| ())
@@ -74,7 +77,8 @@ impl I18n {
         let mut vars: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
         for m in &model.catalog.modules {
             for (lang, src) in &m.i18n {
-                let id: LanguageIdentifier = lang.parse().map_err(|_| BaseError::invalid("i18n.lang", "unknown language tag").with("lang", lang.clone()))?;
+                let id: LanguageIdentifier =
+                    lang.parse().map_err(|_| BaseError::invalid("i18n.lang", "unknown language tag").with("lang", lang.clone()))?;
                 let b = bundles.entry(lang.clone()).or_insert_with(|| {
                     let mut b = FluentBundle::new_concurrent(vec![id]);
                     b.set_use_isolating(false);
@@ -87,7 +91,8 @@ impl I18n {
                     });
                     b
                 });
-                let res = FluentResource::try_new(src.clone()).map_err(|_| BaseError::invalid("i18n.parse", "Fluent file cannot be parsed"))?;
+                let res =
+                    FluentResource::try_new(src.clone()).map_err(|_| BaseError::invalid("i18n.parse", "Fluent file cannot be parsed"))?;
                 for e in res.entries() {
                     if let fluent_syntax::ast::Entry::Message(msg) = e {
                         let set = vars.entry(msg.id.name.to_string()).or_default();
@@ -99,7 +104,8 @@ impl I18n {
                         }
                     }
                 }
-                b.add_resource(res).map_err(|e| BaseError::invalid("i18n.duplicate", "duplicate Fluent message").with("errors", format!("{e:?}")))?;
+                b.add_resource(res)
+                    .map_err(|e| BaseError::invalid("i18n.duplicate", "duplicate Fluent message").with("errors", format!("{e:?}")))?;
             }
         }
         Ok(I18n { bundles, vars })
@@ -245,10 +251,10 @@ impl I18n {
         for l in langs {
             for t in chain {
                 let t = t.replace(':', "-");
-                if let Some(a) = aspect {
-                    if let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs) {
-                        return x;
-                    }
+                if let Some(a) = aspect
+                    && let Some(x) = self.render_markdown(l, &format!("{}--{t}--view-description", a.replace(':', "-")), attrs)
+                {
+                    return x;
                 }
                 if let Some(x) = self.render_markdown(l, &format!("{t}--view-description"), attrs) {
                     return x;
@@ -344,10 +350,7 @@ impl Zone {
         if s.is_empty() {
             return None;
         }
-        let signed = s
-            .strip_prefix('+')
-            .map(|r| (1, r))
-            .or_else(|| s.strip_prefix('-').map(|r| (-1, r)));
+        let signed = s.strip_prefix('+').map(|r| (1, r)).or_else(|| s.strip_prefix('-').map(|r| (-1, r)));
         if let Some((sign, r)) = signed {
             let (h, m) = r.split_once(':')?;
             if h.len() != 2 || m.len() != 2 {
@@ -368,7 +371,9 @@ impl Zone {
         match std::env::var("I3CM_TIMEZONE") {
             Err(_) => Ok(Zone::Offset(0)),
             Ok(v) if v.trim().is_empty() => Ok(Zone::Offset(0)),
-            Ok(v) => Zone::parse(&v).ok_or_else(|| format!("I3CM_TIMEZONE={v:?} is neither a fixed offset like +01:00 nor an IANA time zone name like Europe/Berlin")),
+            Ok(v) => Zone::parse(&v).ok_or_else(|| {
+                format!("I3CM_TIMEZONE={v:?} is neither a fixed offset like +01:00 nor an IANA time zone name like Europe/Berlin")
+            }),
         }
     }
 
@@ -411,8 +416,7 @@ pub fn time_in(s: &str, z: &Zone) -> String {
             None => t.with_timezone(&chrono::Utc).format("%H:%M").to_string(),
         },
         Zone::Offset(secs) => {
-            let off = chrono::FixedOffset::east_opt(secs)
-                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+            let off = chrono::FixedOffset::east_opt(secs).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
             t.with_timezone(&off).format("%H:%M").to_string()
         }
     }
@@ -426,21 +430,9 @@ mod zone_tests {
     fn zone_settings_are_checked() {
         assert_eq!(Zone::parse("+01:00"), Some(Zone::Offset(3600)));
         assert_eq!(Zone::parse("-05:30"), Some(Zone::Offset(-19800)));
-        assert_eq!(
-            Zone::parse("Europe/Berlin"),
-            Some(Zone::Named("Europe/Berlin".into()))
-        );
+        assert_eq!(Zone::parse("Europe/Berlin"), Some(Zone::Named("Europe/Berlin".into())));
         assert_eq!(Zone::parse("UTC"), Some(Zone::Named("UTC".into())));
-        for bad in [
-            "+1",
-            "+1:00",
-            "+15:00",
-            "Europe/Berlinn",
-            "posix/Europe/Berlin",
-            "right/UTC",
-            "Mars/Olympus",
-            "",
-        ] {
+        for bad in ["+1", "+1:00", "+15:00", "Europe/Berlinn", "posix/Europe/Berlin", "right/UTC", "Mars/Olympus", ""] {
             assert_eq!(Zone::parse(bad), None, "{bad}");
         }
         assert_eq!(Zone::Offset(-19800).label(), "-05:30");
@@ -451,10 +443,7 @@ mod zone_tests {
         let berlin = Zone::Named("Europe/Berlin".into());
         assert_eq!(time_in("2026-01-15T23:30:00Z", &berlin), "00:30");
         assert_eq!(time_in("2026-07-15T22:30:00Z", &berlin), "00:30");
-        assert_eq!(
-            time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)),
-            "23:30"
-        );
+        assert_eq!(time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)), "23:30");
     }
 }
 

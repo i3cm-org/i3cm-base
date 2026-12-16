@@ -10,16 +10,16 @@
 //! leaves a line without content (`pane.show`), at most one a minute per caller and agent,
 //! written before the snapshot is taken.
 
-use super::{auth, files, Mods, R};
+use super::{Mods, R, auth, files};
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use i3cm_core::{BaseError, ErrorKind};
 use i3cm_store::pane::MAX_KEYS;
 use i3cm_wasm::{AuditLine, PaneCheck};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -87,12 +87,20 @@ pub(crate) async fn keys(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<
     let r = auth(&m.store, &h).await?;
     // the device cookie, or a token made through it: page code of a module could send it
     if r.auth.taints() {
-        return Err(BaseError::new(ErrorKind::Forbidden, "pane.token_required", "typing into a pane takes a token that was not made in a browser session").into());
+        return Err(BaseError::new(
+            ErrorKind::Forbidden,
+            "pane.token_required",
+            "typing into a pane takes a token that was not made in a browser session",
+        )
+        .into());
     }
     let rt = m.rt.as_ref().ok_or_else(no_runtime)?.clone();
     let n = b.keys.chars().count();
     if n > MAX_KEYS {
-        return Err(BaseError::invalid("pane.keys_too_long", "one input takes at most 1,024 characters").with("max", MAX_KEYS).with("length", n).into());
+        return Err(BaseError::invalid("pane.keys_too_long", "one input takes at most 1,024 characters")
+            .with("max", MAX_KEYS)
+            .with("length", n)
+            .into());
     }
     let t = m.store.pane_target(&r.ctx, agent).await?;
     if !m.store.pane_writable(&r.ctx, t.object).await? {

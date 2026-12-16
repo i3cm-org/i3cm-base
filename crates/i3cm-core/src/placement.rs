@@ -135,10 +135,7 @@ impl Rule {
     /// ends of a step (`end.end2`), with the first end and the type it reaches.
     pub fn remote_steps(&self) -> Vec<(&EndRef, &str, &EndRef)> {
         let mut out = vec![];
-        for e in [Some(&self.target), self.leave.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        for e in [Some(&self.target), self.leave.as_ref()].into_iter().flatten() {
             if let RoomExpr::Step(a, via, b) = e {
                 out.push((a, via.as_str(), b));
             }
@@ -192,34 +189,24 @@ impl RuleIndex {
 
     /// Modules that declare rules or assurances.
     pub fn modules(&self) -> BTreeSet<&str> {
-        self.rules
-            .iter()
-            .map(|r| r.module.as_str())
-            .chain(self.assurances.iter().map(|a| a.module.as_str()))
-            .collect()
+        self.rules.iter().map(|r| r.module.as_str()).chain(self.assurances.iter().map(|a| a.module.as_str())).collect()
     }
 }
 
 fn bad_target(rule: &str, what: &str, expr: &str, why: &str) -> BaseError {
-    BaseError::invalid(
-        "placement.bad_target",
-        "a placement rule names a room it cannot reach",
-    )
-    .with("rule", rule.to_string())
-    .with("field", what.to_string())
-    .with("expression", expr.to_string())
-    .with("reason", why.to_string())
+    BaseError::invalid("placement.bad_target", "a placement rule names a room it cannot reach")
+        .with("rule", rule.to_string())
+        .with("field", what.to_string())
+        .with("expression", expr.to_string())
+        .with("reason", why.to_string())
 }
 
 fn bad_reference(assurance: &str, what: &str, expr: &str, why: &str) -> BaseError {
-    BaseError::invalid(
-        "assurance.bad_reference",
-        "an assurance names something its type does not have",
-    )
-    .with("assurance", assurance.to_string())
-    .with("field", what.to_string())
-    .with("expression", expr.to_string())
-    .with("reason", why.to_string())
+    BaseError::invalid("assurance.bad_reference", "an assurance names something its type does not have")
+        .with("assurance", assurance.to_string())
+        .with("field", what.to_string())
+        .with("expression", expr.to_string())
+        .with("reason", why.to_string())
 }
 
 /// The type at the other side of an end.
@@ -240,11 +227,7 @@ fn datum_end(m: &Model, t: &str, name: &str) -> std::result::Result<EndRef, &'st
     if !r.is_datum(side) {
         return Err("a lookup end, not a data end");
     }
-    Ok(EndRef {
-        reference: r.name.clone(),
-        side,
-        end: name.to_string(),
-    })
+    Ok(EndRef { reference: r.name.clone(), side, end: name.to_string() })
 }
 
 /// A data end named `name` of type `t` on a room.
@@ -257,12 +240,7 @@ fn room_end(m: &Model, t: &str, name: &str) -> std::result::Result<EndRef, &'sta
 }
 
 /// A room expression of a rule of module `md` on objects of type `t`.
-fn room_expr(
-    m: &Model,
-    md: &Module,
-    t: &str,
-    expr: &str,
-) -> std::result::Result<RoomExpr, &'static str> {
+fn room_expr(m: &Model, md: &Module, t: &str, expr: &str) -> std::result::Result<RoomExpr, &'static str> {
     if let Some(path) = expr.strip_prefix('@') {
         if !declares(md, path) {
             return Err("not a room the module declares");
@@ -304,61 +282,48 @@ impl RuleIndex {
             for d in &md.placements {
                 let q = format!("{}:{}", md.name, d.name);
                 if d.name.is_empty() || d.name.contains(':') || !names.insert(d.name.clone()) {
-                    return Err(BaseError::invalid("placement.bad_name", "a placement rule needs a name of its own, unique in its module, without ':'").with("rule", q));
+                    return Err(BaseError::invalid(
+                        "placement.bad_name",
+                        "a placement rule needs a name of its own, unique in its module, without ':'",
+                    )
+                    .with("rule", q));
                 }
                 if m.type_def(&d.type_name).is_none() {
                     return Err(bad_target(&q, "type", &d.type_name, "unknown type"));
                 }
                 let trigger = if let Some(def) = m.defining_type(&d.type_name, &d.on) {
-                    Trigger::Attr {
-                        table_type: def.name.clone(),
-                        attr: d.on.clone(),
-                    }
+                    Trigger::Attr { table_type: def.name.clone(), attr: d.on.clone() }
                 } else {
                     match datum_end(m, &d.type_name, &d.on) {
                         Ok(e) => Trigger::End(e),
                         Err(why) => {
-                            return Err(BaseError::invalid("placement.trigger_not_datum", "the trigger of a placement rule is neither an attribute nor a data end of its type")
-                                .with("rule", q)
-                                .with("on", d.on.clone())
-                                .with("reason", why));
+                            return Err(BaseError::invalid(
+                                "placement.trigger_not_datum",
+                                "the trigger of a placement rule is neither an attribute nor a data end of its type",
+                            )
+                            .with("rule", q)
+                            .with("on", d.on.clone())
+                            .with("reason", why));
                         }
                     }
                 };
                 if !d.is.is_empty() && !matches!(trigger, Trigger::Attr { .. }) {
-                    return Err(BaseError::invalid(
-                        "placement.trigger_not_datum",
-                        "`is` needs an attribute as trigger",
-                    )
-                    .with("rule", q)
-                    .with("on", d.on.clone()));
+                    return Err(BaseError::invalid("placement.trigger_not_datum", "`is` needs an attribute as trigger")
+                        .with("rule", q)
+                        .with("on", d.on.clone()));
                 }
                 let reparent = match d.action.as_str() {
                     "place" => false,
                     "reparent" => true,
                     _ => {
-                        return Err(bad_target(
-                            &q,
-                            "action",
-                            &d.action,
-                            "action is place or reparent",
-                        ));
+                        return Err(bad_target(&q, "action", &d.action, "action is place or reparent"));
                     }
                 };
-                let target = room_expr(m, md, &d.type_name, &d.target)
-                    .map_err(|why| bad_target(&q, "target", &d.target, why))?;
+                let target = room_expr(m, md, &d.type_name, &d.target).map_err(|why| bad_target(&q, "target", &d.target, why))?;
                 let room = match (&d.room, reparent) {
-                    (Some(r), true) => Some(
-                        room_end(m, &d.type_name, r)
-                            .map_err(|why| bad_target(&q, "room", r, why))?,
-                    ),
+                    (Some(r), true) => Some(room_end(m, &d.type_name, r).map_err(|why| bad_target(&q, "room", r, why))?),
                     (None, true) => {
-                        return Err(bad_target(
-                            &q,
-                            "room",
-                            "",
-                            "reparent needs the end on the room to hang",
-                        ));
+                        return Err(bad_target(&q, "room", "", "reparent needs the end on the room to hang"));
                     }
                     (Some(r), false) => {
                         return Err(bad_target(&q, "room", r, "only reparent names a room end"));
@@ -366,10 +331,7 @@ impl RuleIndex {
                     (None, false) => None,
                 };
                 let leave = match (&d.leave, reparent) {
-                    (Some(l), false) => Some(
-                        room_expr(m, md, &d.type_name, l)
-                            .map_err(|why| bad_target(&q, "leave", l, why))?,
-                    ),
+                    (Some(l), false) => Some(room_expr(m, md, &d.type_name, l).map_err(|why| bad_target(&q, "leave", l, why))?),
                     (Some(l), true) => {
                         return Err(bad_target(&q, "leave", l, "only place takes objects out"));
                     }
@@ -379,12 +341,7 @@ impl RuleIndex {
                     match f.strip_prefix('@') {
                         Some(p) if declares(md, p) => {}
                         _ => {
-                            return Err(bad_target(
-                                &q,
-                                "fallback",
-                                f,
-                                "the fallback is a room the module declares (@path)",
-                            ));
+                            return Err(bad_target(&q, "fallback", f, "the fallback is a room the module declares (@path)"));
                         }
                     }
                 }
@@ -399,27 +356,22 @@ impl RuleIndex {
                     sides.insert(path_in_park(p));
                 }
                 if sides.len() > 1 {
-                    return Err(bad_target(
-                        &q,
-                        "target",
-                        &d.target,
-                        "rooms of the park room and of the tree in one rule",
-                    ));
+                    return Err(bad_target(&q, "target", &d.target, "rooms of the park room and of the tree in one rule"));
                 }
                 let required = match &trigger {
                     Trigger::End(e) => {
                         let r = m.ref_def(&e.reference).expect("resolved");
-                        let end = if e.side == Side::Holder {
-                            &r.holder
-                        } else {
-                            &r.target
-                        };
+                        let end = if e.side == Side::Holder { &r.holder } else { &r.target };
                         end.min >= 1
                     }
                     Trigger::Attr { .. } => false,
                 };
                 if d.fallback.is_none() && !required {
-                    return Err(BaseError::invalid("placement.no_fallback", "a placement rule whose trigger is not a required reference needs a fallback room").with("rule", q));
+                    return Err(BaseError::invalid(
+                        "placement.no_fallback",
+                        "a placement rule whose trigger is not a required reference needs a fallback room",
+                    )
+                    .with("rule", q));
                 }
                 out.rules.push(Rule {
                     module: md.name.clone(),
@@ -430,78 +382,40 @@ impl RuleIndex {
                     reparent,
                     room,
                     leave,
-                    fallback: d
-                        .fallback
-                        .as_ref()
-                        .map(|f| f.trim_start_matches('@').to_string()),
+                    fallback: d.fallback.as_ref().map(|f| f.trim_start_matches('@').to_string()),
                 });
             }
             let mut anames = BTreeSet::new();
             for d in &md.assurances {
                 let q = format!("{}:{}", md.name, d.name);
                 if d.name.is_empty() || d.name.contains(':') || !anames.insert(d.name.clone()) {
-                    return Err(bad_reference(
-                        &q,
-                        "name",
-                        &d.name,
-                        "a name of its own, unique in its module, without ':'",
-                    ));
+                    return Err(bad_reference(&q, "name", &d.name, "a name of its own, unique in its module, without ':'"));
                 }
                 if m.type_def(&d.per).is_none() {
                     return Err(bad_reference(&q, "per", &d.per, "unknown type"));
                 }
-                let room = room_end(m, &d.per, &d.room)
-                    .map_err(|why| bad_reference(&q, "room", &d.room, why))?;
+                let room = room_end(m, &d.per, &d.room).map_err(|why| bad_reference(&q, "room", &d.room, why))?;
                 let requires = match &d.requires {
-                    Some(r) => Some(
-                        room_end(m, &d.per, r)
-                            .map_err(|why| bad_reference(&q, "requires", r, why))?,
-                    ),
+                    Some(r) => Some(room_end(m, &d.per, r).map_err(|why| bad_reference(&q, "requires", r, why))?),
                     None => None,
                 };
                 let excludes = match &d.excludes {
-                    Some(r) => Some(
-                        room_end(m, &d.per, r)
-                            .map_err(|why| bad_reference(&q, "excludes", r, why))?,
-                    ),
+                    Some(r) => Some(room_end(m, &d.per, r).map_err(|why| bad_reference(&q, "excludes", r, why))?),
                     None => None,
                 };
-                let profile = d.profile.as_ref().map(|p| {
-                    if p.contains(':') {
-                        p.clone()
-                    } else {
-                        format!("{}:{p}", md.name)
-                    }
-                });
+                let profile = d.profile.as_ref().map(|p| if p.contains(':') { p.clone() } else { format!("{}:{p}", md.name) });
                 match (&requires, &excludes, &profile) {
                     (Some(_), None, None) => {}
                     (None, Some(_), Some(p)) => {
                         if !md.profiles.iter().any(|x| &x.name == p) {
-                            return Err(bad_reference(
-                                &q,
-                                "profile",
-                                p,
-                                "not a profile of the module",
-                            ));
+                            return Err(bad_reference(&q, "profile", p, "not a profile of the module"));
                         }
                     }
                     _ => {
-                        return Err(bad_reference(
-                            &q,
-                            "requires",
-                            "",
-                            "an assurance has either requires, or profile with excludes",
-                        ));
+                        return Err(bad_reference(&q, "requires", "", "an assurance has either requires, or profile with excludes"));
                     }
                 }
-                out.assurances.push(Assurance {
-                    module: md.name.clone(),
-                    def: d.clone(),
-                    room,
-                    requires,
-                    excludes,
-                    profile,
-                });
+                out.assurances.push(Assurance { module: md.name.clone(), def: d.clone(), room, requires, excludes, profile });
             }
         }
         // the room ends the rules and assurances read: reserved for their module's carrier
@@ -538,10 +452,7 @@ impl RuleIndex {
         }
         for a in &out.assurances {
             let q = a.qualified();
-            for e in [Some(&a.room), a.requires.as_ref(), a.excludes.as_ref()]
-                .into_iter()
-                .flatten()
-            {
+            for e in [Some(&a.room), a.requires.as_ref(), a.excludes.as_ref()].into_iter().flatten() {
                 add(e, reserve(e, &a.module, "assurance", q.clone()));
             }
         }
@@ -641,24 +552,15 @@ mod tests {
             "placement.bad_target"
         );
         assert_eq!(
-            id(
-                json!([{"name": "x", "type": "p:Project", "on": "status", "action": "place", "target": "room"}]),
-                json!([])
-            ),
+            id(json!([{"name": "x", "type": "p:Project", "on": "status", "action": "place", "target": "room"}]), json!([])),
             "placement.no_fallback"
         );
         assert_eq!(
-            id(
-                json!([]),
-                json!([{"name": "a", "per": "p:Project", "room": "parent", "requires": "contracts"}])
-            ),
+            id(json!([]), json!([{"name": "a", "per": "p:Project", "room": "parent", "requires": "contracts"}])),
             "assurance.bad_reference"
         );
         assert_eq!(
-            id(
-                json!([]),
-                json!([{"name": "a", "per": "p:Project", "room": "room", "profile": "nobody", "excludes": "contracts"}])
-            ),
+            id(json!([]), json!([{"name": "a", "per": "p:Project", "room": "room", "profile": "nobody", "excludes": "contracts"}])),
             "assurance.bad_reference"
         );
     }

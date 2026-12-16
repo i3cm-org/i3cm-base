@@ -63,54 +63,52 @@ fn denied() -> BaseError {
 }
 
 fn reserved(profile: &str, why: &str) -> BaseError {
-    BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment").with("profile", profile.to_string()).with("reason", why.to_string())
+    BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment")
+        .with("profile", profile.to_string())
+        .with("reason", why.to_string())
 }
 
 /// What an order of the person does to their agent (see `Store::agent_order`).
 enum Plan {
-    Add { profile: String, room: Uuid, profile_rooms: bool, masked: bool },
-    Remove { assignment: Uuid },
+    Add {
+        profile: String,
+        room: Uuid,
+        profile_rooms: bool,
+        masked: bool,
+    },
+    Remove {
+        assignment: Uuid,
+    },
     Revoke,
     /// `inviter`: the sponsor acting as such (not as tenant administrator) needs `base:agentInviter`.
-    Reactivate { inviter: bool },
+    Reactivate {
+        inviter: bool,
+    },
 }
 
 /// `agent.read_only` (409): an assignment without the mask `read` for an agent invited read only.
 pub fn read_only_error(agent: Uuid) -> BaseError {
-    BaseError::conflict(
-        "agent.read_only",
-        "the agent was invited read only: it takes only assignments with the mask \"read\"",
-    )
-    .with("agent", agent.to_string())
-    .hint("add the assignment with \"mask\": \"read\", or invite another agent in the mode own")
+    BaseError::conflict("agent.read_only", "the agent was invited read only: it takes only assignments with the mask \"read\"")
+        .with("agent", agent.to_string())
+        .hint("add the assignment with \"mask\": \"read\", or invite another agent in the mode own")
 }
 
 fn ttl_error(what: &str, value: i64, max: i64) -> BaseError {
-    BaseError::invalid("invitation.ttl", format!("{what} is 1 to {max}"))
-        .with(what, value)
-        .with("max", max)
+    BaseError::invalid("invitation.ttl", format!("{what} is 1 to {max}")).with(what, value).with("max", max)
 }
 
 /// The secret of an agent invitation (256 bits, base64url, prefixed like every invitation).
 pub(crate) fn new_secret() -> Result<String> {
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b)
-        .map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
-    Ok(format!(
-        "{}{}",
-        crate::invitations::INVITATION_PREFIX,
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
-    ))
+    getrandom::fill(&mut b).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
+    Ok(format!("{}{}", crate::invitations::INVITATION_PREFIX, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)))
 }
 
 /// The kernel acting inside an order of `ctx`.
 pub(crate) fn kernel_of(ctx: &Ctx) -> Ctx {
     Ctx {
         tenant: ctx.tenant,
-        subject: Subject {
-            guardian: true,
-            ..Default::default()
-        },
+        subject: Subject { guardian: true, ..Default::default() },
         root: ctx.root,
         inactive: ctx.inactive.clone(),
         development: ctx.development,
@@ -131,14 +129,7 @@ pub(crate) fn kernel_of(ctx: &Ctx) -> Ctx {
 
 /// An assignment for the agent: profile at `room` (with `profileRooms` at the root), origin
 /// `agentCopy`, with the mask `read` when asked.
-fn copy_ops(
-    local: &str,
-    profile: &str,
-    room: Uuid,
-    profile_rooms: bool,
-    mask: bool,
-    agent: &str,
-) -> Vec<Op> {
+fn copy_ops(local: &str, profile: &str, room: Uuid, profile_rooms: bool, mask: bool, agent: &str) -> Vec<Op> {
     let mut v = Map::new();
     v.insert("profile".into(), json!(profile));
     v.insert("profileRooms".into(), json!(profile_rooms));
@@ -154,12 +145,7 @@ fn copy_ops(
             same_rooms_as: None,
             same_whole_as: None,
         },
-        Op::Link {
-            reference: crate::order::ASSIGNMENT_HOLDER.into(),
-            from: local.into(),
-            to: agent.into(),
-            rank: None,
-        },
+        Op::Link { reference: crate::order::ASSIGNMENT_HOLDER.into(), from: local.into(), to: agent.into(), rank: None },
     ]
 }
 
@@ -179,7 +165,9 @@ struct Row {
 }
 
 fn row_sql() -> String {
-    format!("SELECT id, account, label, coalesce(mode, 'read'), created_at, expires_at, used_at, revoked_at, attempts_after_use, expires_at <= now(), created_by FROM {INVITATIONS} i")
+    format!(
+        "SELECT id, account, label, coalesce(mode, 'read'), created_at, expires_at, used_at, revoked_at, attempts_after_use, expires_at <= now(), created_by FROM {INVITATIONS} i"
+    )
 }
 
 fn row(r: &tokio_postgres::Row) -> Row {
@@ -217,7 +205,14 @@ impl Store {
     /// (it or one it includes declares `assign: "person"`; a profile that declares nothing is not
     /// counted, though the user administration treats it as `person`),
     /// `park`, `personal`; `None` when it may.
-    pub(crate) async fn agent_excluded<C: GenericClient>(&self, c: &C, tenant: Uuid, profile: &str, room: Uuid, profile_rooms: bool) -> Result<Option<&'static str>> {
+    pub(crate) async fn agent_excluded<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        profile: &str,
+        room: Uuid,
+        profile_rooms: bool,
+    ) -> Result<Option<&'static str>> {
         let names = Self::profile_closure(c, tenant, profile).await?;
         if names.iter().any(|n| AGENT_EXCLUDED_PROFILES.contains(&n.as_str())) {
             return Ok(Some("admin"));
@@ -234,12 +229,15 @@ impl Store {
             }
         }
         let rooms: Vec<Uuid> = if profile_rooms {
-            c.query("SELECT DISTINCT room_id FROM profile_right WHERE tenant_id=$1 AND profile = ANY($2) AND room_id IS NOT NULL", &[&tenant, &names])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|r| r.get(0))
-                .collect()
+            c.query(
+                "SELECT DISTINCT room_id FROM profile_right WHERE tenant_id=$1 AND profile = ANY($2) AND room_id IS NOT NULL",
+                &[&tenant, &names],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
         } else if room.is_nil() {
             vec![]
         } else {
@@ -281,12 +279,7 @@ impl Store {
     /// The pairs (profile, room, `profileRooms`) of a person that a copy takes: every assignment
     /// that acts for the person (own, through groups), without the exclusions and without what
     /// module code or a rule made; the same pair once, with `profileRooms` when one source has it.
-    async fn copyable<C: GenericClient>(
-        &self,
-        c: &C,
-        ctx: &Ctx,
-        person_carriers: &[Uuid],
-    ) -> Result<Vec<(String, Uuid, bool, bool)>> {
+    async fn copyable<C: GenericClient>(&self, c: &C, ctx: &Ctx, person_carriers: &[Uuid]) -> Result<Vec<(String, Uuid, bool, bool)>> {
         let at = type_table(self.model.require_type("base:Assignment")?);
         let rows = c
             .query(
@@ -303,24 +296,14 @@ impl Store {
             .map_err(db)?;
         let mut out: BTreeMap<(String, Uuid), (bool, bool)> = BTreeMap::new();
         for r in rows {
-            let (profile, room, profile_rooms, masked, origin, module): (
-                String,
-                Uuid,
-                bool,
-                bool,
-                String,
-                Option<String>,
-            ) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
+            let (profile, room, profile_rooms, masked, origin, module): (String, Uuid, bool, bool, String, Option<String>) =
+                (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5));
             // module-managed: made by module code (an operation, a hook, a carrier, the module
             // sync) or a rule; such assignments are the module's state, not the person's rights
             if origin.starts_with("module:") || origin.starts_with("rule:") || module.is_some() {
                 continue;
             }
-            if self
-                .agent_excluded(c, ctx.tenant, &profile, room, profile_rooms)
-                .await?
-                .is_some()
-            {
+            if self.agent_excluded(c, ctx.tenant, &profile, room, profile_rooms).await?.is_some() {
                 continue;
             }
             let e = out.entry((profile, room)).or_insert((false, true));
@@ -328,19 +311,13 @@ impl Store {
             // a pair is masked only when every source of it is
             e.1 &= masked;
         }
-        Ok(out
-            .into_iter()
-            .map(|((p, r), (pr, m))| (p, r, pr, m))
-            .collect())
+        Ok(out.into_iter().map(|((p, r), (pr, m))| (p, r, pr, m)).collect())
     }
 
     /// The caller may invite agents: a person account (not an agent, drone or carrier) holding
     /// `base:agentInviter`.
     async fn check_inviter<C: GenericClient>(&self, c: &C, ctx: &Ctx) -> Result<()> {
-        if ctx.delegated.is_some()
-            || !ctx.subject.profiles.contains(AGENT_INVITER)
-            || !self.is_human(c, ctx.tenant, ctx.me()).await?
-        {
+        if ctx.delegated.is_some() || !ctx.subject.profiles.contains(AGENT_INVITER) || !self.is_human(c, ctx.tenant, ctx.me()).await? {
             return Err(denied().with("profile", AGENT_INVITER));
         }
         Ok(())
@@ -358,18 +335,12 @@ impl Store {
     ) -> Result<Value> {
         let label = label.trim();
         if label.is_empty() || label.chars().count() > LABEL_MAX {
-            return Err(BaseError::invalid(
-                "agent.bad_label",
-                "an agent needs a label of 1 to 100 characters",
-            )
-            .with("max", LABEL_MAX as i64));
+            return Err(
+                BaseError::invalid("agent.bad_label", "an agent needs a label of 1 to 100 characters").with("max", LABEL_MAX as i64)
+            );
         }
         if mode != MODE_OWN && mode != MODE_READ {
-            return Err(BaseError::invalid(
-                "agent.bad_mode",
-                "the mode of an invited agent is own or read",
-            )
-            .with("mode", mode));
+            return Err(BaseError::invalid("agent.bad_mode", "the mode of an invited agent is own or read").with("mode", mode));
         }
         let minutes = ttl_minutes.unwrap_or(INVITE_MINUTES_DEFAULT);
         if !(1..=INVITE_MINUTES_MAX).contains(&minutes) {
@@ -392,25 +363,9 @@ impl Store {
         }
     }
 
-    async fn invite_once(
-        &self,
-        ctx: &Ctx,
-        label: &str,
-        mode: &str,
-        minutes: i64,
-        days: i64,
-    ) -> Result<Value> {
+    async fn invite_once(&self, ctx: &Ctx, label: &str, mode: &str, minutes: i64, days: i64) -> Result<Value> {
         let person = ctx.me();
-        let mut sess = self
-            .begin(
-                ctx,
-                &Audit {
-                    module: None,
-                    function: Some("agentInvitation".into()),
-                    tool: None,
-                },
-            )
-            .await?;
+        let mut sess = self.begin(ctx, &Audit { module: None, function: Some("agentInvitation".into()), tool: None }).await?;
         let mut kctx = kernel_of(ctx);
         let prepared: Result<(Uuid, Uuid, String, DateTime<Utc>)> = async {
             let park: Uuid = sess
@@ -504,12 +459,7 @@ impl Store {
     }
 
     /// The agent invitation `id` for its sponsor or a tenant administrator.
-    async fn invitation_for_admin<C: GenericClient>(
-        &self,
-        c: &C,
-        ctx: &Ctx,
-        id: Uuid,
-    ) -> Result<Row> {
+    async fn invitation_for_admin<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Row> {
         let r = c
             .query_opt(
                 &format!("{} WHERE tenant_id=$1 AND id=$2 AND kind='agent' AND coalesce(mode, '') <> 'module'", row_sql()),
@@ -518,25 +468,14 @@ impl Store {
             .await
             .map_err(db)?
             .map(|r| row(&r))
-            .filter(|r| {
-                ctx.delegated.is_none() && (r.created_by == ctx.me() || Self::may_grant_root(ctx))
-            })
+            .filter(|r| ctx.delegated.is_none() && (r.created_by == ctx.me() || Self::may_grant_root(ctx)))
             .ok_or_else(|| denied().with("id", id.to_string()))?;
         Ok(r)
     }
 
     /// The state of the record `base:Delegation` of an agent, and its id.
-    async fn delegation_state<C: GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-        agent: Uuid,
-    ) -> Result<Option<(Uuid, String)>> {
-        let ar = ref_table(
-            self.model
-                .ref_def(DELEGATION_AGENT)
-                .ok_or_else(|| BaseError::internal("catalog lacks base:Delegation"))?,
-        );
+    async fn delegation_state<C: GenericClient>(&self, c: &C, tenant: Uuid, agent: Uuid) -> Result<Option<(Uuid, String)>> {
+        let ar = ref_table(self.model.ref_def(DELEGATION_AGENT).ok_or_else(|| BaseError::internal("catalog lacks base:Delegation"))?);
         let dt = type_table(self.model.require_type(DELEGATION)?);
         Ok(c
             .query_opt(
@@ -600,7 +539,9 @@ impl Store {
             ctx
         } else {
             if !Self::may_grant_root(ctx) {
-                return Err(denied().with("person", who.to_string()).hint("only a tenant administrator lists the agents of another person"));
+                return Err(denied()
+                    .with("person", who.to_string())
+                    .hint("only a tenant administrator lists the agents of another person"));
             }
             pctx = self.load_ctx(&**c, ctx.tenant, who).await?;
             &pctx
@@ -614,11 +555,7 @@ impl Store {
             .collect();
         let mut out = vec![];
         for r in rows {
-            let state = self
-                .delegation_state(&**c, ctx.tenant, r.account)
-                .await?
-                .map(|x| x.1)
-                .unwrap_or_default();
+            let state = self.delegation_state(&**c, ctx.tenant, r.account).await?.map(|x| x.1).unwrap_or_default();
             let st = if r.revoked_at.is_some() || state == STATE_REVOKED {
                 "revoked"
             } else if r.used_at.is_some() {
@@ -635,8 +572,7 @@ impl Store {
                 )
                 .await
                 .map_err(db)?;
-            let (last_used, token_expires): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-                (tok.get(0), tok.get(1));
+            let (last_used, token_expires): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = (tok.get(0), tok.get(1));
             let active = self.account_active(&**c, ctx.tenant, r.account).await?;
             let wider = self.wider(&**c, measure, r.account).await?;
             out.push(json!({
@@ -689,14 +625,24 @@ impl Store {
                 let applied: Result<Vec<Uuid>> = async {
                     let c = sess.client();
                     c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.id]).await.map_err(db)?;
-                    c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.created_by]).await.map_err(db)?;
-                    c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.account]).await.map_err(db)?;
+                    c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.created_by])
+                        .await
+                        .map_err(db)?;
+                    c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &r.account])
+                        .await
+                        .map_err(db)?;
                     let (ops, held) = self.plan_ops(sess.client(), ctx, r, &plan).await?;
                     for op in &ops {
                         sess.apply(self, &mut kctx, op).await?;
                     }
                     if !ctx.me().is_nil() {
-                        sess.client().execute("UPDATE object SET created_by=$3 WHERE tenant_id=$1 AND created_txn=$2 AND created_by IS NULL", &[&ctx.tenant, &sess.txn, &ctx.me()]).await.map_err(db)?;
+                        sess.client()
+                            .execute(
+                                "UPDATE object SET created_by=$3 WHERE tenant_id=$1 AND created_txn=$2 AND created_by IS NULL",
+                                &[&ctx.tenant, &sess.txn, &ctx.me()],
+                            )
+                            .await
+                            .map_err(db)?;
                     }
                     if matches!(plan, Plan::Revoke) {
                         revoke_rows(self, &mut sess, ctx.tenant, ctx.me(), r.id, r.account).await?;
@@ -727,14 +673,18 @@ impl Store {
         let agent = r.account;
         let state = self.delegation_state(c, ctx.tenant, agent).await?;
         let active = || state.as_ref().map(|x| x.1.as_str()) == Some(STATE_ACTIVE);
-        let update = |id: Uuid, t: &str, v: Value| Op::Update { id: id.to_string(), types: [(t.to_string(), v.as_object().cloned().unwrap_or_default())].into() };
+        let update = |id: Uuid, t: &str, v: Value| Op::Update {
+            id: id.to_string(),
+            types: [(t.to_string(), v.as_object().cloned().unwrap_or_default())].into(),
+        };
         match plan {
             Plan::Add { profile, room, profile_rooms, masked } => {
                 if !self.is_human(c, ctx.tenant, ctx.me()).await? {
                     return Err(denied());
                 }
                 if !active() {
-                    return Err(BaseError::conflict("agent.inactive", "the agent was revoked or its sponsor deleted").with("agent", agent.to_string()));
+                    return Err(BaseError::conflict("agent.inactive", "the agent was revoked or its sponsor deleted")
+                        .with("agent", agent.to_string()));
                 }
                 if let Some(why) = self.agent_excluded(c, ctx.tenant, profile, *room, *profile_rooms).await? {
                     return Err(reserved(profile, why));
@@ -751,14 +701,25 @@ impl Store {
                     .map_err(db)?
                     .is_some();
                 if !holds {
-                    return Err(denied().with("profile", profile.as_str()).with("room", room.to_string()).hint("you can give your agent only a profile you hold yourself at that room, with the same profileRooms"));
+                    return Err(denied()
+                        .with("profile", profile.as_str())
+                        .with("room", room.to_string())
+                        .hint("you can give your agent only a profile you hold yourself at that room, with the same profileRooms"));
                 }
                 Ok((copy_ops("new", profile, *room, *profile_rooms, *masked, &agent.to_string()), vec![]))
             }
             Plan::Remove { assignment } => {
-                let theirs = c.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND assignment_id=$2 AND holder=$3", &[&ctx.tenant, assignment, &agent]).await.map_err(db)?.is_some();
+                let theirs = c
+                    .query_opt(
+                        "SELECT 1 FROM room_grant WHERE tenant_id=$1 AND assignment_id=$2 AND holder=$3",
+                        &[&ctx.tenant, assignment, &agent],
+                    )
+                    .await
+                    .map_err(db)?
+                    .is_some();
                 if !theirs {
-                    return Err(BaseError::not_found("assignment.not_found", "the agent holds no such assignment").with("id", assignment.to_string()));
+                    return Err(BaseError::not_found("assignment.not_found", "the agent holds no such assignment")
+                        .with("id", assignment.to_string()));
                 }
                 Ok((vec![Op::Delete { id: assignment.to_string() }], vec![]))
             }
@@ -784,10 +745,15 @@ impl Store {
                     return Err(denied().with("profile", AGENT_INVITER));
                 }
                 if !self.is_human(c, ctx.tenant, r.created_by).await? {
-                    return Err(BaseError::conflict("agent.sponsor_inactive", "the person who invited the agent is deactivated or deleted").with("agent", agent.to_string()));
+                    return Err(BaseError::conflict(
+                        "agent.sponsor_inactive",
+                        "the person who invited the agent is deactivated or deleted",
+                    )
+                    .with("agent", agent.to_string()));
                 }
                 if !active() {
-                    return Err(BaseError::conflict("agent.inactive", "the agent was revoked, or its person deleted; invite a new one").with("agent", agent.to_string()));
+                    return Err(BaseError::conflict("agent.inactive", "the agent was revoked, or its person deleted; invite a new one")
+                        .with("agent", agent.to_string()));
                 }
                 Ok((vec![update(agent, "base:AgentAccount", json!({"deactivated": false}))], vec![]))
             }
@@ -796,7 +762,15 @@ impl Store {
 
     /// `POST /v1/agent-invitations/{id}/assignments`: the sponsor adds a pair (profile, room) they
     /// hold themselves, without the exclusions; no `grant` of their own is needed.
-    pub async fn add_agent_assignment(&self, ctx: &Ctx, id: Uuid, profile: &str, room: Option<Uuid>, profile_rooms: bool, mask: Option<&str>) -> Result<Value> {
+    pub async fn add_agent_assignment(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        profile: &str,
+        room: Option<Uuid>,
+        profile_rooms: bool,
+        mask: Option<&str>,
+    ) -> Result<Value> {
         let r = {
             let c = self.client().await?;
             let r = self.own_invitation(&**c, ctx, id).await?;
@@ -812,7 +786,9 @@ impl Store {
         }
         match mask {
             None | Some("") | Some(MASK_READ) => {}
-            Some(m) => return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing").with("mask", m)),
+            Some(m) => {
+                return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing").with("mask", m));
+            }
         }
         let masked = mask == Some(MASK_READ);
         if r.mode != MODE_OWN && !masked {
@@ -846,10 +822,7 @@ impl Store {
         let r = self.own_invitation(&**c, ctx, id).await?;
         self.check_inviter(&**c, ctx).await?;
         if !self.account_active(&**c, ctx.tenant, r.account).await? {
-            return Err(
-                BaseError::conflict("agent.inactive", "the agent is deactivated")
-                    .with("agent", r.account.to_string()),
-            );
+            return Err(BaseError::conflict("agent.inactive", "the agent is deactivated").with("agent", r.account.to_string()));
         }
         let tx = c.transaction().await.map_err(db)?;
         // the agent locked and checked again inside the transaction (the person's deactivation
@@ -880,8 +853,7 @@ impl Store {
             )
             .with("agent", r.account.to_string()));
         };
-        let expires =
-            (current + Duration::days(days)).min(Utc::now() + Duration::days(TOKEN_DAYS_MAX));
+        let expires = (current + Duration::days(days)).min(Utc::now() + Duration::days(TOKEN_DAYS_MAX));
         // checked again under the lock: a token revoked meanwhile stays revoked
         let still: Vec<Uuid> = tx
             .query(&format!("SELECT id FROM {TOKENS} t WHERE tenant_id=$1 AND id = ANY($2) AND revoked_at IS NULL AND expires_at > now() ORDER BY id"), &[&ctx.tenant, &ids])
@@ -925,20 +897,11 @@ impl Store {
     /// Inside an order that deactivated or deleted the accounts `freed`: the agents those people
     /// invited are deactivated with them; for a deleted person their copied assignments
     /// (`agentCopy`) end and the record says `personDeleted`.
-    pub(crate) async fn settle_agents(
-        &self,
-        sess: &mut Session,
-        ctx: &Ctx,
-        freed: &[Uuid],
-    ) -> Result<()> {
+    pub(crate) async fn settle_agents(&self, sess: &mut Session, ctx: &Ctx, freed: &[Uuid]) -> Result<()> {
         // the agent accounts of modules these people sponsor
         self.settle_module_agents(sess, ctx, freed).await?;
         let m = &self.model;
-        let (Some(pr), Some(ar), Some(_)) = (
-            m.ref_def(DELEGATION_PERSON),
-            m.ref_def(DELEGATION_AGENT),
-            m.type_def(DELEGATION),
-        ) else {
+        let (Some(pr), Some(ar), Some(_)) = (m.ref_def(DELEGATION_PERSON), m.ref_def(DELEGATION_AGENT), m.type_def(DELEGATION)) else {
             return Ok(());
         };
         let (pr, ar) = (ref_table(pr), ref_table(ar));
@@ -961,41 +924,25 @@ impl Store {
         }
         let at = type_table(m.require_type("base:Assignment")?);
         let hr = ref_table(
-            m.ref_def(crate::order::ASSIGNMENT_HOLDER)
-                .ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?,
+            m.ref_def(crate::order::ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?,
         );
         let mut kctx = kernel_of(ctx);
         let mut done = BTreeSet::new();
         for r in rows {
-            let (person, agent, delegation, state): (Uuid, Uuid, Uuid, Option<String>) =
-                (r.get(0), r.get(1), r.get(2), r.get(3));
+            let (person, agent, delegation, state): (Uuid, Uuid, Uuid, Option<String>) = (r.get(0), r.get(1), r.get(2), r.get(3));
             if !done.insert(agent) {
                 continue;
             }
-            let deleted = crate::read::state_of(sess.client(), ctx.tenant, person, None)
-                .await?
-                .is_none_or(|s| s.deleted.is_some());
-            let agent_live = crate::read::state_of(sess.client(), ctx.tenant, agent, None)
-                .await?
-                .is_some_and(|s| s.deleted.is_none());
-            if agent_live
-                && self
-                    .account_active(sess.client(), ctx.tenant, agent)
-                    .await?
-            {
+            let deleted = crate::read::state_of(sess.client(), ctx.tenant, person, None).await?.is_none_or(|s| s.deleted.is_some());
+            let agent_live = crate::read::state_of(sess.client(), ctx.tenant, agent, None).await?.is_some_and(|s| s.deleted.is_none());
+            if agent_live && self.account_active(sess.client(), ctx.tenant, agent).await? {
                 sess.apply(
                     self,
                     &mut kctx,
                     &Op::Update {
                         id: agent.to_string(),
-                        types: [(
-                            "base:AgentAccount".to_string(),
-                            json!({"deactivated": true})
-                                .as_object()
-                                .cloned()
-                                .unwrap_or_default(),
-                        )]
-                        .into(),
+                        types: [("base:AgentAccount".to_string(), json!({"deactivated": true}).as_object().cloned().unwrap_or_default())]
+                            .into(),
                     },
                 )
                 .await?;
@@ -1017,8 +964,7 @@ impl Store {
                     .map(|x| x.get(0))
                     .collect();
                 for a in copies {
-                    sess.apply(self, &mut kctx, &Op::Delete { id: a.to_string() })
-                        .await?;
+                    sess.apply(self, &mut kctx, &Op::Delete { id: a.to_string() }).await?;
                 }
                 if state.as_deref() != Some(STATE_PERSON_DELETED) {
                     sess.apply(
@@ -1028,10 +974,7 @@ impl Store {
                             id: delegation.to_string(),
                             types: [(
                                 DELEGATION.to_string(),
-                                json!({"state": STATE_PERSON_DELETED})
-                                    .as_object()
-                                    .cloned()
-                                    .unwrap_or_default(),
+                                json!({"state": STATE_PERSON_DELETED}).as_object().cloned().unwrap_or_default(),
                             )]
                             .into(),
                         },

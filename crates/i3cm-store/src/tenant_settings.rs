@@ -31,23 +31,11 @@ const CURRENT: &str = "(SELECT x.tenant_id, x.object_id AS id, x.\"timeZone\" AS
      FROM t_base_tenantsettings x WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
 
 async fn have_table<C: GenericClient>(c: &C) -> Result<bool> {
-    Ok(c.query_one(
-        "SELECT to_regclass('t_base_tenantsettings') IS NOT NULL",
-        &[],
-    )
-    .await
-    .map_err(db)?
-    .get(0))
+    Ok(c.query_one("SELECT to_regclass('t_base_tenantsettings') IS NOT NULL", &[]).await.map_err(db)?.get(0))
 }
 
 async fn has_park<C: GenericClient>(c: &C, tenant: Uuid) -> Result<bool> {
-    Ok(c.query_opt(
-        "SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='base:park'",
-        &[&tenant],
-    )
-    .await
-    .map_err(db)?
-    .is_some())
+    Ok(c.query_opt("SELECT 1 FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&tenant]).await.map_err(db)?.is_some())
 }
 
 /// The settings object of `tenant`, if it has one.
@@ -55,13 +43,10 @@ pub(crate) async fn settings_id<C: GenericClient>(c: &C, tenant: Uuid) -> Result
     if !have_table(c).await? {
         return Ok(None);
     }
-    Ok(c.query_opt(
-        &format!("SELECT s.id FROM {CURRENT} s WHERE s.tenant_id=$1 ORDER BY s.id LIMIT 1"),
-        &[&tenant],
-    )
-    .await
-    .map_err(db)?
-    .map(|r| r.get(0)))
+    Ok(c.query_opt(&format!("SELECT s.id FROM {CURRENT} s WHERE s.tenant_id=$1 ORDER BY s.id LIMIT 1"), &[&tenant])
+        .await
+        .map_err(db)?
+        .map(|r| r.get(0)))
 }
 
 /// The settings object of a new tenant, from its columns, inside the open order `sess` that sets
@@ -72,7 +57,10 @@ pub(crate) async fn create_in(sess: &mut Session, m: &Model, tenant: Uuid) -> Re
     if !have_table(sess.client()).await? || !has_park(sess.client(), tenant).await? {
         return Ok(());
     }
-    sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant]).await.map_err(db)?;
+    sess.client()
+        .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant])
+        .await
+        .map_err(db)?;
     if settings_id(sess.client(), tenant).await?.is_some() {
         return Ok(());
     }
@@ -99,10 +87,7 @@ async fn from_columns<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Map<Strin
     Ok(values([
         ("timeZone", tz.map(Value::String).unwrap_or(Value::Null)),
         ("development", Value::Bool(r.get(1))),
-        (
-            "developmentSince",
-            since.map(Value::String).unwrap_or(Value::Null),
-        ),
+        ("developmentSince", since.map(Value::String).unwrap_or(Value::Null)),
         ("searchConfigs", cfgs.unwrap_or(Value::Null)),
     ]))
 }
@@ -200,13 +185,7 @@ pub(crate) async fn write<C: GenericClient>(
 }
 
 /// [`write`] inside an open order of the tenant, under the order's transaction.
-pub(crate) async fn write_in(
-    sess: &mut Session,
-    m: &Model,
-    tenant: Uuid,
-    by: Uuid,
-    changes: Map<String, Value>,
-) -> Result<bool> {
+pub(crate) async fn write_in(sess: &mut Session, m: &Model, tenant: Uuid, by: Uuid, changes: Map<String, Value>) -> Result<bool> {
     if !have_table(sess.client()).await? || !has_park(sess.client(), tenant).await? {
         return Ok(false);
     }
@@ -214,10 +193,7 @@ pub(crate) async fn write_in(
     sess.client().execute("SELECT 1 FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
     let id = settings_id(sess.client(), tenant).await?;
     let ids: Vec<Uuid> = id.into_iter().collect();
-    let txn = sess
-        .kernel_lock(tenant, &ids, false)
-        .await?
-        .unwrap_or(sess.txn);
+    let txn = sess.kernel_lock(tenant, &ids, false).await?.unwrap_or(sess.txn);
     let mut w = CredWrite::at(tenant, by, txn);
     let made = match id {
         Some(id) => {
@@ -263,7 +239,9 @@ impl crate::Store {
             c.batch_execute("BEGIN").await.map_err(db)?;
             let res = async {
                 // one mover per tenant (a start and module syncs in several containers)
-                c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant]).await.map_err(db)?;
+                c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant])
+                    .await
+                    .map_err(db)?;
                 if settings_id(c, tenant).await?.is_some() {
                     return Ok(false);
                 }
@@ -288,10 +266,7 @@ impl crate::Store {
         }
         let n = derive_all(c).await?;
         if n > 0 {
-            tracing::warn!(
-                tenants = n,
-                "the settings columns of tenants did not match their settings objects and were derived again"
-            );
+            tracing::warn!(tenants = n, "the settings columns of tenants did not match their settings objects and were derived again");
         }
         Ok(())
     }

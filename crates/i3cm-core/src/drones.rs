@@ -25,12 +25,17 @@ pub const EGRESS_PORTS: &[i64] = &[443, 465, 993];
 const RESERVED_TOOLS: &[&str] = &["kern", "egress", "drone", "relay"];
 
 fn bad(path: &str, why: &str) -> BaseError {
-    BaseError::invalid("module.drones_invalid", "the drones section of the module does not fit the drone manifest schema (format 2)").with("path", path).with("reason", why)
+    BaseError::invalid("module.drones_invalid", "the drones section of the module does not fit the drone manifest schema (format 2)")
+        .with("path", path)
+        .with("reason", why)
 }
 
 fn is_name(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn is_tool_name(s: &str) -> bool {
@@ -55,7 +60,11 @@ pub fn is_hostname(s: &str) -> bool {
     }
     let label_ok = |l: &str| {
         let b = l.as_bytes();
-        !b.is_empty() && b.len() <= 63 && b[0].is_ascii_alphanumeric() && b[b.len() - 1].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        !b.is_empty()
+            && b.len() <= 63
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
     };
     labels.iter().all(|l| label_ok(l)) && labels.last().is_some_and(|l| l.as_bytes()[0].is_ascii_lowercase() && l.len() >= 2)
 }
@@ -78,7 +87,10 @@ fn is_image(s: &str) -> bool {
 
 fn is_version(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && b.len() <= 64 && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 fn is_profile(s: &str) -> bool {
@@ -181,7 +193,24 @@ pub fn check(section: &Value) -> Result<(), BaseError> {
 
 fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
     let f = form.as_object().ok_or_else(|| bad(p, "an object"))?;
-    only(f, p, &["description", "image", "size", "tools", "egress", "egressDynamic", "data", "dataMb", "hostSecret", "secrets", "stopGrace", "profiles"])?;
+    only(
+        f,
+        p,
+        &[
+            "description",
+            "image",
+            "size",
+            "tools",
+            "egress",
+            "egressDynamic",
+            "data",
+            "dataMb",
+            "hostSecret",
+            "secrets",
+            "stopGrace",
+            "profiles",
+        ],
+    )?;
     if let Some(d) = f.get("description")
         && str_of(d, &format!("{p}/description"))?.chars().count() > 200
     {
@@ -206,7 +235,10 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
             only(to, &ip, &["name", "image", "version", "size", "count", "assets"])?;
             let n = str_of(to.get("name").ok_or_else(|| bad(&format!("{ip}/name"), "required"))?, &format!("{ip}/name"))?;
             if !is_tool_name(n) {
-                return Err(bad(&format!("{ip}/name"), "a logical name of lower-case letters, digits and hyphens that ends with a letter; kern, egress, drone and relay are reserved"));
+                return Err(bad(
+                    &format!("{ip}/name"),
+                    "a logical name of lower-case letters, digits and hyphens that ends with a letter; kern, egress, drone and relay are reserved",
+                ));
             }
             if names.contains(&n) {
                 return Err(bad(&format!("{ip}/name"), "tool names are unique"));
@@ -252,7 +284,11 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
             if !is_hostname(h) {
                 return Err(bad(&format!("{ip}/host"), "a fully qualified host name; no wildcard, no address"));
             }
-            let port = eo.get("port").and_then(Value::as_i64).filter(|x| EGRESS_PORTS.contains(x)).ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
+            let port = eo
+                .get("port")
+                .and_then(Value::as_i64)
+                .filter(|x| EGRESS_PORTS.contains(x))
+                .ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
             if seen.contains(&(h.to_string(), port)) {
                 return Err(bad(&ip, "targets are unique"));
             }
@@ -271,7 +307,11 @@ fn check_form(form: &Value, p: &str) -> Result<(), BaseError> {
             let ip = format!("{dp}/{i}");
             let eo = e.as_object().ok_or_else(|| bad(&ip, "an object"))?;
             only(eo, &ip, &["port", "max"])?;
-            let port = eo.get("port").and_then(Value::as_i64).filter(|x| EGRESS_PORTS.contains(x)).ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
+            let port = eo
+                .get("port")
+                .and_then(Value::as_i64)
+                .filter(|x| EGRESS_PORTS.contains(x))
+                .ok_or_else(|| bad(&format!("{ip}/port"), "443, 465 or 993"))?;
             if ports.contains(&port) {
                 return Err(bad(&ip, "at most one entry per port"));
             }

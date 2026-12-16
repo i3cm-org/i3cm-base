@@ -4,9 +4,9 @@
 //! `keys` in the caller's identity. The kernel adds no right of its own: `read` on the object to
 //! look, `write` to type.
 
-use crate::context::{db, Ctx};
-use crate::schema::ref_table;
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::schema::ref_table;
 use i3cm_core::catalog::Art;
 use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
@@ -29,7 +29,8 @@ pub fn no_write(object: Uuid) -> BaseError {
 }
 
 pub fn no_provider(agent: Uuid) -> BaseError {
-    BaseError::not_found("pane.no_provider", "no active module offers a pane for this account, or you cannot read it").with("agent", agent.to_string())
+    BaseError::not_found("pane.no_provider", "no active module offers a pane for this account, or you cannot read it")
+        .with("agent", agent.to_string())
 }
 
 impl Store {
@@ -53,7 +54,8 @@ impl Store {
             if ctx.inactive.contains(&m.name) {
                 continue;
             }
-            let types: Vec<String> = self.model.catalog.types.iter().filter(|t| self.model.is_a(&t.name, &p.type_name)).map(|t| t.name.clone()).collect();
+            let types: Vec<String> =
+                self.model.catalog.types.iter().filter(|t| self.model.is_a(&t.name, &p.type_name)).map(|t| t.name.clone()).collect();
             for r in i3cm_core::checker::pane_refs(&self.model, &p.type_name) {
                 let sql = format!(
                     "SELECT DISTINCT r.a_id FROM {} r JOIN txn t ON t.tenant_id=r.tenant_id AND t.id=r.valid_from AND t.account=r.b_id \
@@ -86,7 +88,16 @@ impl Store {
     /// Write one line of the audit trail in a transaction of its own, committed at once (a
     /// snapshot of a pane is recorded before it is taken).
     pub async fn audit_now(&self, ctx: &Ctx, module: &str, function: &str, action: &str, target: &str) -> Result<()> {
-        let mut sess = self.begin(ctx, &crate::session::Audit { module: Some(module.to_string()), function: Some(function.to_string()), tool: Some("pane".into()) }).await?;
+        let mut sess = self
+            .begin(
+                ctx,
+                &crate::session::Audit {
+                    module: Some(module.to_string()),
+                    function: Some(function.to_string()),
+                    tool: Some("pane".into()),
+                },
+            )
+            .await?;
         sess.mark_wrote();
         if let Err(e) = sess.audit(ctx, 0, Some(module), Some(function), action, Some(target)).await {
             sess.abort().await;

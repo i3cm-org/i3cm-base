@@ -3,15 +3,15 @@
 //! `POST /v1/objects/{id}/wopi-session`. Every call is checked against the current rights of the
 //! pass's account and, by default, against the office's proof keys.
 
-use super::{auth, files, ApiError, R};
+use super::{ApiError, R, auth, files};
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine;
 use i3cm_core::{BaseError, ErrorKind};
-use i3cm_store::wopi::{FileInfo, LockResult, Pass, PutResult, MAX_FILE_BYTES};
+use i3cm_store::wopi::{FileInfo, LockResult, MAX_FILE_BYTES, Pass, PutResult};
 use i3cm_store::{Ctx, Store};
 use serde::Deserialize;
 use serde_json::json;
@@ -75,7 +75,10 @@ pub fn action_url(urlsrc: &str, wopi_src: &str) -> String {
     } else if !(out.ends_with('?') || out.ends_with('&')) {
         out.push('&');
     }
-    let enc: String = wopi_src.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let enc: String = wopi_src
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
     format!("{out}WOPISrc={enc}")
 }
 
@@ -418,7 +421,8 @@ fn check_proof(c: &WopiConfig, h: &HeaderMap, token: &str, path_and_query: &str)
     let msg = proof_input(token, &url, ticks);
     let proof = get("x-wopi-proof").unwrap_or_default();
     let proof_old = get("x-wopi-proofold").unwrap_or_default();
-    let ok = c.current.as_ref().is_some_and(|k| verify(k, &msg, &proof) || verify(k, &msg, &proof_old)) || c.old.as_ref().is_some_and(|k| verify(k, &msg, &proof));
+    let ok = c.current.as_ref().is_some_and(|k| verify(k, &msg, &proof) || verify(k, &msg, &proof_old))
+        || c.old.as_ref().is_some_and(|k| verify(k, &msg, &proof));
     if ok { Ok(()) } else { Err("proof does not verify with the office's keys".into()) }
 }
 
@@ -451,6 +455,7 @@ fn wopi_error(e: BaseError) -> Response {
 }
 
 /// Resolve the pass and check the proof. The access token never goes to a log.
+#[allow(clippy::result_large_err)] // the error is the finished response
 async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &TokenQ) -> Result<(Pass, Ctx), Response> {
     let token = q.access_token.clone().unwrap_or_default();
     let cfg = config().map_err(wopi_error)?;
@@ -484,7 +489,11 @@ async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &Tok
             tracing::warn!(object = %id, reason = %why, "WOPI proof failed (log mode, development tenant): let through");
         } else {
             tracing::warn!(object = %id, reason = %why, "WOPI proof failed: refused");
-            return Err(wopi_error(BaseError::new(ErrorKind::Internal, "wopi.bad_proof", "the call does not carry a valid proof of the office")));
+            return Err(wopi_error(BaseError::new(
+                ErrorKind::Internal,
+                "wopi.bad_proof",
+                "the call does not carry a valid proof of the office",
+            )));
         }
     }
     Ok((pass, ctx))
@@ -527,7 +536,13 @@ fn conflict(lock: &str, reason: &str) -> Response {
 }
 
 /// CheckFileInfo.
-pub(crate) async fn check_file_info(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+pub(crate) async fn check_file_info(
+    State(s): State<Store>,
+    h: HeaderMap,
+    uri: axum::http::Uri,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQ>,
+) -> Response {
     let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -541,8 +556,13 @@ pub(crate) async fn check_file_info(State(s): State<Store>, h: HeaderMap, uri: a
                 .and_then(|o| serde_json::to_value(o).ok())
                 .and_then(|v| {
                     let types = v.get("types")?.as_array()?.clone();
-                    let pick = |t: &serde_json::Value| t.get("displayName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_string);
-                    types.iter().filter(|t| !t.get("implied").and_then(|i| i.as_bool()).unwrap_or(false)).find_map(pick).or_else(|| types.iter().find_map(pick))
+                    let pick =
+                        |t: &serde_json::Value| t.get("displayName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_string);
+                    types
+                        .iter()
+                        .filter(|t| !t.get("implied").and_then(|i| i.as_bool()).unwrap_or(false))
+                        .find_map(pick)
+                        .or_else(|| types.iter().find_map(pick))
                 })
                 .unwrap_or_default();
             let mut r = Json(info_json(&i, &pass, &name)).into_response();
@@ -554,7 +574,13 @@ pub(crate) async fn check_file_info(State(s): State<Store>, h: HeaderMap, uri: a
 }
 
 /// GetFile.
-pub(crate) async fn get_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+pub(crate) async fn get_file(
+    State(s): State<Store>,
+    h: HeaderMap,
+    uri: axum::http::Uri,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQ>,
+) -> Response {
     let (_, ctx) = match open(&s, &h, &uri, id, &q).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -563,7 +589,11 @@ pub(crate) async fn get_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
         Ok(i) => i,
         Err(e) => return wopi_error(e),
     };
-    let version = s.wopi_info(&ctx, &Pass { tenant: ctx.tenant, account: ctx.me(), object: id, mode: "view".into() }).await.map(|i| i.version).unwrap_or(0);
+    let version = s
+        .wopi_info(&ctx, &Pass { tenant: ctx.tenant, account: ctx.me(), object: id, mode: "view".into() })
+        .await
+        .map(|i| i.version)
+        .unwrap_or(0);
     match files::stream(&HeaderMap::new(), info, false).await {
         Ok(mut r) => {
             r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(version));
@@ -578,7 +608,13 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
 }
 
 /// Lock, Unlock, RefreshLock, UnlockAndRelock, GetLock and PutRelativeFile (`X-WOPI-Override`).
-pub(crate) async fn file_post(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>) -> Response {
+pub(crate) async fn file_post(
+    State(s): State<Store>,
+    h: HeaderMap,
+    uri: axum::http::Uri,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQ>,
+) -> Response {
     let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -606,7 +642,14 @@ pub(crate) async fn file_post(State(s): State<Store>, h: HeaderMap, uri: axum::h
             r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(v));
             r
         }
-        Ok(LockResult::Conflict(cur)) => conflict(&cur, if cur.is_empty() { "the file is not locked by the office or is locked through the API" } else { "the file is locked with another lock id" }),
+        Ok(LockResult::Conflict(cur)) => conflict(
+            &cur,
+            if cur.is_empty() {
+                "the file is not locked by the office or is locked through the API"
+            } else {
+                "the file is locked with another lock id"
+            },
+        ),
         Err(e) => wopi_error(e),
     }
 }
@@ -626,7 +669,14 @@ static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(102
 
 /// PutFile. The body is read only after pass, proof and the right to write are checked, and
 /// within the shared byte budget.
-pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::http::Uri, Path(id): Path<Uuid>, Query(q): Query<TokenQ>, body: axum::body::Body) -> Response {
+pub(crate) async fn put_file(
+    State(s): State<Store>,
+    h: HeaderMap,
+    uri: axum::http::Uri,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQ>,
+    body: axum::body::Body,
+) -> Response {
     let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -639,7 +689,8 @@ pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
     if let Err(e) = s.wopi_check_write(&ctx, &pass).await {
         return wopi_error(e);
     }
-    let announced = h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAX_FILE_BYTES);
+    let announced =
+        h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAX_FILE_BYTES);
     let mib = announced.min(MAX_FILE_BYTES).div_ceil(1 << 20).max(1) as u32;
     // waiting for the budget is bounded: slow saves cannot hold every other save forever
     let budget = match tokio::time::timeout(std::time::Duration::from_secs(30), IN_FLIGHT.acquire_many(mib)).await {
@@ -654,12 +705,13 @@ pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
         }
     };
     // reading the body is bounded in time too; an aborted transfer is not a size error
-    let body: Bytes = match tokio::time::timeout(std::time::Duration::from_secs(300), axum::body::to_bytes(body, MAX_FILE_BYTES as usize + 1)).await {
-        Ok(Ok(b)) if b.len() as u64 <= MAX_FILE_BYTES => b,
-        Ok(Ok(_)) => return wopi_error(i3cm_store::wopi::file_too_large()),
-        Ok(Err(e)) if format!("{e:?}").contains("LengthLimit") => return wopi_error(i3cm_store::wopi::file_too_large()),
-        Ok(Err(_)) | Err(_) => return wopi_error(BaseError::invalid("wopi.incomplete", "the file did not arrive completely")),
-    };
+    let body: Bytes =
+        match tokio::time::timeout(std::time::Duration::from_secs(300), axum::body::to_bytes(body, MAX_FILE_BYTES as usize + 1)).await {
+            Ok(Ok(b)) if b.len() as u64 <= MAX_FILE_BYTES => b,
+            Ok(Ok(_)) => return wopi_error(i3cm_store::wopi::file_too_large()),
+            Ok(Err(e)) if format!("{e:?}").contains("LengthLimit") => return wopi_error(i3cm_store::wopi::file_too_large()),
+            Ok(Err(_)) | Err(_) => return wopi_error(BaseError::invalid("wopi.incomplete", "the file did not arrive completely")),
+        };
     drop(budget);
     let truthy = |k: &str| header(&h, k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let autosave = truthy("x-cool-wopi-isautosave") || truthy("x-lool-wopi-isautosave");
@@ -683,8 +735,10 @@ pub(crate) async fn put_file(State(s): State<Store>, h: HeaderMap, uri: axum::ht
             r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(v));
             r
         }
- Ok(PutResult::Stale) => stale(),
-        Ok(PutResult::Conflict(cur)) => conflict(&cur, if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" }),
+        Ok(PutResult::Stale) => stale(),
+        Ok(PutResult::Conflict(cur)) => {
+            conflict(&cur, if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" })
+        }
         Err(e) if e.error_id == "lock.held" => conflict("", "the file is locked through the API"),
         Err(e) => wopi_error(e),
     }
@@ -696,7 +750,12 @@ pub(crate) struct SessionBody {
 }
 
 /// `POST /v1/objects/{id}/wopi-session`: a pass for the office.
-pub(crate) async fn open_session(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<SessionBody>) -> R<Json<serde_json::Value>> {
+pub(crate) async fn open_session(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<SessionBody>,
+) -> R<Json<serde_json::Value>> {
     let r = auth(&s, &h).await?;
     if b.mode != "view" && b.mode != "edit" {
         return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").into());
@@ -709,7 +768,11 @@ pub(crate) async fn open_session(State(s): State<Store>, h: HeaderMap, Path(id):
     let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into() }).await?.name;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let pick = |n: &str| cfg.actions.iter().find(|a| a.ext == ext && a.name == n);
-    let action = if b.mode == "edit" { pick("edit").or_else(|| pick("view")) } else { pick("view").or_else(|| pick("embedview")).or_else(|| pick("edit")) };
+    let action = if b.mode == "edit" {
+        pick("edit").or_else(|| pick("view"))
+    } else {
+        pick("view").or_else(|| pick("embedview")).or_else(|| pick("edit"))
+    };
     let Some(action) = action else {
         return Err(BaseError::not_found("wopi.no_action", "the online office does not open this file type").with("extension", ext).into());
     };
@@ -738,7 +801,8 @@ pub(crate) async fn office_info(State(s): State<Store>, h: HeaderMap) -> R<Json<
 pub(crate) async fn get_buffer(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Response> {
     let r = auth(&s, &h).await?;
     let (b, body) = s.wopi_buffer(&r.ctx, id).await?;
-    let info = i3cm_store::uploads::ContentInfo { body, media_type: b.media_type.clone(), filename: None, sha256: b.sha256.clone(), size: b.size };
+    let info =
+        i3cm_store::uploads::ContentInfo { body, media_type: b.media_type.clone(), filename: None, sha256: b.sha256.clone(), size: b.size };
     let mut resp = files::stream(&h, info, true).await?;
     if let Ok(v) = HeaderValue::from_str(&b.updated) {
         resp.headers_mut().insert("x-i3cm-buffer-updated", v);
@@ -794,7 +858,10 @@ mod tests {
         let a = parse_actions(xml).unwrap();
         assert_eq!(a.len(), 2, "{a:?}");
         assert_eq!(a[0].ext, "docx");
-        assert_eq!(action_url(&a[0].urlsrc, "https://h/wopi/files/1"), "http://o:9980/browser/h/cool.html?WOPISrc=https%3A%2F%2Fh%2Fwopi%2Ffiles%2F1");
+        assert_eq!(
+            action_url(&a[0].urlsrc, "https://h/wopi/files/1"),
+            "http://o:9980/browser/h/cool.html?WOPISrc=https%3A%2F%2Fh%2Fwopi%2Ffiles%2F1"
+        );
         assert_eq!(action_url(&a[1].urlsrc, "https://h/w"), "https://o/x?WOPISrc=https%3A%2F%2Fh%2Fw");
         assert_eq!(origin_of("http://o:9980/browser/x"), Some("http://o:9980".into()));
         assert_eq!(origin_of("HTTPS://Office.Example.com:443/x"), Some("https://office.example.com".into()));
@@ -827,12 +894,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = doc.clone();
-        let app = axum::Router::new().route("/hosting/discovery", axum::routing::get(move || {
-            let d = served.lock().unwrap().clone();
-            async move { d }
-        }));
+        let app = axum::Router::new().route(
+            "/hosting/discovery",
+            axum::routing::get(move || {
+                let d = served.lock().unwrap().clone();
+                async move { d }
+            }),
+        );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let office = |app: &str, ext: &str| format!(r#"<wopi-discovery><net-zone><app name="{app}"><action ext="{ext}" name="edit" urlsrc="http://{addr}/{app}?"/></app></net-zone></wopi-discovery>"#);
+        let office = |app: &str, ext: &str| {
+            format!(
+                r#"<wopi-discovery><net-zone><app name="{app}"><action ext="{ext}" name="edit" urlsrc="http://{addr}/{app}?"/></app></net-zone></wopi-discovery>"#
+            )
+        };
         let url = format!("http://{addr}/hosting/discovery");
         let mut last = None;
         let exts = || config().unwrap().actions.iter().map(|a| a.ext.clone()).collect::<Vec<_>>();
@@ -888,12 +962,14 @@ mod tests {
             assert_eq!(o(url).as_deref(), *want, "{url}");
         }
         assert_ne!(o("http://web.:9980/"), o("http://web:9980/"), "a trailing dot is another host");
-        let actions = parse_actions(r#"<wopi-discovery><net-zone><app name="w">
+        let actions = parse_actions(
+            r#"<wopi-discovery><net-zone><app name="w">
             <action ext="docx" name="edit" urlsrc="http://web:9980/a?"/>
             <action ext="odt" name="edit" urlsrc="http://user@web:9980/a?"/>
             <action ext="xlsx" name="edit" urlsrc="http://web.:9980/a?"/>
             <action ext="pptx" name="edit" urlsrc="HTTP://WEB:9980/a?"/>
-            </app></net-zone></wopi-discovery>"#)
+            </app></net-zone></wopi-discovery>"#,
+        )
         .unwrap();
         let kept = same_origin(actions.clone(), allowed_origin("http://web:9981/hosting/discovery", Some("http://web:9980")));
         // the parser already drops an action whose scheme is not lowercase http(s): fail closed
@@ -916,7 +992,10 @@ mod tests {
         let kept = same_origin(a.clone(), allowed_origin("http://web:9981/hosting/discovery", Some("http://web:9980")));
         assert_eq!(kept.iter().map(|x| x.ext.as_str()).collect::<Vec<_>>(), vec!["docx"], "the office's origin only");
         // https behind a TLS proxy: the default port does not count
-        assert_eq!(allowed_origin("http://web:9981/hosting/discovery", Some("https://office.example.com/")), Some("https://office.example.com".into()));
+        assert_eq!(
+            allowed_origin("http://web:9981/hosting/discovery", Some("https://office.example.com/")),
+            Some("https://office.example.com".into())
+        );
         // without a configured origin, the discovery's own origin (the earlier behaviour)
         assert!(same_origin(a, allowed_origin("http://web:9981/hosting/discovery", Some(" "))).iter().all(|x| x.ext == "xlsx"));
     }

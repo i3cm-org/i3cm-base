@@ -5,13 +5,14 @@
 //! (`cargo test -p i3cm-text`) and as a `wasm32-wasip2` component on the kernel's wasm engine
 //! (`make test-text-wasm`).
 
-use i3cm_text::{count_tables, to_mdplain, verdict, Grade, Thresholds};
+use i3cm_text::{Grade, Thresholds, count_tables, to_mdplain, verdict};
 
 // The library's cases, unchanged.
 
 #[test]
 fn cuts_images_and_comments() {
-    let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let md =
+        "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
     let p = to_mdplain(md);
     assert_eq!(p, "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
 }
@@ -79,7 +80,8 @@ fn raw_html_up_to_the_depth_limit_is_read_inside_a_component() {
 #[cfg(feature = "html")]
 #[test]
 fn headerless_tables_become_markdown_tables() {
-    let html = "<P>Liste</P><TABLE><TR><TD>Name</TD><TD WIDTH=40>Betrag</TD></TR><TR><TD>Müller</TD><TD>12,50 €</TD></TR></TABLE><p>Ende</p>";
+    let html =
+        "<P>Liste</P><TABLE><TR><TD>Name</TD><TD WIDTH=40>Betrag</TD></TR><TR><TD>Müller</TD><TD>12,50 €</TD></TR></TABLE><p>Ende</p>";
     let md = i3cm_text::html_to_md(html).unwrap();
     assert!(md.contains("| Name"), "{md}");
     assert!(md.contains("| Müller"), "{md}");

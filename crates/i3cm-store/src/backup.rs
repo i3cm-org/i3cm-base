@@ -43,7 +43,12 @@ pub const BACKUP_SCOPE: &str = "base:BackupScope";
 /// inside a database transaction that also stamps the rows it wrote with the id.
 pub(crate) async fn kernel_txn<C: GenericClient>(c: &C, tenant: Uuid, account: Option<Uuid>, function: &str) -> Result<i64> {
     let (txn, seq) = crate::session::clock(c, tenant).await?;
-    c.execute("INSERT INTO txn (tenant_id, id, seq, account, module, function) VALUES ($1,$2,$3,$4,'base',$5)", &[&tenant, &txn, &seq, &account, &function]).await.map_err(db)?;
+    c.execute(
+        "INSERT INTO txn (tenant_id, id, seq, account, module, function) VALUES ($1,$2,$3,$4,'base',$5)",
+        &[&tenant, &txn, &seq, &account, &function],
+    )
+    .await
+    .map_err(db)?;
     Ok(txn)
 }
 
@@ -299,8 +304,18 @@ fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
                 Part::PerObject | Part::TypeTables | Part::RefTables => {
                     // a row of an object counts for the transactions that changed the object
                     let per_object = matches!(spec.part, Part::PerObject | Part::TypeTables);
-                    let by = |col: &str| if per_object { format!("JOIN p ON p.object_id=x.object_id AND p.txn=x.{col} JOIN r ON r.id=x.{col}") } else { format!("JOIN r ON r.id=x.{col}") };
-                    let download = if table == "content" { "'/v1/objects/' || x.object_id || '/content?at=' || x.valid_from || '&tenant=' || x.tenant_id" } else { "NULL::text" };
+                    let by = |col: &str| {
+                        if per_object {
+                            format!("JOIN p ON p.object_id=x.object_id AND p.txn=x.{col} JOIN r ON r.id=x.{col}")
+                        } else {
+                            format!("JOIN r ON r.id=x.{col}")
+                        }
+                    };
+                    let download = if table == "content" {
+                        "'/v1/objects/' || x.object_id || '/content?at=' || x.valid_from || '&tenant=' || x.tenant_id"
+                    } else {
+                        "NULL::text"
+                    };
                     parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, 'opened'::text, ({full})::text, {download} FROM {q} x {} WHERE x.tenant_id=$1", by("valid_from")));
                     if has_to {
                         parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 0, 'closed'::text, ({key})::text, NULL::text FROM {q} x {} WHERE x.tenant_id=$1", by("valid_to")));
@@ -321,30 +336,47 @@ fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
 fn line(seq: i64, table: &str, op: &str, row: &str, download: Option<String>) -> String {
     let table = serde_json::to_string(table).unwrap_or_default();
     match download {
-        Some(d) => format!("{{\"seq\":{seq},\"table\":{table},\"op\":\"{op}\",\"row\":{row},\"download\":{}}}", serde_json::to_string(&d).unwrap_or_default()),
+        Some(d) => format!(
+            "{{\"seq\":{seq},\"table\":{table},\"op\":\"{op}\",\"row\":{row},\"download\":{}}}",
+            serde_json::to_string(&d).unwrap_or_default()
+        ),
         None => format!("{{\"seq\":{seq},\"table\":{table},\"op\":\"{op}\",\"row\":{row}}}"),
     }
 }
 
 fn unknown_tenant() -> BaseError {
-    BaseError::not_found("backup.tenant_unknown", "no such tenant in the scope of this backup").hint("use an id from GET /v1/backup/tenants")
+    BaseError::not_found("backup.tenant_unknown", "no such tenant in the scope of this backup")
+        .hint("use an id from GET /v1/backup/tenants")
 }
 
 /// Whether `account` holds `base:backupReader` in `tenant` (a live assignment to the account).
 async fn holds_backup<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
-    Ok(c.query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 LIMIT 1", &[&tenant, &account, &BACKUP_PROFILE]).await.map_err(db)?.is_some())
+    Ok(c.query_opt(
+        "SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 LIMIT 1",
+        &[&tenant, &account, &BACKUP_PROFILE],
+    )
+    .await
+    .map_err(db)?
+    .is_some())
 }
 
 /// Refuse a token for an account that holds the right `backup` unless it expires within
 /// [`TOKEN_DAYS`] (5 minutes of margin for the time a write waits). Called for every new token
 /// and every later expiry ([`crate::credentials::CredWrite::create`], `set`).
-pub(crate) async fn check_backup_ttl<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid, expires: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
+pub(crate) async fn check_backup_ttl<C: GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    account: Uuid,
+    expires: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
     let limit = chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS) + chrono::Duration::minutes(5);
     if expires.is_some_and(|e| e <= limit) {
         return Ok(());
     }
     // a new token and the assignment of the profile take turns per account (each checks the other)
-    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account]).await.map_err(db)?;
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account])
+        .await
+        .map_err(db)?;
     if holds_backup(c, tenant, account).await? {
         return Err(ttl_required());
     }
@@ -352,14 +384,17 @@ pub(crate) async fn check_backup_ttl<C: GenericClient>(c: &C, tenant: Uuid, acco
 }
 
 fn ttl_required() -> BaseError {
-    BaseError::conflict("token.ttl_required", "an account with the right to read backups only gets tokens that expire within 90 days").with("maxDays", TOKEN_DAYS)
+    BaseError::conflict("token.ttl_required", "an account with the right to read backups only gets tokens that expire within 90 days")
+        .with("maxDays", TOKEN_DAYS)
 }
 
 /// Refuse the right `backup` for an account that holds a valid token without expiry or with a
 /// longer lifetime than [`TOKEN_DAYS`].
 pub(crate) async fn check_backup_tokens<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid) -> Result<()> {
     // a new token and the assignment of the profile take turns per account (each checks the other)
-    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account]).await.map_err(db)?;
+    c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-account:' || ($1::uuid)::text, 0))", &[&account])
+        .await
+        .map_err(db)?;
     let n: i64 = c
         .query_one(
             &format!(
@@ -373,7 +408,9 @@ pub(crate) async fn check_backup_tokens<C: GenericClient>(c: &C, tenant: Uuid, a
         .map_err(db)?
         .get(0);
     if n > 0 {
-        return Err(ttl_required().hint("revoke the account's tokens without expiry or with a longer lifetime, then assign the profile again"));
+        return Err(
+            ttl_required().hint("revoke the account's tokens without expiry or with a longer lifetime, then assign the profile again")
+        );
     }
     Ok(())
 }
@@ -400,7 +437,11 @@ fn bad_scope(d: &str) -> BaseError {
 
 /// A scope as stored: the tenants (ids as text) and `allTenants`.
 fn scope_of(v: &Value) -> BackupScope {
-    let tenants = v.get("tenants").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(|t| Uuid::parse_str(t).ok()).collect()).unwrap_or_default();
+    let tenants = v
+        .get("tenants")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter_map(|t| Uuid::parse_str(t).ok()).collect())
+        .unwrap_or_default();
     BackupScope { all: v.get("allTenants").and_then(Value::as_bool).unwrap_or(false), tenants }
 }
 
@@ -410,7 +451,12 @@ impl Store {
     /// held by the account itself (`base:backupReader`; never through the guardian role or the
     /// joker `*`), and the scope object of the account.
     pub async fn backup_right(&self, ctx: &Ctx) -> Result<BackupScope> {
-        let holds = ctx.operator && ctx.subject.rights.get(&ctx.me()).is_some_and(|rs| rs.iter().any(|r| r.sign == Sign::Plus && r.room == ctx.root && r.arts.contains(&Art::Backup)));
+        let holds = ctx.operator
+            && ctx
+                .subject
+                .rights
+                .get(&ctx.me())
+                .is_some_and(|rs| rs.iter().any(|r| r.sign == Sign::Plus && r.room == ctx.root && r.arts.contains(&Art::Backup)));
         if !holds {
             return Err(right_required());
         }
@@ -418,7 +464,10 @@ impl Store {
         // the right counts only from base:backupReader itself, assigned at the root: a module
         // profile naming the art `backup`, or one that includes the profile, gives nothing
         let from_profile = c
-            .query_opt("SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND room_id=$4 LIMIT 1", &[&ctx.tenant, &ctx.me(), &BACKUP_PROFILE, &ctx.root])
+            .query_opt(
+                "SELECT 1 FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile=$3 AND room_id=$4 LIMIT 1",
+                &[&ctx.tenant, &ctx.me(), &BACKUP_PROFILE, &ctx.root],
+            )
             .await
             .map_err(db)?
             .is_some();
@@ -434,7 +483,13 @@ impl Store {
     pub async fn operator_backup_scopes(&self) -> Result<Vec<Value>> {
         let (tenant, _) = self.op_tenant().await?;
         let c = self.client().await?;
-        Ok(self.live_rows(&**c, tenant, BACKUP_SCOPE, "true", &[]).await?.into_iter().filter(|(_, v)| !scope_of(v).is_empty()).map(|(id, v)| scope_view(id, &v)).collect())
+        Ok(self
+            .live_rows(&**c, tenant, BACKUP_SCOPE, "true", &[])
+            .await?
+            .into_iter()
+            .filter(|(_, v)| !scope_of(v).is_empty())
+            .map(|(id, v)| scope_view(id, &v))
+            .collect())
     }
 
     /// The scope of drone `drone` (operator routes); `backup.no_scope` without one.
@@ -443,7 +498,12 @@ impl Store {
         let c = self.client().await?;
         // stored as the canonical form of the id
         let key = Uuid::parse_str(drone).map(|d| d.to_string()).unwrap_or_else(|_| drone.to_string());
-        self.live_rows(&**c, tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&key]).await?.first().filter(|(_, v)| !scope_of(v).is_empty()).map(|(id, v)| scope_view(*id, v)).ok_or_else(|| no_scope(drone))
+        self.live_rows(&**c, tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&key])
+            .await?
+            .first()
+            .filter(|(_, v)| !scope_of(v).is_empty())
+            .map(|(id, v)| scope_view(*id, v))
+            .ok_or_else(|| no_scope(drone))
     }
 
     /// Set (`Some`: the body `{"tenants": [...]}` or `{"allTenants": true}`) or end (`None`) the
@@ -451,9 +511,17 @@ impl Store {
     /// `base:BackupScope` is created, changed or deleted in an order of the kernel. Audited in
     /// the operator tenant (the caller) and, as granted or ended, in every tenant the drone gains
     /// or loses (`operator:<login>`); a line that cannot be written there is a warning.
-    pub async fn operator_set_backup_scope(&self, caller: &OperatorCaller, drone: &str, body: Option<&Map<String, Value>>) -> Result<Value> {
+    pub async fn operator_set_backup_scope(
+        &self,
+        caller: &OperatorCaller,
+        drone: &str,
+        body: Option<&Map<String, Value>>,
+    ) -> Result<Value> {
         let (tenant, root) = self.op_tenant().await?;
-        let drone_id = Uuid::parse_str(drone).map_err(|_| BaseError::invalid("backup.not_a_drone", "a backup scope belongs to a drone account of the operator tenant").with("drone", drone.to_string()))?;
+        let drone_id = Uuid::parse_str(drone).map_err(|_| {
+            BaseError::invalid("backup.not_a_drone", "a backup scope belongs to a drone account of the operator tenant")
+                .with("drone", drone.to_string())
+        })?;
         let scope = match body {
             None => None,
             Some(b) => {
@@ -467,7 +535,11 @@ impl Store {
                 };
                 let tenants: Vec<Uuid> = match b.get("tenants") {
                     None | Some(Value::Null) => vec![],
-                    Some(Value::Array(a)) => a.iter().map(|x| x.as_str().and_then(|x| Uuid::parse_str(x).ok())).collect::<Option<Vec<_>>>().ok_or_else(|| bad_scope("tenants is a list of tenant ids"))?,
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|x| x.as_str().and_then(|x| Uuid::parse_str(x).ok()))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad_scope("tenants is a list of tenant ids"))?,
                     Some(_) => return Err(bad_scope("tenants is a list of tenant ids")),
                 };
                 if all && !tenants.is_empty() {
@@ -482,21 +554,33 @@ impl Store {
         let actor = Actor::Operator(caller);
         let mut w = self.op_begin(tenant, root, &actor).await?;
         // one scope per drone, also when two requests come at once
-        w.sess.client().execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-scope:' || ($1::uuid)::text, 0))", &[&drone_id]).await.map_err(db)?;
+        w.sess
+            .client()
+            .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-backup-scope:' || ($1::uuid)::text, 0))", &[&drone_id])
+            .await
+            .map_err(db)?;
         let set = crate::read::types_of(w.sess.client(), tenant, drone_id, None).await?;
         if !self.model.set_is_a(set.keys(), "base:DroneAccount") {
-            return Err(BaseError::invalid("backup.not_a_drone", "a backup scope belongs to a drone account of the operator tenant").with("drone", drone.to_string()));
+            return Err(BaseError::invalid("backup.not_a_drone", "a backup scope belongs to a drone account of the operator tenant")
+                .with("drone", drone.to_string()));
         }
         // an ended scope stays as an object without tenants (the drone is unique among the
         // objects, deleted ones included), and a new scope changes it
-        let old = self.live_rows(w.sess.client(), tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&drone_id.to_string()]).await?.into_iter().next();
+        let old =
+            self.live_rows(w.sess.client(), tenant, BACKUP_SCOPE, "x.\"drone\"=$2", &[&drone_id.to_string()]).await?.into_iter().next();
         if scope.is_none() && old.as_ref().is_none_or(|(_, v)| scope_of(v).is_empty()) {
             return Err(no_scope(drone));
         }
         // only tenants of this instance
         if let Some((ts, false)) = &scope {
             let list: Vec<Uuid> = ts.iter().copied().collect();
-            let unknown: Vec<Uuid> = w.sess.client().query_one("SELECT array(SELECT unnest($1::uuid[]) EXCEPT SELECT id FROM tenant)", &[&list]).await.map_err(db)?.get(0);
+            let unknown: Vec<Uuid> = w
+                .sess
+                .client()
+                .query_one("SELECT array(SELECT unnest($1::uuid[]) EXCEPT SELECT id FROM tenant)", &[&list])
+                .await
+                .map_err(db)?
+                .get(0);
             if !unknown.is_empty() {
                 return Err(unknown_tenant().with("tenants", unknown.iter().map(Uuid::to_string).collect::<Vec<_>>()));
             }
@@ -521,7 +605,17 @@ impl Store {
                 v.insert("allTenants".into(), json!(all));
                 let id = w
                     .sess
-                    .apply(self, &mut w.ctx, &Op::Create { local: None, room: Some(park.to_string()), types: [(BACKUP_SCOPE.to_string(), v)].into(), same_rooms_as: None, same_whole_as: None })
+                    .apply(
+                        self,
+                        &mut w.ctx,
+                        &Op::Create {
+                            local: None,
+                            room: Some(park.to_string()),
+                            types: [(BACKUP_SCOPE.to_string(), v)].into(),
+                            same_rooms_as: None,
+                            same_whole_as: None,
+                        },
+                    )
                     .await?
                     .ok_or_else(|| BaseError::internal("backup scope not created"))?;
                 ("backup.scope_set", id)
@@ -544,7 +638,8 @@ impl Store {
         };
         let target = json!({"drone": drone_id, "scope": scope.as_ref().map(|(t, a)| json!({"tenants": t, "allTenants": a}))}).to_string();
         self.op_end(w, &actor, action, &target).await?;
-        let (granted, ended): (Vec<Uuid>, Vec<Uuid>) = (new_set.difference(&old_set).copied().collect(), old_set.difference(&new_set).copied().collect());
+        let (granted, ended): (Vec<Uuid>, Vec<Uuid>) =
+            (new_set.difference(&old_set).copied().collect(), old_set.difference(&new_set).copied().collect());
         // the scope is changed: a line that cannot be written is a warning in the answer, not an
         // error (a tenant removed meanwhile gets none); the operator tenant has its line already
         let who = caller.actor();
@@ -552,7 +647,8 @@ impl Store {
         let mut warnings = vec![];
         for (list, act) in [(&granted, "backup.scope_granted"), (&ended, "backup.scope_ended")] {
             // tenants purged meanwhile get no line (they reach nothing)
-            let live: Vec<Uuid> = self.client().await?.query_one("SELECT array(SELECT id FROM tenant WHERE id = ANY($1))", &[list]).await.map_err(db)?.get(0);
+            let live: Vec<Uuid> =
+                self.client().await?.query_one("SELECT array(SELECT id FROM tenant WHERE id = ANY($1))", &[list]).await.map_err(db)?.get(0);
             for t in list.iter().filter(|t| **t != tenant && live.contains(t)) {
                 if let Err(e) = self.audit_line(*t, "backup-scope", act, &line, &who).await {
                     warnings.push(json!({"tenant": t, "action": act, "error": e}));
@@ -578,7 +674,12 @@ impl Store {
             return Err(unknown_tenant());
         }
         let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
-        tx.execute("INSERT INTO txn (tenant_id, id, seq, module, function, tool) VALUES ($1,$2,$3,'base',$4,$5)", &[&tenant, &txn, &seq, &function, &who]).await.map_err(db)?;
+        tx.execute(
+            "INSERT INTO txn (tenant_id, id, seq, module, function, tool) VALUES ($1,$2,$3,'base',$4,$5)",
+            &[&tenant, &txn, &seq, &function, &who],
+        )
+        .await
+        .map_err(db)?;
         tx.execute(
             "INSERT INTO txn_audit (tenant_id, txn, seq, depth, module, function, identity, action, target) VALUES ($1,$2,1,0,'base',$3,$4,$5,$6)",
             &[&tenant, &txn, &function, &Uuid::nil(), &action, &target],
@@ -608,7 +709,14 @@ impl Store {
             }
             let drone = v.get("drone").and_then(Value::as_str).unwrap_or_default().to_string();
             let how = if sc.all { "all tenants" } else { "named in its scope" };
-            self.audit_line(tenant, "backup-scope", "backup.scope_granted", &format!("drone {drone} of the operator tenant ({how})"), "kernel").await?;
+            self.audit_line(
+                tenant,
+                "backup-scope",
+                "backup.scope_granted",
+                &format!("drone {drone} of the operator tenant ({how})"),
+                "kernel",
+            )
+            .await?;
         }
         Ok(())
     }
@@ -655,7 +763,9 @@ impl Store {
     /// An error later ends the stream without the end line. Reads only, writes nothing.
     pub async fn backup_changes(&self, tenant: Uuid, after: i64, max_rows: i64) -> Result<tokio::sync::mpsc::Receiver<Result<String>>> {
         if !(1..=MAX_ROWS).contains(&max_rows) {
-            return Err(BaseError::invalid("backup.max_rows_invalid", "maxRows must lie between 1 and 100000").with("maxRows", max_rows).with("max", MAX_ROWS));
+            return Err(BaseError::invalid("backup.max_rows_invalid", "maxRows must lie between 1 and 100000")
+                .with("maxRows", max_rows)
+                .with("max", MAX_ROWS));
         }
         let (send, mut recv) = tokio::sync::mpsc::channel::<Result<String>>(256);
         let store = self.clone();
@@ -673,11 +783,23 @@ impl Store {
 
     async fn changes_into(&self, tenant: Uuid, after: i64, max_rows: i64, send: &tokio::sync::mpsc::Sender<Result<String>>) -> Result<()> {
         let mut c = self.client().await?;
-        let tx = c.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(db)?;
-        let highest: i64 =
-            tx.query_opt("SELECT coalesce(k.seq, 0) FROM tenant t LEFT JOIN tenant_clock k ON k.tenant_id=t.id WHERE t.id=$1", &[&tenant]).await.map_err(db)?.ok_or_else(unknown_tenant)?.get(0);
+        let tx = c
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(db)?;
+        let highest: i64 = tx
+            .query_opt("SELECT coalesce(k.seq, 0) FROM tenant t LEFT JOIN tenant_clock k ON k.tenant_id=t.id WHERE t.id=$1", &[&tenant])
+            .await
+            .map_err(db)?
+            .ok_or_else(unknown_tenant)?
+            .get(0);
         if after < 0 || after > highest {
-            return Err(BaseError::invalid("backup.after_invalid", "after lies beyond the last transaction of the tenant").with("after", after).with("seq", highest));
+            return Err(BaseError::invalid("backup.after_invalid", "after lies beyond the last transaction of the tenant")
+                .with("after", after)
+                .with("seq", highest));
         }
         // the caller went away: stop reading
         let gone = || BaseError::internal("the reader of changes went away");
@@ -744,7 +866,6 @@ impl Store {
         let body = self.body_of(&**c, tenant, &sha, size as u64).await?;
         Ok(crate::uploads::ContentInfo { body, media_type: r.get(1), filename: r.get(2), sha256: sha, size: size as u64 })
     }
-
 }
 
 async fn all_tenants(s: &Store) -> Result<BTreeSet<Uuid>> {

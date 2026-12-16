@@ -3,9 +3,9 @@
 //! invitation. The module `agents` (`tests/modules/agents`) runs the example module's component
 //! under its own name.
 
-use i3cm_server::{serve_with, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve_with};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -173,10 +173,18 @@ impl Env {
     async fn with(cat: &Path, dir: &Path, url: &str, modules: &[&str]) -> Env {
         let data = std::env::temp_dir().join(format!("i3cm-agents-data-{}", Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
-        let rt = i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
+        let rt =
+            i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
         let init = store.init_tenant(&format!("p-{}", Uuid::new_v4()), "admin").await.unwrap();
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let e = Env { base: format!("http://{addr}"), token: init.token, store, tenant: init.tenant, root: init.root_room, http: reqwest::Client::new() };
+        let e = Env {
+            base: format!("http://{addr}"),
+            token: init.token,
+            store,
+            tenant: init.tenant,
+            root: init.root_room,
+            http: reqwest::Client::new(),
+        };
         for m in modules {
             let (code, v) = e.call("POST", &e.token.clone(), &format!("/v1/modules/{m}/activate"), Some(json!({}))).await;
             assert_eq!(code, 200, "{v}");
@@ -210,9 +218,15 @@ impl Env {
 
     /// A person with the given profiles (at the root) and a token.
     async fn person(&self, login: &str, profiles: &[&str]) -> (Uuid, String) {
-        let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [
-            {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
-        ]}))).await;
+        let (code, v) = self
+            .admin(
+                "POST",
+                "/v1/orders",
+                Some(json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}
+                ]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["p"].as_str().unwrap()).unwrap();
         for p in profiles {
@@ -223,7 +237,13 @@ impl Env {
 
     /// An agent account with a token.
     async fn agent(&self, login: &str) -> (Uuid, String) {
-        let (code, v) = self.admin("POST", "/v1/orders", Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]}))).await;
+        let (code, v) = self
+            .admin(
+                "POST",
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "create", "ref": "a", "types": {"base:AgentAccount": {"login": login}}}]})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         let id = Uuid::parse_str(v["created"]["a"].as_str().unwrap()).unwrap();
         (id, self.store.create_token_unchecked(self.tenant, id, Some(1)).await.unwrap().token)
@@ -232,7 +252,12 @@ impl Env {
     /// The audit lines of the tenant with this action: (identity, target).
     async fn audit(&self, action: &str) -> Vec<(Uuid, Option<String>)> {
         let c = self.store.client().await.unwrap();
-        c.query("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action=$2 ORDER BY txn, seq", &[&self.tenant, &action]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect()
+        c.query("SELECT identity, target FROM txn_audit WHERE tenant_id=$1 AND action=$2 ORDER BY txn, seq", &[&self.tenant, &action])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
     }
 
     /// A device cookie for the holder of `token` (a self-invitation, redeemed).
@@ -254,7 +279,11 @@ impl Env {
     }
 
     async fn with_cookie(&self, method: &str, cookie: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut r = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base)).header("cookie", format!("i3cm_device={cookie}")).header("x-i3cm-request", "1");
+        let mut r = self
+            .http
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header("cookie", format!("i3cm_device={cookie}"))
+            .header("x-i3cm-request", "1");
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -280,10 +309,15 @@ impl Env {
 
     /// A room under the root.
     async fn room(&self, name: &str) -> Uuid {
-        let (code, v) = self.order(&self.token, json!([
-            {"op": "create", "ref": "r", "types": {"base:Room": {"name": name}}},
-            {"op": "link", "reference": "base:Room.parent", "from": "r", "to": self.root}
-        ])).await;
+        let (code, v) = self
+            .order(
+                &self.token,
+                json!([
+                    {"op": "create", "ref": "r", "types": {"base:Room": {"name": name}}},
+                    {"op": "link", "reference": "base:Room.parent", "from": "r", "to": self.root}
+                ]),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
         Self::created(&v, "r")
     }
@@ -304,7 +338,8 @@ impl Env {
         if let Some(r) = room {
             op["room"] = json!(r);
         }
-        let (code, v) = self.order(&self.token, json!([op, {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": carrier}])).await;
+        let (code, v) =
+            self.order(&self.token, json!([op, {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": carrier}])).await;
         assert_eq!(code, 200, "{profile}: {v}");
         Self::created(&v, "a")
     }
@@ -322,11 +357,15 @@ impl Env {
     }
 
     async fn add_member(&self, token: &str, group: Uuid, member: Uuid) -> (u16, Value) {
-        self.order(token, json!([
-            {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
-            {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": group},
-            {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": member}
-        ])).await
+        self.order(
+            token,
+            json!([
+                {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
+                {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": group},
+                {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": member}
+            ]),
+        )
+        .await
     }
 
     /// Invite an agent (the answer as it came).
@@ -357,7 +396,11 @@ impl Env {
         let (code, r) = self.redeem(v["secret"].as_str().unwrap()).await;
         assert_eq!(code, 200, "{r}");
         assert_eq!(r["account"], v["account"]);
-        (Uuid::parse_str(v["id"].as_str().unwrap()).unwrap(), Uuid::parse_str(v["account"].as_str().unwrap()).unwrap(), r["token"].as_str().unwrap().to_string())
+        (
+            Uuid::parse_str(v["id"].as_str().unwrap()).unwrap(),
+            Uuid::parse_str(v["account"].as_str().unwrap()).unwrap(),
+            r["token"].as_str().unwrap().to_string(),
+        )
     }
 
     /// The agent's assignments as its sponsor sees them: (profile, room, profileRooms, mask, id).
@@ -369,7 +412,13 @@ impl Env {
             .unwrap()
             .iter()
             .map(|a| {
-                (a["profile"].as_str().unwrap().to_string(), Uuid::parse_str(a["room"].as_str().unwrap()).unwrap(), a["profileRooms"].as_bool().unwrap(), a["mask"].as_str().map(str::to_string), Uuid::parse_str(a["id"].as_str().unwrap()).unwrap())
+                (
+                    a["profile"].as_str().unwrap().to_string(),
+                    Uuid::parse_str(a["room"].as_str().unwrap()).unwrap(),
+                    a["profileRooms"].as_bool().unwrap(),
+                    a["mask"].as_str().map(str::to_string),
+                    Uuid::parse_str(a["id"].as_str().unwrap()).unwrap(),
+                )
             })
             .collect()
     }
@@ -382,16 +431,15 @@ impl Env {
     }
 
     async fn deactivate(&self, account: Uuid, off: bool) {
-        let (code, v) = self.admin("PATCH", &format!("/v1/objects/{account}"), Some(json!({"types": {"base:Account": {"deactivated": off}}}))).await;
+        let (code, v) =
+            self.admin("PATCH", &format!("/v1/objects/{account}"), Some(json!({"types": {"base:Account": {"deactivated": off}}}))).await;
         assert_eq!(code, 200, "{v}");
     }
 
     async fn sql_one<T: for<'a> tokio_postgres::types::FromSql<'a>>(&self, q: &str, p: &[&(dyn tokio_postgres::types::ToSql + Sync)]) -> T {
         self.store.client().await.unwrap().query_one(q, p).await.unwrap().get(0)
     }
-
 }
-
 
 fn id_of(v: &Value) -> Uuid {
     Env::created(v, "d")
@@ -625,16 +673,27 @@ fn a_read_agent_reads_and_runs_only_data_sources() {
         // the tenant administrator adds to the read agent only with the mask
         let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader}))).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("agent.read_only")), "{v}");
-        let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "write"}))).await;
+        let (code, v) =
+            e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "write"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("assignment.bad_mask")), "{v}");
-        let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "read"}))).await;
+        let (code, v) =
+            e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:writer", "carrier": reader, "mask": "read"}))).await;
         assert_eq!(code, 200, "{v}");
         // ... and so does the person
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer"}))).await;
+        let (code, v) =
+            e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("agent.read_only")), "{v}");
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer", "mask": "read"}))).await;
+        let (code, v) = e
+            .call(
+                "POST",
+                &pt,
+                &format!("/v1/agent-invitations/{inv}/assignments"),
+                Some(json!({"profile": "agents:writer", "mask": "read"})),
+            )
+            .await;
         assert_eq!(code, 200, "{v}");
-        let (code, v) = e.call("PATCH", &rt_, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "still no"}}}))).await;
+        let (code, v) =
+            e.call("PATCH", &rt_, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "still no"}}}))).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
     });
 }
@@ -665,10 +724,15 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
         let (inv, agent, at) = e.invited(&pt, "own").await;
         let mut copy: Vec<(String, Uuid, bool)> = e.copy(&pt, inv).await.into_iter().map(|c| (c.0, c.1, c.2)).collect();
         copy.sort();
-        let mut want = vec![("agents:noteReader".to_string(), e.root, true), ("agents:reader".to_string(), e.root, false), ("agents:writer".to_string(), room, false)];
+        let mut want = vec![
+            ("agents:noteReader".to_string(), e.root, true),
+            ("agents:reader".to_string(), e.root, false),
+            ("agents:writer".to_string(), room, false),
+        ];
         want.sort();
         assert_eq!(copy, want, "groups, nested groups, profileRooms, each pair once");
-        let members: i64 = e.sql_one("SELECT count(*) FROM r_base_groupmembership_member WHERE tenant_id=$1 AND b_id=$2", &[&e.tenant, &agent]).await;
+        let members: i64 =
+            e.sql_one("SELECT count(*) FROM r_base_groupmembership_member WHERE tenant_id=$1 AND b_id=$2", &[&e.tenant, &agent]).await;
         assert_eq!(members, 0, "no membership is copied");
         assert!(e.store.room_grant_mismatches(e.tenant).await.unwrap().is_empty());
 
@@ -687,7 +751,8 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
 
         // the person shortens the copy, also by what the administrator added
         let by_admin = {
-            let (code, v) = e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:reader", "carrier": agent, "room": room}))).await;
+            let (code, v) =
+                e.admin("POST", "/v1/assignments", Some(json!({"profile": "agents:reader", "carrier": agent, "room": room}))).await;
             assert_eq!(code, 200, "{v}");
             Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()
         };
@@ -697,24 +762,33 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
         }
         assert_eq!(entry_wider(&e, &pt, inv).await, json!(false));
         // adds a pair the person holds; not one they lack, not one that grants
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer"}))).await;
+        let (code, v) =
+            e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:writer"}))).await;
         assert_eq!(code, 200, "{v}");
         let added = Uuid::parse_str(v["id"].as_str().unwrap()).unwrap();
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:outsider"}))).await;
+        let (code, v) =
+            e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:outsider"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:deputy"}))).await;
+        let (code, v) =
+            e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:deputy"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "a profile that grants through what it includes: {v}");
-        let (code, v) = e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:granter"}))).await;
+        let (code, v) =
+            e.call("POST", &pt, &format!("/v1/agent-invitations/{inv}/assignments"), Some(json!({"profile": "agents:granter"}))).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
         // the administrator ends one through the assignment route
         let (code, v) = e.admin("DELETE", &format!("/v1/assignments/{added}"), None).await;
         assert_eq!(code, 200, "{v}");
         // a third person who may grant cannot touch the agent's assignments
         let (_, tt) = e.person("third", &["agents:granter", "agents:reader"]).await;
-        let (code, v) = e.order(&tt, json!([
-            {"op": "create", "ref": "a", "types": {"base:Assignment": {"profile": "agents:reader"}}},
-            {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": agent}
-        ])).await;
+        let (code, v) = e
+            .order(
+                &tt,
+                json!([
+                    {"op": "create", "ref": "a", "types": {"base:Assignment": {"profile": "agents:reader"}}},
+                    {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": agent}
+                ]),
+            )
+            .await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
         let copy_id = e.copy(&pt, inv).await[0].4;
         let (code, v) = e.call("DELETE", &tt, &format!("/v1/objects/{copy_id}"), None).await;
@@ -748,10 +822,17 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
         let updated = Store::connect(&db_url(), i3cm_server::load_catalog(&p).unwrap(), 4).await.unwrap();
         let report = updated.sync_modules_forced(e.tenant).await.unwrap();
         assert!(report.changes.iter().any(|c| c.contains("agents:writer")), "{:?}", report.changes);
-        assert!(report.warnings.iter().any(|w| w.contains(&agent.to_string()) && w.contains("agents:writer") && w.contains("grant")), "{:?}", report.warnings);
-        let (code, v) = e.call("PATCH", &at, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "no longer"}}}))).await;
+        assert!(
+            report.warnings.iter().any(|w| w.contains(&agent.to_string()) && w.contains("agents:writer") && w.contains("grant")),
+            "{:?}",
+            report.warnings
+        );
+        let (code, v) =
+            e.call("PATCH", &at, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "no longer"}}}))).await;
         assert_eq!(code, 404, "the profile gives the agent nothing, not even read: {v}");
-        let (code, v) = e.call("PATCH", &pt, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "the person still may"}}}))).await;
+        let (code, v) = e
+            .call("PATCH", &pt, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "the person still may"}}})))
+            .await;
         assert_eq!(code, 200, "{v}");
     });
 }
@@ -941,7 +1022,9 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
         assert_eq!(code, 200, "{v}");
         let d = id_of(&v);
         let ee = &e;
-        let lock = |t: String, mode: &'static str| async move { ee.call("POST", &t, "/v1/locks", Some(json!({"objects": [d], "mode": mode, "ttl": 60}))).await };
+        let lock = |t: String, mode: &'static str| async move {
+            ee.call("POST", &t, "/v1/locks", Some(json!({"objects": [d], "mode": mode, "ttl": 60}))).await
+        };
         for mode in ["write", "read", "delete"] {
             let (code, v) = lock(rt_.clone(), mode).await;
             assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "a read agent, {mode}: {v}");
@@ -959,9 +1042,16 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
 
         // routes by prefix, and the pane
         for (m, p) in [
-            ("POST", format!("/v1/agents/{agent}/pane/keys")), ("GET", "/v1/operator".into()), ("POST", "/v1/operator/anything/new".into()),
-            ("GET", "/v1/hosts".into()), ("POST", "/v1/hosts".into()), ("GET", "/v1/deployments".into()), ("GET", "/v1/backup".into()),
-            ("POST", "/v1/registry/packages".into()), ("POST", "/v1/installs".into()), ("GET", "/v1/installs/x".into()),
+            ("POST", format!("/v1/agents/{agent}/pane/keys")),
+            ("GET", "/v1/operator".into()),
+            ("POST", "/v1/operator/anything/new".into()),
+            ("GET", "/v1/hosts".into()),
+            ("POST", "/v1/hosts".into()),
+            ("GET", "/v1/deployments".into()),
+            ("GET", "/v1/backup".into()),
+            ("POST", "/v1/registry/packages".into()),
+            ("POST", "/v1/installs".into()),
+            ("GET", "/v1/installs/x".into()),
         ] {
             let body = (m == "POST").then(|| json!({}));
             let (code, v) = e.call(m, &at, &p, body).await;
@@ -969,7 +1059,12 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
         }
 
         // the tenant administrator lists the person's agents; copyWider once the person lost a right
-        let writer = e.sql_one::<Uuid>("SELECT assignment_id FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='agents:writer'", &[&e.tenant, &person]).await;
+        let writer = e
+            .sql_one::<Uuid>(
+                "SELECT assignment_id FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='agents:writer'",
+                &[&e.tenant, &person],
+            )
+            .await;
         let (code, v) = e.admin("DELETE", &format!("/v1/assignments/{writer}"), None).await;
         assert!(code < 300, "{v}");
         let (code, v) = e.admin("GET", &format!("/v1/agent-invitations?person={person}"), None).await;
@@ -977,7 +1072,11 @@ fn the_edges_of_what_an_agent_and_its_person_may_do() {
         let mine = v.as_array().unwrap();
         assert_eq!(mine.len(), 2, "{v}");
         let own = mine.iter().find(|i| i["id"] == json!(inv)).unwrap();
-        assert_eq!((own["person"].clone(), own["account"].clone(), own["copyWider"].clone()), (json!(person), json!(agent), json!(true)), "{own}");
+        assert_eq!(
+            (own["person"].clone(), own["account"].clone(), own["copyWider"].clone()),
+            (json!(person), json!(agent), json!(true)),
+            "{own}"
+        );
         let (code, v) = e.call("GET", &readonly_t, &format!("/v1/agent-invitations?person={person}"), None).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
 
@@ -1037,10 +1136,16 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
         let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "helper", "room": "crew/agents"})).await;
         assert_eq!(code, 200, "{v}");
         let a = uuid_at(&v, "account");
-        let origin: Option<String> = e.sql_one("SELECT \"origin\" FROM t_base_agentaccount WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await;
+        let origin: Option<String> = e
+            .sql_one(
+                "SELECT \"origin\" FROM t_base_agentaccount WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &a],
+            )
+            .await;
         assert_eq!(origin.as_deref(), Some("module:crew"));
         let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew/agents'", &[&e.tenant]).await;
-        let lies: Uuid = e.sql_one("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await;
+        let lies: Uuid =
+            e.sql_one("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a]).await;
         assert_eq!(lies, room);
         let held: i64 = e.sql_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &a]).await;
         assert_eq!(held, 0);
@@ -1052,11 +1157,23 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
         refused_with(code, &v, 400, "module.not_carrier");
         let (code, v) = crew(&e, &pt, "agent", json!({"action": "createCaught", "room": "crew/agents"})).await;
         refused_with(code, &v, 400, "agent.bad_name");
-        let made: i64 = e.sql_one("SELECT count(*) FROM t_base_agentaccount WHERE tenant_id=$1 AND \"origin\"='module:crew' AND valid_to IS NULL", &[&e.tenant]).await;
+        let made: i64 = e
+            .sql_one(
+                "SELECT count(*) FROM t_base_agentaccount WHERE tenant_id=$1 AND \"origin\"='module:crew' AND valid_to IS NULL",
+                &[&e.tenant],
+            )
+            .await;
         assert_eq!(made, 1);
 
         // redemption codes: once, for the sponsor, from a secretResult operation
-        let code_req = |key: &'static str| e.http.post(format!("{}/v1/modules/crew/ops/agentCode", e.base)).bearer_auth(&pt).header("Idempotency-Key", key).json(&json!({"action": "code", "account": a, "ttl": 30})).send();
+        let code_req = |key: &'static str| {
+            e.http
+                .post(format!("{}/v1/modules/crew/ops/agentCode", e.base))
+                .bearer_auth(&pt)
+                .header("Idempotency-Key", key)
+                .json(&json!({"action": "code", "account": a, "ttl": 30}))
+                .send()
+        };
         let r = code_req("code-1").await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let c1: Value = r.json().await.unwrap();
@@ -1066,7 +1183,10 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
         assert_eq!(again["error_id"].as_str(), Some("idempotency.secret_result"), "{again}");
         let kept: Value = e.sql_one("SELECT response FROM idempotency WHERE tenant_id=$1 AND key='code-1'", &[&e.tenant]).await;
         assert_eq!(kept, json!({"secretResult": true}));
-        assert!(e.audit("agent.code").await.iter().all(|(_, t)| t.as_deref() == Some(a.to_string().as_str())), "the audit names the account, never the secret");
+        assert!(
+            e.audit("agent.code").await.iter().all(|(_, t)| t.as_deref() == Some(a.to_string().as_str())),
+            "the audit names the account, never the secret"
+        );
         let (code, v) = crew(&e, &pt, "agent", json!({"action": "code", "account": a})).await;
         refused_with(code, &v, 400, "module.secret_result_needed");
         let (code, v) = crew(&e, &qt, "agentCode", json!({"action": "code", "account": a})).await;
@@ -1139,9 +1259,15 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
         assert_eq!(code, 200, "{v}");
 
         // only the kernel sets `origin`
-        let (code, v) = e.admin("PATCH", &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"origin": "module:other"}}}))).await;
+        let (code, v) =
+            e.admin("PATCH", &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"origin": "module:other"}}}))).await;
         refused_with(code, &v, 409, "base.managed");
-        let (code, v) = e.order(&e.token, json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake-{n}"), "origin": "module:crew"}}}])).await;
+        let (code, v) = e
+            .order(
+                &e.token,
+                json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake-{n}"), "origin": "module:crew"}}}]),
+            )
+            .await;
         refused_with(code, &v, 409, "base.managed");
     });
 }

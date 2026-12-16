@@ -4,7 +4,7 @@ use crate::catalog::{AttrDef, ValueType};
 use crate::error::{BaseError, Result};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::str::FromStr;
 
 /// A storage value, independent of the database driver.
@@ -44,7 +44,9 @@ pub enum Col {
 impl Col {
     pub fn of(vt: &ValueType) -> Col {
         match vt {
-            ValueType::String | ValueType::Enum { .. } | ValueType::Formatted { .. } | ValueType::Duration | ValueType::Recurrence => Col::Text,
+            ValueType::String | ValueType::Enum { .. } | ValueType::Formatted { .. } | ValueType::Duration | ValueType::Recurrence => {
+                Col::Text
+            }
             ValueType::Boolean => Col::Bool,
             ValueType::Int => Col::Int,
             ValueType::Decimal { .. } => Col::Num,
@@ -302,7 +304,10 @@ mod tests {
 
     #[test]
     fn money_enum_formatted() {
-        assert_eq!(normalize(&ValueType::Money, "a", &json!({"amount": 12.5, "currency": "EUR"})).unwrap(), json!({"amount": "12.5", "currency": "EUR"}));
+        assert_eq!(
+            normalize(&ValueType::Money, "a", &json!({"amount": 12.5, "currency": "EUR"})).unwrap(),
+            json!({"amount": "12.5", "currency": "EUR"})
+        );
         assert!(normalize(&ValueType::Money, "a", &json!({"amount": "1", "currency": "eur"})).is_err());
         let e = ValueType::Enum { values: vec!["open".into(), "done".into()] };
         assert!(normalize(&e, "a", &json!("open")).is_ok());

@@ -24,10 +24,10 @@
 //! for [`PROVIDER_FAILURE_AGE`]. What is not a commit (the clock, module code replaced on disk in
 //! a development tenant) is seen only when the answer has aged out.
 
-use crate::context::{db, Ctx};
-use crate::schema::type_table;
-use crate::sql::{refs, Param};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::schema::type_table;
+use crate::sql::{Param, refs};
 use i3cm_core::catalog::Art;
 use i3cm_core::{BaseError, Model, Result};
 use serde::Serialize;
@@ -105,6 +105,9 @@ pub fn module_error_id(id: &str) -> String {
 pub fn provider_slots(pool_size: usize) -> usize {
     (pool_size / 4).max(1)
 }
+
+/// Objects per (provider, type) with what the provider gets for each.
+type ProviderGroups = BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>;
 
 /// What a provider gave for one object.
 #[derive(Debug, Clone, Default)]
@@ -372,7 +375,15 @@ impl Store {
 
     /// As [`Store::default_views`]; `declared`: without running view providers (their entries
     /// are the declared views, `provider.state` `skipped`).
-    pub async fn default_views_as(&self, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str, declared: bool) -> Result<DefaultViews> {
+    pub async fn default_views_as(
+        &self,
+        ctx: &Ctx,
+        ids: &[Uuid],
+        all: bool,
+        aspect: Option<&str>,
+        lang: &str,
+        declared: bool,
+    ) -> Result<DefaultViews> {
         if ids.len() > MAX_DEFAULT_VIEWS {
             return Err(BaseError::invalid("objects.too_many", "too many objects in one request")
                 .with("limit", MAX_DEFAULT_VIEWS.to_string())
@@ -385,7 +396,16 @@ impl Store {
 
     /// As [`Store::default_views`], on a given connection.
     #[allow(clippy::too_many_arguments)]
-    pub async fn default_views_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, ids: &[Uuid], all: bool, aspect: Option<&str>, lang: &str, declared: bool) -> Result<DefaultViews> {
+    pub async fn default_views_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        ids: &[Uuid],
+        all: bool,
+        aspect: Option<&str>,
+        lang: &str,
+        declared: bool,
+    ) -> Result<DefaultViews> {
         let aspect = match aspect.map(str::trim).filter(|a| !a.is_empty()) {
             None => None,
             Some(a) if crate::aspect::is_builtin(a) => Some(a),
@@ -435,10 +455,19 @@ impl Store {
         // with a view provider among the types: the tenant's commit number before the values are
         // read, so a cached answer is never filed under a newer state than what it was built from
         let with_provider = !declared
-            && carried.values().flat_map(|set| set.keys()).any(|t| self.model.ancestors(t).iter().any(|a| a.default_view.as_ref().is_some_and(|d| d.provider.is_some())));
+            && carried
+                .values()
+                .flat_map(|set| set.keys())
+                .any(|t| self.model.ancestors(t).iter().any(|a| a.default_view.as_ref().is_some_and(|d| d.provider.is_some())));
         let seq = if with_provider {
             crate::read::trip();
-            Some(c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant]).await.map_err(db)?.map(|r| r.get::<_, i64>(0)).unwrap_or(0))
+            Some(
+                c.query_opt("SELECT seq FROM tenant_clock WHERE tenant_id=$1", &[&caller.tenant])
+                    .await
+                    .map_err(db)?
+                    .map(|r| r.get::<_, i64>(0))
+                    .unwrap_or(0),
+            )
         } else {
             None
         };
@@ -516,9 +545,24 @@ impl Store {
                 let (name, _) = self.i18n.names_in(aspect, lang, t, &merged);
                 let weight = self.model.icon_weight(t);
                 let Some((owner, dv)) = dv else {
-                    let name = if self.i18n.has_name(lang, t) || self.i18n.has_name(i3cm_core::i18n::DEFAULT_LANG, t) { name } else { format!("{t} {}", &id.simple().to_string()[..8]) };
+                    let name = if self.i18n.has_name(lang, t) || self.i18n.has_name(i3cm_core::i18n::DEFAULT_LANG, t) {
+                        name
+                    } else {
+                        format!("{t} {}", &id.simple().to_string()[..8])
+                    };
                     list.push(Pending {
-                        entry: Entry { type_name: t.clone(), implied: *implied, general: true, icon: None, icon_weight: weight, display_name: name, description: String::new(), views: vec![], fields: vec![], provider: None },
+                        entry: Entry {
+                            type_name: t.clone(),
+                            implied: *implied,
+                            general: true,
+                            icon: None,
+                            icon_weight: weight,
+                            display_name: name,
+                            description: String::new(),
+                            views: vec![],
+                            fields: vec![],
+                            provider: None,
+                        },
                         views: vec![],
                         provider: None,
                     });
@@ -527,13 +571,29 @@ impl Store {
                 let names: Vec<&str> = chain.iter().map(|a| a.name.as_str()).collect();
                 let description = self.i18n.view_description(aspect, lang, &names, &merged);
                 let icon = self.icon_of(aspect, t, owner.name.as_str(), dv, &merged);
-                let views: Vec<String> = dv.views.iter().filter(|v| self.model.aspect(v).is_some() && !ctx.inactive.contains(Model::module_of(v))).cloned().collect();
+                let views: Vec<String> = dv
+                    .views
+                    .iter()
+                    .filter(|v| self.model.aspect(v).is_some() && !ctx.inactive.contains(Model::module_of(v)))
+                    .cloned()
+                    .collect();
                 for v in &views {
                     asked.entry(v.clone()).or_default().push(*id);
                 }
                 let provider = dv.provider.clone().map(|op| (op, names.iter().map(|n| n.to_string()).collect(), merged));
                 list.push(Pending {
-                    entry: Entry { type_name: t.clone(), implied: *implied, general: false, icon: Some(icon), icon_weight: weight, display_name: name, description, views: vec![], fields: vec![], provider: None },
+                    entry: Entry {
+                        type_name: t.clone(),
+                        implied: *implied,
+                        general: false,
+                        icon: Some(icon),
+                        icon_weight: weight,
+                        display_name: name,
+                        description,
+                        views: vec![],
+                        fields: vec![],
+                        provider: None,
+                    },
                     views,
                     provider,
                 });
@@ -543,7 +603,7 @@ impl Store {
             }
         }
         // the view providers: per provider and type one call for the objects not cached
-        let mut groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>> = BTreeMap::new();
+        let mut groups: ProviderGroups = BTreeMap::new();
         for (id, list) in found.iter_mut() {
             for p in list.iter_mut() {
                 // asked for the declared views: the provider does not run
@@ -579,7 +639,11 @@ impl Store {
                     p.entry.fields = given
                         .fields
                         .iter()
-                        .map(|(k, v)| Field { key: k.clone(), label: self.i18n.field_label(aspect, lang, &names, k).unwrap_or_else(|| k.clone()), value: v.clone() })
+                        .map(|(k, v)| Field {
+                            key: k.clone(),
+                            label: self.i18n.field_label(aspect, lang, &names, k).unwrap_or_else(|| k.clone()),
+                            value: v.clone(),
+                        })
                         .collect();
                 }
             }
@@ -605,7 +669,12 @@ impl Store {
                         .views
                         .into_iter()
                         .filter(|v| visible.contains(&(v.clone(), id)))
-                        .map(|v| ViewLink { label: self.aspect_display(&v, lang), node: format!("o:{id}"), href: format!("#a={v}&n=o:{id}"), aspect: v })
+                        .map(|v| ViewLink {
+                            label: self.aspect_display(&v, lang),
+                            node: format!("o:{id}"),
+                            href: format!("#a={v}&n=o:{id}"),
+                            aspect: v,
+                        })
                         .collect();
                     e
                 })
@@ -624,7 +693,7 @@ impl Store {
         &self,
         caller: &Ctx,
         seq: i64,
-        groups: BTreeMap<(String, String), Vec<(Uuid, Map<String, Value>)>>,
+        groups: ProviderGroups,
         aspect: Option<&str>,
         lang: &str,
     ) -> Result<HashMap<(String, Uuid), (Option<Provided>, ProviderState)>> {
@@ -646,7 +715,13 @@ impl Store {
         let deadline = Instant::now() + PROVIDER_BUDGET;
         let runner = self.order_runner();
         for ((op, t), objs) in groups {
-            let state = |state: &'static str, cached: bool, error: Option<String>, module_error: Option<String>| ProviderState { op: op.clone(), state, cached, error, module_error };
+            let state = |state: &'static str, cached: bool, error: Option<String>, module_error: Option<String>| ProviderState {
+                op: op.clone(),
+                state,
+                cached,
+                error,
+                module_error,
+            };
             let mut misses = vec![];
             for (id, merged) in objs {
                 match self.view_cache.get(&key(&op, &t, id)) {
@@ -667,7 +742,11 @@ impl Store {
             let objects: Vec<Value> = misses
                 .iter()
                 .map(|(id, m)| {
-                    let small: Map<String, Value> = m.iter().filter(|(_, v)| v.to_string().len() <= MAX_PROVIDER_INPUT_VALUE).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let small: Map<String, Value> = m
+                        .iter()
+                        .filter(|(_, v)| v.to_string().len() <= MAX_PROVIDER_INPUT_VALUE)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     serde_json::json!({ "id": id, "values": small })
                 })
                 .collect();
@@ -679,20 +758,31 @@ impl Store {
             let outcome: std::result::Result<HashMap<Uuid, Provided>, Failure> = if left.is_zero() {
                 Err(fail("timeout", "defaultView.provider_budget", "the time of the request's view providers was used up".into(), false))
             } else if params.to_string().len() > MAX_PROVIDER_INPUT {
-                Err(fail("failed", "defaultView.provider_input_too_large", format!("the input is larger than {MAX_PROVIDER_INPUT} bytes"), false))
+                Err(fail(
+                    "failed",
+                    "defaultView.provider_input_too_large",
+                    format!("the input is larger than {MAX_PROVIDER_INPUT} bytes"),
+                    false,
+                ))
             } else if let Some(r) = &runner {
                 // a slot of the process, waited for within the budget
                 match tokio::time::timeout(left, self.provider_slots.clone().acquire_owned()).await {
-                    Err(_) | Ok(Err(_)) => Err(fail("timeout", "defaultView.provider_busy", "no slot for view providers became free in time".into(), false)),
+                    Err(_) | Ok(Err(_)) => {
+                        Err(fail("timeout", "defaultView.provider_busy", "no slot for view providers became free in time".into(), false))
+                    }
                     Ok(Ok(_slot)) => {
                         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
                         // the runtime keeps the budget itself; this is the guard around it
-                        match tokio::time::timeout(left + Duration::from_millis(250), r.provide_view(self, caller, &op, params, left)).await {
+                        match tokio::time::timeout(left + Duration::from_millis(250), r.provide_view(self, caller, &op, params, left)).await
+                        {
                             Err(_) => Err(fail("timeout", "module.timeout", "the view provider did not answer in time".into(), true)),
-                            Ok(Err(e)) if e.error_id == "module.timeout" => Err(fail("timeout", "module.timeout", e.description.clone(), true)),
+                            Ok(Err(e)) if e.error_id == "module.timeout" => {
+                                Err(fail("timeout", "module.timeout", e.description.clone(), true))
+                            }
                             Ok(Err(e)) => {
                                 let module_error = e.params.get("moduleError").and_then(Value::as_str).map(module_error_id);
-                                let detail = e.params.get("detail").and_then(Value::as_str).map_or_else(|| e.description.clone(), str::to_string);
+                                let detail =
+                                    e.params.get("detail").and_then(Value::as_str).map_or_else(|| e.description.clone(), str::to_string);
                                 Err(("failed", e.error_id.clone(), module_error, detail, true))
                             }
                             Ok(Ok(v)) => parse_provided(&v, &asked).map_err(|d| fail("failed", "defaultView.provider_bad_answer", d, true)),
@@ -715,7 +805,10 @@ impl Store {
                     for id in asked {
                         // a provider that ran and failed is not asked again for a while
                         if keep {
-                            self.view_cache.put(key(&op, &t, id), Cached::Failed { state: st, error: error_id.clone(), module_error: module_error.clone() });
+                            self.view_cache.put(
+                                key(&op, &t, id),
+                                Cached::Failed { state: st, error: error_id.clone(), module_error: module_error.clone() },
+                            );
                         }
                         provided.insert((t.clone(), id), (None, state(st, false, Some(error_id.clone()), module_error.clone())));
                     }
@@ -728,18 +821,22 @@ impl Store {
     /// The icon of a type's default view: the aspect's icon for the type (or a supertype) when
     /// asked in an aspect that names one, else the one `iconRule` picks by the attribute's value,
     /// else the default icon of the declaring type's module.
-    fn icon_of(&self, aspect: Option<&str>, t: &str, owner: &str, dv: &i3cm_core::catalog::DefaultViewDef, attrs: &Map<String, Value>) -> String {
+    fn icon_of(
+        &self,
+        aspect: Option<&str>,
+        t: &str,
+        owner: &str,
+        dv: &i3cm_core::catalog::DefaultViewDef,
+        attrs: &Map<String, Value>,
+    ) -> String {
         let url = |module: &str, file: &str| format!("/v1/ui/modules/{module}/icons/{file}");
-        if let Some(a) = aspect.and_then(|a| self.model.aspect(a)) {
-            if let Some(f) = self.model.ancestors(t).iter().find_map(|x| a.icons.get(&x.name)) {
-                return url(Model::module_of(&a.name), f);
-            }
+        if let Some(a) = aspect.and_then(|a| self.model.aspect(a))
+            && let Some(f) = self.model.ancestors(t).iter().find_map(|x| a.icons.get(&x.name))
+        {
+            return url(Model::module_of(&a.name), f);
         }
-        let file = dv
-            .icon_rule
-            .as_ref()
-            .and_then(|r| attrs.get(&r.attr).and_then(Value::as_str).and_then(|v| r.map.get(v)))
-            .unwrap_or(&dv.icon);
+        let file =
+            dv.icon_rule.as_ref().and_then(|r| attrs.get(&r.attr).and_then(Value::as_str).and_then(|v| r.map.get(v))).unwrap_or(&dv.icon);
         url(Model::module_of(owner), file)
     }
 
@@ -799,7 +896,19 @@ mod tests {
 
     #[test]
     fn failures_age_sooner_than_answers_and_count_their_size() {
-        let k = CacheKey { tenant: Uuid::nil(), account: Uuid::nil(), seq: 1, rights: 0, hidden: false, requested: true, lang: "en".into(), aspect: None, op: "a:b".into(), type_name: "a:T".into(), id: Uuid::nil() };
+        let k = CacheKey {
+            tenant: Uuid::nil(),
+            account: Uuid::nil(),
+            seq: 1,
+            rights: 0,
+            hidden: false,
+            requested: true,
+            lang: "en".into(),
+            aspect: None,
+            op: "a:b".into(),
+            type_name: "a:T".into(),
+            id: Uuid::nil(),
+        };
         let f = Cached::Failed { state: "failed", error: "defaultView.provider_failed".into(), module_error: None };
         assert_eq!(f.age(), PROVIDER_FAILURE_AGE);
         let mut values = Map::new();

@@ -6,10 +6,15 @@
 //! * every row carries a validity range `valid_from`/`valid_to` (transaction marks).
 
 pub mod admin;
-pub mod backup;
 pub mod agents;
-pub mod blobs;
 pub mod aspect;
+pub mod backup;
+pub mod blobs;
+pub mod context;
+pub mod credentials;
+pub mod defaultview;
+pub mod development;
+pub mod drones;
 pub mod files;
 pub mod fs;
 pub mod generators;
@@ -18,22 +23,17 @@ pub mod installs;
 pub mod invitations;
 pub mod leases;
 pub mod module_agents;
-pub mod context;
-pub mod credentials;
-pub mod defaultview;
-pub mod development;
-pub mod drones;
 pub mod operator;
 pub mod order;
+pub mod pages;
 pub mod pane;
 pub mod park;
-pub mod pages;
-pub mod read;
-pub mod registry;
-pub mod rights;
 pub mod purge;
+pub mod read;
 pub mod redact;
+pub mod registry;
 pub mod restore;
+pub mod rights;
 pub mod rules_run;
 pub mod schema;
 pub mod schema_ensure;
@@ -46,13 +46,13 @@ pub mod tenant;
 pub mod tenant_settings;
 pub mod upgrade;
 pub mod uploads;
-pub mod write;
 pub mod wopi;
+pub mod write;
 
-use i3cm_core::i18n::I18n;
-use i3cm_core::{BaseError, Model, Result};
 use context::db;
 use deadpool_postgres::{Config, Pool, Runtime};
+use i3cm_core::i18n::I18n;
+use i3cm_core::{BaseError, Model, Result};
 use std::sync::Arc;
 use tokio_postgres::NoTls;
 
@@ -64,18 +64,37 @@ pub use order::{Op, Order, OrderResult};
 /// every write path of the base (single-operation shortcuts, files of aspects, tools) runs the same
 /// hooks as `POST /v1/orders`.
 pub trait OrderRunner: Send + Sync {
-    fn run<'a>(&'a self, store: &'a Store, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
+    fn run<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
 
     /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
     /// of its activation or sync, as the module's carrier. The session comes back still open; on
     /// an error it is aborted and the activation or sync fails as a whole.
     /// Run an order with the hooks of module code inside an already open session (which it
     /// commits or aborts).
-    fn run_in<'a>(&'a self, store: &'a Store, session: session::Session, ctx: &'a mut Ctx, order: &'a Order) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
+    fn run_in<'a>(
+        &'a self,
+        store: &'a Store,
+        session: session::Session,
+        ctx: &'a mut Ctx,
+        order: &'a Order,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
         Box::pin(store.execute_plain_in(session, ctx, order))
     }
 
-    fn lifecycle<'a>(&'a self, store: &'a Store, session: session::Session, tenant: uuid::Uuid, module: &'a str, on: &'a str, params: serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
+    fn lifecycle<'a>(
+        &'a self,
+        store: &'a Store,
+        session: session::Session,
+        tenant: uuid::Uuid,
+        module: &'a str,
+        on: &'a str,
+        params: serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
         let _ = (store, tenant, module, on, params);
         Box::pin(async move { Ok(session) })
     }
@@ -83,7 +102,14 @@ pub trait OrderRunner: Send + Sync {
     /// Run the view provider `op` (`ns:op`, a data source) of a default view in the caller's
     /// identity, read only, within `budget`; nothing it does is committed. The answer is the
     /// module's own JSON (checked by the caller).
-    fn provide_view<'a>(&'a self, store: &'a Store, ctx: &'a Ctx, op: &'a str, params: serde_json::Value, budget: std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>> {
+    fn provide_view<'a>(
+        &'a self,
+        store: &'a Store,
+        ctx: &'a Ctx,
+        op: &'a str,
+        params: serde_json::Value,
+        budget: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + 'a>> {
         let _ = (store, ctx, params, budget);
         Box::pin(async move { Err(BaseError::conflict("module.no_runtime", "no module code runs on this server").with("op", op)) })
     }
@@ -91,6 +117,10 @@ pub trait OrderRunner: Send + Sync {
 
 /// Seconds a request waits for a database connection before it fails.
 pub const POOL_WAIT_SECS: u64 = 30;
+
+/// Queue counts per (tenant, drone, filter) with the time they were taken.
+type QueueCache =
+    std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>;
 
 #[derive(Clone)]
 pub struct Store {
@@ -121,7 +151,7 @@ pub struct Store {
     /// Queue counts of the control panel per (tenant, drone, filter), kept for a short while.
     /// Installed workers as the runtime loaded them (for the control panel).
     pub(crate) workers_info: Arc<std::sync::RwLock<Vec<serde_json::Value>>>,
-    pub(crate) queue_cache: Arc<std::sync::Mutex<std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>>>,
+    pub(crate) queue_cache: Arc<std::sync::Mutex<QueueCache>>,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
@@ -198,7 +228,10 @@ impl Store {
             return;
         }
         let pool = self.pool.clone();
-        let mut tables: Vec<String> = ["object", "object_state", "object_type", "object_room", "room_anc", "object_change", "txn"].iter().map(|s| s.to_string()).collect();
+        let mut tables: Vec<String> = ["object", "object_state", "object_type", "object_room", "room_anc", "object_change", "txn"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         tables.extend(self.model.catalog.references.iter().map(schema::ref_table));
         tokio::spawn(async move {
             let Ok(c) = pool.get().await else { return };
@@ -212,18 +245,12 @@ impl Store {
     /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
     /// fixed offset such as `+01:00`); else UTC. The zone of the database session plays no part.
     pub fn zone_of(&self, ctx: &Ctx) -> Zone {
-        ctx.time_zone
-            .as_deref()
-            .and_then(Zone::parse)
-            .unwrap_or_else(|| self.default_zone())
+        ctx.time_zone.as_deref().and_then(Zone::parse).unwrap_or_else(|| self.default_zone())
     }
 
     /// The server's zone (`I3CM_TIMEZONE`, checked at start; UTC when unset).
     pub fn default_zone(&self) -> Zone {
-        self.zone
-            .read()
-            .map(|z| z.clone())
-            .unwrap_or(Zone::Offset(0))
+        self.zone.read().map(|z| z.clone()).unwrap_or(Zone::Offset(0))
     }
 
     /// Now, or the clock set for a test.
@@ -277,7 +304,8 @@ impl Store {
         // tenant's sync lock, the module's transaction, one for module code), and a reserve of
         // the pool stays for requests
         let slots = sync_gate::slots_for(pool_size, sync_gate::configured_parallel()?);
-        let lock_secs = std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
+        let lock_secs =
+            std::env::var("I3CM_MODULE_SYNC_LOCK_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(sync_gate::LOCK_TIMEOUT_SECS);
         let gate = Arc::new(sync_gate::SyncGate::new(&model, slots, lock_secs));
         let mut store = Store {
             pool,
@@ -316,10 +344,7 @@ impl Store {
         store.wasm_cache_key = store.instance_secret("wasm_cache").await?;
         store.upload_seed = store.instance_secret("upload_signing").await?;
         if let Zone::Named(n) = &zone {
-            store
-                .check_zone_known(n)
-                .await
-                .map_err(|e| e.with("setting", "I3CM_TIMEZONE"))?;
+            store.check_zone_known(n).await.map_err(|e| e.with("setting", "I3CM_TIMEZONE"))?;
         }
         *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
@@ -332,7 +357,9 @@ impl Store {
         let mut fresh = [0u8; 32];
         getrandom::fill(&mut fresh).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
         let c = self.client().await?;
-        c.execute("INSERT INTO instance_secret (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", &[&name, &fresh.as_slice()]).await.map_err(db)?;
+        c.execute("INSERT INTO instance_secret (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", &[&name, &fresh.as_slice()])
+            .await
+            .map_err(db)?;
         let v: Vec<u8> = c.query_one("SELECT value FROM instance_secret WHERE name=$1", &[&name]).await.map_err(db)?.get(0);
         v.try_into().map_err(|_| BaseError::internal("instance secret has the wrong length").with("name", name.to_string()))
     }
@@ -368,14 +395,8 @@ impl Store {
             return Err(bad());
         }
         let c = self.client().await?;
-        let known: bool = c
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
-                &[&name],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
+        let known: bool =
+            c.query_one("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)", &[&name]).await.map_err(db)?.get(0);
         if known { Ok(()) } else { Err(bad()) }
     }
 
@@ -399,7 +420,9 @@ impl Store {
                 continue;
             }
             let made = c
-                .batch_execute(&format!("CREATE UNIQUE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL"))
+                .batch_execute(&format!(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL"
+                ))
                 .await;
             if made.is_ok() {
                 continue;
@@ -412,10 +435,10 @@ impl Store {
                 tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), r#type = %ty, live = r.get::<_, i64>(1),
                     "two or more live configurations of one type in a tenant: one per tenant is not enforced for this type until all but one are deleted");
             }
-            if rows.is_empty() {
-                if let Err(e) = made {
-                    tracing::warn!(r#type = %ty, error = %e, "the index keeping one live configuration per tenant could not be made");
-                }
+            if rows.is_empty()
+                && let Err(e) = made
+            {
+                tracing::warn!(r#type = %ty, error = %e, "the index keeping one live configuration per tenant could not be made");
             }
         }
         Ok(())
@@ -513,7 +536,12 @@ impl Store {
         let tenants: Vec<uuid::Uuid> = {
             let c = self.client().await?;
             let union = TABLES.iter().map(|t| format!("SELECT tenant_id FROM {t} WHERE txn IS NULL")).collect::<Vec<_>>().join(" UNION ");
-            c.query(&format!("SELECT x.tenant_id FROM ({union}) x JOIN tenant t ON t.id=x.tenant_id"), &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+            c.query(&format!("SELECT x.tenant_id FROM ({union}) x JOIN tenant t ON t.id=x.tenant_id"), &[])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
         };
         let mut stamped = 0;
         for tenant in tenants {
@@ -522,7 +550,8 @@ impl Store {
             let tx = c.transaction().await.map_err(db)?;
             let txn = backup::kernel_txn(&*tx, tenant, None, "stamp").await?;
             for t in TABLES {
-                stamped += tx.execute(&format!("UPDATE {t} SET txn=$2 WHERE tenant_id=$1 AND txn IS NULL"), &[&tenant, &txn]).await.map_err(db)?;
+                stamped +=
+                    tx.execute(&format!("UPDATE {t} SET txn=$2 WHERE tenant_id=$1 AND txn IS NULL"), &[&tenant, &txn]).await.map_err(db)?;
             }
             tx.commit().await.map_err(db)?;
         }
@@ -623,7 +652,11 @@ impl Store {
                 Err(e) => tracing::warn!(token = %id, error_id = %e.error_id, "provisional token not acknowledged at sign-in"),
             }
             let c = self.client().await?;
-            let expires = c.query_one(&format!("SELECT expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2"), &[&tenant_id, &id]).await.map_err(db)?.get(0);
+            let expires = c
+                .query_one(&format!("SELECT expires_at FROM {TOKENS} t WHERE tenant_id=$1 AND id=$2"), &[&tenant_id, &id])
+                .await
+                .map_err(db)?
+                .get(0);
             return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
         }
         Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
@@ -645,7 +678,12 @@ impl Store {
     }
 
     /// Whether the account exists, is not deleted and not deactivated.
-    pub(crate) async fn account_active<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: uuid::Uuid, account: uuid::Uuid) -> Result<bool> {
+    pub(crate) async fn account_active<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: uuid::Uuid,
+        account: uuid::Uuid,
+    ) -> Result<bool> {
         let acc = schema::type_table(self.model.require_type("base:Account")?);
         Ok(c.query_opt(
             &format!(

@@ -29,12 +29,8 @@ jobs:
       kind: rust-workspace
       public: true
       tag-runner: github
-      rust-toolchain: stable
+      rust-toolchain: "1.99.1"            # pinned: clippy runs with -D warnings, bump on purpose
       rust-targets: wasm32-wasip2           # the module tests build wasm components, i3cm-text is one
-      # the code base is not rustfmt-formatted yet; switched on with one formatting commit
-      fmt: false
-      # clippy reports without failing until one cleanup commit; then back to -D warnings
-      clippy-args: "--workspace --all-targets"
       typecat: true
       lint-command: node tools/doccheck.mjs && node --test ui/test/*.test.mjs
       version-package: i3cm-server

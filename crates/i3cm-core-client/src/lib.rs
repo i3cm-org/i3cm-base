@@ -26,7 +26,7 @@
 // The closures hand back `ureq::Error`, which is large; it is ureq's type.
 #![allow(clippy::result_large_err)]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -132,7 +132,15 @@ impl std::error::Error for Error {}
 /// Refusals that say nothing about the item but about the drone's account or
 /// setup; the core sends `rights.denied` as 404. `mail.kernel_too_old`: the
 /// core cannot let mail take the drone's upload (cores before 0.11.1).
-pub const STOP_IDS: &[&str] = &["rights.denied", "module.inactive", "module.unknown_operation", "auth.invalid_token", "auth.expired_token", "auth.revoked_token", "mail.kernel_too_old"];
+pub const STOP_IDS: &[&str] = &[
+    "rights.denied",
+    "module.inactive",
+    "module.unknown_operation",
+    "auth.invalid_token",
+    "auth.expired_token",
+    "auth.revoked_token",
+    "mail.kernel_too_old",
+];
 
 /// Classifies an HTTP error answer. Module errors come as 400 with an
 /// `error_id`, flat or under `error`; the class follows the id first.
@@ -146,7 +154,12 @@ pub fn classify(status: u16, body: &str) -> Error {
     if hint.is_empty() {
         hint = err.pointer("/params/hint").and_then(|x| x.as_str()).unwrap_or("").to_string();
     }
-    if ["server.busy", "order.retry", "tenant.busy", "tenant.syncing", "upload.too_many", "upload.staging_full", "ticket.too_many"].contains(&error_id.as_str()) || status >= 500 || status == 408 || status == 429 {
+    if ["server.busy", "order.retry", "tenant.busy", "tenant.syncing", "upload.too_many", "upload.staging_full", "ticket.too_many"]
+        .contains(&error_id.as_str())
+        || status >= 500
+        || status == 408
+        || status == 429
+    {
         return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
     }
     if status == 401 || status == 403 || STOP_IDS.contains(&error_id.as_str()) {
@@ -162,7 +175,10 @@ pub fn classify(status: u16, body: &str) -> Error {
 pub fn stops_all(e: &Error) -> bool {
     match e {
         Error::Auth { status, error_id, .. } => {
-            *status == 401 || error_id.starts_with("auth.") || ["module.inactive", "module.unknown_operation", "mail.kernel_too_old", "upload.kernel_too_old", "upload.bad_address"].contains(&error_id.as_str())
+            *status == 401
+                || error_id.starts_with("auth.")
+                || ["module.inactive", "module.unknown_operation", "mail.kernel_too_old", "upload.kernel_too_old", "upload.bad_address"]
+                    .contains(&error_id.as_str())
         }
         _ => false,
     }
@@ -345,7 +361,13 @@ impl StateLock {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let p = state.with_extension("lock");
-        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&p).map_err(|e| format!("lock {}: {e}", p.display()))?;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&p)
+            .map_err(|e| format!("lock {}: {e}", p.display()))?;
         // SAFETY: flock on a file descriptor we own.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!("another importer works on {} (lock {})", state.display(), p.display()));
@@ -411,7 +433,8 @@ impl fmt::Debug for Secret {
 pub fn load_secrets(path: &Path) -> Result<std::collections::BTreeMap<String, Secret>, String> {
     check_private(path).map_err(|e| e.to_string())?;
     let m: std::collections::BTreeMap<String, Secret> =
-        serde_json::from_slice(&std::fs::read(path).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
+        serde_json::from_slice(&std::fs::read(path).map_err(|_| "secrets unreadable".to_string())?)
+            .map_err(|_| "secrets malformed".to_string())?;
     Ok(m)
 }
 
@@ -424,17 +447,30 @@ pub fn load_secrets(path: &Path) -> Result<std::collections::BTreeMap<String, Se
 /// mailbox could point it at a host of their own; an unbound password then
 /// draws a warning (once per reference and host in a process), or is
 /// refused with `I3CM_BOUND_SECRETS_ONLY` set (any value but empty or `0`).
-pub fn password_for(secrets: &std::collections::BTreeMap<String, Secret>, reference: &str, host: &str, host_from_core: bool) -> Result<String, String> {
+pub fn password_for(
+    secrets: &std::collections::BTreeMap<String, Secret>,
+    reference: &str,
+    host: &str,
+    host_from_core: bool,
+) -> Result<String, String> {
     match secrets.get(reference) {
         None => Err(format!("credential {reference:?} not usable for host {host:?}")),
-        Some(Secret::Plain(_)) if host_from_core && std::env::var_os("I3CM_BOUND_SECRETS_ONLY").is_some_and(|v| !v.is_empty() && v != "0") => {
+        Some(Secret::Plain(_))
+            if host_from_core && std::env::var_os("I3CM_BOUND_SECRETS_ONLY").is_some_and(|v| !v.is_empty() && v != "0") =>
+        {
             Err(format!("credential {reference:?} not usable for host {host:?}"))
         }
         Some(Secret::Plain(p)) => {
             static WARNED: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> = std::sync::Mutex::new(None);
-            let first = host_from_core && WARNED.lock().map(|mut w| w.get_or_insert_with(Default::default).insert((reference.to_string(), host.to_string()))).unwrap_or(true);
+            let first = host_from_core
+                && WARNED
+                    .lock()
+                    .map(|mut w| w.get_or_insert_with(Default::default).insert((reference.to_string(), host.to_string())))
+                    .unwrap_or(true);
             if first {
-                eprintln!("warning: credential {reference:?} is not bound to a host and goes to {host:?}, which the core names; bind it ({{\"password\", \"hosts\"}})");
+                eprintln!(
+                    "warning: credential {reference:?} is not bound to a host and goes to {host:?}, which the core names; bind it ({{\"password\", \"hosts\"}})"
+                );
             }
             Ok(p.clone())
         }
@@ -500,7 +536,11 @@ impl Client {
         Client {
             base: base.trim_end_matches('/').to_string(),
             token: Arc::new(RwLock::new(Bearer { cur: token.trim().to_string(), generation: 0, previous: None, refused: None })),
-            agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(600)).redirects(0).build(),
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(600))
+                .redirects(0)
+                .build(),
             backoff: Duration::from_secs(2),
             part_size: PART_SIZE,
             single_limit: SINGLE_LIMIT,
@@ -642,7 +682,9 @@ impl Client {
     }
 
     fn req(&self, method: &str, path: &str) -> ureq::Request {
-        self.agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token.read().unwrap_or_else(|p| p.into_inner()).cur))
+        self.agent
+            .request(method, &self.url(path))
+            .set("Authorization", &format!("Bearer {}", self.token.read().unwrap_or_else(|p| p.into_inner()).cur))
     }
 
     /// Pause before retry `attempt`: `backoff * 2^attempt`, or the server's
@@ -680,7 +722,8 @@ impl Client {
                     let status = resp.status();
                     let replay = resp.header("Idempotent-Replay").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false);
                     let text = resp.into_string().map_err(|e| Error::Infra(format!("read answer: {e}")))?;
-                    let body = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+                    let body =
+                        if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
                     return Ok(Reply { status, body, replay });
                 }
                 Err(ureq::Error::Status(code, resp)) => {
@@ -689,7 +732,9 @@ impl Client {
                     // A request that must not run twice is repeated only when
                     // the core itself said it did not take it; a bare 5xx or a
                     // proxy's 502/504 may come after the core wrote.
-                    let core_said_no = ["server.busy", "upload.too_many", "tenant.busy", "tenant.syncing", "order.retry"].iter().any(|id| matches!(&e, Error::Infra(m) if m.contains(id)));
+                    let core_said_no = ["server.busy", "upload.too_many", "tenant.busy", "tenant.syncing", "order.retry"]
+                        .iter()
+                        .any(|id| matches!(&e, Error::Infra(m) if m.contains(id)));
                     match &e {
                         _ if is_lasting(&e) => return Err(e),
                         Error::Infra(_) if !repeatable && !core_said_no => return Err(e),
@@ -770,7 +815,8 @@ impl Client {
         if s("url").is_empty() {
             return Err(Error::Infra("upload token: no address in answer".into()));
         }
-        let path = upload_path(&s("url")).ok_or_else(|| stop("upload.bad_address", format!("upload address {:?} is not /upload/<tenant>", s("url"))))?;
+        let path = upload_path(&s("url"))
+            .ok_or_else(|| stop("upload.bad_address", format!("upload address {:?} is not /upload/<tenant>", s("url"))))?;
         let token = s("token");
         if token.is_empty() {
             return Err(Error::Infra("upload token: no token in answer".into()));
@@ -809,7 +855,15 @@ impl Client {
     /// so the caller can keep it for a resume. `filename` goes in
     /// `X-Filename` (UTF-8, percent-encoded), `media_type` in the address (both optional; the
     /// operation that consumes the ticket may name them as well).
-    pub fn upload(&self, path: &Path, sha256: &str, media_type: Option<&str>, filename: Option<&str>, resume: Option<&str>, on_open: &mut dyn FnMut(&str)) -> Result<Uploaded, Error> {
+    pub fn upload(
+        &self,
+        path: &Path,
+        sha256: &str,
+        media_type: Option<&str>,
+        filename: Option<&str>,
+        resume: Option<&str>,
+        on_open: &mut dyn FnMut(&str),
+    ) -> Result<Uploaded, Error> {
         let size = std::fs::metadata(path).map_err(|e| Error::Infra(format!("{}: {e}", path.display())))?.len();
         let meta = |mut r: ureq::Request| {
             if let Some(f) = filename.filter(|f| !f.is_empty()) {
@@ -873,7 +927,16 @@ impl Client {
 
     /// Sends the parts a session lacks and completes it.
     #[allow(clippy::too_many_arguments)]
-    fn send_session(&self, path: &Path, session: &str, have: &[u64], part: u64, parts: u64, complete: &Value, meta: &dyn Fn(ureq::Request) -> ureq::Request) -> Result<Reply, Error> {
+    fn send_session(
+        &self,
+        path: &Path,
+        session: &str,
+        have: &[u64],
+        part: u64,
+        parts: u64,
+        complete: &Value,
+        meta: &dyn Fn(ureq::Request) -> ureq::Request,
+    ) -> Result<Reply, Error> {
         let mut f = std::fs::File::open(path).map_err(|e| Error::Infra(e.to_string()))?;
         let mut buf = Vec::with_capacity(part as usize);
         for n in 1..=parts {
@@ -891,7 +954,12 @@ impl Client {
         self.with_upload_token(|t| self.retrying(false, || meta(self.up_req("POST", t, &p)).send_json(complete.clone())))
     }
 
-    fn open_session(&self, media_type: Option<&str>, meta: &dyn Fn(ureq::Request) -> ureq::Request, on_open: &mut dyn FnMut(&str)) -> Result<(String, Vec<u64>), Error> {
+    fn open_session(
+        &self,
+        media_type: Option<&str>,
+        meta: &dyn Fn(ureq::Request) -> ureq::Request,
+        on_open: &mut dyn FnMut(&str),
+    ) -> Result<(String, Vec<u64>), Error> {
         let body = match media_type {
             Some(m) => json!({"mediaType": m}),
             None => json!({}),
@@ -934,7 +1002,9 @@ impl Client {
                 self.pause(attempt, hint.take());
             }
             match self.req("GET", path).call() {
-                Ok(resp) if (300..400).contains(&resp.status()) => return Err(Error::Infra(format!("HTTP {} redirect not followed", resp.status()))),
+                Ok(resp) if (300..400).contains(&resp.status()) => {
+                    return Err(Error::Infra(format!("HTTP {} redirect not followed", resp.status())));
+                }
                 Ok(resp) => {
                     return std::io::copy(&mut resp.into_reader(), out).map_err(|e| Error::Infra(format!("download: {e}")));
                 }
@@ -968,7 +1038,9 @@ impl Client {
                 self.pause(attempt, hint.take());
             }
             match self.req("GET", &path).call() {
-                Ok(resp) if (300..400).contains(&resp.status()) => return Err(Error::Infra(format!("HTTP {} redirect not followed", resp.status()))),
+                Ok(resp) if (300..400).contains(&resp.status()) => {
+                    return Err(Error::Infra(format!("HTTP {} redirect not followed", resp.status())));
+                }
                 Ok(resp) => {
                     let signature = resp.header("I3cm-Signature").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let version = resp.header("I3cm-Worker-Version").map(String::from);
@@ -1051,7 +1123,11 @@ impl Client {
 }
 
 fn uploaded_of(body: &Value, sha256: &str, size: u64) -> Result<Uploaded, Error> {
-    let ticket = body.get("ticket").and_then(|x| x.as_str()).filter(|t| !t.is_empty()).ok_or_else(|| Error::Infra("upload: no ticket in answer".into()))?;
+    let ticket = body
+        .get("ticket")
+        .and_then(|x| x.as_str())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::Infra("upload: no ticket in answer".into()))?;
     let got = body.get("sha256").and_then(|x| x.as_str()).unwrap_or(sha256);
     let got_size = body.get("size").and_then(|x| x.as_u64()).unwrap_or(size);
     if (!sha256.is_empty() && got != sha256) || (size > 0 && got_size != size) {
@@ -1069,7 +1145,8 @@ fn uploaded_of(body: &Value, sha256: &str, size: u64) -> Result<Uploaded, Error>
 /// A refusal that says the session is over (unknown, expired, finished):
 /// ids as the core uses them for uploads, or 404/410.
 fn session_gone(e: &Error) -> bool {
-    matches!(e, Error::Refused { status: 404 | 410, .. }) || ["upload.session_not_found", "upload.not_found", "upload.expired", "upload.consumed"].contains(&e.error_id())
+    matches!(e, Error::Refused { status: 404 | 410, .. })
+        || ["upload.session_not_found", "upload.not_found", "upload.expired", "upload.consumed"].contains(&e.error_id())
 }
 
 /// Part numbers of a session whose size fits parts of `part` bytes of a file of `size` bytes in
@@ -1108,7 +1185,14 @@ fn upload_path(url: &str) -> Option<String> {
 /// fractions ignored); `None` for anything else.
 fn unix_of(t: &str) -> Option<u64> {
     let b = t.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !(t.ends_with('Z') || t.ends_with("+00:00")) {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !(t.ends_with('Z') || t.ends_with("+00:00"))
+    {
         return None;
     }
     let n = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
@@ -1143,7 +1227,11 @@ fn granted_of(body: &Value) -> Vec<Granted> {
     let s = |v: &Value, ks: &[&str]| ks.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str())).filter(|x| !x.is_empty()).map(String::from);
     let lock = s(body, &["lock", "lockId"]);
     let expires = s(body, &["expires", "expiresAt"]).unwrap_or_default();
-    let list = body.as_array().or_else(|| ["objects", "items", "locks"].iter().find_map(|k| body.get(*k).and_then(|v| v.as_array()))).cloned().unwrap_or_default();
+    let list = body
+        .as_array()
+        .or_else(|| ["objects", "items", "locks"].iter().find_map(|k| body.get(*k).and_then(|v| v.as_array())))
+        .cloned()
+        .unwrap_or_default();
     list.iter()
         .filter_map(|g| {
             let (object, own_lock, own_exp) = match g.as_str() {
@@ -1161,7 +1249,13 @@ fn events_of(body: &Value) -> Events {
     let list = body.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let events = list
         .iter()
-        .filter_map(|e| Some(Event { seq: text(e.get("seq")).unwrap_or_default(), object: text(e.get("id"))?, kind: text(e.get("kind")).unwrap_or_default() }))
+        .filter_map(|e| {
+            Some(Event {
+                seq: text(e.get("seq")).unwrap_or_default(),
+                object: text(e.get("id"))?,
+                kind: text(e.get("kind")).unwrap_or_default(),
+            })
+        })
         .collect();
     Events { events, next: text(body.get("next")) }
 }
@@ -1179,8 +1273,12 @@ mod tests {
 
     #[test]
     fn classify_follows_error_id_first() {
-        assert!(matches!(classify(400, r#"{"error_id":"mail.duplicate","params":{"existing":"m1"}}"#), Error::Refused { error_id, .. } if error_id == "mail.duplicate"));
-        assert!(matches!(classify(409, r#"{"error":{"error_id":"lock.held"}}"#), Error::Refused { error_id, .. } if error_id == "lock.held"));
+        assert!(
+            matches!(classify(400, r#"{"error_id":"mail.duplicate","params":{"existing":"m1"}}"#), Error::Refused { error_id, .. } if error_id == "mail.duplicate")
+        );
+        assert!(
+            matches!(classify(409, r#"{"error":{"error_id":"lock.held"}}"#), Error::Refused { error_id, .. } if error_id == "lock.held")
+        );
         assert!(matches!(classify(503, r#"{"error_id":"server.busy"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"order.retry"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"tenant.busy"}"#), Error::Infra(_)));
@@ -1188,7 +1286,11 @@ mod tests {
         assert!(matches!(classify(503, r#"{"error_id":"tenant.syncing"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"upload.too_many","params":{"limit":"8"}}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"upload.staging_full"}"#), Error::Infra(_)));
-        for (st, b) in [(401, r#"{"error_id":"auth.invalid_token"}"#), (400, r#"{"error_id":"module.inactive"}"#), (400, r#"{"error_id":"mail.kernel_too_old"}"#)] {
+        for (st, b) in [
+            (401, r#"{"error_id":"auth.invalid_token"}"#),
+            (400, r#"{"error_id":"module.inactive"}"#),
+            (400, r#"{"error_id":"mail.kernel_too_old"}"#),
+        ] {
             assert!(stops_all(&classify(st, b)) && !is_denied(&classify(st, b)), "{st} {b}");
         }
         for (st, b) in [(404, r#"{"error_id":"rights.denied"}"#), (403, "")] {
@@ -1270,7 +1372,8 @@ mod tests {
 
     #[test]
     fn a_bound_password_goes_only_to_its_hosts() {
-        let s: std::collections::BTreeMap<String, Secret> = serde_json::from_str(r#"{"a": "pa", "b": {"password": "pb", "hosts": ["imap.example.org"]}}"#).unwrap();
+        let s: std::collections::BTreeMap<String, Secret> =
+            serde_json::from_str(r#"{"a": "pa", "b": {"password": "pb", "hosts": ["imap.example.org"]}}"#).unwrap();
         assert_eq!(password_for(&s, "a", "anywhere", true).unwrap(), "pa");
         assert_eq!(password_for(&s, "b", "IMAP.example.org", true).unwrap(), "pb");
         let e = password_for(&s, "b", "evil.example", true).unwrap_err();
@@ -1568,7 +1671,12 @@ mod tests {
     fn events_long_poll() {
         let m = Mock::start();
         let c = client(&m);
-        m.answer("GET /v1/filters/dms:needsMdOcr/events", 200, r#"{"events":[{"seq":41,"kind":"enter","id":"o1","filter":"dms:needsMdOcr"}],"next":42}"#, false);
+        m.answer(
+            "GET /v1/filters/dms:needsMdOcr/events",
+            200,
+            r#"{"events":[{"seq":41,"kind":"enter","id":"o1","filter":"dms:needsMdOcr"}],"next":42}"#,
+            false,
+        );
         let e = c.wait_events("@dms:needsMdOcr", Some("40"), 90).unwrap();
         assert_eq!(e.next.as_deref(), Some("42"));
         assert_eq!((e.events[0].seq.as_str(), e.events[0].object.as_str(), e.events[0].kind.as_str()), ("41", "o1", "enter"));
@@ -1639,7 +1747,12 @@ mod tests {
     fn bearer_refusals_are_told_apart() {
         assert!(is_bearer_refused(&classify(401, r#"{"error_id":"auth.expired_token"}"#)));
         assert!(is_bearer_refused(&classify(401, r#"{"error_id":"auth.revoked_token"}"#)));
-        for (st, b) in [(401, r#"{"error_id":"auth.invalid_token"}"#), (401, r#"{"error_id":"upload.token_expired"}"#), (401, r#"{"error_id":"upload.wrong_tenant"}"#), (403, r#"{"error_id":"auth.expired_token"}"#)] {
+        for (st, b) in [
+            (401, r#"{"error_id":"auth.invalid_token"}"#),
+            (401, r#"{"error_id":"upload.token_expired"}"#),
+            (401, r#"{"error_id":"upload.wrong_tenant"}"#),
+            (403, r#"{"error_id":"auth.expired_token"}"#),
+        ] {
             assert!(!is_bearer_refused(&classify(st, b)), "{st} {b}");
         }
         assert!(STOP_IDS.contains(&"auth.expired_token") && !STOP_IDS.contains(&"auth.expired"));
@@ -1658,7 +1771,10 @@ mod tests {
         assert!(matches!(&e, Error::Refused { status: 409, params, .. } if params["id"] == "o1"));
         assert!(!stops_all(&e));
         let texts = serde_json::json!({"id": "o1", "outcome": "ok", "md": "x"});
-        assert!(c.module_op("dms", "render", &texts, "k2", None).is_err_and(|e| e.error_id() == "route.not_found"), "texts pass the frozen check");
+        assert!(
+            c.module_op("dms", "render", &texts, "k2", None).is_err_and(|e| e.error_id() == "route.not_found"),
+            "texts pass the frozen check"
+        );
         assert_eq!(c.module_op("dms", "unpack", &serde_json::json!({"id": "o1"}), "k3", None).unwrap_err().error_id(), "object.frozen");
         m.unfreeze("o1");
         assert_eq!(c.get("/v1/objects/o1").unwrap().body["frozen"], false);
@@ -1812,7 +1928,12 @@ mod tests {
         for id in ["auth.invalid_token", "auth.revoked_token", "auth.expired_token"] {
             assert!(is_token_refusal(&classify(401, &format!(r#"{{"error_id":"{id}"}}"#))), "{id}");
         }
-        for (st, b) in [(401, r#"{"error_id":"auth.account_inactive"}"#), (401, r#"{"error_id":"auth.unused_token"}"#), (401, "{}"), (403, r#"{"error_id":"auth.invalid_token"}"#)] {
+        for (st, b) in [
+            (401, r#"{"error_id":"auth.account_inactive"}"#),
+            (401, r#"{"error_id":"auth.unused_token"}"#),
+            (401, "{}"),
+            (403, r#"{"error_id":"auth.invalid_token"}"#),
+        ] {
             assert!(!is_token_refusal(&classify(st, b)), "{st} {b}");
         }
     }

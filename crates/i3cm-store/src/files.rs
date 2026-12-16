@@ -106,7 +106,8 @@ impl FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) => {
                 let tmp = self.tmp();
-                let res = std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res =
+                    std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -119,7 +120,13 @@ impl FileStore {
     /// checking both while copying: written to a temporary file, hashed in the same pass, put in
     /// place only when it matches. The outer error is a fault of the data directory; the inner
     /// one names what is wrong with the source (`missing`, `unreadable`, `size`, `hash`).
-    pub fn copy_tenant_checked(&self, src: &Path, tenant: uuid::Uuid, sha: &str, size: i64) -> Result<std::result::Result<(), &'static str>> {
+    pub fn copy_tenant_checked(
+        &self,
+        src: &Path,
+        tenant: uuid::Uuid,
+        sha: &str,
+        size: i64,
+    ) -> Result<std::result::Result<(), &'static str>> {
         use std::io::{Read, Write};
         let dst = self.tenant_blob_path(tenant, sha, size);
         if dst.is_file() {
@@ -188,7 +195,9 @@ impl FileStore {
             let mut size: u64 = 0;
             let mut buf = vec![0u8; 1 << 20];
             for n in 1..=count {
-                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string()))?;
+                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| {
+                    BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string())
+                })?;
                 loop {
                     let k = f.read(&mut buf).await.map_err(|e| io("read part", e))?;
                     if k == 0 {
@@ -317,7 +326,9 @@ impl FileStore {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(BaseError::invalid("upload.interrupted", "the body ended before it was complete").hint("send the same part again").with("detail", e.to_string()));
+                    return Err(BaseError::invalid("upload.interrupted", "the body ended before it was complete")
+                        .hint("send the same part again")
+                        .with("detail", e.to_string()));
                 }
             };
             size += chunk.len() as u64;
@@ -449,7 +460,8 @@ impl FileStore {
             Err(_) => {
                 // other file system: copy, then rename into place
                 let tmp = self.tmp();
-                let res = std::fs::copy(&src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res =
+                    std::fs::copy(&src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -484,7 +496,13 @@ impl FileStore {
     pub fn clean_tmp(&self) {
         if let Ok(d) = std::fs::read_dir(self.root.join("tmp")) {
             for e in d.filter_map(|e| e.ok()) {
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 3600).unwrap_or(false);
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|a| a.as_secs() > 3600)
+                    .unwrap_or(false);
                 if old {
                     let _ = std::fs::remove_file(e.path());
                 }

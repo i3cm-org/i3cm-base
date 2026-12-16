@@ -1,6 +1,6 @@
 //! The engine: runs a call against a tree (the server's view of the data) and produces records.
 
-use crate::{glob, join, parse, Call, Entry, FindTest, Rec, Response, Tool, TooLarge};
+use crate::{Call, Entry, FindTest, Rec, Response, TooLarge, Tool, glob, join, parse};
 use regex::bytes::Regex;
 use std::collections::HashSet;
 use std::future::Future;
@@ -76,11 +76,7 @@ struct Run<'a> {
 }
 
 fn child_display(parent: &str, name: &str) -> String {
-    if parent.ends_with('/') {
-        format!("{parent}{name}")
-    } else {
-        format!("{parent}/{name}")
-    }
+    if parent.ends_with('/') { format!("{parent}{name}") } else { format!("{parent}/{name}") }
 }
 
 fn basename(p: &str) -> String {
@@ -101,7 +97,17 @@ pub fn run<'a>(tree: &'a dyn Tree, call: &'a Call) -> Fut<'a, Response> {
 /// (`too_large`) instead of carrying a partial result.
 pub fn run_limited<'a>(tree: &'a dyn Tree, call: &'a Call, limits: Limits) -> Fut<'a, Response> {
     Box::pin(async move {
-        let mut r = Run { tree, call, out: vec![], status: 0, limits, started: std::time::Instant::now(), nodes: 0, too_large: None, prefilter: None };
+        let mut r = Run {
+            tree,
+            call,
+            out: vec![],
+            status: 0,
+            limits,
+            started: std::time::Instant::now(),
+            nodes: 0,
+            too_large: None,
+            prefilter: None,
+        };
         match call.tool {
             Tool::Ls => r.ls().await,
             Tool::Cat | Tool::Head | Tool::Tail => r.bytes().await,
@@ -112,7 +118,8 @@ pub fn run_limited<'a>(tree: &'a dyn Tree, call: &'a Call, limits: Limits) -> Fu
             Tool::Tree => r.tree().await,
             Tool::Sed => r.sed().await,
         }
-        let too_large = r.too_large.map(|l| TooLarge { limit: l.to_string(), max_nodes: limits.max_nodes, max_seconds: limits.max_time.as_secs() });
+        let too_large =
+            r.too_large.map(|l| TooLarge { limit: l.to_string(), max_nodes: limits.max_nodes, max_seconds: limits.max_time.as_secs() });
         if too_large.is_some() {
             // no partial answer
             return Response { status: 2, records: vec![], too_large, prefilter: None };
@@ -271,7 +278,16 @@ impl<'a> Run<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ls_dir<'b>(&'b mut self, n: &'b Node, disp: &'b str, header: bool, long: bool, all: bool, recursive: bool, anc: &'b mut Vec<String>) -> Fut<'b, ()>
+    fn ls_dir<'b>(
+        &'b mut self,
+        n: &'b Node,
+        disp: &'b str,
+        header: bool,
+        long: bool,
+        all: bool,
+        recursive: bool,
+        anc: &'b mut Vec<String>,
+    ) -> Fut<'b, ()>
     where
         'a: 'b,
     {
@@ -355,7 +371,12 @@ impl<'a> Run<'a> {
         }
         if self.call.req.paths.len() > 1 {
             let _ = n_files;
-            self.out.push(Rec::Counts { path: Some("total".into()), lines: l.then_some(total.0), words: w.then_some(total.1), bytes: c.then_some(total.2) });
+            self.out.push(Rec::Counts {
+                path: Some("total".into()),
+                lines: l.then_some(total.0),
+                words: w.then_some(total.1),
+                bytes: c.then_some(total.2),
+            });
         }
     }
 
@@ -412,7 +433,15 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn grep_dir<'b>(&'b mut self, n: &'b Node, disp: &'b str, re: &'b Regex, with_name: bool, cand: &'b Option<HashSet<String>>, anc: &'b mut Vec<String>) -> Fut<'b, bool>
+    fn grep_dir<'b>(
+        &'b mut self,
+        n: &'b Node,
+        disp: &'b str,
+        re: &'b Regex,
+        with_name: bool,
+        cand: &'b Option<HashSet<String>>,
+        anc: &'b mut Vec<String>,
+    ) -> Fut<'b, bool>
     where
         'a: 'b,
     {
@@ -431,9 +460,10 @@ impl<'a> Run<'a> {
                     any |= self.grep_dir(c, &cd, re, with_name, cand, anc).await;
                 } else if c.grep {
                     if let (Some(set), Some(k)) = (cand, &c.key)
-                        && !set.contains(k) {
-                            continue;
-                        }
+                        && !set.contains(k)
+                    {
+                        continue;
+                    }
                     if let Some(data) = self.read(c, &cd).await {
                         any |= self.grep_data(&data, &cd, re, with_name);
                     }
@@ -464,7 +494,11 @@ impl<'a> Run<'a> {
             if !hit {
                 if context && pending_after > 0 && !binary && !o.files_with_matches && !o.count {
                     pending_after -= 1;
-                    self.out.push(Rec::Context { path: with_name.then(|| disp.to_string()), line: o.line_number.then_some(i as u64 + 1), text: String::from_utf8_lossy(l).into_owned() });
+                    self.out.push(Rec::Context {
+                        path: with_name.then(|| disp.to_string()),
+                        line: o.line_number.then_some(i as u64 + 1),
+                        text: String::from_utf8_lossy(l).into_owned(),
+                    });
                     last_out = Some(i);
                 }
                 continue;
@@ -480,19 +514,28 @@ impl<'a> Run<'a> {
             if context {
                 let from = i.saturating_sub(before).max(last_out.map(|x| x + 1).unwrap_or(0));
                 if let Some(lo) = last_out
-                    && from > lo + 1 {
-                        self.out.push(Rec::Separator);
-                    }
+                    && from > lo + 1
+                {
+                    self.out.push(Rec::Separator);
+                }
                 if last_out.is_none() && self.out.iter().any(|r| matches!(r, Rec::Match { .. } | Rec::Context { .. })) {
                     self.out.push(Rec::Separator);
                 }
                 for (j, cl) in lines.iter().enumerate().take(i).skip(from) {
-                    self.out.push(Rec::Context { path: with_name.then(|| disp.to_string()), line: o.line_number.then_some(j as u64 + 1), text: String::from_utf8_lossy(cl).into_owned() });
+                    self.out.push(Rec::Context {
+                        path: with_name.then(|| disp.to_string()),
+                        line: o.line_number.then_some(j as u64 + 1),
+                        text: String::from_utf8_lossy(cl).into_owned(),
+                    });
                 }
                 pending_after = after;
                 last_out = Some(i);
             }
-            self.out.push(Rec::Match { path: with_name.then(|| disp.to_string()), line: o.line_number.then_some(i as u64 + 1), text: String::from_utf8_lossy(l).into_owned() });
+            self.out.push(Rec::Match {
+                path: with_name.then(|| disp.to_string()),
+                line: o.line_number.then_some(i as u64 + 1),
+                text: String::from_utf8_lossy(l).into_owned(),
+            });
         }
         if o.files_with_matches {
             if count > 0 {
@@ -519,7 +562,16 @@ impl<'a> Run<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tree_dir<'b>(&'b mut self, n: &'b Node, disp: &'b str, prefix: String, depth: u32, dirs: &'b mut u64, files: &'b mut u64, anc: &'b mut Vec<String>) -> Fut<'b, ()>
+    fn tree_dir<'b>(
+        &'b mut self,
+        n: &'b Node,
+        disp: &'b str,
+        prefix: String,
+        depth: u32,
+        dirs: &'b mut u64,
+        files: &'b mut u64,
+        anc: &'b mut Vec<String>,
+    ) -> Fut<'b, ()>
     where
         'a: 'b,
     {
@@ -529,7 +581,8 @@ impl<'a> Run<'a> {
                 return;
             }
             let Some(list) = self.list(n, disp).await else { return };
-            let mut list: Vec<Node> = list.into_iter().filter(|c| (o.all || !c.entry.name.starts_with('.')) && (!o.dirs_only || c.entry.dir)).collect();
+            let mut list: Vec<Node> =
+                list.into_iter().filter(|c| (o.all || !c.entry.name.starts_with('.')) && (!o.dirs_only || c.entry.dir)).collect();
             list.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
             if let Some(k) = &n.key {
                 anc.push(k.clone());
@@ -537,7 +590,11 @@ impl<'a> Run<'a> {
             let count = list.len();
             for (i, c) in list.iter().enumerate() {
                 let last = i + 1 == count;
-                self.out.push(Rec::TreeLine { prefix: format!("{prefix}{}", if last { "└── " } else { "├── " }), name: c.entry.name.clone(), dir: c.entry.dir });
+                self.out.push(Rec::TreeLine {
+                    prefix: format!("{prefix}{}", if last { "└── " } else { "├── " }),
+                    name: c.entry.name.clone(),
+                    dir: c.entry.dir,
+                });
                 if c.entry.dir {
                     *dirs += 1;
                     if c.key.as_ref().map(|k| anc.contains(k)).unwrap_or(false) {
@@ -628,9 +685,17 @@ impl<'a> Run<'a> {
             match parse(&argv) {
                 Ok(mut sub) => {
                     sub.req.cwd = self.call.req.cwd.clone();
-                    sub.req.display = sub.req.paths.iter().map(|p| found.iter().find(|f| &f.1 == p).map(|f| f.0.clone()).unwrap_or_else(|| p.clone())).collect();
+                    sub.req.display = sub
+                        .req
+                        .paths
+                        .iter()
+                        .map(|p| found.iter().find(|f| &f.1 == p).map(|f| f.0.clone()).unwrap_or_else(|| p.clone()))
+                        .collect();
                     // the sub-call shares what is left of this call's limits
-                    let left = Limits { max_nodes: self.limits.max_nodes.saturating_sub(self.nodes), max_time: self.limits.max_time.saturating_sub(self.started.elapsed()) };
+                    let left = Limits {
+                        max_nodes: self.limits.max_nodes.saturating_sub(self.nodes),
+                        max_time: self.limits.max_time.saturating_sub(self.started.elapsed()),
+                    };
                     let res = run_limited(self.tree, &sub, left).await;
                     if res.too_large.is_some() {
                         self.too_large = Some(if res.too_large.as_ref().is_some_and(|t| t.limit == "time") { "time" } else { "nodes" });
@@ -659,7 +724,15 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn visit<'b>(&'b mut self, n: &'b Node, disp: &'b str, name: &'b str, depth: u32, found: &'b mut Vec<(String, String)>, anc: &'b mut Vec<String>) -> Fut<'b, ()>
+    fn visit<'b>(
+        &'b mut self,
+        n: &'b Node,
+        disp: &'b str,
+        name: &'b str,
+        depth: u32,
+        found: &'b mut Vec<(String, String)>,
+        anc: &'b mut Vec<String>,
+    ) -> Fut<'b, ()>
     where
         'a: 'b,
     {
@@ -713,7 +786,11 @@ fn head(data: &[u8], lines: Option<u64>, bytes: Option<u64>) -> Vec<u8> {
 fn tail(data: &[u8], lines: Option<u64>, bytes: Option<u64>, from_start: bool) -> Vec<u8> {
     if let Some(b) = bytes {
         let b = b as usize;
-        return if from_start { data[b.saturating_sub(1).min(data.len())..].to_vec() } else { data[data.len().saturating_sub(b)..].to_vec() };
+        return if from_start {
+            data[b.saturating_sub(1).min(data.len())..].to_vec()
+        } else {
+            data[data.len().saturating_sub(b)..].to_vec()
+        };
     }
     let n = lines.unwrap_or(10) as usize;
     if from_start {
@@ -773,7 +850,15 @@ fn grep_regex(patterns: &[String], fixed: bool, extended: bool, word: bool, icas
     let parts: Vec<String> = patterns
         .iter()
         .flat_map(|p| p.split('\n').map(String::from).collect::<Vec<_>>())
-        .map(|p| if fixed { regex::escape(&p) } else if extended { p } else { bre_to_ere(&p) })
+        .map(|p| {
+            if fixed {
+                regex::escape(&p)
+            } else if extended {
+                p
+            } else {
+                bre_to_ere(&p)
+            }
+        })
         .map(|p| if word { format!(r"\b(?:{p})\b") } else { format!("(?:{p})") })
         .collect();
     let src = format!("{}{}", if icase { "(?i)" } else { "" }, parts.join("|"));
@@ -791,14 +876,18 @@ fn literal(patterns: &[String], fixed: bool, extended: bool) -> Option<String> {
     if p.contains('\n') {
         return None;
     }
-    let meta: &[char] = if extended { &['.', '[', ']', '*', '^', '$', '\\', '+', '?', '(', ')', '{', '}', '|'] } else { &['.', '[', ']', '*', '^', '$', '\\'] };
+    let meta: &[char] = if extended {
+        &['.', '[', ']', '*', '^', '$', '\\', '+', '?', '(', ')', '{', '}', '|']
+    } else {
+        &['.', '[', ']', '*', '^', '$', '\\']
+    };
     (fixed || !p.contains(meta)).then(|| p.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{render, Options, Request};
+    use crate::{Options, Request, render};
     use std::collections::BTreeMap;
 
     /// The word index keeps letters and ASCII digits together and splits at everything else: each
@@ -842,7 +931,14 @@ mod tests {
             let name = p.rsplit('/').next().unwrap_or("").to_string();
             Some(Node {
                 path: p.into(),
-                entry: Entry { name, dir: c.is_none(), size: c.as_ref().map(|x| x.len() as u64).unwrap_or(0), nlink: 1, mtime: Some(0), ino: None },
+                entry: Entry {
+                    name,
+                    dir: c.is_none(),
+                    size: c.as_ref().map(|x| x.len() as u64).unwrap_or(0),
+                    nlink: 1,
+                    mtime: Some(0),
+                    ino: None,
+                },
                 handle: p.into(),
                 grep: !p.ends_with(".bin"),
                 key: None,
@@ -857,7 +953,12 @@ mod tests {
         fn list<'a>(&'a self, dir: &'a Node, _limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
             Box::pin(async move {
                 let pre = if dir.path == "/" { "/".to_string() } else { format!("{}/", dir.path) };
-                Ok(self.0.keys().filter(|k| k.starts_with(&pre) && k.len() > pre.len() && !k[pre.len()..].contains('/')).filter_map(|k| self.node(k)).collect())
+                Ok(self
+                    .0
+                    .keys()
+                    .filter(|k| k.starts_with(&pre) && k.len() > pre.len() && !k[pre.len()..].contains('/'))
+                    .filter_map(|k| self.node(k))
+                    .collect())
             })
         }
         fn read<'a>(&'a self, file: &'a Node) -> Fut<'a, Result<Vec<u8>, String>> {
@@ -878,7 +979,12 @@ mod tests {
     }
 
     fn tree() -> MapTree {
-        MapTree::new(&[("/m/a/mail.md", "Hallo\nRechnung 42\n"), ("/m/a/x.bin", "Rechnung\0"), ("/m/b/mail.md", "rechnung\nende"), ("/m/top.md", "eins\nzwei\ndrei\n")])
+        MapTree::new(&[
+            ("/m/a/mail.md", "Hallo\nRechnung 42\n"),
+            ("/m/a/x.bin", "Rechnung\0"),
+            ("/m/b/mail.md", "rechnung\nende"),
+            ("/m/top.md", "eins\nzwei\ndrei\n"),
+        ])
     }
 
     /// A wide tree: `dirs` directories with `files` files each below `/big`; listing a directory
@@ -902,14 +1008,26 @@ mod tests {
         fn lookup<'a>(&'a self, path: &'a str) -> Fut<'a, Result<Option<Node>, String>> {
             Box::pin(async move {
                 let dir = path == "/" || path == "/big" || path.matches('/').count() == 2 && !path.ends_with(".md");
-                Ok(Some(Node { path: path.into(), entry: Entry { name: path.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: path.into(), grep: true, key: None }))
+                Ok(Some(Node {
+                    path: path.into(),
+                    entry: Entry { name: path.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None },
+                    handle: path.into(),
+                    grep: true,
+                    key: None,
+                }))
             })
         }
         fn list<'a>(&'a self, dir: &'a Node, limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
             Box::pin(async move {
                 tokio::time::sleep(self.delay).await;
                 let take = limit.saturating_add(1);
-                let node = |p: String, dir: bool| Node { entry: Entry { name: p.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None }, handle: p.clone(), path: p, grep: true, key: None };
+                let node = |p: String, dir: bool| Node {
+                    entry: Entry { name: p.rsplit('/').next().unwrap_or("").into(), dir, size: 1, nlink: 1, mtime: Some(0), ino: None },
+                    handle: p.clone(),
+                    path: p,
+                    grep: true,
+                    key: None,
+                };
                 let out: Vec<Node> = match dir.path.as_str() {
                     "/" => vec![node("/big".into(), true)],
                     "/big" => (0..self.dirs).take(take).map(|d| node(format!("/big/d{d}"), true)).collect(),
@@ -969,10 +1087,17 @@ mod tests {
         let mut slow_read = WideTree::new(1, 3, std::time::Duration::ZERO);
         slow_read.read_delay = std::time::Duration::from_secs(5);
         let started = std::time::Instant::now();
-        let r = run_limited(&slow_read, &call("grep -r x /big"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
+        let r =
+            run_limited(&slow_read, &call("grep -r x /big"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) })
+                .await;
         assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "{:?}", r.too_large);
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
-        let r = run_limited(&slow_read, &call("cat /big/d0/f0.md"), Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) }).await;
+        let r = run_limited(
+            &slow_read,
+            &call("cat /big/d0/f0.md"),
+            Limits { max_nodes: 20_000, max_time: std::time::Duration::from_millis(300) },
+        )
+        .await;
         assert_eq!(r.too_large.as_ref().map(|t| t.limit.as_str()), Some("time"), "a single read too: {:?}", r.too_large);
     }
 
@@ -1022,12 +1147,19 @@ mod tests {
     #[tokio::test]
     async fn typed_call_without_parser() {
         let t = tree();
-        let call = Call { tool: Tool::Grep, req: Request { cwd: "/".into(), paths: vec!["m".into()], display: vec!["/mnt/m".into()], options: Options { recursive: true, patterns: vec!["zwei".into()], ..Default::default() } } };
+        let call = Call {
+            tool: Tool::Grep,
+            req: Request {
+                cwd: "/".into(),
+                paths: vec!["m".into()],
+                display: vec!["/mnt/m".into()],
+                options: Options { recursive: true, patterns: vec!["zwei".into()], ..Default::default() },
+            },
+        };
         let (out, _) = render(&run(&t, &call).await);
         assert_eq!(String::from_utf8(out).unwrap(), "/mnt/m/top.md:zwei\n");
     }
 }
-
 
 /// Run GNU sed in sandbox mode (no `e`, `r`, `w` commands) on `data`.
 fn run_sed(scripts: &[String], quiet: bool, extended: bool, data: &[u8]) -> Result<Vec<u8>, String> {
@@ -1044,7 +1176,12 @@ fn run_sed(scripts: &[String], quiet: bool, extended: bool, data: &[u8]) -> Resu
     for s in scripts {
         cmd.arg("-e").arg(s);
     }
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("sed not available on the server: {e}"))?;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sed not available on the server: {e}"))?;
     let mut stdin = child.stdin.take().expect("stdin");
     let input = data.to_vec();
     let writer = std::thread::spawn(move || {
@@ -1067,14 +1204,34 @@ mod new_tool_tests {
         fn lookup<'a>(&'a self, path: &'a str) -> Fut<'a, Result<Option<Node>, String>> {
             Box::pin(async move {
                 Ok(match path {
-                    "/" | "/d" => Some(Node { path: path.into(), entry: crate::Entry { name: "d".into(), dir: true, ..Default::default() }, ..Default::default() }),
-                    "/d/f.txt" => Some(Node { path: path.into(), entry: crate::Entry { name: "f.txt".into(), size: 1, ..Default::default() }, grep: true, ..Default::default() }),
+                    "/" | "/d" => Some(Node {
+                        path: path.into(),
+                        entry: crate::Entry { name: "d".into(), dir: true, ..Default::default() },
+                        ..Default::default()
+                    }),
+                    "/d/f.txt" => Some(Node {
+                        path: path.into(),
+                        entry: crate::Entry { name: "f.txt".into(), size: 1, ..Default::default() },
+                        grep: true,
+                        ..Default::default()
+                    }),
                     _ => None,
                 })
             })
         }
         fn list<'a>(&'a self, dir: &'a Node, _limit: usize) -> Fut<'a, Result<Vec<Node>, String>> {
-            Box::pin(async move { Ok(if dir.path == "/d" || dir.path == "/" { vec![Node { path: "/d/f.txt".into(), entry: crate::Entry { name: "f.txt".into(), ..Default::default() }, grep: true, ..Default::default() }] } else { vec![] }) })
+            Box::pin(async move {
+                Ok(if dir.path == "/d" || dir.path == "/" {
+                    vec![Node {
+                        path: "/d/f.txt".into(),
+                        entry: crate::Entry { name: "f.txt".into(), ..Default::default() },
+                        grep: true,
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                })
+            })
         }
         fn read<'a>(&'a self, _f: &'a Node) -> Fut<'a, Result<Vec<u8>, String>> {
             Box::pin(async { Ok(b"a\nb\nX1\nc\nd\ne\nX2\nf\n".to_vec()) })

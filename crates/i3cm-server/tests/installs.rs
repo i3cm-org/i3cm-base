@@ -4,9 +4,9 @@
 //! controller within the operator's window). Every test has a database of its own.
 
 use i3cm_client::Order;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -51,7 +51,6 @@ fn db_named(name: &str) -> String {
     .join()
     .unwrap()
 }
-
 
 fn sha(c: char) -> String {
     std::iter::repeat_n(c, 64).collect()
@@ -137,7 +136,8 @@ impl Env {
         let mut lc = self.store.client().await.unwrap();
         let hold = lc.transaction().await.unwrap();
         hold.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-host:' || ($1::uuid)::text, 0))", &[&host]).await.unwrap();
-        let (base, tok, m, p) = (self.base.clone(), token.to_string(), reqwest::Method::from_bytes(method.as_bytes()).unwrap(), path.to_string());
+        let (base, tok, m, p) =
+            (self.base.clone(), token.to_string(), reqwest::Method::from_bytes(method.as_bytes()).unwrap(), path.to_string());
         let waiting = tokio::spawn(async move {
             let r = reqwest::Client::new().request(m, format!("{base}{p}")).bearer_auth(&tok).json(&body).send().await.unwrap();
             let st = r.status().as_u16();
@@ -146,13 +146,19 @@ impl Env {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!waiting.is_finished(), "the request waits for the host's lock");
         let c = self.store.client().await.unwrap();
-        c.execute("UPDATE t_base_token SET \"revokedAt\"=now() WHERE \"account\"::uuid=$1 AND valid_to IS NULL AND \"revokedAt\" IS NULL", &[&account]).await.unwrap();
+        c.execute(
+            "UPDATE t_base_token SET \"revokedAt\"=now() WHERE \"account\"::uuid=$1 AND valid_to IS NULL AND \"revokedAt\" IS NULL",
+            &[&account],
+        )
+        .await
+        .unwrap();
         hold.commit().await.unwrap();
         waiting.await.unwrap()
     }
 
     async fn offer(&self, source: &str, name: &str, version: &str) {
-        self.ok("PATCH", &format!("/v1/operator/registry/{source}/{name}/{version}"), Some(json!({"offered": true})), &self.ops.token).await;
+        self.ok("PATCH", &format!("/v1/operator/registry/{source}/{name}/{version}"), Some(json!({"offered": true})), &self.ops.token)
+            .await;
     }
 
     async fn install(&self, token: &str, name: &str, version: Option<&str>) -> (u16, Value) {
@@ -165,7 +171,12 @@ impl Env {
 
     async fn audit(&self, tenant: Uuid) -> Vec<String> {
         let c = self.store.client().await.unwrap();
-        c.query("SELECT action FROM txn_audit WHERE tenant_id=$1 AND function='operator' ORDER BY txn, seq", &[&tenant]).await.unwrap().iter().map(|r| r.get(0)).collect()
+        c.query("SELECT action FROM txn_audit WHERE tenant_id=$1 AND function='operator' ORDER BY txn, seq", &[&tenant])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
     }
 }
 
@@ -191,7 +202,8 @@ async fn catalog() {
     changed["entries"].as_array_mut().unwrap().pop();
     let (st, v) = e.req("PUT", "/v1/operator/registry/main", Some(changed), &t1).await;
     assert_eq!((st, err(&v)), (409, "registry.stale_list"), "same version, other content: {v}");
-    let bad = json!({"listVersion": 9, "entries": [{"kind": "package", "name": "x", "version": "1", "digest": format!("sha256:{}", sha('c'))}]});
+    let bad =
+        json!({"listVersion": 9, "entries": [{"kind": "package", "name": "x", "version": "1", "digest": format!("sha256:{}", sha('c'))}]});
     let (st, v) = e.req("PUT", "/v1/operator/registry/main", Some(bad), &t1).await;
     assert_eq!((st, err(&v)), (400, "registry.bad_entry"), "{v}");
     // names and versions start with a letter or digit and hold no `..`
@@ -216,7 +228,9 @@ async fn catalog() {
     for t in [e.ops.token.as_str(), plain.token.as_str()] {
         let (st, v) = e.req("PUT", "/v1/operator/registry/main", Some(list.clone()), t).await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
-        let (st, v) = e.req("PATCH", "/v1/operator/registry/main/extra/1.0.0", Some(json!({"offered": true})), if t == e.ops.token { &t1 } else { t }).await;
+        let (st, v) = e
+            .req("PATCH", "/v1/operator/registry/main/extra/1.0.0", Some(json!({"offered": true})), if t == e.ops.token { &t1 } else { t })
+            .await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
     }
     // nothing offered yet
@@ -229,7 +243,24 @@ async fn catalog() {
     assert_eq!(names, ["extra", "gone"], "{v}");
     // nothing else of the operator tenant: no ids, no offer flags
     assert!(v["entries"][0].get("id").is_none() && v["entries"][0].get("offered").is_none(), "{v}");
-    let (st, _) = e.req("GET", &format!("/v1/objects/{}", e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE operator", &[]).await.unwrap().get::<_, Uuid>(0)), None, &plain.token).await;
+    let (st, _) = e
+        .req(
+            "GET",
+            &format!(
+                "/v1/objects/{}",
+                e.store
+                    .client()
+                    .await
+                    .unwrap()
+                    .query_one("SELECT root_room FROM tenant WHERE operator", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, Uuid>(0)
+            ),
+            None,
+            &plain.token,
+        )
+        .await;
     assert_eq!(st, 404);
     // a newer list without `gone`: withdrawn, not deleted, no longer offered
     let mut newer = list.clone();
@@ -280,14 +311,38 @@ async fn installs() {
     let (e, _) = env("installs_flow", true).await;
     let (h1, t1) = e.host("h1", None).await;
     let (h2, t2, acc2) = e.host_acc("h2", None).await;
-    let mut entries = vec![pkg("extra", "1.0.0"), pkg("extra", "2.0.0"), pkg("sample", "0.1.0"), pkg("gone", "1.0.0"), pkg("unoffered", "1.0.0"), pkg("newmod", "2.0.0"), pkg("pre", "2.0.0-rc.1"), pkg("noversion", "1.0.0")];
+    let mut entries = vec![
+        pkg("extra", "1.0.0"),
+        pkg("extra", "2.0.0"),
+        pkg("sample", "0.1.0"),
+        pkg("gone", "1.0.0"),
+        pkg("unoffered", "1.0.0"),
+        pkg("newmod", "2.0.0"),
+        pkg("pre", "2.0.0-rc.1"),
+        pkg("noversion", "1.0.0"),
+    ];
     for n in ["newmod", "new2", "new3", "new4"] {
         entries.push(pkg(n, "1.0.0"));
     }
-    entries.push(json!({"kind": "image", "name": "kern", "version": "0.12.3", "digest": format!("sha256:{}", sha('b')), "roles": ["kernel"]}));
+    entries
+        .push(json!({"kind": "image", "name": "kern", "version": "0.12.3", "digest": format!("sha256:{}", sha('b')), "roles": ["kernel"]}));
     entries.push(json!({"kind": "package", "name": "start", "version": "1.0.0", "sha256": sha('d'), "length": 5, "roles": ["start"]}));
     e.ok("PUT", "/v1/operator/registry/main", Some(json!({"listVersion": 1, "entries": entries.clone()})), &t1).await;
-    for (n, v) in [("extra", "1.0.0"), ("extra", "2.0.0"), ("sample", "0.1.0"), ("gone", "1.0.0"), ("newmod", "1.0.0"), ("new2", "1.0.0"), ("new3", "1.0.0"), ("new4", "1.0.0"), ("kern", "0.12.3"), ("start", "1.0.0"), ("newmod", "2.0.0"), ("pre", "2.0.0-rc.1"), ("noversion", "1.0.0")] {
+    for (n, v) in [
+        ("extra", "1.0.0"),
+        ("extra", "2.0.0"),
+        ("sample", "0.1.0"),
+        ("gone", "1.0.0"),
+        ("newmod", "1.0.0"),
+        ("new2", "1.0.0"),
+        ("new3", "1.0.0"),
+        ("new4", "1.0.0"),
+        ("kern", "0.12.3"),
+        ("start", "1.0.0"),
+        ("newmod", "2.0.0"),
+        ("pre", "2.0.0-rc.1"),
+        ("noversion", "1.0.0"),
+    ] {
         e.offer("main", n, v).await;
     }
     entries.retain(|x| x["name"] != "gone");
@@ -404,7 +459,8 @@ async fn installs() {
     let (st, _) = e.req("GET", "/v1/operator/installs", None, &plain.token).await;
     assert!(st == 401 || st == 404, "{st}");
     // a controller whose token is revoked while its step waits for the host's lock moves nothing
-    let (st, v) = e.held_and_revoked(h2, acc2, "PATCH", &format!("/v1/operator/installs/{other_nid}"), json!({"state": "fetching"}), &t2).await;
+    let (st, v) =
+        e.held_and_revoked(h2, acc2, "PATCH", &format!("/v1/operator/installs/{other_nid}"), json!({"state": "fetching"}), &t2).await;
     assert_eq!((st, err(&v)), (401, "auth.revoked_token"), "{v}");
     let v = e.ok("GET", &format!("/v1/installs/{other_nid}"), None, &other.token).await;
     assert_eq!(v["state"], "requested", "{v}");
@@ -420,12 +476,29 @@ async fn installs() {
     assert_eq!(v["confirmed"], true);
     // allowed per install: the confirmed one, not the other tenant's
     let d = e.ok("GET", "/v1/operator/hosts/me/desired", None, &t1).await;
-    let per: std::collections::HashMap<String, bool> = d["installs"][0]["installs"].as_array().unwrap().iter().map(|x| (x["id"].as_str().unwrap().to_string(), x["restartAllowed"].as_bool().unwrap())).collect();
+    let per: std::collections::HashMap<String, bool> = d["installs"][0]["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["id"].as_str().unwrap().to_string(), x["restartAllowed"].as_bool().unwrap()))
+        .collect();
     assert_eq!((per[&nid], per[&other_nid]), (true, false), "{d}");
     // a confirmation holds a day
     let c = e.store.client().await.unwrap();
-    let table: String = c.query_one("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = 'confirmedAt'", &[]).await.unwrap().get(0);
-    c.execute(&format!("UPDATE \"{table}\" SET \"confirmedAt\" = now() - interval '25 hours' WHERE object_id=$1"), &[&Uuid::parse_str(&nid).unwrap()]).await.unwrap();
+    let table: String = c
+        .query_one(
+            "SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = 'confirmedAt'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.execute(
+        &format!("UPDATE \"{table}\" SET \"confirmedAt\" = now() - interval '25 hours' WHERE object_id=$1"),
+        &[&Uuid::parse_str(&nid).unwrap()],
+    )
+    .await
+    .unwrap();
     let v = e.ok("GET", &format!("/v1/installs/{nid}"), None, &plain.token).await;
     assert_eq!(v["confirmed"], false, "{v}");
     let (st, v) = e.req("PATCH", &format!("/v1/operator/installs/{nid}"), Some(json!({"state": "waiting_restart"})), &t1).await;
@@ -441,7 +514,14 @@ async fn installs() {
     e.ok("PATCH", &format!("/v1/operator/installs/{other_nid}"), Some(json!({"state": "waiting_restart"})), &t1).await;
     let v = e.ok("PATCH", &format!("/v1/operator/installs/{other_nid}"), Some(json!({"state": "syncing"})), &t1).await;
     assert_eq!(v["state"], "syncing", "the package is not here yet: {v}");
-    let v = e.ok("PATCH", &format!("/v1/operator/installs/{other_nid}"), Some(json!({"state": "failed", "error": "fetch.digest", "next": "the operator checks the source"})), &t1).await;
+    let v = e
+        .ok(
+            "PATCH",
+            &format!("/v1/operator/installs/{other_nid}"),
+            Some(json!({"state": "failed", "error": "fetch.digest", "next": "the operator checks the source"})),
+            &t1,
+        )
+        .await;
     assert_eq!((v["state"].as_str(), v["error"].as_str()), (Some("failed"), Some("fetch.digest")), "{v}");
     // the tenant asks again: the failed install stays failed
     let (st, v) = e.install(&other.token, "newmod", Some("1.0.0")).await;
@@ -460,7 +540,10 @@ async fn installs() {
     let (st, v) = e.install(&plain.token, "new4", None).await;
     assert_eq!((st, err(&v)), (429, "install.rate"), "{v}");
     // a requested install is taken back
-    let id3 = e.ok("GET", "/v1/installs", None, &plain.token).await.as_array().unwrap().iter().find(|x| x["name"] == "new3").unwrap()["id"].as_str().unwrap().to_string();
+    let id3 = e.ok("GET", "/v1/installs", None, &plain.token).await.as_array().unwrap().iter().find(|x| x["name"] == "new3").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     e.ok("DELETE", &format!("/v1/installs/{id3}"), None, &plain.token).await;
     let (st, v) = e.install(&plain.token, "new4", None).await;
     assert_eq!((st, err(&v)), (429, "install.rate"), "a taken back install still counts: {v}");
@@ -468,7 +551,8 @@ async fn installs() {
     // every change in the audit of the tenant; the controller's and the operator's also in the
     // operator tenant
     let lines = e.audit(plain.tenant).await;
-    for a in ["install.requested", "install.active", "install.fetching", "install.waiting_restart", "install.confirmed", "install.removed"] {
+    for a in ["install.requested", "install.active", "install.fetching", "install.waiting_restart", "install.confirmed", "install.removed"]
+    {
         assert!(lines.iter().any(|l| l == a), "{a}: {lines:?}");
     }
     let lines = e.audit(e.ops.tenant).await;

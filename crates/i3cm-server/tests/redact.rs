@@ -4,12 +4,12 @@
 //! transaction of `purge-object`.
 
 use i3cm_client::{Client, ClientError, Order};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
-use i3cm_store::redact::Redaction;
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use i3cm_store::redact::Redaction;
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -62,20 +62,32 @@ fn model() -> Model {
             "textTypes": texts}))
         .unwrap()
     };
-    c.types.push(ty("r:Doc", None, vec![attr("title", false, false), attr("code", true, true)], json!({"mediaType": null}), &["r:body", "r:md"]));
+    c.types.push(ty(
+        "r:Doc",
+        None,
+        vec![attr("title", false, false), attr("code", true, true)],
+        json!({"mediaType": null}),
+        &["r:body", "r:md"],
+    ));
     c.types.push(ty("r:SubDoc", Some("r:Doc"), vec![], json!({"mediaType": null}), &[]));
     c.types.push(ty("r:Page", None, vec![attr("title", false, false)], Value::Null, &[]));
     c.types.push(ty("r:Tag", None, vec![attr("label", false, false)], Value::Null, &[]));
     c.types.push(ty("r:Pdf", None, vec![attr("title", false, false)], json!({"mediaType": "application/pdf"}), &[]));
     for (name, derived) in [("r:body", false), ("r:md", true)] {
-        c.text_types.push(serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "r:Doc", "grep": true, "derived": derived})).unwrap());
+        c.text_types.push(
+            serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "r:Doc", "grep": true, "derived": derived}))
+                .unwrap(),
+        );
     }
     c.references.push(
         serde_json::from_value(json!({"name": "r:Page.doc", "holder": {"type": "r:Page", "end": "doc", "min": 0, "max": 1},
             "target": {"type": "r:Doc", "end": "pages", "min": 0, "max": null}, "partOf": true, "ordered": false, "mutual": false}))
         .unwrap(),
     );
-    c.modules.push(serde_json::from_value(json!({"name": "r", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []})).unwrap());
+    c.modules.push(
+        serde_json::from_value(json!({"name": "r", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
+            .unwrap(),
+    );
     Model::new(c).unwrap()
 }
 
@@ -88,7 +100,11 @@ struct Env {
 }
 
 async fn store() -> Store {
-    Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-redact-{}", Uuid::new_v4()))).unwrap()
+    Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-redact-{}", Uuid::new_v4())))
+        .unwrap()
 }
 
 async fn env_on(store: Store) -> Env {
@@ -142,7 +158,14 @@ impl Env {
             .collect();
         let mut out = vec![];
         for t in tables {
-            let n: i64 = c.query_one(&format!("SELECT count(*) FROM \"{t}\" x WHERE x.tenant_id=$1 AND x::text LIKE '%' || $2 || '%'"), &[&self.tenant, &w]).await.unwrap().get(0);
+            let n: i64 = c
+                .query_one(
+                    &format!("SELECT count(*) FROM \"{t}\" x WHERE x.tenant_id=$1 AND x::text LIKE '%' || $2 || '%'"),
+                    &[&self.tenant, &w],
+                )
+                .await
+                .unwrap()
+                .get(0);
             if n > 0 {
                 out.push(format!("{t}: {n}"));
             }
@@ -167,7 +190,18 @@ async fn every_version_holds_the_replacement() {
     let mut keyed = Order::new();
     keyed.update(d, json!({"r:Doc": {"title": format!("{w} keyed")}}));
     env.admin.order_with_key(&keyed, &format!("k-{w}")).await.unwrap();
-    let keyed: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    let keyed: i64 = env
+        .store
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'",
+            &[&env.tenant, &d.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0);
     assert!(keyed >= 1, "the keyed order's answer names the object");
     o.content(d, format!("{w} bytes two").as_bytes(), "text/plain", Some(&format!("{w}.txt")));
     o.text(d, "r:body", &format!("{w} body two"));
@@ -208,7 +242,18 @@ async fn every_version_holds_the_replacement() {
     assert_eq!(red["frozen"], json!([d]));
     assert!(red.get("blobShared").is_none(), "only with deleteBlob: {res}");
     assert!(red["answersDropped"].as_i64().unwrap() >= keyed, "the stored answers naming the object or a part went: {res}");
-    let left: i64 = env.store.client().await.unwrap().query_one("SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    let left: i64 = env
+        .store
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM idempotency WHERE tenant_id=$1 AND response::text LIKE '%' || $2 || '%'",
+            &[&env.tenant, &d.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(left, 0);
     assert!(!res.to_string().contains(&sha_hex(format!("{w} bytes one").as_bytes())), "no hash in the answer");
 
@@ -227,7 +272,13 @@ async fn every_version_holds_the_replacement() {
 
     // the log: the replacements, the reason and the transaction; no old value
     let c = env.store.client().await.unwrap();
-    let row = c.query_one("SELECT summary, txn, who FROM purge_log WHERE tenant_id=$1 AND kind='redact' AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap();
+    let row = c
+        .query_one(
+            "SELECT summary, txn, who FROM purge_log WHERE tenant_id=$1 AND kind='redact' AND target=$2",
+            &[&env.tenant, &d.to_string()],
+        )
+        .await
+        .unwrap();
     let (summary, txn, who): (Value, Option<i64>, String) = (row.get(0), row.get(1), row.get(2));
     assert_eq!(txn, red["txn"].as_i64(), "the log names the transaction");
     assert_eq!(who, "test");
@@ -236,7 +287,8 @@ async fn every_version_holds_the_replacement() {
     assert_eq!(summary["texts"], json!({"r:body": "[removed]", "r:md": null}));
     assert_eq!(summary["reason"], "court order");
     assert!(!summary.to_string().contains(&w), "{summary}");
-    let f: String = c.query_one("SELECT function FROM txn WHERE tenant_id=$1 AND id=$2", &[&env.tenant, &txn.unwrap()]).await.unwrap().get(0);
+    let f: String =
+        c.query_one("SELECT function FROM txn WHERE tenant_id=$1 AND id=$2", &[&env.tenant, &txn.unwrap()]).await.unwrap().get(0);
     assert_eq!(f, "redact");
 
     // the ticket on the old content no longer holds
@@ -251,7 +303,10 @@ async fn every_version_holds_the_replacement() {
     o.update(d, json!({"r:Doc": {"title": "again"}}));
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "object.frozen");
     // a replacement another object holds at a unique attribute
-    assert_eq!(env.redact(json!({"object": d, "reason": "r", "attributes": {"r:Doc.code": other_code}}), false).await.unwrap_err(), "value.not_unique");
+    assert_eq!(
+        env.redact(json!({"object": d, "reason": "r", "attributes": {"r:Doc.code": other_code}}), false).await.unwrap_err(),
+        "value.not_unique"
+    );
     let res = env.redact(json!({"object": d, "reason": "second", "attributes": {"r:Doc.code": "C-redacted"}}), false).await.unwrap();
     assert_eq!(res["redacted"]["alreadyFrozen"], true);
     let again = env.admin.get_object(d, None).await.unwrap();
@@ -283,12 +338,19 @@ async fn delete_blob_removes_what_nothing_else_names() {
     assert!(env.store.blob_file(env.tenant, &sha_hex(alone.as_bytes()), alone.len() as i64).is_some());
 
     let up = env.admin.upload(b"gone").await.unwrap();
-    let res = env.redact(json!({"object": a, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false).await.unwrap();
+    let res = env
+        .redact(json!({"object": a, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false)
+        .await
+        .unwrap();
     let red = &res["redacted"];
     assert_eq!((red["blobsDeleted"].as_u64(), red["blobShared"].as_bool()), (Some(1), Some(false)), "{res}");
     assert_eq!((red["ticketsDropped"].as_u64(), red["autosavesDropped"].as_u64()), (Some(1), Some(1)), "{res}");
     assert!(env.store.blob_file(env.tenant, &sha_hex(alone.as_bytes()), alone.len() as i64).is_none(), "the file is gone");
-    let n: i64 = pg.query_one("SELECT count(*) FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(alone.as_bytes())]).await.unwrap().get(0);
+    let n: i64 = pg
+        .query_one("SELECT count(*) FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2", &[&env.tenant, &sha_hex(alone.as_bytes())])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(n, 0, "the row is gone");
     let mut o = Order::new();
     o.content_ticket(b, &ticket_a, "text/plain", None);
@@ -296,7 +358,10 @@ async fn delete_blob_removes_what_nothing_else_names() {
     assert_eq!(env.admin.get_content(a).await.unwrap(), b"gone");
 
     let up = env.admin.upload(b"gone too").await.unwrap();
-    let res = env.redact(json!({"object": b, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false).await.unwrap();
+    let res = env
+        .redact(json!({"object": b, "reason": "r", "content": {"ticket": up, "deleteBlob": true, "mediaType": "text/plain"}}), false)
+        .await
+        .unwrap();
     assert_eq!((res["redacted"]["blobsDeleted"].as_u64(), res["redacted"]["blobShared"].as_bool()), (Some(0), Some(true)), "{res}");
     assert!(env.store.blob_file(env.tenant, &sha_hex(shared.as_bytes()), shared.len() as i64).is_some(), "the other document keeps it");
     assert_eq!(env.admin.get_content(_c).await.unwrap(), shared.as_bytes());
@@ -310,14 +375,22 @@ async fn delete_blob_removes_what_nothing_else_names() {
 async fn redacting_freezes_also_accounts_when_confirmed() {
     let env = env().await;
     let mut o = Order::new();
-    o.create("p", None, json!({"base:Person": {"lastName": "Doe"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+    o.create(
+        "p",
+        None,
+        json!({"base:Person": {"lastName": "Doe"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+    );
     let p = env.admin.order(&o).await.unwrap().created["p"];
     let body = json!({"object": p, "reason": "right to be forgotten", "attributes": {"base:Person.lastName": "X"}});
     assert_eq!(env.redact(body.clone(), false).await.unwrap_err(), "redact.freeze_structure");
     let v = env.admin.get_object(p, None).await.unwrap();
     assert!(!v.frozen && v.attr("lastName") == Some(&json!("Doe")), "nothing written");
     let c = env.store.client().await.unwrap();
-    let logged: i64 = c.query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND target=$2", &[&env.tenant, &p.to_string()]).await.unwrap().get(0);
+    let logged: i64 = c
+        .query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND target=$2", &[&env.tenant, &p.to_string()])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(logged, 0);
 
     env.redact(body, true).await.unwrap();
@@ -365,7 +438,13 @@ async fn the_operator_route() {
     let r = http.post(&url).bearer_auth(env.admin.token()).json(&body).send().await.unwrap();
     assert_ne!(r.status().as_u16(), 200, "a tenant administrator is no operator");
     assert!(!env.admin.get_object(d, None).await.unwrap().frozen);
-    let r = http.post(&url).bearer_auth(&ops.token).json(&json!({"object": d, "reason": "r", "attributes": {"r:Doc.title": "x"}, "freezeStructure": "yes"})).send().await.unwrap();
+    let r = http
+        .post(&url)
+        .bearer_auth(&ops.token)
+        .json(&json!({"object": d, "reason": "r", "attributes": {"r:Doc.title": "x"}, "freezeStructure": "yes"}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 400);
     let r = http.post(&url).bearer_auth(&ops.token).json(&body).send().await.unwrap();
     let st = r.status().as_u16();
@@ -375,18 +454,40 @@ async fn the_operator_route() {
     let now = env.admin.get_object(d, None).await.unwrap();
     assert!(now.frozen && now.attr("title") == Some(&json!("x")));
     let c = env.store.client().await.unwrap();
-    let who: String = c.query_one("SELECT who FROM purge_log WHERE tenant_id=$1 AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    let who: String =
+        c.query_one("SELECT who FROM purge_log WHERE tenant_id=$1 AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
     assert_eq!(who, "operator:alice");
-    let here: i64 = c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='object.redacted' AND target=$2", &[&env.tenant, &d.to_string()]).await.unwrap().get(0);
+    let here: i64 = c
+        .query_one(
+            "SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action='object.redacted' AND target=$2",
+            &[&env.tenant, &d.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0);
     let count = |action: &'static str| {
         let c = &c;
-        async move { c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&ops.tenant, &action]).await.unwrap().get::<_, i64>(0) }
+        async move {
+            c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND action=$2", &[&ops.tenant, &action])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
     };
     assert_eq!((here, count("operator.redact_requested").await, count("operator.redacted").await), (1, 1, 1));
     // a refused redaction leaves its request and the refusal, not a redaction
-    let r = http.post(&url).bearer_auth(&ops.token).json(&json!({"object": d, "reason": "r", "attributes": {"r:Doc.nope": "x"}})).send().await.unwrap();
+    let r = http
+        .post(&url)
+        .bearer_auth(&ops.token)
+        .json(&json!({"object": d, "reason": "r", "attributes": {"r:Doc.nope": "x"}}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 400);
-    assert_eq!((count("operator.redact_requested").await, count("operator.redacted").await, count("operator.redact_refused").await), (2, 1, 1));
+    assert_eq!(
+        (count("operator.redact_requested").await, count("operator.redacted").await, count("operator.redact_refused").await),
+        (2, 1, 1)
+    );
 }
 
 /// `purge-object` is a transaction of the tenant with its number, and the log names it.
@@ -395,7 +496,8 @@ async fn purging_an_object_is_a_numbered_transaction() {
     let env = env().await;
     let w = word();
     let d = env.doc("d", &format!("G-{w}"), b"d").await;
-    let name: String = env.store.client().await.unwrap().query_one("SELECT name FROM tenant WHERE id=$1", &[&env.tenant]).await.unwrap().get(0);
+    let name: String =
+        env.store.client().await.unwrap().query_one("SELECT name FROM tenant WHERE id=$1", &[&env.tenant]).await.unwrap().get(0);
     env.store.purge_object(&name, d, Some(&name), "test").await.unwrap();
     let c = env.store.client().await.unwrap();
     let row = c
@@ -417,7 +519,11 @@ async fn the_search_index_forgets_deleted_objects_and_detached_types() {
     let mut o = Order::new();
     o.delete(d);
     env.admin.order(&o).await.unwrap();
-    assert!(env.rows_with(&w).await.iter().any(|t| t.starts_with("search_doc")), "the deleted object is indexed: {:?}", env.rows_with(&w).await);
+    assert!(
+        env.rows_with(&w).await.iter().any(|t| t.starts_with("search_doc")),
+        "the deleted object is indexed: {:?}",
+        env.rows_with(&w).await
+    );
     env.redact(json!({"object": d, "reason": "r", "attributes": {"r:Doc.title": "x"}, "texts": {"r:body": "x"}}), false).await.unwrap();
     assert_eq!(env.rows_with(&w).await, Vec::<String>::new());
 
@@ -443,9 +549,17 @@ async fn a_replacement_content_follows_the_types_rules() {
     o.content("p", b"%PDF-1", "application/pdf", Some("p.pdf"));
     let p = env.admin.order(&o).await.unwrap().created["p"];
     let up = env.admin.upload_with(b"plain", Some("text/plain"), Some("r.txt")).await.unwrap();
-    assert_eq!(env.redact(json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"]}}), false).await.unwrap_err(), "redact.invalid_value");
+    assert_eq!(
+        env.redact(json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"]}}), false).await.unwrap_err(),
+        "redact.invalid_value"
+    );
     // refused before anything was written: the ticket still holds
-    env.redact(json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"], "mediaType": "application/pdf", "filename": "removed.pdf"}}), false).await.unwrap();
+    env.redact(
+        json!({"object": p, "reason": "r", "content": {"ticket": up["ticket"], "mediaType": "application/pdf", "filename": "removed.pdf"}}),
+        false,
+    )
+    .await
+    .unwrap();
     let v = env.admin.get_object(p, None).await.unwrap();
     assert_eq!(v.content.as_ref().and_then(|c| c["mediaType"].as_str()), Some("application/pdf"));
     assert_eq!(env.admin.get_content(p).await.unwrap(), b"plain");

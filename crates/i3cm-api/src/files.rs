@@ -1,12 +1,12 @@
 //! Upload tokens and the upload endpoint, tickets, idempotent requests and streamed downloads
 //! with `Range`.
 
-use super::{auth, ApiError, R};
+use super::{ApiError, R, auth};
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use i3cm_core::BaseError;
 use i3cm_store::files::Chunks;
 use i3cm_store::uploads::{ContentBody, ContentInfo, IdemStart, UploadMeta};
@@ -35,7 +35,11 @@ fn replay(status: u16, body: Value) -> Response {
 /// endpoint, `body` the request content (compared on a repeat).
 pub(crate) async fn idem_start(s: &Store, ctx: &Ctx, h: &HeaderMap, scope: &str, body: &[u8]) -> R<Idem> {
     let Some(key) = h.get("idempotency-key") else { return Ok(Idem::Off) };
-    let key = key.to_str().map_err(|_| BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be visible ASCII characters"))?.trim().to_string();
+    let key = key
+        .to_str()
+        .map_err(|_| BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be visible ASCII characters"))?
+        .trim()
+        .to_string();
     let sha = hex::encode(sha2::Sha256::digest(body));
     Ok(match s.idem_begin(ctx, &key, scope, &sha).await? {
         IdemStart::New => Idem::Key(key),
@@ -148,8 +152,11 @@ fn upload_auth(s: &Store, h: &HeaderMap, tenant: &str) -> R<i3cm_store::blobs::U
 /// address, so it stays out of access logs.
 fn filename_of(h: &HeaderMap) -> R<Option<String>> {
     let Some(v) = h.get("x-filename") else { return Ok(None) };
-    let raw = v.to_str().map_err(|_| BaseError::invalid("upload.bad_filename", "X-Filename must be visible ASCII; percent-encode other characters"))?;
-    let dec = percent_decode(raw).ok_or_else(|| BaseError::invalid("upload.bad_filename", "X-Filename is not valid percent-encoded UTF-8"))?;
+    let raw = v
+        .to_str()
+        .map_err(|_| BaseError::invalid("upload.bad_filename", "X-Filename must be visible ASCII; percent-encode other characters"))?;
+    let dec =
+        percent_decode(raw).ok_or_else(|| BaseError::invalid("upload.bad_filename", "X-Filename is not valid percent-encoded UTF-8"))?;
     Ok(Some(dec))
 }
 
@@ -172,10 +179,20 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// `POST /upload/{tenant}?single=1&mediaType=`: a whole file as the body (`Authorization:
 /// Upload <token>`, name in `X-Filename`); `POST /upload/{tenant}/sessions` opens a session.
-pub(crate) async fn upload_single(State(s): State<Store>, h: HeaderMap, Path(tenant): Path<String>, Query(q): Query<UploadQ>, body: Body) -> R<Json<Value>> {
+pub(crate) async fn upload_single(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(tenant): Path<String>,
+    Query(q): Query<UploadQ>,
+    body: Body,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     if !q.single.as_deref().is_some_and(|v| v != "0" && v != "false") {
-        return Err(BaseError::invalid("upload.bad_request", "send a whole file with ?single=1, or open a session with POST /upload/{tenant}/sessions").into());
+        return Err(BaseError::invalid(
+            "upload.bad_request",
+            "send a whole file with ?single=1, or open a session with POST /upload/{tenant}/sessions",
+        )
+        .into());
     }
     let meta = UploadMeta { media_type: q.media_type, filename: filename_of(&h)? };
     Ok(Json(s.single_upload(&tok, chunks(body), &meta, q.sha256.as_deref()).await?))
@@ -188,25 +205,41 @@ pub(crate) async fn upload_session(State(s): State<Store>, h: HeaderMap, Path(te
 }
 
 /// `PUT /upload/{tenant}/sessions/{s}/parts/{n}`.
-pub(crate) async fn upload_part(State(s): State<Store>, h: HeaderMap, Path((tenant, sid, n)): Path<(String, String, i32)>, body: Body) -> R<Json<Value>> {
+pub(crate) async fn upload_part(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid, n)): Path<(String, String, i32)>,
+    body: Body,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     Ok(Json(s.session_part(&tok, &sid, n, chunks(body)).await?))
 }
 
 /// `GET /upload/{tenant}/sessions/{s}`.
-pub(crate) async fn upload_session_info(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>) -> R<Json<Value>> {
+pub(crate) async fn upload_session_info(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid)): Path<(String, String)>,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     Ok(Json(s.session_info(&tok, &sid).await?))
 }
 
 /// `POST /upload/{tenant}/sessions/{s}/complete` (JSON `{sha256?, parts?, mediaType?}`, name in
 /// `X-Filename`).
-pub(crate) async fn upload_complete(State(s): State<Store>, h: HeaderMap, Path((tenant, sid)): Path<(String, String)>, body: axum::body::Bytes) -> R<Json<Value>> {
+pub(crate) async fn upload_complete(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> R<Json<Value>> {
     let tok = upload_auth(&s, &h, &tenant)?;
     let b: CompleteBody = if body.iter().all(u8::is_ascii_whitespace) {
         CompleteBody::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string()))?
+        serde_json::from_slice(&body).map_err(|e| {
+            BaseError::invalid("upload.bad_request", "the body must be JSON like {\"sha256\": \"…\"}").with("detail", e.to_string())
+        })?
     };
     let meta = UploadMeta { media_type: b.media_type, filename: b.filename.or(filename_of(&h)?) };
     // assembling runs to its end even when the client goes away
@@ -297,14 +330,16 @@ pub(crate) async fn stream(h: &HeaderMap, info: ContentInfo, disposition: bool) 
         hs.insert(header::ETAG, v);
     }
     if let Some((a, b)) = r
-        && let Ok(v) = format!("bytes {a}-{b}/{size}").parse() {
-            hs.insert(header::CONTENT_RANGE, v);
-        }
+        && let Ok(v) = format!("bytes {a}-{b}/{size}").parse()
+    {
+        hs.insert(header::CONTENT_RANGE, v);
+    }
     if disposition
         && let Some(f) = info.filename
-        && let Ok(v) = content_disposition("attachment", &f).parse() {
-            hs.insert(header::CONTENT_DISPOSITION, v);
-        }
+        && let Ok(v) = content_disposition("attachment", &f).parse()
+    {
+        hs.insert(header::CONTENT_DISPOSITION, v);
+    }
     untrusted(hs);
     Ok(resp)
 }
@@ -317,7 +352,6 @@ pub(crate) fn untrusted(hs: &mut HeaderMap) {
 }
 
 use i3cm_core::is_format;
-
 
 /// `Content-Disposition` for a file name: an ASCII stand-in in `filename` and, for names outside
 /// ASCII, the exact name in `filename*` (RFC 5987/6266, UTF-8, percent-encoded).

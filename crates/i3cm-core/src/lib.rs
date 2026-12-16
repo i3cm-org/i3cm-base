@@ -15,7 +15,7 @@ pub mod qr;
 pub mod rights;
 pub mod values;
 
-pub use catalog::{Art, Catalog, Model, Sign, ANY};
+pub use catalog::{ANY, Art, Catalog, Model, Sign};
 pub use error::{BaseError, ErrorKind, Result};
 
 /// Unicode format characters (general category Cf): bidi controls, zero-width characters,
@@ -149,7 +149,8 @@ mod tests {
         assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
         // tabs of group nodes: at most one level per grouping, columns relative to the entry type
         let mut ok = c.clone();
-        ok["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[{"label": "all", "columns": [{"label": "x", "path": "x"}]}, {"label": "list"}]]);
+        ok["modules"][0]["aspects"][0]["entry"]["groupTabs"] =
+            json!([[{"label": "all", "columns": [{"label": "x", "path": "x"}]}, {"label": "list"}]]);
         assert!(Model::new(serde_json::from_value(ok).unwrap()).is_ok());
         let mut bad = c.clone();
         bad["modules"][0]["aspects"][0]["entry"]["groupTabs"] = json!([[], [{"label": "all"}]]);
