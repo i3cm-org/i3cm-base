@@ -4,6 +4,19 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
+  [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
+  token `i3cm init` stored, as `i3cm sendkeys` does. This is how a person starts operations that a
+  browser session may not (`agent.token_required`), such as making an agent account or its
+  redemption code. `--param` values are taken as JSON when they parse and as strings otherwise;
+  `--json` reads the parameter object from standard input (`-`) or a file, not together with
+  `--param`. `--idempotency-key` goes as the header `Idempotency-Key`. The answer goes as JSON to
+  standard output only, never to a file or a log, since an operation marked `secretResult` answers
+  a secret. An error goes to standard error with the kernel's error code, and the program exits
+  with 2.
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from

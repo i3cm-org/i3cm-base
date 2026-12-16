@@ -94,6 +94,17 @@ impl Api {
         Self::send(self.req(reqwest::Method::POST, path).json(body))?.json().map_err(|e| e.to_string())
     }
 
+    /// Run an operation of a module (`POST /v1/modules/{module}/ops/{op}`) with the caller's
+    /// token; `idempotency_key` goes as the header `Idempotency-Key`. The answer may carry a
+    /// secret (an operation marked `secretResult`): it is handed back, never logged here.
+    pub fn op(&self, module: &str, op: &str, params: &Value, idempotency_key: Option<&str>) -> Result<Value, String> {
+        let mut rb = self.req(reqwest::Method::POST, &format!("/modules/{module}/ops/{op}")).json(params);
+        if let Some(k) = idempotency_key {
+            rb = rb.header("Idempotency-Key", k);
+        }
+        Self::send(rb)?.json().map_err(|e| e.to_string())
+    }
+
     pub fn delete_json(&self, path: &str) -> Result<Value, String> {
         Self::send(self.req(reqwest::Method::DELETE, path))?.json().map_err(|e| e.to_string())
     }
