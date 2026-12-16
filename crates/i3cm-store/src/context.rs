@@ -110,6 +110,14 @@ pub struct OrderCtx {
     /// plain request's order, also as itself without a carrier): an assignment it creates carries
     /// `origin` `module:<m>`.
     pub module: Option<String>,
+    /// The person whose own request started the operation of [`Self::module`] that writes this
+    /// order: set by the module runtime for each `order` of module code from the requester of
+    /// its frame, which only the operation a request started and calls into the same module
+    /// carry (never hooks, schedules, generators, view providers, calls from another module, an
+    /// agent a person invited, or a request that rests on a browser session). A carrier of that
+    /// module assigns one of its own profiles to another module's agent account only when this
+    /// is the agent's sponsor.
+    pub requester: Option<Uuid>,
     /// Uploads a module carrier may assign for the caller of the running operation: the
     /// caller's account and the handles that came in the operation's parameters unchanged.
     pub uploads_of: Option<UploadsOf>,
