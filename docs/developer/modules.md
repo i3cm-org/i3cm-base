@@ -386,8 +386,11 @@ export const pages: PageDef[] = [
   profiles unqualified), directly or through `includes`, at any room;
   this is visibility, not a right, so a narrower condition takes `may`. Only profiles the caller
   actually holds count, as for its rights: none of a module that is not loaded, none that gives
-  nothing. Tenant administrators and guardians are no exception: they pass every `may`, but a page
-  with `profiles` is listed for them only if they hold one of the profiles. `may`: the caller has
+  nothing. Guardians and tenant administrators pass `profiles` without holding any of them;
+  drones and agents a person invited do not, they need one of the profiles. The exception is only for
+  `profiles`: `may` and `tenantAdmin` are checked for them as for everyone (a guardian passes
+  every `may` through its rights, a tenant administrator who is no guardian only those its rights
+  give). `may`: the caller has
   `art` (one art, not `*`) on `type` at `room` (`root` or a room of the module). Profiles and
   types are those of the module itself, of `base` or of a module it lists in `requires`, so a page
   never outlives a module that is left out. `tenantAdmin: true`: tenant
@@ -459,7 +462,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
 | `search(request)` | full-text search (0.9.0) with the rights of the handle, as `GET /v1/search`: `request` is JSON `{"q", "types": [...], "room", "where", "cfg", "limit", "after", "prefix", "all"}` (only `q` is needed), the answer the JSON of the route with the marker of the next page in `next` (pass it as `after`). Unlike the route, module code finds the types without a default view too (`all` is `true` unless it sends `false`), and its hits carry no `defaultViews`. The index holds committed writes: what the open order wrote is found only after its commit. Errors as the route (`search.missing_query`, `value.out_of_range`, …; `search.bad_request` for a request that is not JSON) |
 | `put-upload(data)` | stores bytes and returns a pickup ticket; an `order` attaches it with `{"op": "content", "id": …, "mediaType": …, "filename": …, "ticket": "tk_…"}`; not on a read-only handle |
-| `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
+| `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module, switched-off ones included and deleted ones not (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
 | `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
 | `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
 | `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
@@ -835,9 +838,25 @@ person who asks, with the functions of 0.11.0 above
   grants, places, removes or blocks (itself or through what it includes) gives it nothing, also
   through a group; only the module's carrier and its sponsor make its assignments and memberships,
   never of such a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`,
-  `reserved` or `notSponsor`). Anyone with the right ends them. A person sponsors at most 20
-  accounts of one module (`agent.module_limit`, 409). Only the kernel sets `origin` and
-  `deactivatedBy` (`base.managed`).
+  `reserved` or `notSponsor`). Anyone with the right ends them. Only the kernel sets `origin` and `deactivatedBy`
+  (`base.managed`).
+* **How many:** a person sponsors at most 20 accounts of one module (`agent.module_limit`, 409).
+  Switched-off accounts count, whoever switched them off: they can be switched on again. Deleted
+  accounts do not count: a module that replaces an agent deletes the old account rather than
+  switching it off, and the person can make a new one. An account passed to another sponsor
+  (`set-sponsor`) counts for the new sponsor only.
+* **Deleting one:** an agent account of a module is an ordinary object: it is deleted with
+  `{"op": "delete", "id": …}` in an `order` (or `DELETE /v1/objects/{id}`) by whoever holds
+  `delete` on `base:AgentAccount` in its room. A module that deletes its own agents gives its
+  carrier a profile with that right in the rooms where it puts them (for example
+  `{ sign: "+", art: ["read", "delete"], types: ["base:AgentAccount"], room: "<module>/agents" }`)
+  and deletes through the carrier's handle; the right reaches every agent account in those rooms,
+  so the module checks with `account-info` first that it is one of its own. The sponsor deletes
+  one only with such a right of her own; an administrator always can. Deleting ends the account's sponsor
+  link, assignments and memberships with it; as for any delete, ending those needs the right to
+  end an assignment or `grant` on a membership. `grant.agent_reserved` and `base.managed` do not
+  stand in the way. A deleted account is no account of the module any more: the functions above
+  answer `agent.not_found` for it.
 * **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
   The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
   `admin`). `activate-account` switches on only an account the module switched off, in a request
@@ -858,7 +877,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.not_found` | 404 | not an agent account of this module, or not visible to the caller |
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
-| `agent.module_limit` | 409 | a 21st account of one module for the same sponsor |
+| `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
 | `agent.inactive` | 409 | a code for a deactivated account |
