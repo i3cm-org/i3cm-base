@@ -2,11 +2,11 @@
 //! a datum end and read on a lookup end; only objects at datum ends get a version.
 
 use i3cm_client::{Client, Order};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -90,7 +90,11 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), model(), 8).await.unwrap().with_files(&std::env::temp_dir().join(format!("i3cm-refs-{}", Uuid::new_v4()))).unwrap();
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-refs-{}", Uuid::new_v4())))
+        .unwrap();
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store, "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
@@ -101,7 +105,11 @@ impl Env {
     /// A person with a login and one profile; returns its client.
     async fn user(&self, profile: &str) -> Client {
         let mut o = Order::new();
-        o.create("p", None, json!({"base:Person": {"lastName": profile}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}));
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": profile}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         self.admin.assign(profile, id).await.unwrap();
         let tok = self.admin.create_token(id).await.unwrap();
@@ -225,7 +233,12 @@ async fn catalog_names_the_kind_of_each_end() {
     assert_eq!(find("r:Doc.topic")["target"]["kind"], "lookup");
     assert_eq!(find("r:Doc.partner")["target"]["kind"], "datum");
     let t = env.admin.get_q_value("/types/r:Topic", &[]).await.unwrap();
-    let kinds: Vec<(String, String)> = t["references"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_string(), r["target"]["kind"].as_str().unwrap().to_string())).collect();
+    let kinds: Vec<(String, String)> = t["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap().to_string(), r["target"]["kind"].as_str().unwrap().to_string()))
+        .collect();
     assert!(kinds.contains(&("r:Doc.topic".into(), "lookup".into())), "{kinds:?}");
     assert!(kinds.contains(&("r:Doc.partner".into(), "datum".into())), "{kinds:?}");
 }

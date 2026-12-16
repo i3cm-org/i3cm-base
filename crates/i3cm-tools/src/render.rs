@@ -11,11 +11,7 @@ fn ls_time(t: Option<i64>, now: i64) -> String {
     let t = t.unwrap_or(0);
     let Some(d) = DateTime::<Utc>::from_timestamp(t, 0) else { return "Jan  1  1970".into() };
     // as GNU ls: time of day for the last six months, the year otherwise
-    if (now - t).abs() < 182 * 24 * 3600 {
-        d.format("%b %e %H:%M").to_string()
-    } else {
-        d.format("%b %e  %Y").to_string()
-    }
+    if (now - t).abs() < 182 * 24 * 3600 { d.format("%b %e %H:%M").to_string() } else { d.format("%b %e  %Y").to_string() }
 }
 
 fn digits(n: u64) -> usize {
@@ -60,7 +56,10 @@ pub fn render(r: &Response) -> (Vec<u8>, String) {
                     let w = entries.iter().map(|e| digits(e.size)).max().unwrap_or(1);
                     let lw = entries.iter().map(|e| digits(e.nlink as u64)).max().unwrap_or(1);
                     for e in entries {
-                        out.extend(format!("{} {:>lw$} base base {:>w$} {} {}\n", mode(e), e.nlink, e.size, ls_time(e.mtime, now), e.name).as_bytes());
+                        out.extend(
+                            format!("{} {:>lw$} base base {:>w$} {} {}\n", mode(e), e.nlink, e.size, ls_time(e.mtime, now), e.name)
+                                .as_bytes(),
+                        );
                     }
                 } else {
                     for e in entries {

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Live check of the office offers (needs Docker with Compose): the overlays exactly as
 # `i3cm-server offers enable` generates them, started with Compose from compose.ui.yaml, the
-# pinned office images, the web proxy image and the kernel (the given binary in a plain image,
-# instead of the server image). Checks:
+# pinned office images, the UI image built from this checkout (deploy/ui/Dockerfile: nginx without
+# root, read-only, as operators run it) and the kernel (the given binary in a plain image, instead
+# of the kernel image). Checks:
 #   - the allowlist: what the editor needs passes, a sample of everything else answers 403;
 #   - the WOPISrc guard: encoded, bracketed or repeated parameter names and every value that is
 #     not exactly a file of this instance;
@@ -24,10 +25,12 @@ UP=$(echo "$ID" | tr a-f A-F)
 OK_RAW="http://web/wopi/files/$ID"
 OK_ENC="http%3A%2F%2Fweb%2Fwopi%2Ffiles%2F$ID"
 FAIL=0
-mkdir -p "$D" "$WORK/ui"
+mkdir -p "$D"
 cp "$ROOT/deploy/compose.ui.yaml" "$D/"
-cp -r "$ROOT/deploy/ui" "$D/ui"
 [ -f "$ROOT/catalog.json" ] || { echo "catalog.json missing: run make catalog first"; rm -rf "$WORK"; exit 2; }
+# the proxy: the UI image of this checkout, exactly as shipped (port 8080, user 101, read-only)
+UI_IMAGE=$PROJ-ui:check
+docker build -q -f "$ROOT/deploy/ui/Dockerfile" -t "$UI_IMAGE" "$ROOT" >/dev/null || { echo "FAIL UI image build"; rm -rf "$WORK"; exit 1; }
 # the kernel: this binary in a plain image (no image build), with the database of compose.ui.yaml
 cat > "$D/check.yaml" <<EOF
 services:
@@ -47,13 +50,17 @@ services:
       test: ["CMD", "/usr/local/bin/i3cm-server", "health"]
       interval: 2s
       retries: 60
+  # the proxy: the UI image built above, with the settings of compose.ui.yaml
+  web:
+    build: !reset null
+    image: $UI_IMAGE
 EOF
 OFFER=onlyoffice
 dc() {
   docker compose -p "$PROJ" --project-directory "$D" -f "$D/compose.ui.yaml" -f "$D/offers/office/$OFFER.yaml" -f "$D/offers/office.local.yaml" -f "$D/check.yaml" \
     --env-file "$D/offers/office.env" --env-file "$D/offers/office.local.env" "$@" </dev/null
 }
-cleanup() { docker rm -f "$PROJ-curl" >/dev/null 2>&1 || true; dc down -v --remove-orphans >/dev/null 2>&1 || true; docker network rm "${PROJ}_office" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+cleanup() { docker rm -f "$PROJ-curl" >/dev/null 2>&1 || true; dc down -v --remove-orphans >/dev/null 2>&1 || true; docker network rm "${PROJ}_office" >/dev/null 2>&1 || true; docker rmi "$UI_IMAGE" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 # one request on the Compose network, as a browser's reaches the proxy (curl keeps the path and

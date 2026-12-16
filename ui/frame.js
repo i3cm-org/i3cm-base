@@ -13,6 +13,9 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+// the search field of the header and its hits
+import "./components/search.js";
+import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
@@ -79,6 +82,11 @@ const UI_DE = {
   "Add a device": "Gerät hinzufügen", "Open the link once on the other device. It is valid for 72 hours.": "Öffne den Link einmal auf dem anderen Gerät. Er gilt 72 Stunden.",
   "Create a sign-in link": "Anmeldelink erstellen", "Open invitations": "Offene Einladungen", "until": "bis", "device": "Gerät",
   " (this browser)": " (dieser Browser)",
+  "Agents": "Agenten", "Invite an agent": "Agent einladen", "Your agents": "Deine Agenten", "Label": "Bezeichnung", "Mode": "Modus",
+  "own rights": "eigene Rechte", "read only": "nur lesend", "Invite": "Einladen", "Renew": "Verlängern",
+  "Token until": "Token bis", "holds more than you now": "hat mehr als du jetzt",
+  "Give the agent this secret once; it is shown only now and valid for 60 minutes:": "Gib dem Agenten dieses Geheimnis einmal; es wird nur jetzt gezeigt und gilt 60 Minuten:",
+  "The agent gets a copy of your rights as they are now, never administration or the right to grant.": "Der Agent bekommt eine Kopie deiner jetzigen Rechte, nie Verwaltung oder das Recht, Rechte zu vergeben.",
   "Drones": "Drohnen", "Drones and workers": "Drohnen und Worker", "Workers": "Worker", "State": "Zustand", "Last contact": "Letzter Kontakt",
   "Locks": "Sperren", "Queue": "Warteschlange", "Errors": "Fehler", "Profiles": "Profile", "Configuration": "Konfiguration",
   "active": "aktiv", "idle": "ruhend", "deactivated": "abgeschaltet", "Switch off": "Abschalten", "Switch on": "Einschalten",
@@ -99,6 +107,18 @@ const UI_DE = {
   "Profiles of {module}": "Profile von {module}", "{module} in this tenant": "{module} in diesem Mandanten",
   "network failure": "Netzwerkfehler", "HTTP {status}, no error body": "HTTP {status}, ohne Fehlerbeschreibung",
   "the answer is not a list of pages": "die Antwort ist keine Liste von Seiten", "the answer is not JSON": "die Antwort ist kein JSON",
+  "Search…": "Suchen…", "Search objects": "Objekte durchsuchen", "Search results": "Suchergebnisse", "Search results for “{q}”": "Suchergebnisse für „{q}“",
+  "Enter a word to search.": "Gib ein Wort ein, um zu suchen.", "Searching…": "Suche läuft…", "More results": "Weitere Ergebnisse",
+  "No results for “{q}”.": "Keine Ergebnisse für „{q}“.", "1 result": "1 Ergebnis", "{n} results": "{n} Ergebnisse", "More than {n} results": "Mehr als {n} Ergebnisse",
+  "The search index is still being built ({p} %); results may be missing.": "Der Suchindex wird noch aufgebaut ({p} %); Ergebnisse können fehlen.",
+  "The search index is being rebuilt; some objects may be missing or out of date.": "Der Suchindex wird neu aufgebaut; manche Objekte können fehlen oder veraltet sein.",
+  "The types searched have no default view, so their objects are not found.": "Die durchsuchten Typen haben keine Standardansicht, daher werden ihre Objekte nicht gefunden.",
+  "A language setting of the search is not available; another stands in, so some word forms may not be found.": "Eine Spracheinstellung der Suche ist nicht verfügbar; eine andere springt ein, daher werden manche Wortformen eventuell nicht gefunden.",
+  "A language setting of the search is not known to the database and was left out.": "Eine Spracheinstellung der Suche ist der Datenbank unbekannt und wurde weggelassen.",
+  "Note from the search: {id}": "Hinweis der Suche: {id}",
+  "Search results for “{q}” in all types": "Suchergebnisse für „{q}“ in allen Typen", "Only types that have a default view are searched.": "Durchsucht werden nur Typen mit einer Standardansicht.",
+  "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
+  "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
@@ -188,7 +208,7 @@ function clearSession() {
   nav.clear(); moduleFiles.clear();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
@@ -701,6 +721,7 @@ function warnDropped(dropped) {
 /** The frame's own pages for the whole tenant (the overview of the administration aside). */
 const FRAME_PAGES = {
   devices: () => showDevices(),
+  "invite-agent": () => showAgents().catch((e) => barMessage("open", errText(e))),
   drones: () => showDrones(),
   modules: () => showModules(),
 };
@@ -1230,6 +1251,7 @@ async function start() {
   fitHeader();
   const h = readAddress(location.hash);
   if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
+  else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
   else if (h.a) select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
@@ -1242,6 +1264,8 @@ window.addEventListener("hashchange", () => {
   if ($("#app").hidden) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
+  const sh = searchFromHash(location.hash);
+  if (sh) return showSearch(sh.query, { keep: true, all: sh.all });
   // the page gives way: an entry of a page selected in the tree is no longer what is shown (the
   // frame does not search the tree for the node; a node entry the person selected stays)
   if (!$("#page").hidden) { const sel = selectedInTree(); if (sel && info.get(sel)?.page) selectInTree(null); }
@@ -1344,6 +1368,45 @@ async function showDevices() {
   try { await render(); } catch (e) { page.replaceChildren(errorView(e)); }
 }
 
+/** Agents the person invited with a copy of their rights: list, renew, revoke, invite. */
+async function showAgents() {
+  current = null;
+  const page = pageArea();
+  const msg = el("div", { class: "error", role: "status" });
+  const label = el("fluent-text-field", { placeholder: T("Label"), maxlength: "100" });
+  const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
+  const run = (f) => async () => {
+    try { await f(); } catch (e) { msg.textContent = errText(e); }
+  };
+  const render = async () => {
+    const list = (await (await api("/v1/agent-invitations")).json()).filter((i) => i.delegation !== "revoked" && i.state !== "revoked");
+    const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    page.replaceChildren(
+      el("h2", {}, T("Your agents")),
+      el("table", {}, el("tr", {}, ...[T("Label"), T("Mode"), T("State"), T("Last used"), T("Token until"), ""].map((h) => el("th", {}, h))),
+        ...list.map((i) => el("tr", {},
+          el("td", {}, i.label || "", i.copyWider ? ` (${T("holds more than you now")})` : ""),
+          el("td", {}, i.mode === "own" ? T("own rights") : T("read only")),
+          el("td", {}, i.active ? T("active") : T("deactivated")),
+          el("td", {}, fmtTime(i.lastUsed)), el("td", {}, fmtTime(i.tokenExpires)),
+          el("td", {},
+            el("fluent-button", { size: "small", onclick: run(async () => { await post(`/v1/agent-invitations/${i.id}/renew`); msg.textContent = ""; render(); }) }, T("Renew")), " ",
+            el("fluent-button", { size: "small", onclick: run(async () => { await api(`/v1/agent-invitations/${i.id}`, { method: "DELETE" }); msg.textContent = ""; render(); }) }, T("Revoke")))))),
+      el("h2", {}, T("Invite an agent")),
+      el("p", {}, T("The agent gets a copy of your rights as they are now, never administration or the right to grant.")),
+      label, " ", mode, " ",
+      el("fluent-button", { appearance: "primary", onclick: run(async () => {
+        const i = await (await post("/v1/agent-invitations", { label: label.value, mode: mode.value })).json();
+        // the secret is shown once and kept nowhere in the page
+        msg.replaceChildren(T("Give the agent this secret once; it is shown only now and valid for 60 minutes:"), " ", el("code", {}, i.secret), " ", el("code", {}, i.url));
+        render();
+      }) }, T("Invite")),
+      msg,
+    );
+  };
+  await render();
+}
+
 // ---- control panel (tenant administrators) -----------------------------------------------
 const errText = (e) => `${e.message}${e.hint ? " — " + e.hint : ""}`;
 const queueText = (q) => q.errorId ? `${q.filter}: ${q.errorId}` : `${q.filter}: ${q.more ? T("more than") + " " : ""}${q.open}`;
@@ -1402,6 +1465,35 @@ function showModules() {
   Object.assign(c, { api, t: T });
   pageArea().replaceChildren(c);
 }
+
+// ---- search (GET /v1/search): the field in the header, the hits on the frame's page ----------
+/** One results element for the page's life (its live region stays); made at the first search. */
+let searchResults = null;
+/** Show the hits of `query` instead of the detail pane, at the address `#s=<query>` (so Back
+ *  from an object returns to them). A hit opens its object at the stable address `#a=_id&n=o:<id>`. */
+function showSearch(query, { keep = false, all = false } = {}) {
+  if ($("#app").hidden) return;
+  current = null;
+  if (!searchResults) {
+    searchResults = el("base-search-results");
+    Object.assign(searchResults, { api, t: T, iconBase: config.apiBase });
+    searchResults.addEventListener("open", (ev) => { location.hash = ev.detail.href; });
+    // "Search all types": the address says so, so that Back and a kept link search the same
+    searchResults.addEventListener("searchall", (ev) => history.replaceState(null, "", searchHref(ev.detail, true)));
+  }
+  // the hits take the place of the detail pane beside the tree, like a page (no page is shown then)
+  nav.hide(); pageBar = null; barMessage("open", null);
+  showSearchIn({ page: pageArea(), main: $("#detail"), field: $("#search"), results: searchResults, loc: location, hist: history }, query, { keep, all });
+  selectInTree(null); markCurrent();
+}
+$("#search").t = T;
+$("#search").addEventListener("query", (ev) => showSearch(ev.detail));
+// "/" moves to the search field when no field has the focus
+document.addEventListener("keydown", (ev) => {
+  if ($("#app").hidden || !focusesSearch(ev, document.activeElement)) return;
+  ev.preventDefault();
+  $("#search").focus();
+});
 
 const invite = inviteFromHash(location.hash);
 if (invite) redeemInvite(invite);

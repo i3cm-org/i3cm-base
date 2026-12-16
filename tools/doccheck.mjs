@@ -46,7 +46,9 @@ const enumVariants = (name) => {
   const m = serverMain.match(new RegExp(`enum ${name} \\{([\\s\\S]*?)\\n\\}`));
   return m ? [...m[1].matchAll(/^\s{4}([A-Z][A-Za-z]+)\s*[{,]/gm)].map((x) => kebab(x[1])) : [];
 };
-const serverCmds = new Set([...enumVariants("Cmd"), "--version", "--help"]);
+// commands named explicitly (`#[command(name = "upgrade-012")]`)
+const namedCmds = [...serverMain.matchAll(/#\[command\(name = "([a-z][a-z0-9-]*)"\)\]/g)].map((m) => m[1]);
+const serverCmds = new Set([...enumVariants("Cmd"), ...namedCmds, "--version", "--help"]);
 const serverSub = { catalog: new Set(enumVariants("CatalogCmd")), module: new Set(enumVariants("ModuleCmd")) };
 const cliMain = read(path.join(root, "crates/i3cm-cli/src/main.rs"));
 const cliCmds = new Set([...cliMain.matchAll(/Some\("([a-z-]+)"\)/g)].map((m) => m[1]));
@@ -79,7 +81,7 @@ for (const d of docs) {
     checked.variables.add(m[0]);
     if (!new RegExp(`\\b${m[0]}\\b`).test(codeText)) problems.push(`${where}: variable ${m[0]} is not used in the code`);
   }
-  for (const m of text.matchAll(/(-p\s+)?i3cm-server\s+([a-z-]+)(?:\s+([a-z-]+))?/g)) {
+  for (const m of text.matchAll(/(-p\s+)?i3cm-server\s+([a-z][a-z0-9-]*)(?:\s+([a-z-]+))?/g)) {
     const [, cargo, cmd, sub] = m;
     if (cargo || (cmd.startsWith("-") && !["--version", "--help"].includes(cmd))) continue;
     checked.commands.add(`i3cm-server ${cmd}`);
@@ -95,7 +97,7 @@ for (const d of docs) {
     if (n === "i3cm-bin") continue; // directory name in examples
     if (["i3cm-theme", "i3cm-changed"].includes(n)) continue; // events of the frame
     if (["i3cm-runner", "i3cm-drone", "i3cm-start"].includes(n)) continue; // programs of other projects (drones, starter), not of the kernel
-    if (/^i3cm-(base|org|server|core|store|api|client|tools|cli|wasm|loadtest|text|sdk|tasks|dms|mail|studio|example|registry|ui|module)$/.test(n)) continue;
+    if (/^i3cm-(base|org|server|core|store|api|client|tools|cli|wasm|loadtest|text|sdk|tasks|dms|mail|studio|example|registry|ui|module|kernel)$/.test(n)) continue;
     checked.commands.add(n);
     const tool = n.slice(5);
     if (!cliNames.has(n) && !tools.has(tool) && tool !== "links") problems.push(`${where}: program name ${n} is not handled`);

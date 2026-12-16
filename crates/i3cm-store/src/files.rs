@@ -49,6 +49,11 @@ impl FileStore {
         Ok(FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL })
     }
 
+    /// The store below `root` for naming its paths only: nothing is created, checked or written.
+    pub fn at(root: &Path) -> FileStore {
+        FileStore { root: root.to_path_buf(), ttl: UPLOAD_TTL }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -65,7 +70,11 @@ impl FileStore {
     /// The file of a blob of one tenant: `blobs/<tenant>/<aa>/<bb>/<sha256>-<size>`. The same
     /// content in two tenants lies twice; purging a tenant removes `blobs/<tenant>/`.
     pub fn tenant_blob_path(&self, tenant: uuid::Uuid, sha: &str, size: i64) -> PathBuf {
-        let (a, b) = (sha.get(0..2).unwrap_or("00"), sha.get(2..4).unwrap_or("00"));
+        // a name that is no hash never leaves the tenant's directory (and names no file there)
+        if !crate::restore::valid_sha(sha) || size < 0 {
+            return self.root.join("blobs").join(tenant.to_string()).join("invalid-name");
+        }
+        let (a, b) = (&sha[0..2], &sha[2..4]);
         self.root.join("blobs").join(tenant.to_string()).join(a).join(b).join(format!("{sha}-{size}"))
     }
 
@@ -97,13 +106,72 @@ impl FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) => {
                 let tmp = self.tmp();
-                let res = std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res =
+                    std::fs::copy(src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
                 res.map_err(|e| io("store blob", e))
             }
         }
+    }
+
+    /// Copy a file from outside the data directory to the tenant blob of `sha` and `size`,
+    /// checking both while copying: written to a temporary file, hashed in the same pass, put in
+    /// place only when it matches. The outer error is a fault of the data directory; the inner
+    /// one names what is wrong with the source (`missing`, `unreadable`, `size`, `hash`).
+    pub fn copy_tenant_checked(
+        &self,
+        src: &Path,
+        tenant: uuid::Uuid,
+        sha: &str,
+        size: i64,
+    ) -> Result<std::result::Result<(), &'static str>> {
+        use std::io::{Read, Write};
+        let dst = self.tenant_blob_path(tenant, sha, size);
+        if dst.is_file() {
+            return Ok(Ok(()));
+        }
+        let Ok(mut f) = std::fs::File::open(src) else {
+            return Ok(Err("missing"));
+        };
+        let tmp = self.tmp();
+        std::fs::create_dir_all(tmp.parent().expect("tmp dir")).map_err(|e| io("create tmp dir", e))?;
+        let mut out = std::fs::File::create(&tmp).map_err(|e| io("create tmp file", e))?;
+        let res: Result<std::result::Result<(), &'static str>> = (|| {
+            let mut h = <sha2::Sha256 as sha2::Digest>::new();
+            let mut buf = vec![0u8; 1 << 20];
+            let mut n: i64 = 0;
+            loop {
+                let k = match f.read(&mut buf) {
+                    Ok(k) => k,
+                    Err(_) => return Ok(Err("unreadable")),
+                };
+                if k == 0 {
+                    break;
+                }
+                n += k as i64;
+                if n > size {
+                    return Ok(Err("size"));
+                }
+                sha2::Digest::update(&mut h, &buf[..k]);
+                out.write_all(&buf[..k]).map_err(|e| io("write blob", e))?;
+            }
+            if n != size {
+                return Ok(Err("size"));
+            }
+            if hex::encode(sha2::Digest::finalize(h)) != sha {
+                return Ok(Err("hash"));
+            }
+            out.sync_all().map_err(|e| io("write blob", e))?;
+            std::fs::create_dir_all(dst.parent().expect("blob dir")).map_err(|e| io("create blob dir", e))?;
+            std::fs::rename(&tmp, &dst).map_err(|e| io("store blob", e))?;
+            Ok(Ok(()))
+        })();
+        if !matches!(res, Ok(Ok(()))) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Write a stream to a temporary file, at most `limit` bytes (upload endpoint).
@@ -127,7 +195,9 @@ impl FileStore {
             let mut size: u64 = 0;
             let mut buf = vec![0u8; 1 << 20];
             for n in 1..=count {
-                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string()))?;
+                let mut f = tokio::fs::File::open(dir.join(format!("part-{n}"))).await.map_err(|_| {
+                    BaseError::invalid("upload.part_missing", "a part of the session is missing").with("part", n.to_string())
+                })?;
                 loop {
                     let k = f.read(&mut buf).await.map_err(|e| io("read part", e))?;
                     if k == 0 {
@@ -195,6 +265,24 @@ impl FileStore {
         }
     }
 
+    /// SHA-256 and size of a file, read once.
+    pub fn file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut n = 0u64;
+        loop {
+            let k = f.read(&mut buf)?;
+            if k == 0 {
+                break;
+            }
+            h.update(&buf[..k]);
+            n += k as u64;
+        }
+        Ok((hex::encode(h.finalize()), n))
+    }
+
     /// Store bytes; returns their SHA-256.
     pub async fn put_bytes(&self, data: &[u8]) -> Result<String> {
         let sha = hex::encode(Sha256::digest(data));
@@ -238,7 +326,9 @@ impl FileStore {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(BaseError::invalid("upload.interrupted", "the body ended before it was complete").hint("send the same part again").with("detail", e.to_string()));
+                    return Err(BaseError::invalid("upload.interrupted", "the body ended before it was complete")
+                        .hint("send the same part again")
+                        .with("detail", e.to_string()));
                 }
             };
             size += chunk.len() as u64;
@@ -370,7 +460,8 @@ impl FileStore {
             Err(_) => {
                 // other file system: copy, then rename into place
                 let tmp = self.tmp();
-                let res = std::fs::copy(&src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
+                let res =
+                    std::fs::copy(&src, &tmp).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, &dst));
                 if res.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -405,7 +496,13 @@ impl FileStore {
     pub fn clean_tmp(&self) {
         if let Ok(d) = std::fs::read_dir(self.root.join("tmp")) {
             for e in d.filter_map(|e| e.ok()) {
-                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 3600).unwrap_or(false);
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|a| a.as_secs() > 3600)
+                    .unwrap_or(false);
                 if old {
                     let _ = std::fs::remove_file(e.path());
                 }

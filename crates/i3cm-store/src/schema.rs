@@ -14,8 +14,9 @@ pub fn type_table(t: &TypeDef) -> String {
 
 /// the state of an object (deletion mark, placements, their ancestors): a function, because PL/pgSQL
 /// keeps the plan per connection; the same query sent as text is planned anew on every call, and
-/// views of many objects (a page of an end) call it once per object
-pub const STATE_FUNCTIONS: [&str; 2] = [
+/// views of many objects (a page of an end) call it once per object. `i3cm_placements` adds the
+/// origins of the placements per room; `i3cm_state` stays for servers of earlier versions.
+pub const STATE_FUNCTIONS: [&str; 4] = [
     r#"CREATE OR REPLACE FUNCTION i3cm_state(t uuid, o uuid) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid) LANGUAGE plpgsql STABLE AS $f$
 BEGIN
   RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_to IS NULL) s
@@ -30,6 +31,20 @@ BEGIN
     LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
     ORDER BY p.room_id, a.depth DESC;
 END $f$"#,
+    r#"CREATE OR REPLACE FUNCTION i3cm_placements(t uuid, o uuid) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid, origins text[]) LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id, p.origins FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_to IS NULL) s
+    LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=t AND y.object_id=o AND y.valid_to IS NULL GROUP BY y.room_id) p ON true
+    LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
+    ORDER BY p.room_id, a.depth DESC;
+END $f$"#,
+    r#"CREATE OR REPLACE FUNCTION i3cm_placements_at(t uuid, o uuid, v bigint) RETURNS TABLE (deleted_at timestamptz, room_id uuid, anc_id uuid, origins text[]) LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN QUERY SELECT s.deleted_at, p.room_id, a.anc_id, p.origins FROM (SELECT x.deleted_at FROM object_state x WHERE x.tenant_id=t AND x.object_id=o AND x.valid_from <= v AND (x.valid_to IS NULL OR x.valid_to > v)) s
+    LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=t AND y.object_id=o AND y.valid_from <= v AND (y.valid_to IS NULL OR y.valid_to > v) GROUP BY y.room_id) p ON true
+    LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=t AND z.room_id=p.room_id) a ON true
+    ORDER BY p.room_id, a.depth DESC;
+END $f$"#,
 ];
 
 pub fn ref_table(r: &RefDef) -> String {
@@ -41,10 +56,26 @@ pub fn col(name: &str) -> String {
     format!("\"{}\"", name.replace('"', ""))
 }
 
+/// The kernel's tables. Each statement runs once per database and is recorded by its fingerprint
+/// (`schema_ensure`): edit a comment freely, but any other edit of a statement makes it a new one
+/// that runs once more on every database. Undo an earlier statement with a later one (a
+/// `DROP INDEX` after its `CREATE INDEX` is recognised and keeps the earlier one from running
+/// again), never by editing it. A statement added again with the same text after its undo never
+/// runs (its fingerprint is recorded): to redo something, write a changed statement. Comment lines
+/// and whitespace do not count, also inside string literals and `$$` bodies. (A database set up by a version before 0.12.5, which recorded one
+/// fingerprint of the whole schema, is taken over without DDL only while this text and the catalog
+/// statements are byte for byte the ones that version recorded.)
 pub const SYSTEM: &str = r#"
 CREATE TABLE IF NOT EXISTS tenant (id uuid PRIMARY KEY, name text UNIQUE NOT NULL, root_room uuid, created_at timestamptz NOT NULL DEFAULT now());
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'development') THEN ALTER TABLE tenant ADD COLUMN development boolean NOT NULL DEFAULT false; END IF; END $$;
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS time_zone text;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS life_id uuid NOT NULL DEFAULT gen_random_uuid();
+-- since when a tenant is a development tenant (its creation, or the one-way switch)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS development_since timestamptz;
+UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;
+-- the operator tenant of the instance: at most one (created with `init-tenant --operator`)
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tenant' AND column_name = 'operator') THEN ALTER TABLE tenant ADD COLUMN operator boolean NOT NULL DEFAULT false; END IF; END $$;
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'tenant_one_operator') THEN CREATE UNIQUE INDEX tenant_one_operator ON tenant ((true)) WHERE operator; END IF; END $$;
 CREATE SEQUENCE IF NOT EXISTS txn_seq;
 CREATE TABLE IF NOT EXISTS txn (tenant_id uuid NOT NULL, id bigint NOT NULL, at timestamptz NOT NULL DEFAULT now(), account uuid, PRIMARY KEY (tenant_id, id));
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'seq') THEN ALTER TABLE txn ADD COLUMN seq bigint; END IF; END $$;
@@ -128,25 +159,68 @@ CREATE TABLE IF NOT EXISTS assignment (tenant_id uuid NOT NULL, id uuid NOT NULL
 CREATE INDEX IF NOT EXISTS assignment_cur ON assignment (tenant_id, carrier) WHERE valid_to IS NULL;
 -- the room an assignment acts at; NULL: each right at the fixed room the profile names
 ALTER TABLE assignment ADD COLUMN IF NOT EXISTS room_id uuid;
-CREATE TABLE IF NOT EXISTS token (hash text PRIMARY KEY, tenant_id uuid NOT NULL, account uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'id') THEN ALTER TABLE token ADD COLUMN id uuid NOT NULL DEFAULT gen_random_uuid(); END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'label') THEN ALTER TABLE token ADD COLUMN label text; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'expires_at') THEN ALTER TABLE token ADD COLUMN expires_at timestamptz; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'revoked_at') THEN ALTER TABLE token ADD COLUMN revoked_at timestamptz; END IF; END $$;
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'last_used') THEN ALTER TABLE token ADD COLUMN last_used timestamptz; END IF; END $$;
-CREATE UNIQUE INDEX IF NOT EXISTS token_id ON token (id);
-CREATE INDEX IF NOT EXISTS token_account ON token (tenant_id, account);
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'token' AND column_name = 'kind') THEN ALTER TABLE token ADD COLUMN kind text NOT NULL DEFAULT 'bearer'; END IF; END $$;
-CREATE TABLE IF NOT EXISTS invitation (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id uuid NOT NULL, account uuid NOT NULL, hash text UNIQUE NOT NULL, created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, used_at timestamptz, revoked_at timestamptz, device uuid);
-CREATE INDEX IF NOT EXISTS invitation_account ON invitation (tenant_id, account);
-DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'invitation' AND column_name = 'device_expires_at') THEN ALTER TABLE invitation ADD COLUMN device_expires_at timestamptz; END IF; END $$;
+-- assignments are objects (`base:Assignment`); `room_grant` is derived from them in the same
+-- transaction: one row per live assignment with a live holder (the rows of `assignment` are moved
+-- into objects once, see `migrate_assignments`)
+CREATE TABLE IF NOT EXISTS room_grant (tenant_id uuid NOT NULL, assignment_id uuid NOT NULL, holder uuid NOT NULL, room_id uuid NOT NULL, profile text NOT NULL, profile_rooms boolean NOT NULL, PRIMARY KEY (tenant_id, assignment_id));
+CREATE INDEX IF NOT EXISTS room_grant_holder ON room_grant (tenant_id, holder);
+CREATE INDEX IF NOT EXISTS room_grant_room ON room_grant (tenant_id, room_id);
+-- a right without a fixed room acts only at the room of an assignment
+ALTER TABLE profile_right ALTER COLUMN room_id DROP NOT NULL;
+-- tokens and invitations are objects (`base:Token`, `base:Invitation`) carrying the hash of their
+-- secret, never the secret; this table is derived from them (written with each object, rebuilt
+-- at start and on demand, `rebuild_token_hash`) and keyed by the hash for the sign-in. The row
+-- stays while the object exists, also when the token or invitation is revoked, used or expired
+-- (the sign-in tells a revoked token from an unknown one). The former tables `token` and
+-- `invitation` are moved into objects at start (`migrate_credentials`) and then renamed
+-- `token_moved` and `invitation_moved`; rows that cannot be moved stay in `credentials_unmoved`.
+CREATE TABLE IF NOT EXISTS token_hash (hash text PRIMARY KEY, tenant_id uuid NOT NULL, kind text NOT NULL, object_id uuid NOT NULL, account uuid NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS token_hash_object ON token_hash (tenant_id, object_id);
+CREATE INDEX IF NOT EXISTS token_hash_account ON token_hash (tenant_id, account);
+-- when a token was last used: fleeting, not part of the object
+CREATE TABLE IF NOT EXISTS credentials_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS token_use (tenant_id uuid NOT NULL, object_id uuid NOT NULL, last_used timestamptz NOT NULL, PRIMARY KEY (tenant_id, object_id));
+-- redemption attempts after an agent invitation was used (shown to its sponsor): a counter, not a
+-- version of the object, so that repeating a used secret writes no history
+CREATE TABLE IF NOT EXISTS invitation_attempt (tenant_id uuid NOT NULL, object_id uuid NOT NULL, attempts int NOT NULL, PRIMARY KEY (tenant_id, object_id));
+-- hosts of the operator tenant: the controller's lock and its last report (never secrets)
+CREATE TABLE IF NOT EXISTS host_state (host uuid PRIMARY KEY, lock_holder text, lock_until timestamptz, report jsonb, reported_at timestamptz);
+-- the generation of the desired state of the hosts: rises with every change, never falls
+CREATE TABLE IF NOT EXISTS host_generation (id int PRIMARY KEY DEFAULT 1 CHECK (id = 1), generation bigint NOT NULL);
+INSERT INTO host_generation (id, generation) VALUES (1, 1) ON CONFLICT (id) DO NOTHING;
+-- the catalog: the last list version written per source
+CREATE TABLE IF NOT EXISTS registry_source (source text PRIMARY KEY, list_version bigint NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+-- every install requested (also removed ones): its tenant, and the limit on new packages per day
+CREATE TABLE IF NOT EXISTS install_request (id uuid PRIMARY KEY, tenant_id uuid NOT NULL, name text NOT NULL, version text NOT NULL, new_package boolean NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS install_request_tenant ON install_request (tenant_id, created_at);
+-- tokens issued over the bridge: per deployment, the token in the drone's tenant, the reason, how
+-- often a provisional token was replaced, and when it was acknowledged or ended unacknowledged
+-- a controller's renewal of its own token: the old one ends at the first use of the new one
+CREATE TABLE IF NOT EXISTS host_renewal (token uuid PRIMARY KEY, old uuid NOT NULL, host uuid NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), used_at timestamptz);
+CREATE TABLE IF NOT EXISTS bridge_token (token uuid PRIMARY KEY, deployment uuid NOT NULL, tenant_id uuid NOT NULL, account uuid NOT NULL, reason text NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, replaces int NOT NULL DEFAULT 0, acked_at timestamptz, ended_at timestamptz);
+CREATE INDEX IF NOT EXISTS bridge_token_deployment ON bridge_token (deployment, issued_at);
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'profile_right' AND column_name = 'cond') THEN ALTER TABLE profile_right ADD COLUMN cond text; END IF; END $$;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'module') THEN
     ALTER TABLE txn ADD COLUMN module text, ADD COLUMN function text, ADD COLUMN tool text;
   END IF;
 END $$;
+-- the token the request of a transaction came with, and its label then (NULL: the kernel's own
+-- work, the command line): taken from the transaction-local settings `i3cm.token` and
+-- `i3cm.token_label` an order sets when it begins, so every row of `txn` it writes names them
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'txn' AND column_name = 'token_id') THEN
+    ALTER TABLE txn ADD COLUMN token_id uuid DEFAULT nullif(current_setting('i3cm.token', true), '')::uuid,
+                    ADD COLUMN token_label text DEFAULT nullif(current_setting('i3cm.token_label', true), '');
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS txn_audit (tenant_id uuid NOT NULL, txn bigint NOT NULL, seq int NOT NULL, depth int NOT NULL, module text, function text, identity uuid NOT NULL, action text NOT NULL, target text, PRIMARY KEY (tenant_id, txn, seq));
+-- an order of an agent a person invited is made on the person's behalf (the sponsor): recorded
+-- with the order and with each of its audit lines
+ALTER TABLE txn ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+ALTER TABLE txn_audit ADD COLUMN IF NOT EXISTS on_behalf_of uuid;
+-- an assignment with the mask `read`: only `read` of its profile's rights acts (blocks still act)
+ALTER TABLE room_grant ADD COLUMN IF NOT EXISTS read_only boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS module_install (name text PRIMARY KEY, version text NOT NULL, sha256 text NOT NULL, installed_at timestamptz NOT NULL DEFAULT now(), catalog jsonb NOT NULL);
 -- every package ever installed per module (module_install holds the latest): a container whose
 -- kept package is an earlier one (its own modules volume, blue/green, a volume restored apart from
@@ -156,6 +230,8 @@ INSERT INTO module_install_history (name, version, sha256, installed_at) SELECT 
 CREATE TABLE IF NOT EXISTS module_active (tenant_id uuid NOT NULL, name text NOT NULL, activated_at timestamptz NOT NULL DEFAULT now(), txn bigint, PRIMARY KEY (tenant_id, name));
 -- the module version a tenant last ran its lifecycle hooks for (`on: activate`, `on: upgrade`)
 CREATE TABLE IF NOT EXISTS module_version (tenant_id uuid NOT NULL, name text NOT NULL, version text, PRIMARY KEY (tenant_id, name));
+-- `sections`: the state of lifecycle hooks that answered `more` (the module waits until they end)
+ALTER TABLE module_version ADD COLUMN IF NOT EXISTS sections jsonb;
 -- the tenants whose module sync ran for a catalog (fingerprint); `state`: complete, held_modules
 -- (open, failed modules held), stale (another catalog synced the tenant since); `complete` is
 -- kept for older servers
@@ -169,24 +245,58 @@ ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- the generation of the latest serving instance that recorded the catalog (NULL: a tool or the
 -- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
+-- what the last sync for the catalog reported beyond its changes (`frozenSkipped`,
+-- `partsWidened`), kept for `upgrade-012`; NULL when it reported neither
+ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS report jsonb;
+-- profiles a module sync replaced whose rows of an earlier package carried a condition, a minus
+-- right or a block the new package lacks (their assignments act without it from then on), for
+-- `upgrade-012`
+CREATE TABLE IF NOT EXISTS profile_replaced (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, blocks boolean NOT NULL, replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
+-- profiles whose assignments give less or more since 0.12 (a condition, a minus right, a removed
+-- block, a module not loaded), accepted per tenant by the operator with
+-- `upgrade-012 --accept-dropped`
+CREATE TABLE IF NOT EXISTS upgrade_accept (tenant_id uuid NOT NULL, profile text NOT NULL, reason text NOT NULL, accepted_by text NOT NULL, accepted_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, profile));
 -- serving instances: a generation from the sequence (strictly increasing, no clock), the catalog
 -- they run, a heartbeat
 CREATE SEQUENCE IF NOT EXISTS server_generation;
 CREATE TABLE IF NOT EXISTS server_instance (generation bigint PRIMARY KEY, catalog text NOT NULL, host text, started_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now());
+-- the liveness the instance counts with (its `I3CM_INSTANCE_ALIVE`), so that others judge its
+-- heartbeat by it
+ALTER TABLE server_instance ADD COLUMN IF NOT EXISTS alive_secs integer;
 -- secrets of the instance, created on first use (`worker_cache`: HMAC key of precompiled workers)
 CREATE TABLE IF NOT EXISTS instance_secret (name text PRIMARY KEY, value bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_held (tenant_id uuid NOT NULL, catalog text NOT NULL, module text NOT NULL, error_id text NOT NULL, held_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, catalog, module));
 CREATE TABLE IF NOT EXISTS module_carrier (tenant_id uuid NOT NULL, module text NOT NULL, name text NOT NULL, account uuid NOT NULL, PRIMARY KEY (tenant_id, name));
-CREATE TABLE IF NOT EXISTS schedule_run (tenant_id uuid NOT NULL, module text NOT NULL, op text NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, PRIMARY KEY (tenant_id, module, op, due));
-CREATE INDEX IF NOT EXISTS schedule_run_open ON schedule_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator (tenant_id uuid NOT NULL, id uuid NOT NULL, origin text NOT NULL, module text, name text, identity uuid NOT NULL, owner uuid, rrule text NOT NULL, target jsonb NOT NULL, rules jsonb NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', failures int NOT NULL DEFAULT 0, runs bigint NOT NULL DEFAULT 0, since timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, id));
-CREATE UNIQUE INDEX IF NOT EXISTS generator_module_name ON generator (tenant_id, module, name) WHERE origin = 'module';
-CREATE INDEX IF NOT EXISTS generator_owner ON generator (tenant_id, owner) WHERE origin = 'user';
-CREATE TABLE IF NOT EXISTS generator_template (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, id uuid NOT NULL, ord int NOT NULL, data jsonb NOT NULL, PRIMARY KEY (tenant_id, generator_id, id));
-CREATE TABLE IF NOT EXISTS generator_run (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, due timestamptz NOT NULL, done_at timestamptz, worker text, result text, error jsonb, created jsonb, PRIMARY KEY (tenant_id, generator_id, due));
-CREATE INDEX IF NOT EXISTS generator_run_open ON generator_run (due) WHERE done_at IS NULL;
-CREATE TABLE IF NOT EXISTS generator_notice (tenant_id uuid NOT NULL, generator_id uuid NOT NULL, error jsonb NOT NULL, count int NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, generator_id));
+-- generators and their templates are objects (`base:Generator`, `base:GeneratorTemplate`), each
+-- run a version of its generator with what it created; the rows of the former tables
+-- `generator`, `generator_template`, `generator_run` and `generator_notice` are moved into
+-- objects at start (`migrate_generators`, each tenant recorded in `kern_migration`), and the
+-- tables, with all their rows, are then renamed `*_moved`; rows that cannot be moved are copied
+-- to `generators_unmoved` (not tried again).
+CREATE TABLE IF NOT EXISTS generators_unmoved (tenant_id uuid NOT NULL, kind text NOT NULL, reason text NOT NULL, row jsonb NOT NULL, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, name));
+-- hidden objects (their parts are hidden through them, computed when read): the current state
+-- only, no version of the object; hiding and showing again are lines in txn_audit
+CREATE TABLE IF NOT EXISTS object_hidden (tenant_id uuid NOT NULL, object_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, reason text, PRIMARY KEY (tenant_id, object_id));
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_hidden' AND column_name = 'txn') THEN ALTER TABLE object_hidden DROP COLUMN txn; END IF; END $$;
+-- the own room of a person account (outside the tree under the root), created at its first use
+CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
+CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
+-- backup: the reader finds the changes of a transaction through these indexes (objects changed,
+-- objects created, purges and redactions), and the tables a module sync writes name the transaction that wrote
+-- their row
+CREATE INDEX IF NOT EXISTS object_change_txn ON object_change (tenant_id, txn);
+CREATE INDEX IF NOT EXISTS object_created ON object (tenant_id, created_txn);
+ALTER TABLE purge_log ADD COLUMN IF NOT EXISTS txn bigint;
+CREATE INDEX IF NOT EXISTS purge_log_txn ON purge_log (tenant_id, txn) WHERE txn IS NOT NULL;
+ALTER TABLE module_room ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_carrier ADD COLUMN IF NOT EXISTS txn bigint;
+ALTER TABLE module_version ADD COLUMN IF NOT EXISTS txn bigint;
+-- a tenant restored without its contents yet (phase rows done, phase contents to come)
+CREATE TABLE IF NOT EXISTS restore_pending (tenant_id uuid PRIMARY KEY, until bigint NOT NULL, started_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin_tenant uuid;
+ALTER TABLE restore_pending ADD COLUMN IF NOT EXISTS origin text;
+CREATE INDEX IF NOT EXISTS restore_pending_origin ON restore_pending (origin);
 -- blobs per tenant by hash and size, counted: content rows (every version), autosave buffers and valid pickup tickets
 CREATE TABLE IF NOT EXISTS tenant_blob (tenant_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, refs bigint NOT NULL DEFAULT 0, stored_at timestamptz NOT NULL DEFAULT now(), unref_at timestamptz, PRIMARY KEY (tenant_id, sha256, size));
 CREATE INDEX IF NOT EXISTS tenant_blob_orphans ON tenant_blob (tenant_id, unref_at) WHERE refs = 0;
@@ -234,11 +344,27 @@ END $$;
 CREATE OR REPLACE TRIGGER content_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON content FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER wopi_buffer_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON wopi_buffer FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
 CREATE OR REPLACE TRIGGER pickup_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, sha256, size ON pickup FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
-CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+-- templates of an earlier version name blobs by hash until they are moved into objects
+DO $$ BEGIN
+IF to_regclass('generator_template') IS NOT NULL THEN
+  CREATE OR REPLACE TRIGGER generator_template_blob_count AFTER INSERT OR DELETE OR UPDATE OF tenant_id, data ON generator_template FOR EACH ROW EXECUTE FUNCTION tenant_blob_count();
+END IF;
+END $$;
+-- rows of module tables without their transaction (written before
+-- they named it, or by an older process during an upgrade): stamped at every start, see
+-- `Store::stamp_unnumbered`; these indexes keep the search cheap when there are none
+CREATE INDEX IF NOT EXISTS module_room_unstamped ON module_room (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
+CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
--- so every row is counted exactly once (the triggers count from here on)
+-- so every row is counted exactly once (the triggers count from here on; a new database has no
+-- templates of an earlier version)
 DO $$ BEGIN
 IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
+  IF to_regclass('generator_template') IS NULL THEN
+    CREATE TEMP TABLE generator_template (tenant_id uuid, data jsonb) ON COMMIT DROP;
+  END IF;
   LOCK TABLE content, wopi_buffer, pickup, generator_template IN SHARE MODE;
   INSERT INTO tenant_blob AS b (tenant_id, sha256, size, refs)
     SELECT tenant_id, sha256, size, count(*) FROM (
@@ -256,7 +382,64 @@ IF NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='blob-count-0.12') THEN
   INSERT INTO kern_migration (name) VALUES ('blob-count-0.12');
 END IF;
 END $$;
+-- full-text search: one row per object, type part and text search configuration, derived from
+-- the current state (not backed up; `reindex-search` rebuilds it)
+CREATE TABLE IF NOT EXISTS search_doc (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type text NOT NULL, cfg text NOT NULL, tsv tsvector NOT NULL, updated_txn bigint NOT NULL, truncated boolean NOT NULL DEFAULT false, PRIMARY KEY (tenant_id, object_id, type, cfg));
+-- rebuilds of the search index per tenant: the whole tenant (`scope` '') or the objects of some
+-- types; `first`: the first build of the tenant (the search answers `complete: false` meanwhile)
+CREATE TABLE IF NOT EXISTS search_state (tenant_id uuid NOT NULL, scope text NOT NULL, types text[], configs text[] NOT NULL, first boolean NOT NULL DEFAULT false, cursor uuid, done bigint NOT NULL DEFAULT 0, total bigint NOT NULL DEFAULT 0, started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz, PRIMARY KEY (tenant_id, scope));
+-- a batch that failed: the rebuild waits until `retry_at` (longer after each failure), the
+-- other rebuilds go on meanwhile
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS retry_at timestamptz;
+ALTER TABLE search_state ADD COLUMN IF NOT EXISTS last_error text;
+-- the text search configurations of a tenant (NULL: the server's default)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS search_configs text[];
+-- the tsvector of a row from texts by weight; on `string is too long for tsvector` the texts of
+-- weight D, then C, are halved (at character boundaries) until it fits
+CREATE OR REPLACE FUNCTION i3cm_search_tsv(cfg regconfig, a text, b text, c text, d text, OUT tsv tsvector, OUT truncated boolean) LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  truncated := false;
+  LOOP
+    BEGIN
+      tsv := setweight(to_tsvector(cfg, coalesce(a, '')), 'A') || setweight(to_tsvector(cfg, coalesce(b, '')), 'B')
+        || setweight(to_tsvector(cfg, coalesce(c, '')), 'C') || setweight(to_tsvector(cfg, coalesce(d, '')), 'D');
+      RETURN;
+    EXCEPTION WHEN program_limit_exceeded THEN
+      truncated := true;
+      IF length(coalesce(d, '')) > 0 THEN d := left(d, length(d) / 2);
+      ELSIF length(coalesce(c, '')) > 0 THEN c := left(c, length(c) / 2);
+      ELSIF length(coalesce(b, '')) > 0 THEN b := left(b, length(b) / 2);
+      ELSE RAISE;
+      END IF;
+    END;
+  END LOOP;
+END $$;
 "#;
+
+/// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling
+/// update a server of an earlier version may still write rows without the value they fill in.
+/// (`tenant_sync.state` needs none: the column is NOT NULL with a default.)
+pub const BACKFILLS: &str = "UPDATE tenant SET development_since = created_at WHERE development AND development_since IS NULL;";
+
+/// The GIN index of the full-text search: per tenant and configuration first, so a search reads
+/// only its own tenant (needs the extension btree_gin). No pending list (`fastupdate`): its
+/// flush would land on one writer.
+pub const SEARCH_INDEX: &str = "CREATE EXTENSION IF NOT EXISTS btree_gin; \
+CREATE INDEX IF NOT EXISTS search_doc_tsv ON search_doc USING gin (tenant_id, cfg, tsv) WITH (fastupdate = off);";
+
+/// The configuration `german_compound`: German with a Hunspell dictionary that splits compound
+/// words (`de_de.dict`, `de_de.affix` in the server's `tsearch_data` directory), then the German
+/// stemmer for words the dictionary does not know.
+pub const GERMAN_COMPOUND: &str = "DO $$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM pg_ts_dict WHERE dictname = 'german_hunspell') THEN
+  CREATE TEXT SEARCH DICTIONARY german_hunspell (TEMPLATE = ispell, DictFile = de_de, AffFile = de_de, StopWords = german);
+END IF;
+IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'german_compound') THEN
+  CREATE TEXT SEARCH CONFIGURATION german_compound (COPY = pg_catalog.german);
+  ALTER TEXT SEARCH CONFIGURATION german_compound ALTER MAPPING FOR asciiword, asciihword, hword_asciipart, word, hword, hword_part WITH german_hunspell, german_stem;
+END IF;
+END $$;";
 
 /// Trigram index for the search prefilter of `grep` (needs the extension pg_trgm; without it
 /// the prefilter query scans the texts).
@@ -280,10 +463,55 @@ fn add_column(tb: &str, name: &str, sql: &str) -> String {
 /// attribute dropped by an earlier version and declared again with another value type would
 /// silently get the old column.
 pub fn expected_columns(m: &Model) -> Vec<(String, String, &'static str)> {
-    m.catalog.types.iter().flat_map(|t| {
-        let tb = type_table(t);
-        t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
-    }).collect()
+    m.catalog
+        .types
+        .iter()
+        .flat_map(|t| {
+            let tb = type_table(t);
+            t.attributes.iter().map(move |a| (tb.clone(), a.name.replace('"', ""), Col::of(&a.vt).sql(a.list)))
+        })
+        .collect()
+}
+
+/// Prefix of the unique indexes that keep one live configuration per tenant: a violation of one of
+/// them is `config.exists`.
+pub const CONFIG_INDEX_PREFIX: &str = "config_one_";
+
+/// Name of the configuration index of a type table: the prefix and a hash of the table, so the
+/// name stays whole within the 63 bytes of a PostgreSQL identifier for any type name.
+pub fn config_index_name(table: &str) -> String {
+    let h = <sha2::Sha256 as sha2::Digest>::digest(table.as_bytes());
+    format!("{CONFIG_INDEX_PREFIX}{}", &hex::encode(h)[..24])
+}
+
+/// The configuration types (strict subtypes of `base:ModuleConfig`) with their table and index.
+pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
+    m.catalog
+        .types
+        .iter()
+        .filter(|t| t.name != i3cm_core::catalog::MODULE_CONFIG && m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG))
+        .map(|t| {
+            let tb = type_table(t);
+            let ix = config_index_name(&tb);
+            (t.name.clone(), tb, ix)
+        })
+        .collect()
+}
+
+/// The statement making the configuration index of `t` (none for other types). It does not fail
+/// where a tenant holds two live configurations: that would stop the start of every tenant.
+/// Where it leaves the index out, the statement is not recorded (`schema_ensure` checks the index
+/// after a statement with an exception handler), so every open tries it again; keep the handler.
+fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
+    if t.name == i3cm_core::catalog::MODULE_CONFIG || !m.is_a(&t.name, i3cm_core::catalog::MODULE_CONFIG) {
+        return None;
+    }
+    let tb = type_table(t);
+    Some(format!(
+        "DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS {} ON {tb} (tenant_id) WHERE valid_to IS NULL AND deleted_at IS NULL; \
+         EXCEPTION WHEN unique_violation THEN NULL; END $$",
+        config_index_name(&tb)
+    ))
 }
 
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
@@ -295,19 +523,30 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         ));
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
         // default order of lists (and keyset paging over it)
-        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"));
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"
+        ));
+        // one live configuration of a module per tenant (`config.exists`): of two orders creating
+        // one at the same time, one gets through. Where a tenant already holds two, the index
+        // cannot be made: the statement leaves it out, and every start tries again and names the
+        // tenants (`Store::check_config_indexes`)
+        if let Some(stmt) = config_index_ddl(m, t) {
+            out.push(stmt);
+        }
         for a in &t.attributes {
             let sql = Col::of(&a.vt).sql(a.list);
             out.push(add_column(&tb, &a.name, sql));
             if a.unique && !a.list {
                 out.push(format!(
                     "CREATE UNIQUE INDEX IF NOT EXISTS {tb}_{}_u ON {tb} (tenant_id, {}) WHERE valid_to IS NULL AND deleted_at IS NULL",
-                    ident(&a.name), col(&a.name)
+                    ident(&a.name),
+                    col(&a.name)
                 ));
             } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
-                    ident(&a.name), col(&a.name)
+                    ident(&a.name),
+                    col(&a.name)
                 ));
             }
         }
@@ -320,12 +559,18 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(add_column(&tb, "seq", "bigserial"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_a ON {tb} (tenant_id, a_id) WHERE valid_to IS NULL"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_b ON {tb} (tenant_id, b_id) WHERE valid_to IS NULL"));
+        // links opened and closed by a transaction (backup)
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_from ON {tb} (tenant_id, valid_from)"));
+        out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
     // finds the placements an earlier version made through wholes (see `whole_origin_conversion`)
-    out.push("CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL".to_string());
+    out.push(
+        "CREATE INDEX IF NOT EXISTS object_room_legacy_whole ON object_room (tenant_id) WHERE origin='whole' AND valid_to IS NULL"
+            .to_string(),
+    );
     out
 }
 
@@ -375,7 +620,11 @@ fn rooms_migration(parent: &str, parts: Vec<String>) -> String {
     let is_part = if parts.is_empty() {
         "false".to_string()
     } else {
-        parts.iter().map(|tb| format!("EXISTS (SELECT 1 FROM {tb} l WHERE l.tenant_id=s.tenant_id AND l.a_id=s.object_id AND l.valid_to IS NULL)")).collect::<Vec<_>>().join(" OR ")
+        parts
+            .iter()
+            .map(|tb| format!("EXISTS (SELECT 1 FROM {tb} l WHERE l.tenant_id=s.tenant_id AND l.a_id=s.object_id AND l.valid_to IS NULL)"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
     };
     format!(
         "DO $$ BEGIN
@@ -442,4 +691,19 @@ pub fn statements(script: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_index_names_stay_whole() {
+        let long = format!("t_{}_{}", "n".repeat(60), "Config".repeat(20));
+        for table in ["t_x_Config", long.as_str()] {
+            let name = config_index_name(table);
+            assert!(name.starts_with(CONFIG_INDEX_PREFIX) && name.len() <= 63, "{name}");
+        }
+        assert_ne!(config_index_name("t_a_Config"), config_index_name("t_b_Config"));
+    }
 }

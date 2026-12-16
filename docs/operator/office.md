@@ -70,7 +70,8 @@ may name another image.
 
 The container must be of the kernel version you are going to run: `run` uses an image of the
 service `server` that is already there for this project, also an older one, so after a new
-release build or pull it first (`docker compose -f compose.ui.yaml -p <project> build server`).
+release build or pull it first (`docker compose -f compose.ui.yaml -p <project> build server web`;
+the UI image of `web` is built from the checkout too and must match the new release).
 `--user "$(id -u):$(id -g)"` makes the files yours. Without it the container runs as the image's
 user (uid 10001), which usually cannot write into your directory; the command then ends with
 `cannot create …` or, where `offers/` exists already (as in an upgrade), `cannot write …`. Files
@@ -312,7 +313,9 @@ office version that kernel release pins; the proof key, the ONLYOFFICE secret an
 files stay. If `offers/office.local.env` sets `I3CM_OFFICE_TAG`, yours still wins: decide whether to
 keep it or to drop the line and follow the kernel's pin. If your `offers/office.local.yaml` sets
 `extra_params`, `aliasgroup1` or `image`, it replaces the overlay's value: `offers check` reports
-each as `warn`; compare them with the new overlay. Then `dc up -d` and the [checks](#checks).
+each as `warn`; compare them with the new overlay. Then `dc up -d --build` (the kernel and the
+UI image are built from the checkout; from 0.12.4 the UI is an image too) and the
+[checks](#checks).
 
 ### Upgrading to 0.11.3
 
@@ -851,7 +854,9 @@ Requirements:
 
 * Docker with a Compose that knows `!reset` and `!override` (documented by Compose from 2.24 on;
   the minimum was **not verified**), and a network connection or the images pulled beforehand:
-  `nginx:1.27-alpine`, `postgres:17`, `debian:trixie-slim`, `curlimages/curl:8.11.1` and the two
+  the bases of the UI image (`deploy/ui/Dockerfile`, which the script builds from the checkout:
+  the proxy is the UI image as shipped, read-only, uid 101, port 8080), `postgres:17`,
+  `debian:trixie-slim`, `curlimages/curl:8.11.1` and the two
   pinned office images, `onlyoffice/documentserver:10.0.0.1` and `collabora/code:26.04.6.2.1`
   (several GB).
 * `catalog.json` at the root of the source tree: without it the script exits with status 2

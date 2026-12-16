@@ -109,9 +109,21 @@ pub fn conflict_of_error(error: &Value) -> Option<Conflict> {
     let objects: Vec<Changed> = match params.get("objects").and_then(Value::as_array) {
         Some(list) => list
             .iter()
-            .filter_map(|o| Some(Changed { id: o.get("id")?.as_str()?.to_string(), expected: num(o.get("expected"))?, current: num(o.get("current"))?, object: o.get("object").filter(|v| !v.is_null()).cloned() }))
+            .filter_map(|o| {
+                Some(Changed {
+                    id: o.get("id")?.as_str()?.to_string(),
+                    expected: num(o.get("expected"))?,
+                    current: num(o.get("current"))?,
+                    object: o.get("object").filter(|v| !v.is_null()).cloned(),
+                })
+            })
             .collect(),
-        None => vec![Changed { id: params.get("id")?.as_str()?.to_string(), expected: num(params.get("expected"))?, current: num(params.get("current"))?, object: None }],
+        None => vec![Changed {
+            id: params.get("id")?.as_str()?.to_string(),
+            expected: num(params.get("expected"))?,
+            current: num(params.get("current"))?,
+            object: None,
+        }],
     };
     Some(Conflict { objects })
 }
@@ -178,8 +190,14 @@ mod tests {
     #[test]
     fn retry_gives_up_with_the_last_conflict_and_ends_at_errors() {
         let mut n = 0;
-        let r: Result<i32, RetryError<&str>> = retry(2, || { n += 1; Ok(Saved::conflict_of("a", 1, n + 1, None)) });
-        match r { Err(RetryError::Conflict(ConflictError(c))) => assert_eq!(c.objects[0].current, 3), other => panic!("{other:?}") }
+        let r: Result<i32, RetryError<&str>> = retry(2, || {
+            n += 1;
+            Ok(Saved::conflict_of("a", 1, n + 1, None))
+        });
+        match r {
+            Err(RetryError::Conflict(ConflictError(c))) => assert_eq!(c.objects[0].current, 3),
+            other => panic!("{other:?}"),
+        }
         let r: Result<i32, RetryError<&str>> = retry(5, || Err("boom"));
         assert!(matches!(r, Err(RetryError::Failed("boom"))));
     }

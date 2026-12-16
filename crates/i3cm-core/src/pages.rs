@@ -1,7 +1,7 @@
 //! The browser pages a module declares (`pages` in `module.ts`): their form in the catalog and the
 //! check the catalog passes when it loads. Who sees which page is decided per request by the API.
 
-use crate::catalog::{Art, Catalog, Module, ANY};
+use crate::catalog::{ANY, Art, Catalog, Module};
 use crate::error::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -88,9 +88,13 @@ pub fn check_module_pages(m: &Module, profile_known: &dyn Fn(&str) -> bool, type
     let mut seen = HashSet::new();
     for p in &m.pages {
         let fail = |id: &str, d: &str| BaseError::invalid(id, d).with("module", m.name.clone()).with("page", p.name.clone());
-        let well_formed = p.name.starts_with(|ch: char| ch.is_ascii_lowercase()) && p.name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-');
+        let well_formed = p.name.starts_with(|ch: char| ch.is_ascii_lowercase())
+            && p.name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-');
         if !well_formed || PAGE_RESERVED.contains(&p.name.as_str()) || !seen.insert(p.name.as_str()) {
-            return Err(fail("page.name", "a page name is [a-z][a-z0-9-]*, unique in its module and not reserved for the frame's own pages"));
+            return Err(fail(
+                "page.name",
+                "a page name is [a-z][a-z0-9-]*, unique in its module and not reserved for the frame's own pages",
+            ));
         }
         if !PAGE_LEVELS.contains(&p.level.as_str()) {
             return Err(fail("page.unknown_level", "unknown page level").with("level", p.level.clone()));
@@ -111,7 +115,8 @@ pub fn check_module_pages(m: &Module, profile_known: &dyn Fn(&str) -> bool, type
                 return Err(fail("page.requires_unknown", "requires names an unknown profile").with("profile", x.clone()));
             }
             if !reachable(x) {
-                return Err(fail("page.not_required", "requires names a profile of a module this module does not require").with("profile", x.clone()));
+                return Err(fail("page.not_required", "requires names a profile of a module this module does not require")
+                    .with("profile", x.clone()));
             }
         }
         if let Some(may) = &r.may {
@@ -124,11 +129,13 @@ pub fn check_module_pages(m: &Module, profile_known: &dyn Fn(&str) -> bool, type
                     return Err(fail("page.requires_unknown", "requires names an unknown type").with("type", may.type_name.clone()));
                 }
                 if !reachable(&may.type_name) {
-                    return Err(fail("page.not_required", "requires names a type of a module this module does not require").with("type", may.type_name.clone()));
+                    return Err(fail("page.not_required", "requires names a type of a module this module does not require")
+                        .with("type", may.type_name.clone()));
                 }
             }
             if may.room != "root" && !m.rooms.contains(&may.room) {
-                return Err(fail("page.foreign_room", "requires names a room that is neither root nor a room of the module").with("room", may.room.clone()));
+                return Err(fail("page.foreign_room", "requires names a room that is neither root nor a room of the module")
+                    .with("room", may.room.clone()));
             }
         }
     }

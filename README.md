@@ -33,13 +33,13 @@ The kernel of i3cm, a base for function portals (interoperable, integrated infra
 management): business data that stays reliable, opened to agents that stay flexible. Typed objects carry
 several types at once, every change is versioned, rooms and profiles decide who may do what, and one API
 serves the browser UI, the file system view, the Unix tools and agents alike. Business functions come
-from modules; the mandatory modules `tasks` and `dms` are delivered with the kernel.
+from modules; the mandatory modules `tasks`, `dms` and `mail` are delivered with the kernel.
 
-Current release: v0.12.0 (rooms and placements, directed references, blobs, object protection); the rest of milestone 0.12 follows in 0.12.x releases. Earlier milestone 0.8 brought: kernel with views, rights paths, the data as a file system with Unix tools,
+Current release: v0.12.6 (operator tenant and single-user mode, hosts, deployments and the drone-token bridge, catalog and installs as objects, agent panes, agents a person invites, default views assembled by module code, two images for kernel and UI, earlier versions and frozen objects, tokens and invitations as objects, module agents, development mode switched on later, generators and tenant settings as objects, search in the browser, `upgrade-012` to check and finish an upgrade, faster module queries, lists and aspect pages on large tenants, dms and mail bundled from their signed packages, application backup with restore, redaction); the rest of milestone 0.12 follows in 0.12.x releases. Earlier milestone 0.8 brought: kernel with views, rights paths, the data as a file system with Unix tools,
 modules as signed WebAssembly packages with installer and activation per tenant (module code that
 queries, reads references and writes from hooks; mandatory modules with their code; operations as
 buttons in the UI; the key of i3cm-org built in, operator keys, unsigned packages on development
-instances), development tenants and the studio support, and a self-description for agents at
+instances, since 0.12.4 only with a second switch), development tenants and the studio support, and a self-description for agents at
 `/guide/agents`.
 
 ## Documentation
@@ -80,11 +80,11 @@ frozen for good.
 | `crates/i3cm-server` | Server binary: serve, tenants, tokens, catalog check, module installer, operator surface |
 | `crates/i3cm-client` | Rust client (async) |
 | `crates/i3cm-core-client` | Client as drones use it (blocking): uploads with tokens, tickets and resume, idempotency keys, error classes, a bearer token swapped while running, locks by filter, filter events; a stand-in core for tests (feature `mock`) |
-| `crates/i3cm-text` | Text renditions: Markdown to plain text, HTML to Markdown, and the verdict on a rendition |
+| `crates/i3cm-text` | Text renditions: Markdown to plain text, HTML to Markdown, and the verdict on a rendition; native and as `wasm32-wasip2` (workers, module code) |
 | `crates/i3cm-sdk` | Versioned objects and conflicts as results, for module code (wasm32) and clients |
 | `crates/i3cm-tools` | The Unix tools on the data: parser, engine, output |
 | `crates/i3cm-cli` | The program `i3cm`: FUSE driver, tools by their Unix names, `i3cm-init`, `i3cm studio`, `i3cm scaffold` |
-| `crates/i3cm-loadtest` | Load test with the accounting example |
+| `crates/i3cm-loadtest` | Load tests: the accounting example, full-text search, and the `rooms` gauge (three tenant sizes, three readers, reads, parts, pages and writes) |
 | `examples/example-module` | A complete module with Rust code, hook, schedule and release workflow |
 | `ui/` | Browser UI: static frame (currently with Fluent 2 Web Components), data only through the API |
 | `deploy/` | Dockerfile, compose files, bundled mandatory modules |
@@ -92,15 +92,17 @@ frozen for good.
 
 ## Quick start
 
-Requirements: Rust (stable), Node.js 22. PostgreSQL is downloaded and run embedded for development and
+Requirements: Rust (stable, with the target `wasm32-wasip2`), Node.js 22. PostgreSQL is downloaded and run embedded for development and
 tests.
 
 ```sh
 make catalog          # types/ -> catalog.json
-make test             # typecat tests, unit tests, integration tests against PostgreSQL
+make test             # typecat tests, unit tests, integration tests against PostgreSQL, then test-text-wasm
+make test-text-wasm   # i3cm-text as a wasm32-wasip2 component, its tests on the kernel's wasm engine
 make doccheck         # documented endpoints, options and variables exist in the code
 cargo run -p i3cm-server -- dev     # embedded PostgreSQL, tenant "dev", prints an admin token
 make loadtest         # 1000 accounts, 45 accountants, 100,000 journal entries, navigation
+cargo run --release -p i3cm-loadtest -- --rooms run --size small   # the rooms gauge on an embedded database
 ```
 
 Production-like: `docker compose -f deploy/compose.yaml up --build`, then

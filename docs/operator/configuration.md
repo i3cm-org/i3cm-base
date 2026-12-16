@@ -11,21 +11,70 @@ Changeable by the operator:
 | a pickup ticket not yet attached expires | 24 hours | `I3CM_TICKET_TTL` (seconds) |
 | an upload token is accepted after it was issued | 1 hour | `I3CM_UPLOAD_TOKEN_MAX_AGE` (seconds) |
 | uploads one token runs at the same time: running requests, completing a session included (counted per process), plus its open sessions for a single file or a new session | 8 | `I3CM_UPLOADS_PER_TOKEN` |
+| contents one backup reader downloads at the same time, and `changes` answers it reads at the same time, each counted on its own (per process); a value that is no whole number above 0 stops the start | 8 | `I3CM_BACKUP_DOWNLOADS` |
 | bytes uploaded but not attached, per account / per tenant | 8 GiB / 64 GiB | `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT` (bytes) |
 | content no row names any more stays before the collector removes it | 1 hour | `I3CM_BLOB_GC_GRACE` (seconds) |
 | time the collector spends per tenant in a run (the rest of that tenant waits for the next run; the run goes on with the next tenant) | 60 seconds | `I3CM_BLOB_GC_BUDGET` (seconds) |
 | daily run of the collector in a serving instance, stray files included (local time of the server) | 03:30 | `I3CM_BLOB_GC_AT` (`HH:MM`; empty turns it off) |
 | tenant and user generators per tenant (`DEFAULT_TENANT_LIMIT`) | 500 | `I3CM_GENERATORS_PER_TENANT` |
 | a container trusts a tenant it saw open (`OPEN_TTL`) | 5 seconds | — (a row changed by another container is seen within this time) |
-| module syncs at a time per container | (`--pool` − 3) / 3, at least 1; a larger setting is lowered to it | `I3CM_MODULE_SYNC_SLOTS` |
+| module syncs at a time per container | (`--pool` − 3) / 3, at least 1 (9 with the default pool); a larger setting is lowered to what the pool allows | `I3CM_SYNC_PARALLEL` (older name `I3CM_MODULE_SYNC_SLOTS`) |
 | a module sync waits for the tenant's sync lock | 30 seconds | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` (seconds; then `module_sync.lock_timeout`: the sync is tried again, not counted as a failure) |
 | heartbeat of a serving instance | 10 seconds | `I3CM_INSTANCE_HEARTBEAT` (seconds) |
 | a serving instance counts as live after its last heartbeat | 60 seconds | `I3CM_INSTANCE_ALIVE` (seconds; keep it several heartbeats long) |
 | a stopped instance still supersedes tenants after it stopped counting as live | 300 seconds | `I3CM_INSTANCE_GRACE` (seconds) |
-| precompiled workers kept on the modules volume (HMAC with the instance's secret) | on | `I3CM_WORKER_CACHE=off` turns it off |
+| precompiled module code (`<modules dir>/.cache`) and workers (`<modules dir>/workers/.cache`) kept on the modules volume (HMAC with the instance's secret) | on | `I3CM_WASM_CACHE=off` turns both off, `I3CM_WORKER_CACHE=off` only the workers' |
+| precompiled files a cache directory holds in all (above it the oldest files unchanged for an hour go; files in use stay) | 2048 MiB per directory | `I3CM_WASM_CACHE_MAX_MB` |
 | workers running at the same time (previews and module code), each on a thread of its own | 4 | `I3CM_WORKER_SLOTS` |
 | a tool call that walks the tree (`find`, `grep -r`, `tree`) | 20,000 entries, 30 s (then `tools.too_large`) | — |
 | request body behind the bundled nginx | 200 MiB (`client_max_body_size`) | `deploy/ui/nginx.conf`; uploads send parts of at most 64 MiB |
+
+## Full-text search
+
+The search (`GET /v1/search`) needs the PostgreSQL extension `btree_gin`, part of the contrib
+modules that come with every regular PostgreSQL package and the `postgres` images. The server
+creates it at the start; when that fails (a database user without the right to create extensions)
+it logs a warning and the route answers `503 search.unavailable`: run
+`CREATE EXTENSION btree_gin;` as a superuser and restart the server.
+
+**Dictionary for compound words.** The configuration `german_compound` splits German compound
+words (`Rechnung` finds `Eingangsrechnung`). It needs a Hunspell dictionary in the `tsearch_data`
+directory of the PostgreSQL server (not of the i3cm server): the files `de_de.dict` and
+`de_de.affix`, in UTF-8. On Debian and Ubuntu with the PostgreSQL packages:
+
+```sh
+apt-get install hunspell-de-de    # the dictionary (igerman98, GPL-2 or GPL-3 at your choice)
+pg_updatedicts                    # converts it and links de_de.dict/.affix into tsearch_data
+```
+
+For the `postgres` image, `deploy/postgres/Dockerfile` does this; `deploy/compose.yaml` builds it.
+Then restart the i3cm server: at its start it creates the configuration when the files are there.
+Without them it logs a warning and uses `german` instead: searches work, compound words are found
+only as a whole, and every answer carries the warning `config.fallback`. Installing the dictionary
+later and restarting rebuilds the index of every tenant that uses `german_compound`.
+
+**Index and rebuilds.** Writes are indexed in their order's transaction. The index is rebuilt in
+batches of 500 objects in the background (every container takes part; a stopped rebuild goes on
+where it stopped):
+
+* at the first start with full-text search, for every existing tenant (until it is done, answers
+  carry `"complete": false` and the progress);
+* when a tenant's configurations change, or the dictionary comes or goes;
+* after a module is activated, upgraded or synced, for its types.
+
+While a rebuild other than the first is open, answers carry `"rebuilding": true`. A batch that
+fails (logged with the error) is rolled back and its rebuild waits, 5 seconds after the first
+failure, twice as long after each further one, at most 10 minutes; the other rebuilds go on
+meanwhile. The table `search_state` shows `failures` and `last_error` per open rebuild.
+
+`i3cm-server reindex-search [--tenant NAME] [--type ns:Type,...] [--restart]` queues a rebuild
+and runs it to the end in the foreground, then prints the size of the index and the open rebuilds
+whose last batch failed (`failed`).
+
+**Unknown configurations.** A name in `I3CM_SEARCH_CONFIGS` that PostgreSQL does not know is
+logged at the start and left out (`simple` stands in when no name is left; an empty list counts as
+unset); answers carry the warning `config.unknown`. Writes never fail because of it. A tenant's own
+list is checked when it is set.
 
 ## Server (`i3cm-server`)
 
@@ -35,7 +84,8 @@ the default. The image sets the variables marked "image".
 
 | Option | Variable | Default | Meaning |
 |---|---|---|---|
-| `--db` | `I3CM_DATABASE_URL` | — (required) | PostgreSQL URL (version 14 or later) |
+| `--db` | `I3CM_DATABASE_URL` | — (required, or the file below) | PostgreSQL URL (version 14 or later) |
+| `--db-file` | `I3CM_DATABASE_URL_FILE` | — | file holding the PostgreSQL URL (its first line that is not empty), for example a secret mounted into the container, so the password is not in the container's environment; setting both this and `I3CM_DATABASE_URL` stops every command that needs the database (exit code 5), and an error never shows the URL |
 | `--catalog` | `I3CM_CATALOG` | `catalog.json` at the root of the source tree the server was built from; image: `/etc/i3cm/catalog.json` | catalog of the kernel, built by `typecat` |
 | `--data-dir` | `I3CM_DATA_DIR` | — (required to serve); image: `/var/lib/i3cm/data` (a volume) | file store: contents per tenant addressed by SHA-256 (`blobs/<tenant>/`) and the staging area of upload sessions (`staging/`); must be writable, else the server does not start |
 | — | `I3CM_TICKET_TTL` | `86400` | seconds a pickup ticket stays valid unattached; with the other upload and collector variables above it must be a positive whole number: anything else (a non-number, zero, a negative number) stops the start (`config.bad_value`) |
@@ -46,15 +96,21 @@ the default. The image sets the variables marked "image".
 | `serve --pool` | — | `32` | database connections |
 | `module install --registry` | `I3CM_REGISTRY` | — | registry (URL or file of `registry.json`) |
 | `module install --trusted` | `I3CM_TRUSTED_KEYS` | — | further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of i3cm-org |
-| — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments |
+| — | `I3CM_TRUSTED_KEYS_FILE` | — | file with further trusted keys, one hex key per line, `#` comments; a line `<key> <prefix>` binds the key to module and worker packages whose name is the prefix or continues it after a separator (`acme` covers `acme`, `acme-x`, `acme.x`, never `acmeevil`; a prefix may itself end in `-`, `_`, `.` or `:`; letters, digits and those separators, case counts), and a package of another name signed only by it counts as not trusted (an instance that allows unsigned packages, `I3CM_ALLOW_UNSIGNED_PACKAGES`, accepts it with a warning). A file of comments only is valid. A malformed line, or a file that does not end with a newline (it may be in the middle of being written), stops the command and the server start; while the server runs, an installation through the operator surface answers 500 `operator.trust_unreadable` and the server log names the line. Replace the file by writing a complete copy beside it and renaming it over the old one. The file is read at every check (each `module install`, each installation through the operator surface, and module parts and workers at each start), so a changed file holds for the next installation without a restart; modules and workers already loaded keep running until the next start, also when their key was removed |
 | — | `I3CM_REGISTRY_TOKEN` | — | bearer token for private release assets when fetching packages; sent to the registry's host and to `I3CM_REGISTRY_TOKEN_HOSTS` only |
+| — | `I3CM_REGISTRY_OFFER_DEFAULT` | `none` | `all`: new entries of the catalog in the operator tenant are offered to every tenant at once; `none` or any other value: a person with `base:operator` offers each one (the single-user installation sets `all`, and its controller sets the restart window to `"always"`) |
 | — | `I3CM_REGISTRY_TOKEN_HOSTS` | — | further hosts (comma separated) that receive `I3CM_REGISTRY_TOKEN`, e.g. the host of release assets |
-| — | `I3CM_OPERATOR_TOKEN` | — (surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message |
-| — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and module packages without a trusted signature are installed (with a warning); `false`, `0`, `no`, empty or unset: off; any other value stops every command |
-| — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY`, in both proof modes: without it the server does not start) |
+| — | `I3CM_OPERATOR_TOKEN` | — (the secret's surface off) | secret of the operator surface over HTTP, at least 32 characters; a shorter one, or one without a modules directory, stops the start with a message. Unset, people holding `base:operator` still reach the routes for them ([tenants-and-modules.md](tenants-and-modules.md#the-operator-surface-over-http)) |
+| — | `I3CM_BRIDGE_TOKENS_PER_DAY` | `6` | acknowledged drone tokens the bridge issues per deployment in 24 hours (`bridge.cap`); a whole number of at least 1, anything else counts as unset ([tenants-and-modules.md](tenants-and-modules.md#hosts-and-deployments)) |
+| — | `I3CM_ALLOW_DEVELOPMENT` | off | `true`, `1` or `yes` (any case): development tenants may be created, and existing tenants switched to development mode for good (`set-development`); `false`, `0`, `no`, empty or unset: off; any other value stops every command. Since 0.12.4 it no longer admits unsigned packages by itself, see `I3CM_ALLOW_UNSIGNED_PACKAGES` |
+| — | `I3CM_ALLOW_UNSIGNED_PACKAGES` | off | values as for `I3CM_ALLOW_DEVELOPMENT`; only together with it: module packages (command line and operator routes), worker packages and catalog entries of the source `dev` without a trusted signature are installed and loaded, with a warning (modules and workers marked untrusted). Set without `I3CM_ALLOW_DEVELOPMENT`, it stops the start and every command with a message |
+| — | `I3CM_PUBLIC_URL` | unset | address of the web interface (`https://erp.example.org`); invitation links start with it, and the online office signs its calls with it (required with `I3CM_WOPI_DISCOVERY`, in both proof modes: without it the server does not start). `http://localhost` or `http://127.0.0.1` (with or without port) makes a single-user installation over local HTTP (`solo-http`, see [README.md](README.md#single-user-installation)) |
+| — | `I3CM_SOLO_PEERS` | unset | only with a local `I3CM_PUBLIC_URL`: addresses or CIDR ranges a sign-in by the device cookie may come from, comma separated (`signin.not_local` otherwise; entries that do not parse allow nothing; `*`: any peer). Unset: loopback outside a container, nothing inside one (see [README.md](README.md#single-user-installation)) |
 | — | `I3CM_WOPI_DISCOVERY` | unset (online office off) | discovery URL of the online office (`https://office.example.com/hosting/discovery`); the server reads the office's proof keys and pages from it at start (retrying from 5 s up to every 5 minutes until it answers), then every 5 minutes, taking it over only when it changed (another office behind the same URL after switching offers, new keys), and early after a failed proof (new keys; at most once a minute). A call refused for its proof more than a minute after the last read waits for that read (at most 12 seconds) and its proof is checked once more with what the read found, so new keys need no restart of the server; within that minute the call is refused at once; no redirects, at most 1 MiB, no document type declarations. With it, `I3CM_PUBLIC_URL` is required |
 | — | `I3CM_OFFICE_ORIGIN` (read by the server) | the discovery URL's origin | the office origin the browser uses (`https://office.example.com`): the server keeps only the discovery's pages (actions) on this origin, the one the content security policy allows; actions on any other origin are left out, and a discovery without one counts as failed (read again). Needed when the discovery is read elsewhere: the offers read it on the proxy's unpublished port `web:9981` and set this to the office URL. Origins compare by scheme, host and port (case and the default port do not count); an IPv6 host must be in brackets (`http://[2001:db8::1]:9980`) and is compared exactly, a bare IPv6 address is refused; a URL with user information or an invalid port (not 1–65535) gives no origin |
-| — | `I3CM_OFFICE_ORIGIN` (read by the web proxy of `compose.ui.yaml`, not by the server) | empty | the same origin for the web proxy (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. `i3cm-server offers` sets it |
+| — | `I3CM_OFFICE_ORIGIN` (read by the UI image, the web proxy of `compose.ui.yaml`, not by the server) | empty | the same origin for the web proxy (`https://office.example.com`): added to `frame-src` and `form-action` of the page's content security policy, so the office page may be framed and receive the session form. No spaces, quotes, `;` or braces (the container refuses to start). `i3cm-server offers` sets it |
+| — | `I3CM_KERNEL_URL` (read by the UI image) | `http://server:8480` | the kernel the UI image passes `/v1`, `/wopi`, `/health`, the self-description and `/modules/` to: `http://` or `https://`, host and port, no path and no trailing slash (`http://kernel:8480`); the container refuses to start with anything else and says why |
+| — | `I3CM_LISTEN_PORT` (read by the UI image) | `8080` | the port the UI image listens on, 1024 to 65535 (nginx runs without root); the container refuses to start with anything else |
 | — | `I3CM_WOPI_PROOF` | `enforce` | `enforce`: WOPI calls without a valid proof of the office are refused; `log`: in development tenants a bad proof is only logged (other tenants: as `enforce`) |
 | — | `I3CM_TRUSTED_PROXIES` | unset | addresses or CIDR ranges of proxies whose `X-Real-IP` names the client (redeem limit per address); unset: the peer address counts |
 | — | `I3CM_DEV_HTTP` | off | `true`, `1` or `yes`: plain-HTTP development instance, device cookies of development tenants go without `Secure` (warning at start); never on a production instance; other values as for `I3CM_ALLOW_DEVELOPMENT` |
@@ -62,18 +118,22 @@ the default. The image sets the variables marked "image".
 | — | `I3CM_TYPECAT` | image: `/opt/i3cm/typecat/typecat.mjs` | `typecat` for source checks |
 | — | `I3CM_TYPES_DIR` | image: `/opt/i3cm/types` | type sources of the kernel for source checks |
 | — | `I3CM_TIMEZONE` | UTC | zone of `today()` for tenants without a `timeZone` of their own and of the clock time `TIME()` in display texts: an IANA name (`Europe/Berlin`, with summer time) or a fixed offset `±HH:MM` (`+01:00`, no summer time). Anything else (`+1`, a misspelt name, names only PostgreSQL knows such as `posix/…`) stops the start (`config.bad_value`) |
-| — | `I3CM_MODULE_SYNC_SLOTS` | (`--pool` − 3) / 3, at least 1 | module syncs of tenants at the same time in this container; a larger value is lowered to the default (see [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)) |
+| — | `I3CM_SYNC_PARALLEL` | (`--pool` − 3) / 3, at least 1 | module syncs of tenants at the same time in this container; a larger value is lowered to what the pool allows; a value that is not a whole number of at least 1 stops the start (`config.bad_value`), an empty one counts as not set (see [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)) |
+| — | `I3CM_MODULE_SYNC_SLOTS` | — | older name of `I3CM_SYNC_PARALLEL`, read only when that is not set |
 | — | `I3CM_MODULE_SYNC_LOCK_TIMEOUT` | `30` | seconds a module sync waits for the tenant's sync lock |
 | — | `I3CM_INSTANCE_HEARTBEAT` | `10` | seconds between the heartbeats of a serving container |
 | — | `I3CM_INSTANCE_ALIVE` | `60` | seconds after its last heartbeat a container counts as live; keep it several heartbeats long |
 | — | `I3CM_INSTANCE_GRACE` | `300` | seconds a container that stopped counting as live still decides for the tenants it synced |
 | — | `I3CM_WORKER_SLOTS` | `4` | workers computing at the same time in this container (previews and module code together); a value that is no number above 0 keeps the default |
 | — | `I3CM_WORKER_CACHE` | on | `off`: precompiled workers are neither read from nor written to the modules volume (every start compiles) |
+| — | `I3CM_WASM_CACHE` | on | `off`: neither module code nor workers are read from or written to the precompile caches on the modules volume, nor cleaned up there (every start compiles) |
+| — | `I3CM_WASM_CACHE_MAX_MB` | 2048 | bound of each precompile cache directory in MiB, all files counted (files in use and of other versions included; whole number, at least 1; other values are logged and the default used). Above it the oldest files unchanged for an hour that no component of the container uses go at the start; files in use stay even above it |
+| — | `I3CM_SEARCH_CONFIGS` | `simple,german_compound` | text search configurations of tenants that have not set their own (`PUT /v1/tenant/search-configs`), comma separated; names PostgreSQL does not know are left out with a warning; see [Full-text search](#full-text-search) |
 | — | `RUST_LOG` | `info` | log filter; logs go to stderr |
 
 Settings are never dropped silently: a value the server cannot use stops the start with a message that
 says what to change. The exceptions are named in the table ("keeps the default"), and the sync and
-instance settings (`I3CM_MODULE_SYNC_SLOTS`, `I3CM_MODULE_SYNC_LOCK_TIMEOUT`, `I3CM_INSTANCE_HEARTBEAT`,
+instance settings (`I3CM_SYNC_PARALLEL`, `I3CM_MODULE_SYNC_LOCK_TIMEOUT`, `I3CM_INSTANCE_HEARTBEAT`,
 `I3CM_INSTANCE_ALIVE`, `I3CM_INSTANCE_GRACE`): a value that is not a number takes the default.
 
 Build only: `I3CM_REV` (`docker build --build-arg I3CM_REV=$(git rev-parse --short=12 HEAD)`) stamps the
@@ -111,7 +171,9 @@ one; `I3CM_TEST_CATALOG` selects the catalog for them.
 --public-url <instance URL> --office-url <office origin> [--dir <directory of compose.ui.yaml, default: the current directory>]`
 writes the overlay `offers/office/<name>.yaml` (with its proxy configuration) and the settings
 `offers/office.env`. The command needs no database and starts nothing; the operator runs
-`docker compose -f compose.ui.yaml -f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d`.
+`docker compose -f compose.ui.yaml -f offers/office/<name>.yaml -f offers/office.local.yaml --env-file offers/office.env --env-file offers/office.local.env up -d --build`
+(`--build` rebuilds the kernel and UI images from the checkout after an upgrade; with published
+`image:` lines it changes nothing).
 How to run the command (on the host, or in a one-shot container of the server image) and who
 owns the files afterwards: [office.md](office.md#running-offers-enable). For ONLYOFFICE the
 command prints the start line with `up -d --wait`: its overlay has a health check that turns
@@ -289,7 +351,7 @@ official tool image and set as its entrypoint. `i3cm-server offers list` names t
 overlay `offers/tools/<name>.yaml`, copies the runner to `offers/tools/bin/i3cm-runner` and keeps its
 checksum in `offers/tools/runner.sha256`. The checksum is required: a different binary, or a file
 that is no 64-bit Linux executable for amd64 or arm64, is refused before anything is written. The command starts
-nothing: `docker compose -f compose.ui.yaml -f offers/tools/<name>.yaml up -d`.
+nothing: `docker compose -f compose.ui.yaml -f offers/tools/<name>.yaml up -d --build`.
 
 * Each tool runs alone on its own internal network (`i3cm-tool-<name>`), without a published port,
   without the Docker socket and with `no-new-privileges`. The runner has no authentication: never

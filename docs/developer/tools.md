@@ -39,6 +39,8 @@ The mount (and the tree the tools see) has one directory per aspect, with its in
 /mail:mailbox/2026-11-24/anna@example.org - Offer/
                           mail.eml  mail.md  attachments/
 /mail:mailbox/2026-11-24/anna@example.org - Offer.md     the object file (index)
+/_registry/<name>/<version>  /_registry/<name>/latest   what the operator offers (read only)
+/_installed/<name>                                     the tenant's installs (JSON with state)
 ```
 
 A node of an aspect is a directory `<name>/` with its index `<name>.md` beside it; a file is a
@@ -62,6 +64,13 @@ whose view declares `dropType` creates an object. A rejected write fails with an
 the server's message is appended to `/.i3cm-errors` at the root of the mount. Editors that
 save by writing a new file and renaming it are not supported; write in place (`>`, `cp`,
 `sed -i`, `tee`).
+
+`mv _registry/<m> _installed/<m>` (or `_installed/<m>@<version>`, or moving a version's file)
+installs a module, as `POST /v1/installs` does; the target must be named after the module.
+`rm _installed/<m>` takes an install back. Each is one request; a refusal fails with an I/O error
+and lands in `/.i3cm-errors` (one line each, control characters replaced). Two installs of one
+module (a failed one and a new one) show as `<m>@<version>`, with `~<first characters of the id>`
+when the versions are the same.
 
 `sed -i` on files of the mount runs on the server (GNU sed in sandbox mode: no `e`, `r`, `w`)
 as **one order over all files**: all or nothing.
@@ -102,7 +111,15 @@ Options (anything else is an error that lists these, never a silent fallback):
 `grep -r` searches the texts of objects and the indexes, not binary content (a text type is
 excluded with the class decorator `@noGrep("ocr.txt")`). A file named on the command line is always
 searched. A trigram index (PostgreSQL extension `pg_trgm`) prefilters literal patterns; without
-the extension the prefilter scans the texts. `find -exec` runs our tools on the server (`;`
+the extension the prefilter scans the texts. `grep -w` with a single word of letters and digits
+(`grep -rw invoice`) takes its files from the full-text index instead (the word as a whole word, in
+any case), as long as the tenant's index is complete, no rebuild of the whole tenant is open and
+it searches with `simple`; otherwise the trigram prefilter. While a rebuild of some types is open,
+the texts of their objects it has not reached are read as well. The index splits words exactly
+where `-w` sees word boundaries or more often (`100 m²` holds the word `m`, as `grep -w m`
+matches it). A prefilter only narrows the files that are read, it never drops a match: the
+answer is the same either way. The JSON answer of `POST /v1/tools/grep` names the path taken in
+`prefilter`: `search`, `trigram` or `scan`. `find -exec` runs our tools on the server (`;`
 per file, `+` once); another program runs locally per file through the mount. Standard input
 is not supported; `grep` without files hands over to the system tool.
 

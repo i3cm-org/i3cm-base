@@ -50,8 +50,8 @@ is no build step and no server-side rendering. Deploying is copying the director
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
 English) and asks the API for error hints in that same language (`Accept-Language`), so a page does
-not mix languages; display names of types and views follow the instance's `I3CM_LANG`. Texts of
-modules follow the browser's language with a fallback to its base language and then English
+not mix languages; display names of types and views follow the browser's `Accept-Language` too.
+Texts of modules follow the browser's language with a fallback to its base language and then English
 (`translator` in `@i3cm/ui`). Each module delivers **one** file `modules/<namespace>.html` with
 `<template>` elements (no data) and, if it needs them, its own components (below). The frame loads
 them at the start for every namespace that has an aspect the caller sees and for every active
@@ -83,8 +83,8 @@ templates of the module `base` (mailbox, recipients).
 ### Header and the frame's own pages
 
 The header shows the application name, one button per `work` page (see [Pages](#pages)),
-**New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
-opens the person menu: own settings, Devices, Light/Dark and **Sign out**. The frame's own pages
+the search field (see [Search](#search)), **New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
+opens the person menu: own settings, Devices, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
 are listed by the server like the pages of modules and placed the same way: **Devices** in the
 person menu, **Modules** (see Module console) and **Drones** under **Administration** in the
 tree, for the callers the server lists them for; the server checks every request of these pages.
@@ -127,8 +127,11 @@ A module may bring its own web components and further code for the browser:
   still running when the session ends adds nothing to the next one.
 * **Imports:** `"@i3cm/ui"` (import map of the frame) and the module's own files, nothing else.
   `@i3cm/ui` offers `el`, `svg`, `ApiError`, `I3cmElement`, `translator`/`parseFtl`, `wire`,
-  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`, `renderMarkdown`/`splitFrontMatter`,
-  `fetchAll`/`loadBatches` (see below) and
+  `open`/`objectHref` (below), `toolPageTitle`, `pageHref`,
+  `renderMarkdown`/`renderDescription`/`splitFrontMatter`, `fetchAll`/`loadBatches` (see below),
+  the helpers for tool pages with the frame's editor, diagram and issue list (`packages`,
+  `fromCheckApi`, `positionOf`, `modeOf`, `languageOf`, `referenceSnippet`; see "Components for
+  tool pages") and
   `registerFileAction({ label, applies, run, module?, labelKey? })`: a button next to the files of an
   object where `applies({ id, name, api })` is (or resolves to) true; `run({ id, name, api, show })` may
   put an element into the file's preview area with `show`, which wires it like any module element
@@ -136,7 +139,9 @@ A module may bring its own web components and further code for the browser:
   is active in the tenant; `labelKey` names the button text in the module's texts (`label` is the
   English fallback);
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
-  (`<base-action>`, `<base-grid-view>`, Fluent) are used by their tags.
+  (`<base-action>`, `<base-grid-view>`, `<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`,
+  Fluent) are used by their tags; the declarations type the last three for
+  `document.createElement`.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`
   (does not parse or type-check against the DOM and `@i3cm/ui`), `ui.tag_name` (a tag outside the
   namespace: tags start with `<ns>-` and are literal), `ui.import` (any other import).
@@ -157,6 +162,10 @@ A module may bring its own web components and further code for the browser:
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
   (`TypeError`).
+* **Pinned entries:** below a frozen object the tree shows the objects at its datum ends as nodes
+  `p:<F>:<X>` (see [api.md](api.md#earlier-versions)). The frame treats them as any node the
+  server sends: a leaf without children, files, tabs or functions, with the display name and
+  attributes in the state when F was frozen. It does not mark them as pinned yet.
 * **Addressing a page:** `pageHref(module, name = "main", { a, n, v } = {})` is the address of a
   page of a module, `#p=<module>/<name>`, followed by `&a=`, `&n=` and `&v=` for the values given,
   each encoded with `encodeURIComponent`. A module name starts with a letter and continues with
@@ -182,6 +191,25 @@ A module may bring its own web components and further code for the browser:
   Index view); without it they are shown as text. `t` translates the frame's note on links that are
   not opened ("This link is not opened here."); without it, or with a module's `t` that lacks that
   text, the note stays English. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+* **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
+  [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
+  code; links show their label, images their alternative text, tables their source, `[[target]]`
+  stays text. The kernel has masked the attribute values in it, so only the module's message
+  carries mark-up. The entry's `icon` is an address of `GET /v1/ui/modules/{path}` (no token).
+  Never insert the SVG into the page: show it as a CSS mask in the colour of the text, so that it
+  takes the page's colour as `currentColor` would (an `<img>` would draw it black), for example a
+  `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
+  `url(<icon>) center / contain no-repeat`. The frame's search hits show icons this way; its tree
+  and lists do not use the default views yet.
+* **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
+  plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
+  `state` (`null` without one). Show the fields as text below the description, in the order
+  given and never as HTML or Markdown:
+  `el("dl", {}, ...entry.fields.flatMap((f) => [el("dt", {}, f.label), el("dd", {}, f.value)]))`.
+  With `state` `failed`, `timeout` or `skipped` the entry is the declared view without fields; a
+  frame may mark it quietly, but it must not hide the entry. `cached: true` needs no display;
+  `provider.error` and `provider.moduleError` are for logs and tooltips, not for the user. A long
+  list may be asked first with `views=declared` and then again in full.
 * **Long lists:** `fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {})` resolves to
   `{ items, truncated }`. It is for list routes paged with `offset` and `limit`: the lists of a
   type (`GET /v1/types/{type}/objects`) and of a reference end
@@ -274,8 +302,8 @@ where the same component runs with `mode="operator"`.
   is offered. The activation itself needs the `grant` right at the root room, and the server
   decides that.
 * **Module list:** from `GET /v1/modules`, with the columns Module, Version, State, Kind
-  (mandatory, development only, with code), Requires and Action ("Activate…" for a module that
-  is loaded and not active).
+  (mandatory, mandatory in development tenants, development only, with code), Requires and Action
+  ("Activate…" for a module that is loaded and not active).
   * **Version:** the version this server loaded ("—" if the module names none), "(bundled)" when
     `bundled` is set, and the `sha256` of the package as tooltip. When `latest` names another
     version, or the same version with another `sha256` (only when both packages carry one), a
@@ -442,7 +470,8 @@ update is available.
 
 `<base-version-history>` (`ui/components/version-history.js`) shows the versions of one object,
 the object as it was at a version, and the differences between two versions. The frame puts it
-into the **Versions** tab of every object (see Layout).
+into the **Versions** tab of every object (see Layout). It needs the right `history` on the
+object; without it the server answers `rights.denied` and the tab shows that error with its hint.
 
 * **List:** read only from `GET /v1/objects/{id}/versions?newest=true`, newest first: version, time
   (in the browser's language), account and what changed. The server lists every version the
@@ -1190,7 +1219,9 @@ page does not read that list yet and shows none of them.
 
 * `<base-code-editor>`: plain text editor with highlighting (`language`: `typescript`, `html`,
   `plain`), line numbers, markers per line (`markers = [{line, severity, message}]`), `readonly`,
-  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). The text
+  and a `mode` word that the stylesheet maps to a background (`type`, `aspect`, `view`). The
+  background is the CSS variable `--ce-bg` of the element, part of its contract: a page sets it
+  (on the element or a rule for its own modes) to give the editor another background. The text
   is `value`, `dirty` says whether it differs from the value last set; `label` is the accessible
   name. Methods `reveal(line, column)` and `insert(text)`; events `change` (debounced) and `save`
   (Ctrl+S). It
@@ -1222,6 +1253,16 @@ page does not read that list yet and shows none of them.
   after 500 pages reading stops with an error. "New module" takes a name by the rule of
   `i3cm scaffold` (a letter, then letters, digits, `_` or `-`, at most 64 characters), refuses
   any other, and writes the first `module.ts` with the name as a string literal.
+
+Module code builds its own tool page from the three components and the helpers `@i3cm/ui` exports
+for them: `packages(catalog, editable)` (the modules of a catalog for a left column: names of their
+types, aspects, profiles, rooms, operations, filters, carriers, hooks and schedules, the editable
+module first), `fromCheckApi(issue, ownModule)` (an issue of `POST /v1/catalog/check` as
+`<base-issue-list>` shows it), `positionOf(positions, kind, name, ownModule)` (where the check's
+`positions` place a type or aspect), `modeOf(path)` and `languageOf(path)` (the editor's `mode` and
+`language` for a source file) and `referenceSnippet(target, ownEnd, oppositeEnd)` (the declaration
+"set reference" inserts). Module code does not import the components: the frame registers them
+for every page.
 
 The logic without DOM (catalog index, diagram model, layout, highlighting, issue conversion,
 finding declarations) lives in `ui/lib/` and has unit tests: `node --test ui/test/*.test.mjs` (Node's test runner,
@@ -1294,10 +1335,14 @@ what is still planned or proposed. The reasons are recorded in
   they are built the frame shows the note described under "Listed frame page the frame does not
   have" in [Pages](#pages). The user administration page waits for the kernel's answer formats.
 * **Settings per person and module:** one settings object per person and module, in the person's
-  own room, created at the first write. A module's `self` page can be one line,
-  `<base-settings-form module="<ns>">`, a form built from the module's settings type, or its own
-  component. Secrets do not belong in settings. A similar form, `<base-config-form>`, edits the
-  module's configuration object in the tenant on a `moduleadmin` page.
+  personal room, created at the first write. The kernel's part is there: the types
+  `base:PersonSettings` and `base:ModuleConfig`, `GET`/`PUT /v1/settings/{module}` and
+  `GET /v1/modules/{module}/config` ([API](api.md#settings-of-a-person)); `GET /v1/modules` names
+  each module's `settingsType`, `configType` and `color.start`. Planned, not built: a form
+  `<base-settings-form module="<ns>">` built from the module's settings type for a module's
+  `self` page, and a similar `<base-config-form>` for the configuration on a `moduleadmin` page.
+  Until they exist, a module's page uses its own component on these routes. Secrets do not belong
+  in settings.
 * **Module console:** the Modules page shows, in three parts that load and fail on their own, the
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a
@@ -1308,8 +1353,27 @@ what is still planned or proposed. The reasons are recorded in
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
-  rights or read only, and shows the finished prompt with the invitation once. Specified, not
-  built: it waits for the kernel part. Where the prompt text comes from is open.
+  rights or read only, and shows the invitation once. Built as a simple page, "Invite an agent"
+  in the person menu (the server lists it as `invite-agent` for people holding
+  `base:agentInviter`): the person's agents with renew and revoke, and a form for a new one that
+  shows the secret and the instance address once. The secret works once, within its lifetime (at
+  most 60 minutes), for whoever has it: hand it to the agent only, through a private channel. If
+  the list shows later attempts (`attemptsAfterUse` above 0), or you are unsure who saw it, revoke
+  the agent and invite anew. The agent finds how to redeem it in `/guide/agents`. Still open:
+  showing the copy before inviting (with `delete`, `freeze`, `place` and `remove` flagged), the
+  finished prompt text (with the tenant and the end of the invitation), showing
+  `attemptsAfterUse` and `redeemedAt` in the list, and a reactivate button.
+* **Panes of agents:** the kernel routes `GET /v1/agents/{a}/pane` and
+  `POST /v1/agents/{a}/pane/keys` to the module that runs the agent
+  ([API](api.md#panes-of-agents)). Unlike the operator routes, the snapshot takes the device
+  cookie, so a page of that module can show a pane with `api`; the server checks `read` on the
+  agent's pane object and records who looked. Typing does not take the cookie nor a token made in
+  a browser session (`pane.token_required`): page code of any active module runs in the same
+  origin and could otherwise type into every pane the person may write. Input goes through the
+  command line (`i3cm sendkeys`) or another client with a token of the person's own. A way to type
+  from the browser, with a confirmation page code cannot give, is open. The frame has no pane
+  component of its own: the module brings it
+  ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
 * **Not decided yet:** the answer formats of the user administration, the installations and the
   catalog are assumptions until the kernel fixes them; the operator page's session and pages
   wait for the kernel.
@@ -1319,15 +1383,50 @@ what is still planned or proposed. The reasons are recorded in
   page; for "Invite an agent", the validity period of an invitation, a list of the person's
   agents and invitations with "Extend" and "Revoke", and a page around the dialog.
 
-## Planned: search (0.12)
+## Search
 
-Planned, nothing of it is available yet. The kernel gets a full-text search over the texts and
-explicit attributes of all objects, checked per hit against the caller's rights. The frame is
-planned to offer it on the main view: one search field, hits shown with their type, label and
-description and expandable to their most important views as links. The reference picker of the
-object form is planned to search through the same route instead of filtering only the entries
-already loaded. The route, the answer format and how hits are described per type follow the
-kernel's specification.
+The header holds a search field (`<base-search>`, `ui/components/search.js`): a form with
+`role="search"` and a label ("Search objects"). Enter searches with the words typed; `/` moves the
+focus to the field when no other field has it, Escape clears the field (and leaves it when it is
+empty). There is no search while typing.
+
+The hits take the place of the detail pane, beside the tree, like a page, at the address `#s=<words>`, so
+Back from an object returns to them and the address can be kept. `<base-search-results>` asks
+`GET /v1/search?q=<words>&limit=20` ([api.md](api.md#full-text-search)) and shows the hits best
+first, each from the first entry of its `defaultViews` ([api.md](api.md#default-views)): the icon
+(as a CSS mask, see above), the display name as a link, the type, the description
+(`renderDescription`), the fields of a view provider as text and the views of the entry as links;
+without a default view the hit's own `displayName` and first type stand in. Below, the `snippet`
+with the matches the server put between `**` marked (`<mark>`, text only). Search hits do not name
+the room of an object; a hit that carries `roomName` shows it. A click on the name opens the
+object at its stable address `#a=_id&n=o:<id>`.
+
+Above the list the number of matches (`total`, or "More than n" with `totalAtLeast`), or "No
+results" for none. The frame does not send `all=true`: like the endpoint by default, it searches
+only types that have a default view, so a module whose objects should be found gives its types
+one. Because the endpoint warns about this only when `types` is named, an empty answer says so
+("Only types that have a default view are searched.") and offers **Search all types**, which
+repeats the query with `all=true` at the address `#s=<words>&all=1`. Above the number, a short
+note lists what the answer warns about, so that few or no hits do not read as "nothing there":
+the index still being built (`complete: false`, with `progress`), a rebuild running
+(`rebuilding`), and each entry of `warnings` (`search.no_default_view`, `config.fallback`,
+`config.unknown` in the frame's words; another id with the server's `description` and `hint`).
+
+"More results" asks the next page with the marker of `I3cm-Next` (`after`); the last page has
+none. When a later page fails, the error shows and the button stays, to try the same page again.
+A new search cancels the request still running (`AbortController`), and an answer that arrives
+late is dropped. After the first page the focus moves to the heading of the hits; the line with
+the number is one live region (`role="status"`) for the page's life, so screen readers announce it.
+
+The endpoint filters by rights; the frame shows what it answers. An error shows in place
+(`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
+description and hint (in the language the frame asked for, where the server has it), 404
+`rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
+available right now. Try again later."; 401 signs out, as every request of the frame does. The
+snippet's marks are found by splitting at `**`, so a text that itself contains `**` may be marked
+in the wrong places (text only, never mark-up). The texts are English and German, like the rest
+of the frame (a test checks that each has a German entry). The reference picker of the object
+form does not search yet.
 
 ## Running it
 

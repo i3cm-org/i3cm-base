@@ -11,12 +11,12 @@
 //! * The collector removes blobs whose counter stayed 0 for the grace period, after a cross-check
 //!   over the rows that could name it.
 
-use crate::context::{db, Ctx};
-use crate::files::{Chunks, MAX_UPLOAD_PART, MAX_UPLOAD_SIZE};
 use crate::Store;
+use crate::context::{Ctx, db};
+use crate::files::{Chunks, MAX_UPLOAD_PART, MAX_UPLOAD_SIZE};
 use base64::Engine as _;
 use i3cm_core::{BaseError, ErrorKind, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -63,12 +63,11 @@ impl Default for BlobLimits {
 
 fn env_num(name: &str, default: i64) -> Result<i64> {
     match std::env::var(name) {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| BaseError::invalid("config.bad_value", format!("{name} must be a positive whole number")).with("setting", name).with("value", v.clone())),
+        Ok(v) if !v.trim().is_empty() => v.trim().parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            BaseError::invalid("config.bad_value", format!("{name} must be a positive whole number"))
+                .with("setting", name)
+                .with("value", v.clone())
+        }),
         _ => Ok(default),
     }
 }
@@ -108,7 +107,8 @@ pub struct UploadToken {
 }
 
 fn bad_token() -> BaseError {
-    BaseError::new(ErrorKind::Unauthenticated, "upload.bad_token", "the upload token is not valid").hint("ask for a new one with POST /v1/upload-tokens")
+    BaseError::new(ErrorKind::Unauthenticated, "upload.bad_token", "the upload token is not valid")
+        .hint("ask for a new one with POST /v1/upload-tokens")
 }
 
 fn b64() -> base64::engine::GeneralPurpose {
@@ -139,17 +139,22 @@ pub fn verify_token(public: &[u8], token: &str, tenant: &str, now: i64, max_age:
         return Err(bad_token());
     }
     if now - tok.iat > max_age {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "upload.token_expired", "the upload token is too old").hint("ask for a new one with POST /v1/upload-tokens"));
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "upload.token_expired", "the upload token is too old")
+            .hint("ask for a new one with POST /v1/upload-tokens"));
     }
     if tok.tenant.to_string() != tenant {
-        return Err(BaseError::new(ErrorKind::Unauthenticated, "upload.wrong_tenant", "the upload token belongs to another tenant").hint("upload to the address the token came with"));
+        return Err(BaseError::new(ErrorKind::Unauthenticated, "upload.wrong_tenant", "the upload token belongs to another tenant")
+            .hint("upload to the address the token came with"));
     }
     Ok(tok)
 }
 
 /// The token from an `Authorization: Upload <token>` header value.
 pub fn token_of_header(v: Option<&str>) -> Result<&str> {
-    let v = v.ok_or_else(|| BaseError::new(ErrorKind::Unauthenticated, "upload.bad_token", "send the upload token as Authorization: Upload <token>").hint("ask for one with POST /v1/upload-tokens"))?;
+    let v = v.ok_or_else(|| {
+        BaseError::new(ErrorKind::Unauthenticated, "upload.bad_token", "send the upload token as Authorization: Upload <token>")
+            .hint("ask for one with POST /v1/upload-tokens")
+    })?;
     let (scheme, rest) = v.trim().split_once(' ').ok_or_else(bad_token)?;
     if !scheme.eq_ignore_ascii_case("upload") {
         return Err(bad_token());
@@ -160,7 +165,8 @@ pub fn token_of_header(v: Option<&str>) -> Result<&str> {
 // ----------------------------------------------------------------------------------- tickets
 
 fn ticket_invalid() -> BaseError {
-    BaseError::conflict("ticket.invalid", "the ticket is unknown, used, expired or from another tenant").hint("upload the file again, or ask for a new ticket for existing content")
+    BaseError::conflict("ticket.invalid", "the ticket is unknown, used, expired or from another tenant")
+        .hint("upload the file again, or ask for a new ticket for existing content")
 }
 
 /// A new ticket and the hash it is stored under.
@@ -215,7 +221,8 @@ fn valid_sha(s: &str) -> bool {
 pub const MAX_SESSION_PARTS: i32 = 100_000;
 
 fn session_not_found() -> BaseError {
-    BaseError::not_found("upload.session_not_found", "no such upload session in this tenant").hint("open a session with POST /upload/{tenant}/sessions")
+    BaseError::not_found("upload.session_not_found", "no such upload session in this tenant")
+        .hint("open a session with POST /upload/{tenant}/sessions")
 }
 
 /// Releases the slot of a running upload of a token when dropped.
@@ -255,8 +262,24 @@ impl Store {
     }
 
     /// `POST /v1/upload-tokens`: a token for this tenant and account; the caller adds the url.
+    /// An agent a person invited stages bytes only when it may write or create somewhere, never in
+    /// read mode (`rights.denied`). Other accounts need no right here: a caller without one may
+    /// hand the ticket to module code that attaches it as a carrier.
     pub fn issue_upload_token(&self, ctx: &Ctx) -> Result<Value> {
         self.files()?;
+        let writes = || {
+            ctx.subject.rights.values().flatten().any(|r| {
+                r.sign == i3cm_core::catalog::Sign::Plus
+                    && r.arts.iter().any(|a| {
+                        matches!(a, i3cm_core::catalog::Art::Write | i3cm_core::catalog::Art::Create | i3cm_core::catalog::Art::All)
+                    })
+            })
+        };
+        if ctx.delegated.as_ref().is_some_and(|d| d.read_only || !writes()) {
+            return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                .with("art", "write")
+                .hint("uploads are for accounts that may write or create objects"));
+        }
         let mut r = [0u8; 16];
         getrandom::fill(&mut r).map_err(|e| BaseError::internal(format!("random source unavailable: {e}")))?;
         let now = chrono::Utc::now();
@@ -279,7 +302,10 @@ impl Store {
         let limit = self.blob_limits().uploads_per_token;
         let open: i64 = if sessions {
             let c = self.client().await?;
-            c.query_one("SELECT count(*) FROM upload_session WHERE token_id=$1 AND expires_at > now()", &[&tok.id]).await.map_err(db)?.get(0)
+            c.query_one("SELECT count(*) FROM upload_session WHERE token_id=$1 AND expires_at > now()", &[&tok.id])
+                .await
+                .map_err(db)?
+                .get(0)
         } else {
             0
         };
@@ -289,7 +315,9 @@ impl Store {
             if *n == 0 {
                 g.remove(&tok.id);
             }
-            return Err(BaseError::conflict("upload.too_many", "this token runs as many uploads as allowed").hint("wait for one to finish, or complete open sessions").with("limit", limit));
+            return Err(BaseError::conflict("upload.too_many", "this token runs as many uploads as allowed")
+                .hint("wait for one to finish, or complete open sessions")
+                .with("limit", limit));
         }
         *n += 1;
         Ok(Slot { store: self, id: tok.id.clone() })
@@ -311,14 +339,20 @@ impl Store {
             .map_err(db)?;
         let (t, a): (i64, i64) = (r.get(0), r.get(1));
         if a as u64 + more > l.staged_per_account {
-            return Err(BaseError::conflict("upload.staging_full", "this account holds as many uploaded, not yet attached bytes as allowed")
-                .hint("attach the tickets in orders or let them expire")
-                .with("limit", l.staged_per_account.to_string()));
+            return Err(BaseError::conflict(
+                "upload.staging_full",
+                "this account holds as many uploaded, not yet attached bytes as allowed",
+            )
+            .hint("attach the tickets in orders or let them expire")
+            .with("limit", l.staged_per_account.to_string()));
         }
         if t as u64 + more > l.staged_per_tenant {
-            return Err(BaseError::conflict("upload.staging_full", "this tenant holds as many uploaded, not yet attached bytes as allowed")
-                .hint("attach the tickets in orders or let them expire")
-                .with("limit", l.staged_per_tenant.to_string()));
+            return Err(BaseError::conflict(
+                "upload.staging_full",
+                "this tenant holds as many uploaded, not yet attached bytes as allowed",
+            )
+            .hint("attach the tickets in orders or let them expire")
+            .with("limit", l.staged_per_tenant.to_string()));
         }
         Ok(())
     }
@@ -376,7 +410,17 @@ impl Store {
     /// then the file is put in place (`tmp` is moved, or left for the caller if the blob is
     /// there). Returns the ticket.
     #[allow(clippy::too_many_arguments)]
-    async fn write_ticket<C: GenericClient>(&self, c: &C, tenant: Uuid, issued_by: Option<Uuid>, sha: &str, size: i64, meta: &UploadMeta, staged: bool, tmp: Option<&Path>) -> Result<String> {
+    async fn write_ticket<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        issued_by: Option<Uuid>,
+        sha: &str,
+        size: i64,
+        meta: &UploadMeta,
+        staged: bool,
+        tmp: Option<&Path>,
+    ) -> Result<String> {
         let (ticket, hash) = new_ticket()?;
         let ttl = self.blob_limits().ticket_ttl as f64;
         // the trigger creates or locks the blob row; the file follows only while it is held
@@ -402,7 +446,9 @@ impl Store {
         let res = async {
             meta.check()?;
             if size > MAX_UPLOAD_SIZE {
-                return Err(BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string()));
+                return Err(
+                    BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string())
+                );
             }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
@@ -438,7 +484,9 @@ impl Store {
             && e != sha
         {
             fs.drop_tmp(&tmp);
-            return Err(BaseError::invalid("upload.checksum_mismatch", "the file has another SHA-256 than expected").with("expected", e).with("actual", sha));
+            return Err(BaseError::invalid("upload.checksum_mismatch", "the file has another SHA-256 than expected")
+                .with("expected", e)
+                .with("actual", sha));
         }
         self.register_upload(tok, &tmp, &sha, size, meta).await
     }
@@ -457,10 +505,16 @@ impl Store {
         // the session is the token's slot: counting and creating it under one lock per token (on
         // every instance) keeps two requests from both seeing room for one more
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("upload-token:{}", tok.id)]).await.map_err(db)?;
-        let open: i64 = tx.query_one("SELECT count(*) FROM upload_session WHERE token_id=$1 AND expires_at > now()", &[&tok.id]).await.map_err(db)?.get(0);
+        let open: i64 = tx
+            .query_one("SELECT count(*) FROM upload_session WHERE token_id=$1 AND expires_at > now()", &[&tok.id])
+            .await
+            .map_err(db)?
+            .get(0);
         let running = self.upload_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&tok.id).copied().unwrap_or(0) as i64;
         if running + open >= limit {
-            return Err(BaseError::conflict("upload.too_many", "this token runs as many uploads as allowed").hint("wait for one to finish, or complete open sessions").with("limit", limit));
+            return Err(BaseError::conflict("upload.too_many", "this token runs as many uploads as allowed")
+                .hint("wait for one to finish, or complete open sessions")
+                .with("limit", limit));
         }
         let row = tx
             .query_one(
@@ -505,7 +559,9 @@ impl Store {
             let old = fs.session_part_size(s, n).unwrap_or(0);
             let total = bytes as u64 - old.min(bytes as u64) + size;
             if total > MAX_UPLOAD_SIZE {
-                return Err(BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string()));
+                return Err(
+                    BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string())
+                );
             }
             if size > old {
                 self.check_staging(&*tx, tok.tenant, issued_by, size - old).await?;
@@ -528,7 +584,10 @@ impl Store {
         let fs = self.files()?;
         let c = self.client().await?;
         let r = c
-            .query_opt("SELECT bytes, expires_at FROM upload_session WHERE id=$1 AND tenant_id=$2 AND expires_at > now()", &[&s, &tok.tenant])
+            .query_opt(
+                "SELECT bytes, expires_at FROM upload_session WHERE id=$1 AND tenant_id=$2 AND expires_at > now()",
+                &[&s, &tok.tenant],
+            )
             .await
             .map_err(db)?
             .ok_or_else(session_not_found)?;
@@ -544,12 +603,21 @@ impl Store {
             .unwrap_or_default();
         parts.sort();
         let exp: chrono::DateTime<chrono::Utc> = r.get(1);
-        Ok(json!({"id": s, "bytes": r.get::<_, i64>(0), "expiresAt": exp, "parts": parts.iter().map(|(n, z)| json!({"part": n, "size": z})).collect::<Vec<_>>()}))
+        Ok(
+            json!({"id": s, "bytes": r.get::<_, i64>(0), "expiresAt": exp, "parts": parts.iter().map(|(n, z)| json!({"part": n, "size": z})).collect::<Vec<_>>()}),
+        )
     }
 
     /// `POST /upload/{tenant}/sessions/{s}/complete`: parts 1..n without gaps (`parts` names n
     /// when given), checksum when given; the session ends and the answer carries the ticket.
-    pub async fn complete_session(&self, tok: &UploadToken, s: &str, expect: Option<&str>, parts: Option<i32>, meta: &UploadMeta) -> Result<Value> {
+    pub async fn complete_session(
+        &self,
+        tok: &UploadToken,
+        s: &str,
+        expect: Option<&str>,
+        parts: Option<i32>,
+        meta: &UploadMeta,
+    ) -> Result<Value> {
         let fs = self.files()?;
         meta.check()?;
         if let Some(e) = expect
@@ -560,7 +628,8 @@ impl Store {
         if let Some(p) = parts
             && !(1..=MAX_SESSION_PARTS).contains(&p)
         {
-            return Err(BaseError::invalid("upload.bad_part", "parts must be between 1 and the highest part number").with("max", MAX_SESSION_PARTS.to_string()));
+            return Err(BaseError::invalid("upload.bad_part", "parts must be between 1 and the highest part number")
+                .with("max", MAX_SESSION_PARTS.to_string()));
         }
         // one completion per session at a time, within the token's uploads: the claim is a
         // transaction-scoped lock held while the parts are put together (it ends with the call,
@@ -574,7 +643,8 @@ impl Store {
             .map_err(db)?
             .get(0);
         if !got {
-            return Err(BaseError::conflict("upload.completing", "this session is being completed").hint("wait for the running completion; its answer carries the ticket"));
+            return Err(BaseError::conflict("upload.completing", "this session is being completed")
+                .hint("wait for the running completion; its answer carries the ticket"));
         }
         let (issued_by, _) = Self::session_row(&*claim, tok, s, false).await?;
         let have: Vec<i32> = std::fs::read_dir(fs.session_dir(s))
@@ -584,7 +654,9 @@ impl Store {
         let set: std::collections::HashSet<i32> = have.iter().copied().collect();
         let missing: Vec<String> = (1..=top).filter(|n| !set.contains(n)).take(100).map(|n| n.to_string()).collect();
         if !missing.is_empty() {
-            return Err(BaseError::invalid("upload.incomplete", "parts are missing").hint("send the missing parts, then complete again").with("missing", missing.join(",")));
+            return Err(BaseError::invalid("upload.incomplete", "parts are missing")
+                .hint("send the missing parts, then complete again")
+                .with("missing", missing.join(",")));
         }
         let (tmp, sha, size) = fs.assemble_session(s, top).await?;
         if let Some(e) = expect
@@ -599,7 +671,9 @@ impl Store {
         // the session's bytes become the ticket's: end the session in the same transaction
         let res = async {
             if size > MAX_UPLOAD_SIZE {
-                return Err(BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string()));
+                return Err(
+                    BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string())
+                );
             }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
@@ -651,7 +725,10 @@ impl Store {
             return Err(ticket_invalid());
         }
         let r = c
-            .query_opt("SELECT sha256, size, media_type, filename FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND expires_at > now()", &[&ticket_hash(ticket), &tenant])
+            .query_opt(
+                "SELECT sha256, size, media_type, filename FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND expires_at > now()",
+                &[&ticket_hash(ticket), &tenant],
+            )
             .await
             .map_err(db)?
             .ok_or_else(ticket_invalid)?;
@@ -661,7 +738,8 @@ impl Store {
     /// The file and size of a valid ticket (worker inputs, module code), not taking it.
     pub async fn ticket_file_on<C: GenericClient>(&self, c: &C, tenant: Uuid, ticket: &str) -> Result<(u64, PathBuf, Option<String>)> {
         let p = self.peek_ticket_on(c, tenant, ticket).await?;
-        let f = self.blob_file(tenant, &p.sha256, p.size).ok_or_else(|| BaseError::internal("a ticket's file is missing in the file store"))?;
+        let f =
+            self.blob_file(tenant, &p.sha256, p.size).ok_or_else(|| BaseError::internal("a ticket's file is missing in the file store"))?;
         Ok((p.size.max(0) as u64, f, p.media_type))
     }
 
@@ -683,22 +761,38 @@ impl Store {
                 }
                 res
             }
-            None => Err(BaseError::new(ErrorKind::Internal, "upload.no_store", "this server runs without a data directory; operator: set I3CM_DATA_DIR")),
+            None => Err(BaseError::new(
+                ErrorKind::Internal,
+                "upload.no_store",
+                "this server runs without a data directory; operator: set I3CM_DATA_DIR",
+            )),
         }
     }
 
     /// A ticket for stored content (not counted in the uploaded bytes; at most
     /// `tickets_per_account` open per account), in the open transaction.
-    pub(crate) async fn module_ticket_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, sha: &str, size: i64, meta: &UploadMeta) -> Result<String> {
+    pub(crate) async fn module_ticket_on<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        sha: &str,
+        size: i64,
+        meta: &UploadMeta,
+    ) -> Result<String> {
         Self::lock_staging(c, ctx.tenant).await?;
         let limit = self.blob_limits().tickets_per_account;
         let n: i64 = c
-            .query_one("SELECT count(*) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND NOT staged AND expires_at > now()", &[&ctx.tenant, &ctx.me()])
+            .query_one(
+                "SELECT count(*) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND NOT staged AND expires_at > now()",
+                &[&ctx.tenant, &ctx.me()],
+            )
             .await
             .map_err(db)?
             .get(0);
         if n >= limit {
-            return Err(BaseError::conflict("ticket.too_many", "this account holds as many open tickets as allowed").hint("attach them in orders or let them expire").with("limit", limit));
+            return Err(BaseError::conflict("ticket.too_many", "this account holds as many open tickets as allowed")
+                .hint("attach them in orders or let them expire")
+                .with("limit", limit));
         }
         self.write_ticket(c, ctx.tenant, Some(ctx.me()), sha, size, meta, false, None).await
     }
@@ -712,7 +806,8 @@ impl Store {
         let tx = c.transaction().await.map_err(db)?;
         let meta = UploadMeta { media_type: Some(info.media_type.clone()), filename: info.filename.clone() };
         let ticket = self.module_ticket_on(&*tx, ctx, &info.sha256, info.size as i64, &meta).await?;
-        let exp: chrono::DateTime<chrono::Utc> = tx.query_one("SELECT expires_at FROM pickup WHERE ticket_hash=$1", &[&ticket_hash(&ticket)]).await.map_err(db)?.get(0);
+        let exp: chrono::DateTime<chrono::Utc> =
+            tx.query_one("SELECT expires_at FROM pickup WHERE ticket_hash=$1", &[&ticket_hash(&ticket)]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         Ok(json!({"ticket": ticket, "sha256": info.sha256, "size": info.size, "mediaType": info.media_type, "expiresAt": exp}))
     }
@@ -724,7 +819,13 @@ impl Store {
         let n = c.execute("DELETE FROM pickup WHERE expires_at <= now()", &[]).await.map_err(db)?;
         // autosave buffers past their time (their blobs lose the reference)
         c.execute(&format!("DELETE FROM wopi_buffer b WHERE NOT {}", crate::wopi::live_buffer("b")), &[]).await.map_err(db)?;
-        let gone: Vec<String> = c.query("DELETE FROM upload_session WHERE expires_at <= now() RETURNING id", &[]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let gone: Vec<String> = c
+            .query("DELETE FROM upload_session WHERE expires_at <= now() RETURNING id", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         if let Some(fs) = self.files_opt() {
             for s in gone {
                 fs.remove_session(&s);
@@ -732,7 +833,8 @@ impl Store {
             // session directories without a row (opened, then the row went another way)
             for name in fs.staged() {
                 if let Some(s) = name.strip_prefix("session-") {
-                    let alive: bool = c.query_one("SELECT EXISTS (SELECT 1 FROM upload_session WHERE id=$1)", &[&s]).await.map_err(db)?.get(0);
+                    let alive: bool =
+                        c.query_one("SELECT EXISTS (SELECT 1 FROM upload_session WHERE id=$1)", &[&s]).await.map_err(db)?.get(0);
                     if !alive && fs.staging_age(&name).is_some_and(|a| a.as_secs() > 3600) {
                         fs.remove_session(s);
                     }
@@ -742,15 +844,22 @@ impl Store {
         Ok(n)
     }
 
-    /// Rows that name a blob of a tenant: content versions, autosave buffers, tickets and
-    /// generator templates (the cross-check of the collector).
+    /// Rows that name a blob of a tenant: content versions, autosave buffers, tickets and, until
+    /// they are moved into objects, generator templates of an earlier version (the cross-check of
+    /// the collector).
     async fn blob_users<C: GenericClient>(c: &C, tenant: Uuid, sha: &str, size: i64) -> Result<i64> {
+        let templates = if old_templates(c).await? {
+            " + (SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND data->'content'->>'sha256' = $2 AND (data->'content'->>'size')::bigint = $3)"
+        } else {
+            ""
+        };
         let n: i64 = c
             .query_one(
-                "SELECT (SELECT count(*) FROM content WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM wopi_buffer WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM pickup WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
-                      + (SELECT count(*) FROM generator_template WHERE tenant_id=$1 AND data->'content'->>'sha256' = $2 AND (data->'content'->>'size')::bigint = $3)",
+                &format!(
+                    "SELECT (SELECT count(*) FROM content WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
+                          + (SELECT count(*) FROM wopi_buffer WHERE tenant_id=$1 AND sha256=$2 AND size=$3) \
+                          + (SELECT count(*) FROM pickup WHERE tenant_id=$1 AND sha256=$2 AND size=$3){templates}"
+                ),
                 &[&tenant, &sha, &size],
             )
             .await
@@ -818,33 +927,7 @@ impl Store {
                         mismatches += 1;
                         continue;
                     }
-                    if let Some(fs) = self.files_opt() {
-                        let p = fs.tenant_blob_path(t, &sha, size);
-                        match std::fs::remove_file(&p) {
-                            Ok(()) => bytes += size as u64,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(BaseError::internal(format!("file store: remove blob: {e}"))),
-                        }
-                    }
-                    tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size]).await.map_err(db)?;
-                    // without a file store the bytes are in the old table, shared by tenants
-                    if self.files_opt().is_none() {
-                        // the row first, then a new statement sees every writer that committed
-                        // meanwhile; any row of any tenant that names the bytes keeps them
-                        // (also rows written before blobs were counted per tenant)
-                        tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
-                        tx.execute(
-                            "DELETE FROM blob WHERE sha256=$1 \
-                             AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1) \
-                             AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)",
-                            &[&sha],
-                        )
-                        .await
-                        .map_err(db)?;
-                    }
+                    bytes += self.remove_blob_in(&*tx, t, &sha, size).await?;
                     tx.commit().await.map_err(db)?;
                     removed += 1;
                 }
@@ -857,6 +940,124 @@ impl Store {
         .await;
         let _ = guard.rollback().await;
         res
+    }
+
+    /// Remove a blob whose row the open transaction holds locked and that nothing names (the
+    /// caller checked both): its file (or, without a file store, its bytes in the shared table
+    /// when no tenant names them) and its row. Returns the bytes freed in the file store.
+    async fn remove_blob_in<C: GenericClient>(&self, tx: &C, t: Uuid, sha: &str, size: i64) -> Result<u64> {
+        let mut bytes = 0;
+        if let Some(fs) = self.files_opt() {
+            let p = fs.tenant_blob_path(t, sha, size);
+            match std::fs::remove_file(&p) {
+                Ok(()) => bytes += size as u64,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(BaseError::internal(format!("file store: remove blob: {e}"))),
+            }
+        }
+        tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&t, &sha, &size]).await.map_err(db)?;
+        // without a file store the bytes are in the old table, shared by tenants
+        if self.files_opt().is_none() {
+            // the row first, then a new statement sees every writer that committed
+            // meanwhile; any row of any tenant that names the bytes keeps them
+            // (also rows written before blobs were counted per tenant)
+            tx.execute("SELECT 1 FROM blob WHERE sha256=$1 FOR UPDATE", &[&sha]).await.map_err(db)?;
+            let templates = if old_templates(tx).await? {
+                " AND NOT EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)"
+            } else {
+                ""
+            };
+            tx.execute(
+                &format!(
+                    "DELETE FROM blob WHERE sha256=$1 \
+                     AND NOT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) \
+                     AND NOT EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                     AND NOT EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) \
+                     AND NOT EXISTS (SELECT 1 FROM pickup WHERE sha256=$1){templates}"
+                ),
+                &[&sha],
+            )
+            .await
+            .map_err(db)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Remove a blob of a tenant at once, without the collector's grace period (a redaction with
+    /// `deleteBlob`): only while its counter is 0 and, as the collector checks again, no row names
+    /// it. A counter of 0 with rows naming the blob is corrected (`blob.refs_mismatch` in the log)
+    /// and nothing removed. Answers whether the blob is gone; `false` means it is still in use.
+    ///
+    /// A reference made meanwhile (an upload or ticket of the same bytes) goes through the trigger
+    /// that counts it, which waits for the row this holds: either it counted first (the counter is
+    /// above 0 here and nothing goes), or it writes a new row after the commit and its writer puts
+    /// the file in place while it holds that row, as every writer of a blob does.
+    pub(crate) async fn delete_blob_now(&self, t: Uuid, sha: &str, size: i64) -> Result<bool> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let row = tx
+            .query_opt("SELECT refs FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3 FOR UPDATE", &[&t, &sha, &size])
+            .await
+            .map_err(db)?;
+        let Some(row) = row else {
+            // no row: gone already, unless rows written before blobs were counted still name it;
+            // a file left behind goes too
+            if Self::blob_users(&*tx, t, sha, size).await? > 0 {
+                return Ok(false);
+            }
+            if let Some(fs) = self.files_opt() {
+                let _ = std::fs::remove_file(fs.tenant_blob_path(t, sha, size));
+            }
+            return Ok(true);
+        };
+        if row.get::<_, i64>(0) > 0 {
+            return Ok(false);
+        }
+        let users = Self::blob_users(&*tx, t, sha, size).await?;
+        if users > 0 {
+            tx.execute(
+                "UPDATE tenant_blob SET refs=$4, unref_at=NULL WHERE tenant_id=$1 AND sha256=$2 AND size=$3",
+                &[&t, &sha, &size, &users],
+            )
+            .await
+            .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            tracing::error!(error_id = "blob.refs_mismatch", tenant = %t, "a blob counted no references but is still named; its counter was corrected and nothing removed");
+            return Ok(false);
+        }
+        self.remove_blob_in(&*tx, t, sha, size).await?;
+        // a file written before blobs were kept per tenant (the shared place `blobs/aa/bb/<sha>`)
+        // goes too when no tenant names the bytes any more; a tenant's own file may be a link to
+        // it, which keeps its bytes
+        if let Some(fs) = self.files_opt() {
+            let old = fs.blob_path(sha);
+            if old.is_file() {
+                let templates = if old_templates(&*tx).await? {
+                    " OR EXISTS (SELECT 1 FROM generator_template WHERE data->'content'->>'sha256' = $1)"
+                } else {
+                    ""
+                };
+                let named: bool = tx
+                    .query_one(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM tenant_blob WHERE sha256=$1) OR EXISTS (SELECT 1 FROM content WHERE sha256=$1) \
+                             OR EXISTS (SELECT 1 FROM wopi_buffer WHERE sha256=$1) OR EXISTS (SELECT 1 FROM pickup WHERE sha256=$1){templates}"
+                        ),
+                        &[&sha],
+                    )
+                    .await
+                    .map_err(db)?
+                    .get(0);
+                if !named
+                    && let Err(e) = std::fs::remove_file(&old)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(BaseError::internal(format!("file store: remove blob: {e}")));
+                }
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     /// Files below a tenant's directory without a `tenant_blob` row, older than `grace` seconds
@@ -904,12 +1105,20 @@ impl Store {
                 if std::fs::remove_file(&p).is_ok() {
                     n += 1;
                 }
-                tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, &sha, &size]).await.map_err(db)?;
+                tx.execute("DELETE FROM tenant_blob WHERE tenant_id=$1 AND sha256=$2 AND size=$3", &[&tenant, &sha, &size])
+                    .await
+                    .map_err(db)?;
             }
             tx.commit().await.map_err(db)?;
         }
         Ok(n)
     }
+}
+
+/// Whether generator templates of an earlier version are still waiting to become objects (until
+/// then they name blobs by hash; templates as objects name the object they take the content from).
+async fn old_templates<C: GenericClient>(c: &C) -> Result<bool> {
+    Ok(c.query_one("SELECT to_regclass('generator_template') IS NOT NULL", &[]).await.map_err(db)?.get(0))
 }
 
 #[cfg(test)]

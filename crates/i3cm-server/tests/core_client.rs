@@ -2,10 +2,10 @@
 //! and sessions, resume, renewal of a refused token, and tickets for existing content.
 
 use i3cm_client::{Client, Order};
-use i3cm_core::catalog::Catalog;
 use i3cm_core::Model;
+use i3cm_core::catalog::Catalog;
 use i3cm_core_client as cc;
-use i3cm_server::{serve, EmbeddedDb};
+use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
 use serde_json::json;
 use std::sync::OnceLock;
@@ -55,7 +55,10 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
         .unwrap(),
     );
-    c.modules.push(serde_json::from_value(json!({"name": "f", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []})).unwrap());
+    c.modules.push(
+        serde_json::from_value(json!({"name": "f", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
+            .unwrap(),
+    );
     Model::new(c).unwrap()
 }
 
@@ -156,9 +159,16 @@ async fn the_drone_client_uploads_with_tokens_and_tickets() {
     let url = t["url"].as_str().unwrap().to_string();
     let auth = format!("Upload {}", t["token"].as_str().unwrap());
     let http = reqwest::Client::new();
-    let s: serde_json::Value = http.post(format!("{url}/sessions")).header("authorization", &auth).send().await.unwrap().json().await.unwrap();
+    let s: serde_json::Value =
+        http.post(format!("{url}/sessions")).header("authorization", &auth).send().await.unwrap().json().await.unwrap();
     let sid = s["id"].as_str().unwrap().to_string();
-    let r = http.put(format!("{url}/sessions/{sid}/parts/2")).header("authorization", &auth).body(big[2000..4000].to_vec()).send().await.unwrap();
+    let r = http
+        .put(format!("{url}/sessions/{sid}/parts/2"))
+        .header("authorization", &auth)
+        .body(big[2000..4000].to_vec())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let (p, s2, sid2) = (bigp.clone(), big_sha.clone(), sid.clone());
     let resumed = blocking(move || c.upload(&p, &s2, None, None, Some(&sid2), &mut |_| {})).await.expect("resumed upload");
@@ -179,7 +189,11 @@ async fn the_drone_client_uploads_with_tokens_and_tickets() {
     // a used ticket is told apart
     let c = env.drone();
     let used = up.ticket.clone();
-    let e = blocking(move || c.post("/v1/orders", &json!({"ops": [{"op": "content", "id": k, "ticket": used, "mediaType": "text/plain"}]}), None)).await.unwrap_err();
+    let e = blocking(move || {
+        c.post("/v1/orders", &json!({"ops": [{"op": "content", "id": k, "ticket": used, "mediaType": "text/plain"}]}), None)
+    })
+    .await
+    .unwrap_err();
     assert!(cc::is_ticket_invalid(&e), "{e}");
 }
 

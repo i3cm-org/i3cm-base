@@ -8,7 +8,7 @@
 
 use crate::api::Api;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -72,7 +72,13 @@ pub fn disk_files(repo: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
             if t.is_dir() {
                 stack.push(p);
             } else if t.is_file() {
-                let rel = p.strip_prefix(&root).map_err(|e| e.to_string())?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                let rel = p
+                    .strip_prefix(&root)
+                    .map_err(|e| e.to_string())?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
                 out.insert(rel, std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
             }
         }
@@ -98,7 +104,9 @@ pub enum State {
     ChangedOnDisk,
     ChangedBoth,
     /// Only in the tenant: new there (`known` false) or deleted on disk since the last sync.
-    OnlyTenant { known: bool },
+    OnlyTenant {
+        known: bool,
+    },
     /// Only on disk: new there (or deleted in the tenant; the tenant keeps no trace of that).
     OnlyDisk,
 }
@@ -204,7 +212,10 @@ pub fn plan_save(states: &[(String, State)]) -> SavePlan {
 
 /// A path that is safe to write below `i3cm/`: relative, no `..`, no empty or hidden parts.
 pub fn safe_path(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
 }
 
 /// Refuses to write `rel` below `root` when `root` or any existing part of the way, the file itself
@@ -393,7 +404,15 @@ pub fn status(api: &Api, start: &Path) -> Result<i32, String> {
 /// and changed files, deleted files, the hashes of the disk state, time and revision. One order,
 /// all or nothing. `room` is the room of the module: a missing container and every new file are
 /// created in it (without one, the server files them in the root room).
-pub fn load_ops(name: &str, room: Option<&str>, remote: &Remote, disk: &BTreeMap<String, Vec<u8>>, plan: &LoadPlan, now: &str, revision: Option<&str>) -> Vec<Value> {
+pub fn load_ops(
+    name: &str,
+    room: Option<&str>,
+    remote: &Remote,
+    disk: &BTreeMap<String, Vec<u8>>,
+    plan: &LoadPlan,
+    now: &str,
+    revision: Option<&str>,
+) -> Vec<Value> {
     let mut ops = vec![];
     let container = match &remote.container {
         Some(id) => id.clone(),
@@ -486,11 +505,16 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let by_path: BTreeMap<&str, &TenantFile> = remote.files.iter().map(|f| (f.path.as_str(), f)).collect();
     // stage first: every new content goes to a hidden sibling; only when all are written are they
     // renamed into place and the deleted files removed, so a failing write changes nothing
-    let staged: Vec<(PathBuf, PathBuf)> = plan.write.iter().map(|p| {
-        let target = root.join(p);
-        let tmp = target.with_file_name(format!(".{}.i3cm-save", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-        (tmp, target)
-    }).collect();
+    let staged: Vec<(PathBuf, PathBuf)> = plan
+        .write
+        .iter()
+        .map(|p| {
+            let target = root.join(p);
+            let tmp = target
+                .with_file_name(format!(".{}.i3cm-save", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+            (tmp, target)
+        })
+        .collect();
     for p in plan.write.iter().chain(plan.delete.iter()) {
         no_symlinks(&repo, &format!("{SOURCE_DIR}/{p}"))?;
     }
@@ -516,7 +540,8 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
         let target = root.join(p);
         std::fs::remove_file(&target).map_err(|e| format!("{}: {e}", target.display()))?;
     }
-    let mut ops: Vec<Value> = remote.files.iter().map(|f| json!({"op": "update", "id": f.id, "types": {FILE_TYPE: {"diskHash": hash(&f.content)}}})).collect();
+    let mut ops: Vec<Value> =
+        remote.files.iter().map(|f| json!({"op": "update", "id": f.id, "types": {FILE_TYPE: {"diskHash": hash(&f.content)}}})).collect();
     ops.push(json!({"op": "update", "id": container, "types": {CONTAINER_TYPE: {"savedAt": now()}}}));
     api.post_json("/orders", &json!({"ops": ops}))?;
     println!("i3cm studio save: module {name}: {} written, {} deleted", plan.write.len(), plan.delete.len());
@@ -528,7 +553,12 @@ mod tests {
     use super::*;
 
     fn tf(path: &str, content: &str, disk_hash: Option<&str>) -> TenantFile {
-        TenantFile { id: format!("id-{path}"), path: path.into(), content: content.as_bytes().to_vec(), disk_hash: disk_hash.map(|s| hash(s.as_bytes())) }
+        TenantFile {
+            id: format!("id-{path}"),
+            path: path.into(),
+            content: content.as_bytes().to_vec(),
+            disk_hash: disk_hash.map(|s| hash(s.as_bytes())),
+        }
     }
     fn disk(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
         files.iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect()
@@ -537,7 +567,10 @@ mod tests {
     #[test]
     fn module_name_is_read_without_running_the_file() {
         assert_eq!(module_name("import x;\nexport const module = { name: \"studio\", requires: [\"base\"] };").as_deref(), Some("studio"));
-        assert_eq!(module_name("export const module = {\n  requires: ['base'],\n  name: 'dms', mandatory: true,\n};").as_deref(), Some("dms"));
+        assert_eq!(
+            module_name("export const module = {\n  requires: ['base'],\n  name: 'dms', mandatory: true,\n};").as_deref(),
+            Some("dms")
+        );
         assert_eq!(module_name("export const rooms = [];"), None);
         assert_eq!(module_name("export const module = { name: \"\" };"), None);
     }
@@ -553,7 +586,8 @@ mod tests {
             tf("gone.ts", "f", Some("f")),
             tf("unsynced.ts", "g", None),
         ];
-        let d = disk(&[("same.ts", "a"), ("tenant.ts", "b"), ("disk.ts", "c2"), ("both.ts", "d3"), ("newdisk.ts", "h"), ("unsynced.ts", "g2")]);
+        let d =
+            disk(&[("same.ts", "a"), ("tenant.ts", "b"), ("disk.ts", "c2"), ("both.ts", "d3"), ("newdisk.ts", "h"), ("unsynced.ts", "g2")]);
         let s: BTreeMap<String, State> = compare(&t, &d).into_iter().collect();
         assert_eq!(s["same.ts"], State::Same);
         assert_eq!(s["tenant.ts"], State::ChangedInTenant);
@@ -571,7 +605,8 @@ mod tests {
 
     #[test]
     fn load_and_save_refuse_what_they_would_throw_away() {
-        let t = vec![tf("tenant.ts", "b2", Some("b")), tf("disk.ts", "c", Some("c")), tf("gone.ts", "f", Some("f")), tf("new.ts", "n", None)];
+        let t =
+            vec![tf("tenant.ts", "b2", Some("b")), tf("disk.ts", "c", Some("c")), tf("gone.ts", "f", Some("f")), tf("new.ts", "n", None)];
         let d = disk(&[("tenant.ts", "b"), ("disk.ts", "c2"), ("local.ts", "l")]);
         let states = compare(&t, &d);
         let load: Vec<String> = conflicts(&states, true).into_iter().map(|(p, _)| p).collect();
@@ -585,8 +620,14 @@ mod tests {
         let t = vec![tf("same.ts", "a", Some("a")), tf("changed.ts", "x", Some("y")), tf("onlytenant.ts", "o", Some("o"))];
         let d = disk(&[("same.ts", "a"), ("changed.ts", "y2"), ("onlydisk.ts", "n")]);
         let states = compare(&t, &d);
-        assert_eq!(plan_load(&states), LoadPlan { create: vec!["onlydisk.ts".into()], update: vec!["changed.ts".into()], delete: vec!["onlytenant.ts".into()] });
-        assert_eq!(plan_save(&states), SavePlan { write: vec!["changed.ts".into(), "onlytenant.ts".into()], delete: vec!["onlydisk.ts".into()] });
+        assert_eq!(
+            plan_load(&states),
+            LoadPlan { create: vec!["onlydisk.ts".into()], update: vec!["changed.ts".into()], delete: vec!["onlytenant.ts".into()] }
+        );
+        assert_eq!(
+            plan_save(&states),
+            SavePlan { write: vec!["changed.ts".into(), "onlytenant.ts".into()], delete: vec!["onlydisk.ts".into()] }
+        );
     }
 
     #[test]
@@ -595,11 +636,22 @@ mod tests {
         let d = disk(&[("changed.ts", "y"), ("module.ts", "export const module = { name: \"demo\" };")]);
         let plan = plan_load(&compare(&remote.files, &d));
         let ops = load_ops("demo", Some("room-1"), &remote, &d, &plan, "2026-11-27T00:00:00Z", Some("v1-2-gabc"));
-        let kinds: Vec<String> = ops.iter().map(|o| format!("{}:{}", o["op"].as_str().unwrap(), o["id"].as_str().or(o["ref"].as_str()).unwrap_or(""))).collect();
-        assert_eq!(kinds, [
-            "create:m", "create:f0", "link:", "content:f0", "content:id-changed.ts", "delete:id-old.ts",
-            "update:id-changed.ts", "update:f0", "update:m",
-        ]);
+        let kinds: Vec<String> =
+            ops.iter().map(|o| format!("{}:{}", o["op"].as_str().unwrap(), o["id"].as_str().or(o["ref"].as_str()).unwrap_or(""))).collect();
+        assert_eq!(
+            kinds,
+            [
+                "create:m",
+                "create:f0",
+                "link:",
+                "content:f0",
+                "content:id-changed.ts",
+                "delete:id-old.ts",
+                "update:id-changed.ts",
+                "update:f0",
+                "update:m",
+            ]
+        );
         assert_eq!(ops[0]["room"], "room-1");
         assert_eq!(ops[1]["types"][FILE_TYPE]["path"], "module.ts");
         assert_eq!(ops[1]["room"], "room-1");
@@ -630,13 +682,28 @@ mod tests {
         let item = |i: usize| json!({ "id": format!("f{i}") });
         // short pages (unreadable ends left out) do not end reading; the empty page does
         let mut asked = vec![];
-        let got = read_pages(|o| { asked.push(o); Ok(match o { 0 => (0..499).map(item).collect(), 500 => (500..520).map(item).collect(), _ => vec![] }) }).unwrap();
+        let got = read_pages(|o| {
+            asked.push(o);
+            Ok(match o {
+                0 => (0..499).map(item).collect(),
+                500 => (500..520).map(item).collect(),
+                _ => vec![],
+            })
+        })
+        .unwrap();
         assert_eq!((got.len(), asked), (519, vec![0, 500, 1000]));
         // a server that ignores offset: the second page brings nothing new
         let got = read_pages(|_| Ok((0..500).map(item).collect())).unwrap();
         assert_eq!(got.len(), 500);
         // overlapping pages: each id once
-        let got = read_pages(|o| Ok(match o { 0 => (0..500).map(item).collect(), 500 => (499..600).map(item).collect(), _ => vec![] })).unwrap();
+        let got = read_pages(|o| {
+            Ok(match o {
+                0 => (0..500).map(item).collect(),
+                500 => (499..600).map(item).collect(),
+                _ => vec![],
+            })
+        })
+        .unwrap();
         assert_eq!(got.len(), 600);
         // a server that answers new ids forever stops at the limit
         assert!(read_pages(|o| Ok(vec![item(o)])).unwrap_err().contains("pages"));

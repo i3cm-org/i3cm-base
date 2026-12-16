@@ -44,7 +44,11 @@ impl Mock {
     pub fn start() -> Mock {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let st = Arc::new(Mutex::new(State { fail_put_after: u32::MAX, token_url: format!("http://127.0.0.1:{port}/upload/t1"), ..Default::default() }));
+        let st = Arc::new(Mutex::new(State {
+            fail_put_after: u32::MAX,
+            token_url: format!("http://127.0.0.1:{port}/upload/t1"),
+            ..Default::default()
+        }));
         let s2 = st.clone();
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
@@ -246,7 +250,11 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let texts_only = seg[4] == "render" && v.get("images").and_then(|i| i.as_array()).is_none_or(|i| i.is_empty());
         if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|id| s.frozen.contains(*id) && !texts_only) {
-            return (409, format!(r#"{{"error_id":"object.frozen","description":"the object is frozen","params":{{"id":"{id}"}}}}"#), false);
+            return (
+                409,
+                format!(r#"{{"error_id":"object.frozen","description":"the object is frozen","params":{{"id":"{id}"}}}}"#),
+                false,
+            );
         }
     }
     if seg.first() == Some(&"upload") {

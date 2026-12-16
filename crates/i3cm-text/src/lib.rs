@@ -27,9 +27,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-mod htmltext;
 #[cfg(feature = "html")]
 mod html;
+mod htmltext;
 #[cfg(feature = "html")]
 pub use html::{html_to_md, promote_headers};
 
@@ -181,7 +181,8 @@ fn tidy(s: &str, mut edits: Vec<(Range<usize>, Edit)>) -> String {
                 let lead = prose.rfind('\n').map_or(0, |i| i + 1);
                 let lead = prose.split_off(lead);
                 flush(&mut out, &mut prose, &mut blanks);
-                let code: String = lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
+                let code: String =
+                    lead.chars().chain(s[r.clone()].chars()).filter(|c| !c.is_control() || *c == '\t' || *c == '\n').collect();
                 out.push_str(&code);
                 if !code.ends_with('\n') {
                     out.push('\n');
@@ -257,9 +258,7 @@ pub struct Verdict {
 
 /// Is this a character a reader sees as damage? U+FFFD, controls, private use.
 fn is_replacement(c: char) -> bool {
-    c == '\u{FFFD}'
-        || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}')
-        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+    c == '\u{FFFD}' || (c.is_control() && c != '\n' && c != '\t' && c != '\r' && c != '\u{0C}') || ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
 /// Counts the tables of a Markdown text.
@@ -296,55 +295,20 @@ pub fn verdict(text: &str, pages: u32, th: &Thresholds) -> Verdict {
 mod tests {
     use super::*;
 
-    // The cases of the former line filter, unchanged.
+    // The cases taken over from the drones' mdplain library are in tests/acceptance.rs; they run
+    // natively and as wasm32-wasip2 (`make test-text-wasm`).
 
-    #[test]
-    fn cuts_images_and_comments() {
-        let md = "# Title\n\n![figure](img/a.png)\n\n<!-- image -->\n\nSee [the docs](https://x.y/z) now.\n\n\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-        let p = to_mdplain(md);
-        assert_eq!(p, "# Title\n\nSee the docs now.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
-    }
-
-    #[test]
-    fn keeps_angle_brackets_that_are_not_tags() {
-        let p = to_mdplain("a < b and c > d, mail <info@example.org>, <https://e.org>\n");
-        assert!(p.contains("a < b and c > d"));
-        assert!(p.contains("info@example.org"));
-        assert!(p.contains("https://e.org"));
-    }
-
-    #[test]
-    fn removes_simple_tags() {
-        assert_eq!(to_mdplain("x<br>y <span class=\"q\">z</span>\n"), "xy z\n");
-    }
-
-    #[test]
-    fn drops_control_characters_but_keeps_tab() {
-        assert_eq!(to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"), "ab\tcd\ne[0m\n");
-    }
-
-    #[test]
-    fn unterminated_comment_drops_rest() {
-        assert_eq!(to_mdplain("a\n<!-- never closed\nb\n"), "a\n");
-    }
-
-    #[test]
-    fn verdict_grades() {
-        let th = Thresholds::default();
-        assert_eq!(verdict("", 1, &th).grade, Grade::Empty);
-        assert_eq!(verdict("short text here, two pages of nothing", 2, &th).grade, Grade::Poor);
-        let good = "Sehr geehrte Damen und Herren, ".repeat(10);
-        assert_eq!(verdict(&good, 1, &th).grade, Grade::Ok);
-        let bad = format!("{}{}", good, "\u{FFFD}".repeat(20));
-        let v = verdict(&bad, 1, &th);
-        assert_eq!(v.grade, Grade::Poor);
-        assert_eq!(v.replacement_chars, 20);
-    }
-
-    #[test]
-    fn counts_tables() {
-        assert_eq!(count_tables("| a |\n|---|\n|1|\n\n| b | c |\n| :-- | --: |\n"), 2);
-        assert_eq!(count_tables("--- not a table\n"), 0);
+    /// Runs `f` on a 512 KiB stack, the size a worker's thread may get. In a wasm32-wasip2 build
+    /// (no threads) it runs on the component's own stack, which is the stack that counts there:
+    /// what limits depth is the engine's wasm stack, 512 KiB by default in wasmtime, and the
+    /// runner (`crates/i3cm-wasm/examples/wasi-run.rs`) keeps that default, as the kernel does. A
+    /// runner with a larger stack would weaken these tests without failing them. An overflow there
+    /// is a trap: the test binary stops (panics abort on that target) and the run fails.
+    pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        #[cfg(not(target_os = "wasi"))]
+        return std::thread::Builder::new().stack_size(512 << 10).spawn(f).unwrap().join().unwrap();
+        #[cfg(target_os = "wasi")]
+        return f();
     }
 
     // Where a line filter fails.
@@ -360,7 +324,8 @@ mod tests {
 
     #[test]
     fn reference_links_keep_their_text_and_lose_the_definition() {
-        let md = "See [the docs][d] and [Other] and ![pic][p].\n\n[d]: https://x.y/z \"Title\"\n[other]: <https://o.example>\n[p]: img.png\n";
+        let md =
+            "See [the docs][d] and [Other] and ![pic][p].\n\n[d]: https://x.y/z \"Title\"\n[other]: <https://o.example>\n[p]: img.png\n";
         assert_eq!(to_mdplain(md), "See the docs and Other and .\n");
     }
 
@@ -372,7 +337,9 @@ mod tests {
         for w in ["Before", "inside & more", "After", "text", "end", "Last"] {
             assert!(p.contains(w), "{w}: {p}");
         }
-        let p = to_mdplain("Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n");
+        let p = to_mdplain(
+            "Text\n<div>Betrag: 12 €</div>\nnext line\n\n<table><tr><td>12,50</td><td>EUR</td></tr></table>\n\n<script>alert(1)</script>\n<style>p{}</style>\n",
+        );
         for w in ["Text", "Betrag: 12 €", "next line", "12,50", "EUR"] {
             assert!(p.contains(w), "{w}: {p}");
         }
@@ -422,7 +389,16 @@ mod tests {
 
     #[test]
     fn hostile_inputs_end_quickly() {
-        for md in ["[".repeat(50_000), "![".repeat(50_000), "<".repeat(50_000), "> ".repeat(20_000) + "x", "*".repeat(50_000), "[a](".repeat(20_000), "<!--".repeat(20_000), "`".repeat(50_000)] {
+        for md in [
+            "[".repeat(50_000),
+            "![".repeat(50_000),
+            "<".repeat(50_000),
+            "> ".repeat(20_000) + "x",
+            "*".repeat(50_000),
+            "[a](".repeat(20_000),
+            "<!--".repeat(20_000),
+            "`".repeat(50_000),
+        ] {
             let t = std::time::Instant::now();
             let p = to_mdplain(&md);
             assert!(t.elapsed().as_secs() < 5 && p.ends_with('\n'));

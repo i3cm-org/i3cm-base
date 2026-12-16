@@ -1,23 +1,25 @@
 //! Scheduler: runs the generators of all tenants. The `schedules` of modules are module
-//! generators (reconciled on every pass). Every due occurrence is a row; claiming it
-//! (`FOR UPDATE SKIP LOCKED`), running the operation or cloning the templates, and marking it
-//! done happen in one order in the generator's identity, so an occurrence runs exactly once even
-//! with several main containers at one database. Each run uses the identity's current rights.
+//! generators (reconciled on every pass). The due occurrence of a generator is the latest one not
+//! yet in its `lastRun`; claiming it (the generator's lock, `SKIP LOCKED`, and a new version with
+//! the run), running the operation or cloning the templates happen in one order in the
+//! generator's identity, so an occurrence runs exactly once even with several main containers at
+//! one database. Each run uses the identity's current rights.
 
 use crate::Runtime;
 use i3cm_core::{BaseError, Result};
 use i3cm_store::generators::{Generator, Origin};
 use i3cm_store::order::Order;
 use i3cm_store::session::Audit;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Runs taken per pass (the rest follows on the next pass).
 const RUNS_PER_PASS: i64 = 200;
 
 impl Runtime {
-    /// One scheduler pass: reconcile module schedules, create the due runs, then execute every
-    /// open one this container can claim. Returns the number of runs executed here.
+    /// One scheduler pass: reconcile module schedules, then execute every due run this container
+    /// can claim. Returns the number of runs executed here. `worker` names the container in logs.
     pub async fn tick(&self, worker: &str) -> Result<usize> {
+        tracing::trace!(worker, "scheduler pass");
         let store = self.store();
         for tenant in store.tenant_ids().await? {
             // a tenant still syncing keeps its module schedules as they are until it is open; once
@@ -31,10 +33,9 @@ impl Runtime {
                 store.nudge_sync(tenant);
             }
         }
-        store.plan_generator_runs(chrono::Utc::now()).await?;
         let mut ran = 0;
         for (g, due) in store.open_generator_runs(RUNS_PER_PASS).await? {
-            if self.run_generator(&g, due, worker).await {
+            if self.run_generator(&g, due).await {
                 ran += 1;
             }
         }
@@ -42,13 +43,22 @@ impl Runtime {
     }
 
     /// Execute one occurrence; true if it ran successfully here.
-    async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> bool {
+    async fn run_generator(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>) -> bool {
         let store = self.store();
         // a tenant still syncing, or a module waiting for its lifecycle hooks: skipped like a run
         // claimed elsewhere, without a failure counted and without resting; a later pass runs it
         match held(store, g).await {
-            Ok(false) => {}
-            Ok(true) => return false,
+            Ok(Gate::Run) => {}
+            Ok(Gate::Wait) => return false,
+            // a module not installed (its package left out at start) or not active in the
+            // tenant: the occurrence is closed as skipped, not counted; later ones run once the
+            // module is back (closed, so that skipped occurrences do not pile up)
+            Ok(Gate::Skip(e)) => {
+                if let Err(e2) = store.note_generator_passed(g, due, "skipped", &e).await {
+                    tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
+                }
+                return false;
+            }
             Err(e) => {
                 tracing::warn!(error = %e.description, "generator sync check failed");
                 return false;
@@ -62,7 +72,7 @@ impl Runtime {
                     .with("identity", g.identity.to_string())
                     .hint("reactivate the account, or delete the generator");
                 let notify = g.origin != Origin::User;
-                if let Err(e2) = store.note_generator_failure(g, due, worker, &e, notify, true).await {
+                if let Err(e2) = store.note_generator_failure(g, due, &e, notify, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");
                 }
                 return false;
@@ -73,21 +83,17 @@ impl Runtime {
             }
         }
         // a conflict between parallel orders is retried once at once, like the client libraries do
-        let mut res = self.run_generator_order(g, due, worker).await;
+        let mut res = self.run_generator_order(g, due).await;
         if matches!(&res, Err(e) if e.error_id == "order.retry") {
-            res = self.run_generator_order(g, due, worker).await;
+            res = self.run_generator_order(g, due).await;
         }
         match res {
             Ok(None) => false,
-            Ok(Some(created)) => {
-                if let Err(e) = store.note_generator_success(g, due, created).await {
-                    tracing::warn!(error = %e.description, "noting a generator run failed");
-                }
-                true
-            }
+            // what it created is in the run's version
+            Ok(Some(_)) => true,
             Err(e) if e.error_id == "generator.identity_inactive" || e.error_id == "auth.account_inactive" => {
                 // deactivated between the check above and the claim
-                if let Err(e2) = store.note_generator_failure(g, due, worker, &e, g.origin != Origin::User, true).await {
+                if let Err(e2) = store.note_generator_failure(g, due, &e, g.origin != Origin::User, true).await {
                     tracing::warn!(error = %e2.description, "noting a generator failure failed");
                 }
                 false
@@ -95,11 +101,24 @@ impl Runtime {
             // held between the check above and the run (a hook of a module waiting for its
             // lifecycle hooks, say): skipped as above
             Err(e) if e.error_id == "module.upgrade_pending" || e.error_id == "tenant.syncing" => false,
+            Err(e) if e.error_id == "module.inactive" || e.error_id == "module.not_installed" => {
+                if let Err(e2) = store.note_generator_passed(g, due, "skipped", &e).await {
+                    tracing::warn!(error = %e2.description, "noting a skipped generator run failed");
+                }
+                false
+            }
+            // a passing conflict (a lock on one object, a newer version, a busy tenant): nothing
+            // is written and nothing counted; the occurrence stays open, so a later pass tries it
+            // again while it is still the due one
+            Err(e) if PASSING.contains(&e.error_id.as_str()) => {
+                tracing::info!(generator = %g.id, error_id = %e.error_id, "generator run met a passing conflict; left open for a later pass");
+                false
+            }
             Err(e) => {
                 tracing::warn!(generator = %g.id, error = %e.description, "generator run failed");
                 // a few attempts; if the database stays away, the run is retried on a later pass
                 for _ in 0..3 {
-                    if store.note_generator_failure(g, due, worker, &e, true, false).await.is_ok() {
+                    if store.note_generator_failure(g, due, &e, true, false).await.is_ok() {
                         break;
                     }
                 }
@@ -108,11 +127,14 @@ impl Runtime {
         }
     }
 
-    /// The order of one run: claim, then operation or clones. `Ok(None)`: claimed elsewhere.
-    async fn run_generator_order(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>, worker: &str) -> Result<Option<Value>> {
+    /// The order of one run: claim, then operation or clones. `Ok(None)`: claimed elsewhere, or
+    /// changed since it was listed (identity or target: left open for the next pass).
+    async fn run_generator_order(&self, g: &Generator, due: chrono::DateTime<chrono::Utc>) -> Result<Option<Value>> {
         let store = self.store();
         let mut ctx = store.ctx(g.tenant, g.identity).await?;
         let op = g.target.get("op").and_then(Value::as_str).map(str::to_string);
+        // a module's operation run by the generator is module code
+        ctx.order.as_module = op.is_some();
         let (module, function) = match &op {
             Some(op) => {
                 let (m, f) = op.split_once(':').unwrap_or((op.as_str(), ""));
@@ -121,8 +143,8 @@ impl Runtime {
             None => (g.module.clone(), Some("clone".to_string())),
         };
         let audit = Audit { module, function, tool: Some("generator".into()) };
-        let session = store.begin(&ctx, &audit).await?;
-        let run = match store.claim_generator_run(session.client(), g, due, worker).await {
+        let mut session = store.begin(&ctx, &audit).await?;
+        let (run, now_g) = match store.claim_generator_run(&mut session, g, due).await {
             Ok(Some(n)) => n,
             Ok(None) => {
                 session.abort().await;
@@ -133,14 +155,25 @@ impl Runtime {
                 return Err(e);
             }
         };
+        // changed since it was listed: the order was opened for the old identity or operation;
+        // the next pass runs the occurrence as the generator is now. Changed rules are simply
+        // taken as they are now.
+        if now_g.identity != g.identity || now_g.target != g.target {
+            session.abort().await;
+            return Ok(None);
+        }
+        let g = &now_g;
         // the identity is checked again inside this order: no gap to a deactivation
         match store.identity_active_on(session.client(), g.tenant, g.identity).await {
             Ok(true) => {}
             Ok(false) => {
                 session.abort().await;
-                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
-                    .with("identity", g.identity.to_string())
-                    .hint("reactivate the account, or delete the generator"));
+                return Err(BaseError::invalid(
+                    "generator.identity_inactive",
+                    "the account this generator runs as is deactivated or deleted",
+                )
+                .with("identity", g.identity.to_string())
+                .hint("reactivate the account, or delete the generator"));
             }
             Err(e) => {
                 session.abort().await;
@@ -178,15 +211,42 @@ impl Runtime {
     }
 }
 
-/// Whether a generator's tenant or the module of its operation cannot run yet.
-async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<bool> {
+/// Errors of a generator run that pass by themselves: they do not count toward rest.
+const PASSING: &[&str] = &["lock.held", "lock.expired", "version.changed", "order.retry", "tenant.busy"];
+
+/// Whether an occurrence runs now.
+enum Gate {
+    Run,
+    /// the tenant is still syncing or the module waits for its lifecycle hooks: left open, a
+    /// later pass runs it (briefly)
+    Wait,
+    /// the module is not installed or not active in the tenant: closed as skipped
+    Skip(BaseError),
+}
+
+/// Whether a generator's tenant or the module of its operation can run.
+async fn held(store: &i3cm_store::Store, g: &Generator) -> Result<Gate> {
     let module = match g.target.get("op").and_then(Value::as_str) {
         Some(op) => Some(op.split_once(':').map(|(m, _)| m).unwrap_or(op).to_string()),
         None => g.module.clone(),
     };
     match module {
-        Some(m) => store.module_held(g.tenant, &m).await,
-        None => Ok(!store.tenant_synced(g.tenant).await?),
+        Some(m) => {
+            // a tenant still syncing first: what is installed and active is not settled yet
+            if !store.tenant_synced(g.tenant).await? {
+                return Ok(Gate::Wait);
+            }
+            // then a missing or inactive module (before the hook check, which a module never
+            // activated would never pass: it would stay open for good)
+            if !store.model.catalog.modules.iter().any(|x| x.name == m) {
+                return Ok(Gate::Skip(BaseError::not_found("module.not_installed", "module is not installed").with("module", m)));
+            }
+            if !store.module_active(g.tenant, &m).await? {
+                return Ok(Gate::Skip(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", m)));
+            }
+            Ok(if store.module_held(g.tenant, &m).await? { Gate::Wait } else { Gate::Run })
+        }
+        None => Ok(if store.tenant_synced(g.tenant).await? { Gate::Run } else { Gate::Wait }),
     }
 }
 
@@ -199,29 +259,49 @@ impl Runtime {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         if !caller.development {
-            return Err(BaseError::invalid("module.development_only", "running a schedule on demand is only possible in a development tenant").with("module", module));
+            return Err(BaseError::invalid(
+                "module.development_only",
+                "running a schedule on demand is only possible in a development tenant",
+            )
+            .with("module", module));
         }
         if caller.inactive.contains(module) {
             return Err(BaseError::not_found("module.inactive", "module is not active in the tenant").with("module", module));
         }
         let store = self.store();
-        let m = store.model.catalog.modules.iter().find(|x| x.name == module).ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
+        let m = store
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|x| x.name == module)
+            .ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
         if !m.schedules.iter().any(|s| s.op == op) {
-            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation").with("module", module).with("op", op));
+            return Err(BaseError::not_found("module.unknown_schedule", "the module declares no schedule for this operation")
+                .with("module", module)
+                .with("op", op));
         }
-        let carrier = m.carriers.first().ok_or_else(|| BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none").with("module", module))?;
+        let carrier = m.carriers.first().ok_or_else(|| {
+            BaseError::invalid("module.no_carrier", "a schedule runs as a carrier of its module, and the module has none")
+                .with("module", module)
+        })?;
         let identity = store.module_carrier(caller.tenant, module, &carrier.name).await?;
-        let ctx = store.ctx(caller.tenant, identity).await?;
-        let audit = Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
+        let mut ctx = store.ctx(caller.tenant, identity).await?;
+        ctx.order.as_module = true;
+        let audit =
+            Audit { module: Some(module.into()), function: Some(op.into()), tool: Some(format!("schedule run by {}", caller.me())) };
         let mut session = store.begin(&ctx, &audit).await?;
         // as the scheduler: the carrier must still be active, checked inside this order
         match store.identity_active_on(session.client(), caller.tenant, identity).await {
             Ok(true) => {}
             Ok(false) => {
                 session.abort().await;
-                return Err(BaseError::invalid("generator.identity_inactive", "the account this generator runs as is deactivated or deleted")
-                    .with("identity", identity.to_string())
-                    .hint("reactivate the account, or delete the generator"));
+                return Err(BaseError::invalid(
+                    "generator.identity_inactive",
+                    "the account this generator runs as is deactivated or deleted",
+                )
+                .with("identity", identity.to_string())
+                .hint("reactivate the account, or delete the generator"));
             }
             Err(e) => {
                 session.abort().await;
@@ -231,21 +311,32 @@ impl Runtime {
         // the schedule's generator row is held for the run: a scheduler pass claiming an occurrence
         // (or a second request) waits or is refused instead of running it twice at once
         let name = format!("schedule:{op}");
-        let held = session
-            .client()
-            .query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &module, &name])
-            .await;
-        let exists = session.client().query_opt("SELECT 1 FROM generator WHERE tenant_id=$1 AND origin='module' AND module=$2 AND name=$3", &[&caller.tenant, &module, &name]).await;
-        match (held, exists) {
-            (Ok(None), Ok(Some(_))) => {
+        let gen_id = match store.schedule_generator(session.client(), caller.tenant, module, &name).await {
+            Ok(g) => g,
+            Err(e) => {
                 session.abort().await;
-                return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now").with("module", module).with("op", op));
+                return Err(e);
             }
-            (Err(e), _) | (_, Err(e)) => {
-                session.abort().await;
-                return Err(BaseError::internal(e.to_string()));
+        };
+        if let Some(gid) = gen_id {
+            // the generator's object is held (not written) for the run
+            let held = session
+                .client()
+                .query_opt("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED", &[&caller.tenant, &gid])
+                .await;
+            match held {
+                Ok(None) => {
+                    session.abort().await;
+                    return Err(BaseError::conflict("module.schedule_running", "the schedule is running right now")
+                        .with("module", module)
+                        .with("op", op));
+                }
+                Err(e) => {
+                    session.abort().await;
+                    return Err(BaseError::internal(e.to_string()));
+                }
+                Ok(Some(_)) => {}
             }
-            _ => {}
         }
         // who asked, as a line of the audit trail (the account, not only a text)
         if let Err(e) = session.audit(caller, 0, Some(module), Some(op), "schedule_run", Some(&identity.to_string())).await {

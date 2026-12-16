@@ -15,7 +15,10 @@ fn init_stores_the_token_privately_and_tools_use_it() {
     assert_eq!(std::fs::metadata(f.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::read_to_string(&tf).unwrap().trim(), env.token);
     let cfg = std::fs::read_to_string(&f).unwrap();
-    assert!(!cfg.contains(&env.token) && cfg.contains("lang = \"de-DE\"") && cfg.contains("server = "), "the token is not in config.toml: {cfg}");
+    assert!(
+        !cfg.contains(&env.token) && cfg.contains("lang = \"de-DE\"") && cfg.contains("server = "),
+        "the token is not in config.toml: {cfg}"
+    );
 
     let out = env.run("i3cm-ls", &["/sample:mailbox"], &[], None);
     assert_eq!(text(&out), "2026-11-20\n2026-11-20.md\n");
@@ -38,7 +41,12 @@ fn init_stores_the_token_privately_and_tools_use_it() {
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
 
     // a wrong token is rejected by i3cm-init and nothing is written
-    let out = env.run("i3cm-init", &["--server", &env.url, "--tenant", "t"], &[("XDG_CONFIG_HOME", env.home.join("other").to_str().unwrap())], Some("bt_wrong\n"));
+    let out = env.run(
+        "i3cm-init",
+        &["--server", &env.url, "--tenant", "t"],
+        &[("XDG_CONFIG_HOME", env.home.join("other").to_str().unwrap())],
+        Some("bt_wrong\n"),
+    );
     assert!(!out.status.success());
     assert!(!env.home.join("other/i3cm/config.toml").exists());
 }
@@ -71,4 +79,26 @@ fn plain_names_hand_over_outside_a_mount() {
     // without another program of that name
     let out = env.run("ls", &["/tmp"], &[("PATH", links.to_str().unwrap())], None);
     assert_eq!(out.status.code(), Some(127));
+}
+
+#[test]
+fn claim_new_writes_the_secret_privately_and_prints_only_its_hash() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("i3cm-claim-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("claim");
+    let out = std::process::Command::new(bin()).args(["claim", "new", "--out", f.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let secret = std::fs::read_to_string(&f).unwrap().trim().to_string();
+    assert!(secret.starts_with("clm_") && secret.len() > 40, "{secret}");
+    assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+    let hash: String = Sha256::digest(secret.as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(text(&out).trim(), hash);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret) && !String::from_utf8_lossy(&out.stderr).contains(&secret), "{out:?}");
+    // an existing file stays as it is
+    let again = std::process::Command::new(bin()).args(["claim", "new", "--out", f.to_str().unwrap()]).output().unwrap();
+    assert!(!again.status.success(), "{again:?}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap().trim(), secret);
+    let bad = std::process::Command::new(bin()).args(["claim", "new"]).output().unwrap();
+    assert!(!bad.status.success());
 }

@@ -50,12 +50,12 @@
 //! held, so that the tenant opens. A full pool, a lost connection (08), missing resources (53)
 //! and waiting for another instance's sync of the tenant never strike a module.
 
+use crate::Store;
 use crate::context::db;
 use crate::tenant::ModuleSync;
-use crate::Store;
 use chrono::{DateTime, Utc};
 use i3cm_core::{BaseError, ErrorKind, Model, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -171,6 +171,16 @@ struct Failing {
     error: BaseError,
 }
 
+/// The pass that syncs every tenant not yet synced for the running catalog (`GET /health` names
+/// it while it runs): the tenants still waiting, those done, those failed (the sync failed as a
+/// whole, or a module of it failed and is held).
+#[derive(Default)]
+struct Pass {
+    waiting: HashSet<Uuid>,
+    done: usize,
+    failed: usize,
+}
+
 /// Per process: the catalog's fingerprint, its start, what was seen open, the queue, the slots.
 pub(crate) struct SyncGate {
     pub(crate) catalog: String,
@@ -206,6 +216,11 @@ pub(crate) struct SyncGate {
     items: Arc<tokio::sync::Semaphore>,
     workers: AtomicBool,
     background_done: AtomicBool,
+    /// The start pass under way: the tenants it still waits for, and how many it finished.
+    pass: Mutex<Option<Pass>>,
+    /// Tenants whose last sync in this process failed as a whole or left a module held
+    /// (`GET /health?format=json` counts them until a later sync of the tenant succeeds).
+    troubled: Mutex<HashSet<Uuid>>,
     slots: Arc<tokio::sync::Semaphore>,
     pub(crate) slot_count: usize,
     active: AtomicUsize,
@@ -237,6 +252,8 @@ impl SyncGate {
             items: Arc::new(tokio::sync::Semaphore::new(0)),
             workers: AtomicBool::new(false),
             background_done: AtomicBool::new(false),
+            pass: Mutex::new(None),
+            troubled: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             slot_count: slots,
             active: AtomicUsize::new(0),
@@ -264,21 +281,52 @@ impl SyncGate {
     }
 }
 
-fn env_secs(name: &str, default: u64) -> u64 {
+pub(crate) fn env_secs(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
 /// How many syncs may run at a time with a pool of `pool_size` connections: a sync holds up to
-/// three, and `SYNC_POOL_RESERVE` stay for requests. A configured number is capped to that.
+/// three, and `SYNC_POOL_RESERVE` stay for requests. Without a configured number as many as the
+/// pool allows; a configured number is capped to that.
 pub(crate) fn slots_for(pool_size: usize, configured: Option<usize>) -> usize {
     let most = (pool_size.saturating_sub(SYNC_POOL_RESERVE) / 3).max(1);
     configured.unwrap_or(most).clamp(1, most)
 }
 
+/// The configured number of syncs at a time: `I3CM_SYNC_PARALLEL`, or the older name
+/// `I3CM_MODULE_SYNC_SLOTS` when only that is set (an empty value counts as not set). A value
+/// that is not a whole number of at least 1 stops the start.
+pub(crate) fn configured_parallel() -> Result<Option<usize>> {
+    let new = std::env::var("I3CM_SYNC_PARALLEL").ok();
+    let old = std::env::var("I3CM_MODULE_SYNC_SLOTS").ok();
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if set(&new) && set(&old) {
+        tracing::warn!("I3CM_SYNC_PARALLEL and I3CM_MODULE_SYNC_SLOTS are both set: I3CM_SYNC_PARALLEL counts, remove the older name");
+    }
+    parse_parallel(new.as_deref(), old.as_deref())
+}
+
+fn parse_parallel(new: Option<&str>, old: Option<&str>) -> Result<Option<usize>> {
+    for (name, v) in [("I3CM_SYNC_PARALLEL", new), ("I3CM_MODULE_SYNC_SLOTS", old)] {
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { continue };
+        return match v.parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(BaseError::new(
+                ErrorKind::Invalid,
+                "config.bad_value",
+                format!("{name}={v:?}: expected a whole number of at least 1 (syncs at a time)"),
+            )
+            .with("setting", name)
+            .with("value", v)),
+        };
+    }
+    Ok(None)
+}
+
 /// The running catalog: kernel version and build revision (when the build names one), every
 /// definition of the catalog and the checked module code. A changed revision or module code
 /// syncs again, also under the same version.
-fn fingerprint(model: &Model) -> String {
+pub(crate) fn fingerprint(model: &Model) -> String {
     use sha2::Digest;
     let cat = serde_json::to_value(&model.catalog).map(|v| v.to_string()).unwrap_or_default();
     // the module code (the browser files do not take part in a sync)
@@ -336,7 +384,8 @@ pub(crate) fn whole_sync_failure(e: &BaseError) -> bool {
 /// faults the module's own statements can cause (SQLSTATE classes 40, 58 and XX), not a full
 /// pool, a lost connection, missing resources or waiting for another instance's lock.
 pub(crate) fn strikes_module(e: &BaseError) -> bool {
-    whole_sync_failure(e) && e.params.get("sqlstate").and_then(Value::as_str).is_some_and(|s| ["40", "58", "XX"].iter().any(|c| s.starts_with(c)))
+    whole_sync_failure(e)
+        && e.params.get("sqlstate").and_then(Value::as_str).is_some_and(|s| ["40", "58", "XX"].iter().any(|c| s.starts_with(c)))
 }
 
 /// One row of `tenant_sync` of a tenant, with whether an instance of its catalog with a
@@ -468,7 +517,12 @@ impl Store {
             .await
             .map_err(db)?
         {
-            out.entry(r.get(0)).or_default().push(SyncRow { catalog: r.get(1), state: r.get(2), generation: r.get(3), live_later: r.get(4) });
+            out.entry(r.get(0)).or_default().push(SyncRow {
+                catalog: r.get(1),
+                state: r.get(2),
+                generation: r.get(3),
+                live_later: r.get(4),
+            });
         }
         Ok(out)
     }
@@ -534,14 +588,17 @@ impl Store {
         for _ in 0..REGISTER_TRIES {
             let g: i64 = c.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = c
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             if n == 1 {
                 drawn = Some(g);
                 break;
             }
-            tracing::warn!(generation = g, "generation taken by another instance (database restored with an older sequence?); drawing again");
+            tracing::warn!(
+                generation = g,
+                "generation taken by another instance (database restored with an older sequence?); drawing again"
+            );
         }
         if let Some(g) = drawn {
             return self.registered(c, g).await;
@@ -558,7 +615,7 @@ impl Store {
                 .map_err(db)?;
             let g: i64 = tx.query_one("SELECT nextval('server_generation')", &[]).await.map_err(db)?.get(0);
             let n = tx
-                .execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host])
+                .execute("INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT (generation) DO NOTHING", &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)])
                 .await
                 .map_err(db)?;
             tx.commit().await.map_err(db)?;
@@ -567,12 +624,19 @@ impl Store {
                 return self.registered(c, g).await;
             }
         }
-        Err(BaseError::new(ErrorKind::Unavailable, "instance.no_generation", "no free generation could be drawn for this instance").hint("start the instance again"))
+        Err(BaseError::new(ErrorKind::Unavailable, "instance.no_generation", "no free generation could be drawn for this instance")
+            .hint("start the instance again"))
     }
 
     /// The instance's generation is drawn and recorded: keep it and start the heartbeat, one
     /// every `I3CM_INSTANCE_HEARTBEAT` seconds counted from the start of the previous one.
     async fn registered(&self, c: deadpool_postgres::Object, g: i64) -> Result<i64> {
+        // recorded first, then the upgrade lock: a run of `upgrade-012` that took the lock before
+        // sees this row, one that takes it later refuses (it looks for live servers after locking)
+        if crate::upgrade::running(&**c).await? {
+            c.execute("DELETE FROM server_instance WHERE generation=$1", &[&g]).await.map_err(db)?;
+            return Err(crate::upgrade::upgrade_running_error());
+        }
         drop(c);
         let _ = self.gate.generation.set(g);
         self.heartbeat_once().await;
@@ -632,9 +696,16 @@ impl Store {
         let n = c.execute("UPDATE server_instance SET last_seen=clock_timestamp() WHERE generation=$1", &[&g]).await.map_err(db)?;
         if n == 0 {
             let host = std::env::var("HOSTNAME").unwrap_or_default();
-            c.execute("INSERT INTO server_instance (generation, catalog, host) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", &[&g, &self.gate.catalog, &host]).await.map_err(db)?;
+            c.execute(
+                "INSERT INTO server_instance (generation, catalog, host, alive_secs) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                &[&g, &self.gate.catalog, &host, &(self.gate.alive() as i32)],
+            )
+            .await
+            .map_err(db)?;
         }
-        c.execute("DELETE FROM server_instance WHERE last_seen < now() - make_interval(hours => $1)", &[&INSTANCE_KEEP_HOURS]).await.map_err(db)?;
+        c.execute("DELETE FROM server_instance WHERE last_seen < now() - make_interval(hours => $1)", &[&INSTANCE_KEEP_HOURS])
+            .await
+            .map_err(db)?;
         let live: HashMap<String, usize> = c
             .query("SELECT catalog, count(*) FROM server_instance WHERE last_seen > clock_timestamp() - make_interval(secs => $1) GROUP BY catalog", &[&self.gate.alive()])
             .await
@@ -650,7 +721,10 @@ impl Store {
         };
         let newly = self.gate.newly_superseded.swap(0, Ordering::SeqCst);
         if newly > 0 {
-            tracing::warn!(tenants = newly, "tenants served as a later-started live instance of another catalog left them; this instance does not sync them while that instance is live");
+            tracing::warn!(
+                tenants = newly,
+                "tenants served as a later-started live instance of another catalog left them; this instance does not sync them while that instance is live"
+            );
         }
         // the superseded tenants are looked at again only when the live instances changed, and
         // once more when the grace of an instance that went ends: `I3CM_INSTANCE_GRACE` seconds
@@ -671,7 +745,8 @@ impl Store {
                 .await
                 .map_err(db)?
                 .get(0);
-            *self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner()) = next.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+            *self.gate.recheck_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                next.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
         }
         let due = changed || was_due;
         let watched: Vec<Uuid> = self.gate.superseded.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
@@ -680,7 +755,8 @@ impl Store {
             return Ok(());
         }
         let rows = self.sync_rows_of(&**c, &watched).await?;
-        let existing: HashSet<Uuid> = c.query("SELECT id FROM tenant WHERE id = ANY($1)", &[&watched]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        let existing: HashSet<Uuid> =
+            c.query("SELECT id FROM tenant WHERE id = ANY($1)", &[&watched]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
         let mut gone = 0usize;
         for t in watched {
             if !existing.contains(&t) {
@@ -720,7 +796,10 @@ impl Store {
     fn log_reclaimed(&self) {
         let n = self.gate.newly_reclaimed.swap(0, Ordering::SeqCst);
         if n > 0 {
-            tracing::warn!(tenants = n, "tenants no longer superseded (no instance of the later catalog live or within its grace); syncing them to this instance's catalog in the background, served as they are meanwhile");
+            tracing::warn!(
+                tenants = n,
+                "tenants no longer superseded (no instance of the later catalog live or within its grace); syncing them to this instance's catalog in the background, served as they are meanwhile"
+            );
         }
     }
 
@@ -737,11 +816,7 @@ impl Store {
 
     /// `Ok` for an open tenant, else `tenant.syncing` (and the tenant is queued first).
     pub async fn tenant_gate(&self, tenant: Uuid) -> Result<()> {
-        if self.tenant_open(tenant).await? {
-            Ok(())
-        } else {
-            Err(syncing(tenant))
-        }
+        if self.tenant_open(tenant).await? { Ok(()) } else { Err(syncing(tenant)) }
     }
 
     /// A request met the tenant closed: queue it at the front, unless it is queued there or
@@ -845,8 +920,11 @@ impl Store {
                         (t, force, q.waiters.remove(&t).unwrap_or_default())
                     };
                     let res = store.sync_modules_with(tenant, force).await;
+                    store.count_in_pass(tenant, &res);
                     match &res {
-                        Err(e) => tracing::error!(%tenant, error = %e.error_id, description = %e.description, "module sync failed as a whole; the tenant stays closed and is tried again"),
+                        Err(e) => {
+                            tracing::error!(%tenant, error = %e.error_id, description = %e.description, "module sync failed as a whole; the tenant stays closed and is tried again")
+                        }
                         Ok(s) => {
                             for e in &s.failed {
                                 tracing::error!(%tenant, error = %e.error_id, params = %serde_json::Value::Object(e.params.clone()), "module sync failed for a module; it stays held until a later sync succeeds (`POST /v1/operator/modules/sync`)");
@@ -885,10 +963,18 @@ impl Store {
                 HashSet::new()
             } else {
                 let c = self.client().await?;
-                c.query("SELECT tenant_id FROM tenant_sync WHERE catalog=$1 AND state='complete'", &[&self.gate.catalog]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+                c.query("SELECT tenant_id FROM tenant_sync WHERE catalog=$1 AND state='complete'", &[&self.gate.catalog])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect()
             };
+            let todo: Vec<Uuid> = tenants.into_iter().filter(|t| !done.contains(t)).collect();
+            *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Pass { waiting: todo.iter().copied().collect(), ..Default::default() });
             let mut waits = vec![];
-            for t in tenants.into_iter().filter(|t| !done.contains(t)) {
+            for t in todo {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.enqueue(t, false, force, Some(tx));
                 waits.push((t, rx));
@@ -901,11 +987,51 @@ impl Store {
                     Err(_) => ModuleSync { tenant: t, failed: vec![BaseError::internal("the sync worker stopped")], ..Default::default() },
                 });
             }
+            // the deployments of drone forms of active modules (mandatory ones, or a package that
+            // gained a drone form): requested once per tenant, module and form
+            for t in self.tenant_ids().await? {
+                if let Err(e) = self.ensure_deployments(t).await {
+                    tracing::warn!(tenant = %t, error_id = %e.error_id, "deployments of drone forms not requested");
+                }
+            }
+            // installs whose package arrived with this start become active
+            if let Err(e) = self.settle_installs().await {
+                tracing::warn!(error_id = %e.error_id, "installs not carried out");
+            }
             Ok(out)
         }
         .await;
+        *self.gate.pass.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.gate.background_done.store(true, Ordering::SeqCst);
         res
+    }
+
+    /// A tenant of the start pass finished its sync: done, or failed (as a whole, or with a
+    /// module held).
+    fn count_in_pass(&self, tenant: Uuid, res: &Result<ModuleSync>) {
+        let mut p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pass) = p.as_mut() else { return };
+        if !pass.waiting.remove(&tenant) {
+            return;
+        }
+        match res {
+            Ok(s) if s.failed.is_empty() => pass.done += 1,
+            _ => pass.failed += 1,
+        }
+    }
+
+    /// While the start pass runs: how many of its tenants are synced (`done`), still waiting
+    /// (`waiting`, the running ones included) and failed (`failed`); `None` once it is over.
+    /// Read from this process's memory only (`GET /health` never touches the database).
+    pub fn sync_progress(&self) -> Option<Value> {
+        let p = self.gate.pass.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map(|p| json!({ "done": p.done, "waiting": p.waiting.len(), "failed": p.failed }))
+    }
+
+    /// How many tenants' last sync in this process failed as a whole or left a module held; a
+    /// later sync of the tenant that succeeds takes it out again. From memory only.
+    pub fn sync_failing(&self) -> usize {
+        self.gate.troubled.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// A new tenant's first sync: through the queue, at the front.
@@ -916,6 +1042,28 @@ impl Store {
     /// An operator's sync of one tenant: through the queue, at the front, forced.
     pub async fn sync_modules_forced(&self, tenant: Uuid) -> Result<ModuleSync> {
         self.sync_queued(tenant, true, true).await
+    }
+
+    /// What a sync reported beyond its changes (frozen objects its hooks left out, parts whose
+    /// whole's rights now reach them), kept with the tenant's record for the running catalog so
+    /// that `upgrade-012` names it after the start synced the tenant. A sync that reported
+    /// neither leaves the kept report as it was. A failure to keep it is logged, the sync stays.
+    async fn keep_sync_report(&self, tenant: Uuid, s: &ModuleSync) {
+        if s.frozen_skipped.is_empty() && s.parts_widened.is_empty() {
+            return;
+        }
+        let report = serde_json::json!({"frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "at": Utc::now().to_rfc3339()});
+        let res = async {
+            let c = self.client().await?;
+            c.execute("UPDATE tenant_sync SET report=$3 WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog, &report])
+                .await
+                .map_err(db)?;
+            Ok::<_, BaseError>(())
+        }
+        .await;
+        if let Err(e) = res {
+            tracing::warn!(%tenant, error = %e.description, "the report of a module sync (frozenSkipped, partsWidened) could not be kept");
+        }
     }
 
     /// A tenant's sync right here (tests, tools): `sync_modules_with` without force.
@@ -933,9 +1081,25 @@ impl Store {
         let slot = Slot { gate: &self.gate, _permit: permit };
         let res = self.sync_tenant_locked(tenant, force).await;
         drop(slot);
+        {
+            let mut t = self.gate.troubled.lock().unwrap_or_else(|e| e.into_inner());
+            match &res {
+                Ok(s) if s.failed.is_empty() => {
+                    t.remove(&tenant);
+                }
+                // waiting for another instance's sync of the tenant says nothing about it
+                Err(e) if e.error_id == LOCK_TIMEOUT_ID => {}
+                _ => {
+                    t.insert(tenant);
+                }
+            }
+        }
         let Err(e) = &res else {
             self.gate.failing.lock().unwrap_or_else(|e| e.into_inner()).remove(&tenant);
             self.gate.reclaimed(tenant);
+            if let Ok(s) = &res {
+                self.keep_sync_report(tenant, s).await;
+            }
             return res;
         };
         // waiting for another instance's sync of the tenant is not a failure of this one
@@ -1031,7 +1195,8 @@ impl Store {
                         "alarm": !f.open && (f.count >= ALARM_AFTER || f.waits >= ALARM_AFTER), "reclaiming": reclaiming.contains(t) })
             })
             .collect();
-        let live: serde_json::Map<String, Value> = self.gate.live.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let live: serde_json::Map<String, Value> =
+            self.gate.live.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         json!({
             "catalog": self.gate.catalog,
             "generation": self.gate.generation(),
@@ -1055,7 +1220,13 @@ impl Store {
     /// tenant's sync lock: its state, this process's generation (never lowered; none for a tool), the
     /// modules it left failed (held until a later sync succeeds). The rows of other catalogs
     /// become `stale`; rows of catalogs not synced for `KEEP_DAYS` go.
-    pub(crate) async fn record_sync_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, failed: &[(String, String)], complete: bool) -> Result<()> {
+    pub(crate) async fn record_sync_on<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        failed: &[(String, String)],
+        complete: bool,
+    ) -> Result<()> {
         let state = if complete { "complete" } else { "held_modules" };
         let generation = self.gate.generation();
         c.execute(
@@ -1066,8 +1237,18 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        c.execute("UPDATE tenant_sync SET state='stale', complete=false WHERE tenant_id=$1 AND catalog<>$2 AND state<>'stale'", &[&tenant, &self.gate.catalog]).await.map_err(db)?;
-        c.execute("DELETE FROM tenant_sync WHERE tenant_id=$1 AND catalog<>$2 AND synced_at < now() - make_interval(days => $3)", &[&tenant, &self.gate.catalog, &KEEP_DAYS]).await.map_err(db)?;
+        c.execute(
+            "UPDATE tenant_sync SET state='stale', complete=false WHERE tenant_id=$1 AND catalog<>$2 AND state<>'stale'",
+            &[&tenant, &self.gate.catalog],
+        )
+        .await
+        .map_err(db)?;
+        c.execute(
+            "DELETE FROM tenant_sync WHERE tenant_id=$1 AND catalog<>$2 AND synced_at < now() - make_interval(days => $3)",
+            &[&tenant, &self.gate.catalog, &KEEP_DAYS],
+        )
+        .await
+        .map_err(db)?;
         c.execute(
             "DELETE FROM module_held h WHERE h.tenant_id=$1 AND (h.catalog=$2 OR NOT EXISTS (SELECT 1 FROM tenant_sync s WHERE s.tenant_id=h.tenant_id AND s.catalog=h.catalog))",
             &[&tenant, &self.gate.catalog],
@@ -1093,15 +1274,21 @@ impl Store {
     /// Release a module held for the running catalog, inside that module's own sync transaction
     /// (rolled back with it when the module fails again); whether it was held.
     pub(crate) async fn release_held_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
-        Ok(c.execute("DELETE FROM module_held WHERE tenant_id=$1 AND catalog=$2 AND module=$3", &[&tenant, &self.gate.catalog, &module]).await.map_err(db)? > 0)
+        Ok(c.execute("DELETE FROM module_held WHERE tenant_id=$1 AND catalog=$2 AND module=$3", &[&tenant, &self.gate.catalog, &module])
+            .await
+            .map_err(db)?
+            > 0)
     }
 
     /// Whether the last sync of the running catalog left a module failed in a tenant.
     pub async fn module_held_on<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, module: &str) -> Result<bool> {
-        Ok(c.query_opt("SELECT 1 FROM module_held WHERE tenant_id=$1 AND catalog=$2 AND module=$3", &[&tenant, &self.gate.catalog, &module])
-            .await
-            .map_err(db)?
-            .is_some())
+        Ok(c.query_opt(
+            "SELECT 1 FROM module_held WHERE tenant_id=$1 AND catalog=$2 AND module=$3",
+            &[&tenant, &self.gate.catalog, &module],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
     }
 
     /// Whether a module cannot run in a tenant (`module.upgrade_pending`): its lifecycle hooks did
@@ -1115,7 +1302,7 @@ impl Store {
         if self.lifecycle_pending_on(c, tenant, module).await? {
             return Ok((true, false));
         }
-        let active = self.model.is_default_module(module)
+        let active = self.default_module_on(c, tenant, module).await?
             || c.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &module]).await.map_err(db)?.is_some();
         Ok((false, active))
     }
@@ -1233,5 +1420,23 @@ mod tests {
         assert_eq!(slots_for(4, None), 1);
         assert_eq!(slots_for(16, Some(10)), 4, "capped");
         assert_eq!(slots_for(16, Some(2)), 2);
+        // without a setting as many as the pool allows: (32 - 3) / 3 with the default pool
+        assert_eq!(slots_for(32, None), 9);
+        assert_eq!(slots_for(64, Some(8)), 8);
+    }
+
+    #[test]
+    fn an_unreadable_sync_setting_stops_the_start() {
+        assert_eq!(parse_parallel(None, None).unwrap(), None);
+        assert_eq!(parse_parallel(Some(""), Some(" ")).unwrap(), None, "empty counts as not set");
+        assert_eq!(parse_parallel(Some(" 6 "), None).unwrap(), Some(6));
+        assert_eq!(parse_parallel(Some("6"), Some("12")).unwrap(), Some(6), "the new name counts");
+        assert_eq!(parse_parallel(None, Some("12")).unwrap(), Some(12));
+        for bad in ["eight", "0", "-1", "4.5"] {
+            let e = parse_parallel(Some(bad), Some("12")).unwrap_err();
+            assert_eq!(e.error_id, "config.bad_value", "{bad}");
+            assert_eq!(e.params["setting"], "I3CM_SYNC_PARALLEL");
+        }
+        assert_eq!(parse_parallel(None, Some("x")).unwrap_err().params["setting"], "I3CM_MODULE_SYNC_SLOTS");
     }
 }

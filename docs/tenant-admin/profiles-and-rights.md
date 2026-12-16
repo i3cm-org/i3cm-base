@@ -23,6 +23,9 @@ The order operations change where an object lies:
   comes from the whole is not removed on its own (`placement.owned`).
 - A room is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty`). Objects that also lie elsewhere lose that placement.
+- A room a module declared (it carries `base:Registered`) is neither deleted nor moved, placed or
+  taken out of its parent (`base.managed`); only the module sync does that. It can still be
+  renamed.
 
 The operations in full: [Rooms and placements](../developer/api.md#rooms-and-placements).
 
@@ -31,15 +34,29 @@ The operations in full: [Rooms and placements](../developer/api.md#rooms-and-pla
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
-`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, or `*` for all of them), types
-(or `*`) and a room.
+`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, or `*` for all of them), types
+(or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
 
 - `freeze`: freeze an object with its parts; from then on its data stay as they are.
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
   else. Workers that write such texts for objects that get frozen need it from the start: `write`
   writes derived texts only until the object is frozen.
-- `history`: read earlier versions. `base:admin` holds it; it is not yet enforced on reads of
-  versions.
+- `hide`: hide an object with its parts and show it again, and see the hidden objects one may
+  hide (by id always, in lists and search with `?hidden=true`). For everyone else, a hidden object
+  behaves as if they could not read it: they neither see nor change it. Hiding keeps the object,
+  its versions and its placements; a frozen object can be hidden too. `*` includes `hide`:
+  `base:admin` and every profile with `*` on a type may hide objects of that type and see hidden
+  ones. A module can give this right to a profile, for example one for reviewing spam; the kernel
+  only provides the mechanism. Profiles come from the modules, so a tenant administrator cannot
+  add `hide` to one. To let someone review hidden objects, assign a profile that holds `hide` on
+  the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
+  objects lie, as with any assignment (see below). The right acts like the others: only on those
+  types and only downwards from that room.
+- `history`: read earlier versions: the version list of an object and its state, content and
+  texts at an earlier version. Without it a person reads the current state only, and the version
+  an object was frozen in; objects a frozen object points to are read in their state then through
+  that object. `base:admin` holds it, `*` includes it, `write` does not. Give it in the profiles
+  of the people who need the versions tab.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -48,6 +65,93 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 assigns a profile to a group or an account. Assigning needs the right to grant rights in the
 assignment's room (the root when none is given); a room that does not exist is `room.unknown`.
+
+## Assignments are objects
+
+An assignment is an object of type `base:Assignment` (`profile`, `profileRooms`, and the link
+`holder` to the account or group) that lies in the room it acts at. `POST /v1/assignments` and
+`DELETE /v1/assignments/{id}` are shorthands for an order that creates or deletes one; a module's
+carrier does the same in an ordinary order with `impersonate`:
+
+```json
+{"ops": [
+  {"op": "create", "ref": "a", "room": "<room id>", "types": {"base:Assignment": {"profile": "dms:clerk"}}},
+  {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": "<group or account id>"}
+]}
+```
+
+- An assignment is created in an order of its own (`assignment.alone`) and never changes: to
+  change it, delete it and create another (`assignment.fixed`).
+- Creating or deleting it needs `grant` on `base:Assignment` at its room.
+- Nobody hands on more than they hold: each plus right of the profile must be one the actor holds
+  at that room (`grant.beyond_own`, also for a carrier).
+- Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
+  right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,
+  `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
+  module's own rooms; any assignment at a park room only by the module sync. `base:operator`
+  only in the operator tenant of the instance, at its root, to a person account (no group, agent
+  or drone), by a person who holds it and may grant rights there; its last assignment to an
+  active person does not end (`operator.last`). It gives no rights on objects; it opens the
+  operator routes ([operator documentation](../operator/tenants-and-modules.md#the-operator-tenant)).
+  It belongs to the instance, not to a tenant: whoever holds it creates tenants and will approve
+  what runs on the hosts, for every tenant. A tenant administrator therefore never assigns it, not
+  even as `base:admin`; in your tenant every attempt answers `grant.reserved`. You do not need it
+  to run your tenant.
+- Groups and memberships shape rights as well: creating, renaming or deleting them needs `grant`.
+- A member holds what its group holds, and what every group above it holds. Adding a member to a
+  group, or taking one out, is therefore held to the same two limits for each assignment of the
+  group and of the groups above it (`grant.beyond_own`, `grant.reserved`): who may not hand on
+  a profile may not let someone into a group that has it, nor out of a group with a block.
+- Group and member of a membership never change (`membership.fixed`): delete the membership and
+  create another.
+- Deleting a room ends the groups, memberships and assignments in it; deleting a group or an
+  account ends its memberships and assignments. Each of them is checked like a deletion of its own.
+
+`GET /v1/assignments` lists assignments with their `room`, `profileRooms`, `mask` (`read` or null)
+and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty).
+
+### Agents people invite
+
+`base:agentInviter` lets a person invite agents of their own with a copy of their rights. It is
+assigned at the root to person accounts only (`grant.reserved` otherwise) and gives no rights on
+objects. The copy is a set of direct assignments of the agent account with `origin` `agentCopy`,
+taken when the person invites: what acts for the person through their own assignments and their
+groups, each pair of profile and room once. It does not follow the person later: a right the person
+gains does not reach the agent, and a right the person loses stays with the agent until someone
+ends that assignment (the person's list, and a tenant administrator's
+`GET /v1/agent-invitations?person=<id>`, then say `copyWider`). Not copied are memberships, park
+rooms, the person's own room, profiles meant for people (`assign: "person"`, also through a profile
+they include), assignments module code or a rule made, and the exclusions. Everything else goes
+over, in mode `own` also `delete`, `freeze`, `place` and `remove`.
+
+The exclusions apply to every assignment of such an agent, however it came about: it never acts
+with `grant`, the guardian role, `base:admin`, `base:operator`, `base:installer`,
+`base:agentInviter`, `base:backupReader`, or any profile that carries `grant` (also through a
+profile it includes). Such an assignment gives it nothing. A block that acts for the person acts for
+the agent too. An agent invited read only (`mode: "read"`) holds assignments with the mask `read`:
+only the `read` of the profile acts, and an assignment without the mask is refused
+(`agent.read_only`). Only the person, a tenant administrator and the kernel make or end assignments
+of such an agent; anyone else, even with `grant`, gets `rights.denied`. Nobody makes it a member of a
+group (`grant.reserved`).
+
+### Agent accounts of modules
+
+A module that connects agents (a messaging bridge, an assistant) may make agent accounts for the
+person who asks it to. Such an account has `origin` `module:<module>`, the person is its `sponsor`,
+and it lies in a room of the module. It is no copy of the person's rights: it starts without any
+assignment, and only the module's carrier and the sponsor give it profiles and memberships. You
+cannot give it any (`grant.agent_reserved`), but you can end them, as any assignment.
+
+- It never holds a profile that administers, grants, places, removes or blocks, also not through
+  a group: such a profile gives it nothing.
+- A person sponsors at most 20 accounts of one module.
+- Deactivating or deleting the sponsor deactivates the sponsor's module agents.
+- Switching one off yourself is an ordinary update (`"deactivated": true`); the kernel records
+  that it was not the module (`deactivatedBy` `admin`), and then the module cannot switch it on
+  again. Only you switch it on again (`"deactivated": false`), and only while its sponsor is
+  active (`agent.sponsor_inactive`).
+- `GET /v1/assignments` shows its assignments with `origin` `module:<m>` where the module's carrier
+  made them.
 
 ## How rights act
 
@@ -66,9 +170,10 @@ reference, no filter.
 - **Write covers read** for granted rights. A block stops exactly the kinds it names, so
   `block write` leaves an object readable.
 - **The room of an assignment.** A carrier of an assignment may read the room the assignment lies
-  in. An assignment without a room lies in the root room; each right of its profile acts at the
-  room the profile names. An assignment at a room (`room` on the assignment) makes every right of
-  the profile act at that room. `POST /v1/assignments` takes it as `room` (default: the root); `GET /v1/assignments` lists it.
+  in. An assignment at the root without a room given (`profileRooms`) lets each right of its
+  profile act at the room the profile names; a right without a room acts nowhere then. An
+  assignment at a room makes every right of the profile act at that room. `POST /v1/assignments`
+  takes it as `room` (default: the root); `GET /v1/assignments` lists it.
 
 Profiles carry no conditions and no minus rights. A module whose profile has a `when` condition
 (also a path that starts with `_room`) or a right with the sign `-` is refused when it is loaded
@@ -90,7 +195,7 @@ headers); that needs a right on mails.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
-  `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
+  `hide`, `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
@@ -118,4 +223,92 @@ at a room covers what lies below it.
 The module's profiles decide who may write which object, and the tenant administrator decides who
 gets a profile and at which room.
 
+### Placement rules and assurances
+
+A module may place objects by rules: a document lies in the room of its project, an archived
+project's room hangs under the archive. Such placements belong to the module; removing one answers
+`placement.owned`, and it ends by itself once the rule no longer holds.
+
+The references a rule or assurance reads rooms from (a project's room, its contracts room) decide
+where the module puts objects and who may reach them. If anyone could change them, the module's
+guarantees would not hold, so only the module sets them, through its own operations ("assign
+room"), and a tenant administrator gets `placement.end_reserved` when linking or unlinking them, or
+when deleting a room one points at. What triggers a rule (a status) stays yours to change.
+
+A module may also declare assurances, for example that nobody who is a guest in a project reaches
+its contracts room. A guest assigned at the project's room itself reaches everything below it,
+contracts included, so assign the guest profile at a room inside the project beside the contracts
+room. An assignment or group membership that would break an assurance is refused with
+`assurance.violated`; its `params` name the assurance, the object and `reason`. To make it, first
+end the other assignment or membership that, together with it, breaks the assurance (an
+assignment of the module's profiles at or above the excluded room). If a module's reference
+points at the wrong room, the operator repairs it (`i3cm-server repair room-end`).
+
 Objects a caller may not read do not exist for them: the API answers `not found`, never `forbidden`.
+
+## Park rooms
+
+Every active module has a park room: a room outside the tree under the root, for what the module
+keeps for itself (templates, data of its own). Neither rights at the root nor a tenant administrator reach
+it through the object API (one exception: `base:admin` reads the module records in the park room of
+`base`, below); a block at the root does. Only the module writes there: its carrier
+(with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
+`park.write_reserved`. Objects do not cross between a park room and the tree (`room.park_boundary`);
+a new object is created from a template instead.
+
+A tenant administrator looks into a park room with
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/park/<module>/objects?limit=100"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/park/<module>/objects/<id>"
+```
+
+Each look is recorded in the audit (`park.read`); the further pages of a list (`after` = `next` of
+the previous page) within ten minutes count as one look. More than sixty looks of one account in a
+minute are refused with `park.rate` (429). Each server process counts on its own: where an instance
+runs several containers, an account gets up to sixty looks a minute from each of them.
+
+The park room of `base` holds what the kernel records about the modules of the tenant: one
+`base:Module` per active module (name, version, package hash, whether it is mandatory) and one
+`base:Profile` per profile (its rights as the module declares them). The rooms and carriers a
+module brought carry `base:Registered` with a key such as `mail:inbox` (a carrier's key is its
+name, such as `mail:sender`); a park room itself carries none, `base:Module` names it. `base:admin`
+reads `base:Module` and `base:Profile`, and `base:Registered` on rooms and carrier accounts in the
+tree, through the ordinary object API, without a look being recorded; the registered rooms inside a
+module's park room are seen through `GET /v1/park/{module}/objects`:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Module/objects"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Profile/objects"
+curl -H "Authorization: Bearer $TOKEN" "$SERVER/v1/types/base:Registered/objects"
+```
+
+Only the module sync writes them: creating, changing, attaching, detaching, linking, unlinking or
+deleting them in an order is `base.managed` (409), and so is deleting, placing, removing or moving a
+room or carrier the module registered. The room or the carrier account itself can still be renamed
+or changed. Tenants created before 0.12.2 get these objects at the first module sync after the
+upgrade; their module rooms and carrier accounts show one new version then.
+
+## Settings of people
+
+Each person has a personal room, made the first time the person saves settings: a room outside the
+tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
+(read, write, create and history on the settings of every module). It holds the person's settings
+only, one object per module. Settings are a person's own choices (a signature, notifications, a
+favourite color scheme), not data of the tenant: the kernel keeps them out of administration, so a
+person can trust that what they set for themselves stays theirs.
+
+A tenant administrator does not reach the personal room: not as a guardian, not with rights at the
+root, not through the look into park rooms. Nor can they take it away from the person: unlike park
+rooms, the room is not covered by a block at the root. Assigning a profile there gives
+`rights.denied` (the room is not yours), `base:self` anywhere else `grant.reserved`; nothing is
+placed or linked as a part into or out of the room (`room.park_boundary`). Deleting a person's
+account deletes the room and the settings with it, also when the account goes as a part of another
+object; deactivating the account keeps them. Agents and drones have no settings.
+
+Settings are not secret from the operator: they are in the database and its backups until the
+account is purged. Credentials do not belong in them.
+
+A module's configuration in the tenant (its subtype of `base:ModuleConfig`, at most one object) is
+an ordinary object in a room of the module: you read and change it like any other object, and the
+module's profiles say who else may.

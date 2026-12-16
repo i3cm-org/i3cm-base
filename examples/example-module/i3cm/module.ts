@@ -7,7 +7,12 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Template"], room: "root" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Label"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
+  /** Writes the module's configuration, which lies in the room `example`. */
+  { name: "configurator", rights: [
+    { sign: "+", art: ["read", "write", "create"], types: ["example:Config", "base:ModuleConfig"], room: "example" } ] },
 ];
+/** Where the module starts in the color scheme. */
+export const color = { start: 7 };
 /** The module's own identity (`system`) and a carrier tenant administrators may let tenant
  * generators run as (`routine`); both are agent accounts created on activation. */
 export const carriers: CarrierDef[] = [
@@ -30,6 +35,11 @@ export const operations: OperationDef[] = [
   { name: "makeDoc" },
   { name: "aspectData" },
   { name: "aspectDataAfterWrite" },
+  /** 0.9: search, and a search after a write in the same order. */
+  { name: "search" },
+  { name: "searchAfterWrite" },
+  /** 0.10: a QR code as SVG. */
+  { name: "qr" },
   { name: "setup" },
   { name: "stampDenied" },
   { name: "callGreet" },
@@ -37,6 +47,8 @@ export const operations: OperationDef[] = [
   { name: "noteData", dataSource: true },
   { name: "sourceCallsWriter", dataSource: true },
   { name: "callNoteData" },
+  /** The view provider of `example:Note` (a data source, see types/note.ts). */
+  { name: "describeNote", dataSource: true },
   { name: "checkNote" },
   { name: "tick" },
   { name: "crash" },
@@ -64,6 +76,8 @@ export const operations: OperationDef[] = [
   { name: "orderRaw" },
   /** Runs the order it is given as the module's carrier. */
   { name: "orderAsSystem", impersonates: ["system"] },
+  /** Queries notes as the module's carrier (one page of ids). */
+  { name: "queryAsSystem", impersonates: ["system"] },
   { name: "orderIgnore" },
   { name: "onAttached" },
   { name: "onNoteDelete" },
@@ -74,6 +88,12 @@ export const operations: OperationDef[] = [
   { name: "stampMe" },
   /** Two orders in one operation, answering what each returned (`conflicts`). */
   { name: "uniqueProbe" },
+  /** 0.10: the settings of the person who asks (`person-settings`), and what the carrier gets. */
+  { name: "mySettings", impersonates: ["system"] },
+  /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
+  { name: "peekSettings" },
+  /** Before-hook on linking the configuration's color scheme: only a label will do. */
+  { name: "checkScheme", hookOnly: true },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -84,6 +104,9 @@ export const filters: Record<string, FilterDef> = {
   late: { type: "example:Note", where: "due < now() and status != 'done'" },
   /** Notes to be stamped by the module's carrier (hook `stampHook`). */
   stampMe: { type: "example:Note", where: "title = 'stamp me'" },
+  /** Over a list end: notes without children. A path, so no events and no hooks, but queries and
+   * drones use it (`POST /v1/locks {"filter": "@example:childless"}`). */
+  childless: { type: "example:Note", where: "children.empty()" },
 };
 export const hooks: HookDef[] = [
   // lifecycle: the templates the module needs, set up by purpose (idempotent), on activation and upgrade
@@ -106,6 +129,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
   /** A hook handler may impersonate a carrier its operation lists. */
   { filter: "@stampMe", on: "enter", op: "stampHook" },
+  /** The color scheme of the configuration must be a label. */
+  { type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" },
   /** Tries an upload handle that reached the hook in its parameters (refused: hooks get no grant). */
   { type: "example:Label", on: "create", phase: "after", op: "grabUpload" },
 ];

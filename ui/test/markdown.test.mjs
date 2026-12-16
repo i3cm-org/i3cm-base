@@ -250,3 +250,32 @@ test("link text and alt text are escaped once", () => {
   assert.doesNotMatch(dropped, /&amp;(?:lt|amp);/);
   assert.doesNotMatch(render("[a < b & c](https://a.example/)"), /&amp;(?:lt|amp);/);
 });
+
+// ---- mode "description" (default views) ----
+/** The kernel's masking of attribute values (i18n.rs, mask_markdown): a backslash before every
+ *  ASCII punctuation character, white space runs as one space. */
+const mask = (s) => String(s).split(/\s+/).filter(Boolean).map((w) => w.replace(/[!-/:-@[-`{-~]/g, (c) => `\\${c}`)).join(" ");
+const describe = (md) => renderHtml(md, { ...opts, wiki: false, description: true });
+const text = (html) => html.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").trim();
+
+test("description: masked values stay literal text whatever they hold", () => {
+  const values = ["**fett**", "[[x]]", "[[x|y]]", "[x](/_id/1)", "`code`", "<script>alert(1)</script>", "# head", "- item", "1. one",
+    "> quote", "___", "a_b_c", "~~del~~", "&amp; &lt;", "![alt](/img.png)", "https://example.org/x", "<https://example.org>", "| a | b |", "\\", "x\ny\n\n# z"];
+  for (const v of values) {
+    const html = describe(`Value **${mask(v)}** here`);
+    assertInert(html, v);
+    assert.equal(tags(html).filter((t) => !/^<\/?(p|strong)>$/.test(t)).length, 0, `${v}: ${html}`);
+    assert.equal(text(html), `Value ${v.split(/\s+/).filter(Boolean).join(" ")} here`, v);
+  }
+});
+
+test("description: the message's own mark-up shows; links, images, tables and node targets do not act", () => {
+  const html = describe("Card **bold** *em* `code`\n\n- one\n- two\n\n[link](https://example.org) ![alt text](/x.png) [[node]]\n\n| a | b |\n|---|---|\n| 1 | 2 |");
+  assert.match(html, /<strong>bold<\/strong>/);
+  assert.match(html, /<em>em<\/em>/);
+  assert.match(html, /<code>code<\/code>/);
+  assert.match(html, /<ul>\s*<li>one<\/li>/);
+  assert.doesNotMatch(html, /<a\b|<img\b|<table\b/);
+  assert.match(html, /link alt text \[\[node\]\]/);
+  assertInert(html, "description");
+});

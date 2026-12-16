@@ -10,10 +10,9 @@ mod engine;
 mod parse;
 mod render;
 
-pub use engine::{run, run_limited, Fut, Limits, Node, Tree};
+pub use engine::{Fut, Limits, Node, Tree, is_word, run, run_limited};
 pub use parse::{check, parse, supported};
 pub use render::render;
-
 
 use serde::{Deserialize, Serialize};
 
@@ -266,6 +265,10 @@ pub struct Response {
     /// `tools.too_large` instead of a partial result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_large: Option<TooLarge>,
+    /// `grep`: how the files to read were chosen: `search` (the word index, for `-w` with one
+    /// word), `trigram` (the trigram prefilter of a literal), `scan` (every file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefilter: Option<String>,
 }
 
 /// Which limit a call reached.
@@ -513,7 +516,8 @@ mod tests {
         // a taken name is skipped
         assert_eq!(n(&[("x", "1"), ("x", "2"), ("x ~2", "0")]), vec!["x", "x ~3", "x ~2"]);
         // the fallback applies only to colliding names, then the key decides
-        let f = unique_names(&[("a", Some("a (1)"), "k1"), ("a", Some("a (2)"), "k2"), ("b", Some("b (3)"), "k3"), ("a", Some("a (2)"), "k0")]);
+        let f =
+            unique_names(&[("a", Some("a (1)"), "k1"), ("a", Some("a (2)"), "k2"), ("b", Some("b (3)"), "k3"), ("a", Some("a (2)"), "k0")]);
         assert_eq!(f, vec!["a (1)", "a (2) ~2", "b", "a (2)"]);
         let p = project(&[Named::new("a", false, "o:1"), Named::new("f", true, "o:2"), Named::new("a", false, "o:3")]);
         let names: Vec<&str> = p.iter().map(|x| x.0.as_str()).collect();
