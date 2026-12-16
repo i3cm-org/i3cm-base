@@ -970,12 +970,14 @@ let lastAction = null;
 async function select(aspect, entry, parentName) {
   // a page still opening gives way to the node, which takes the page's place (with its message)
   nav.hide(); barMessage("open", null);
-  if (!$("#page").hidden) hidePage();
+  // a node chosen while a page (or the search hits) is shown gets an entry of its own, so Back returns there
+  const fromPage = !$("#page").hidden;
+  if (fromPage) hidePage();
   current = { aspect, entry, parentName };
   // the detail pane of a module's aspect carries the module (hook for its colours)
   setScope($("#view"), scopeOf({ aspect }));
   const h = pageAddress({ a: aspect, n: entry.node, ...(entry.file ? { f: entry.name || entry.displayName } : {}) });
-  if (location.hash !== h) history.replaceState(null, "", h);
+  if (location.hash !== h) history[fromPage ? "pushState" : "replaceState"](null, "", h);
   $("#hint").hidden = true; $("#view").hidden = false;
   $("#title").textContent = entry.displayName || aspect;
   $("#meta").textContent = [entry.type, entry.id, entry.changedAt && new Date(entry.changedAt).toLocaleString(), entry.size != null && `${entry.size} bytes`].filter(Boolean).join(" · ");
