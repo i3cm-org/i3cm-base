@@ -309,6 +309,7 @@ export function buildCatalog(typesDir, opts = {}) {
               }
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
+              case "movesWithHost": t.movesWithHost = true; break;
               case "uniqueIn": {
                 // on the class: an attribute (own or inherited) unique per room among the objects
                 // that carry this type, not among all objects of the type that declares it
@@ -1114,6 +1115,8 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze and @noFreeze on the same type or in one line of inheritance", { type: t.name }, at(t.name));
     if (t.autoFreeze && c.some((x) => structural.has(x.name)))
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
+    if (t.movesWithHost && !attachable(t))
+      fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
     if (t.noFreeze && moduleOf.get(t.name) !== "base" && attachable(t))
       fail("nofreeze.attachable", "@noFreeze on a type that is attached to other objects would keep them from being frozen", { type: t.name }, at(t.name));
   }

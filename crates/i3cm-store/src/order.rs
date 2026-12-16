@@ -647,15 +647,13 @@ impl Exec<'_> {
 
     /// Rights to put object `x` into a room with ancestors `path` (`Art::Place`) or take it out
     /// of one (`Art::Remove`): the art per explicit type of the object (a right on `*` covers
-    /// every type; a right on a supertype does not move a subtype object; a block on any type of
-    /// the object, implied ones and supertypes included, stops it). An object created in this
-    /// order is placed with create in the room as well.
+    /// every type; a right on a supertype does not move a subtype object; a facet marked
+    /// `@movesWithHost` goes with its host like an implied type; a block on any type of the
+    /// object, implied ones and supertypes included, stops it). An object created in this order
+    /// is placed with create in the room as well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
         let types = types_of(self.tx, self.tenant(), x, None).await?;
-        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
-        if explicit.is_empty() {
-            explicit.push(ANY);
-        }
+        let explicit = self.m.placing_types(&types);
         let places = one(path);
         let new = self.new_objects.contains(&x);
         if let Some(t) = types

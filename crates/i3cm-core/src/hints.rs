@@ -552,6 +552,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("park.write_reserved", "a park room is written only by its module (its carrier with impersonate, or the module sync)"),
     ("park.type_not_allowed", "keep only the types the module names in `park.types` in its park room"),
     ("park.rate", "wait a minute before looking again"),
+    ("type.moves_with_host_not_facet", "put @movesWithHost only on a type with @requires, @requiresAll or @imprintsOn"),
     ("type.brings_managed", "require the base type with @requires instead of bringing it"),
     ("carrier.name_taken", "rename the carrier or the room: a carrier and a declared room path share the module's names"),
     (

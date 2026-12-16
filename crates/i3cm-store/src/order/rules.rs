@@ -249,7 +249,8 @@ impl Exec<'_> {
 
     /// The carrier of a rule's module (its first) may put object `id` with types `types` into
     /// `room`: the room exists, lies on the object's side of the park boundary, and the carrier
-    /// has `place` there for each explicit type, without a block.
+    /// has `place` there for each explicit type (a facet marked `@movesWithHost` goes with its
+    /// host), without a block.
     async fn rule_may_place(&self, rule: &Rule, id: Uuid, room: Uuid, carrier: &Ctx, types: &BTreeMap<String, bool>) -> Result<()> {
         let tenant = self.tenant();
         self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
@@ -288,11 +289,7 @@ impl Exec<'_> {
                 }
             }
         }
-        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
-        if explicit.is_empty() {
-            explicit.push(i3cm_core::catalog::ANY);
-        }
-        for t in explicit {
+        for t in self.m.placing_types(types) {
             if !carrier.subject.may(Art::Place, t, &places) {
                 return Err(placement_denied(rule, Art::Place, room));
             }
@@ -373,7 +370,7 @@ impl Exec<'_> {
         for room in &leave {
             let path = anc_path(self.tx, self.tenant(), *room).await?;
             let places = one(&path);
-            for t in types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t) {
+            for t in self.m.placing_types(&types) {
                 if !carrier.subject.may(Art::Remove, t, &places) {
                     return Err(placement_denied(rule, Art::Remove, *room));
                 }

@@ -166,7 +166,9 @@ export const placements = [
   fallback the order fails with `placement.last_room`.
 * A reached object without the type of `end2` is passed over; one with it but without a room
   there fails the order with `placement.no_target`.
-* The carrier needs `place` in the target room for the object's types and read on the object; for
+* The carrier needs `place` in the target room for the object's types (its explicit types, without
+  facets of other modules marked `@movesWithHost` whose host the object carries) and read on the
+  object; for
   `leave` also `remove` there; for `reparent` read on the object and `remove` and `place` on
   `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
   Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself

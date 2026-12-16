@@ -672,6 +672,23 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), ["nofreeze.part"]);
 });
 
+test("@movesWithHost only on a facet, and into the catalog", () => {
+  const src = `import { ns, requires, imprintsOn, movesWithHost } from "../../lib";
+@ns("x") export class Task { subject!: string; }
+@ns("x") @requires(Task) @movesWithHost export class Step { phase?: string; }
+@ns("x") @imprintsOn(Task) @movesWithHost export class Mark { flag?: string; }
+@ns("x") @requires(Task) export class Plain { n?: string; }
+`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
+  assert.deepEqual(cat.types.filter((t) => t.movesWithHost).map((t) => t.name).sort(), ["x:Mark", "x:Step"]);
+  assert.ok(!("movesWithHost" in cat.types.find((t) => t.name === "x:Plain")), "left out when not set");
+  const bad = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, movesWithHost } from "../../lib";\n@ns("x") @movesWithHost export class Alone {}\n` }), { issues: bad });
+  assert.deepEqual(bad.filter((i) => i.severity === "error").map((i) => i.error_id), ["movesWithHost.not_facet"], JSON.stringify(bad));
+});
+
 test("@autoFreeze on a structural type of the base is refused", () => {
   const dir = tmpTypes({ "base/module.ts": mod("base"), "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
     "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze } from "../../lib";\nimport { Room } from "../../base/rooms";\n@ns("x") @autoFreeze export class Vault extends Room {}\n` });
