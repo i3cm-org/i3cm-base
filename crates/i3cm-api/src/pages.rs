@@ -138,9 +138,12 @@ fn sees_module(model: &Model, ctx: &Ctx, facts: &PageFacts, m: &Module) -> bool 
         })
 }
 
-/// Every condition of `requires` holds for the caller.
+/// Every condition of `requires` holds for the caller. Guardians and tenant administrators pass
+/// `profiles` without holding one of them, unless they are a drone or an agent a person invited;
+/// `may` and `tenantAdmin` hold for them as for anyone.
 fn holds(ctx: &Ctx, facts: &PageFacts, r: &PageRequires) -> bool {
-    (r.profiles.is_empty() || r.profiles.iter().any(|p| ctx.subject.profiles.contains(p)))
+    let overseer = !ctx.subject.drone && ctx.delegated.is_none() && (ctx.subject.guardian || tenant_admin(ctx));
+    (r.profiles.is_empty() || overseer || r.profiles.iter().any(|p| ctx.subject.profiles.contains(p)))
         && r.may.as_ref().is_none_or(|may| {
             facts.rooms.get(&may.room).is_some_and(|path| ctx.subject.may(may.art, &may.type_name, std::slice::from_ref(path)))
         })
