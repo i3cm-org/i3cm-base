@@ -1,4 +1,4 @@
-# 0045 — Facets move with their host when their module consents
+# 0046 — Facets move with their host when their module consents
 
 - Status: proposed
 - Date: 2026-12-16
