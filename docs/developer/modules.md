@@ -655,9 +655,14 @@ export const filters: Record<string, FilterDef> = {
   [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
   `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
-  an agent a person invited could start it. Operations that create assignments, memberships, tokens
-  or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
-  bundled modules have no such operation today); this includes the operations that make agent
+  an agent a person invited could start it. An operation marked `hookOnly` is left out: no account
+  starts it, it runs in the order that fires the hook, and it cannot be `humanOnly`. An operation
+  a hook or schedule runs without `hookOnly` is still warned about, since a request can start it:
+  mark it `hookOnly` when only hooks run it, or give requests a separate operation marked
+  `humanOnly`. A schedule cannot run either kind, so let it run an operation that acts as a
+  carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
+  or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
+  (`base` and the bundled modules have no such operation today); this includes the operations that make agent
   accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
   assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
@@ -760,12 +765,19 @@ export const filters: Record<string, FilterDef> = {
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
   frozen objects without the new type. Every other order still gets the error. A derived text is
   written as usual (it does not fail at a frozen object with `derive`).
+* A new version that adds `@requires` to a type (or changes what it requires) does not stop the
+  type's existing objects: `@requires` is checked only for objects whose types an order changes
+  (see [Types](types.md#when-requires-is-checked)). Attach the host in the `upgrade` hook; what it
+  does not reach (frozen objects among them) the sync and the activation report per type as
+  `requiresUnmet`, the count of objects that carry the type without what it requires once the
+  hooks ran. A supertype cannot be added that way: an install that changes `extends` of a type
+  with objects is refused (`install.supertype_changed`).
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
-  parts take every right on their whole now. The kernel keeps both lists (`frozenSkipped`,
-  `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
-  shows them. A profile whose earlier rows had a condition, a minus right or a block the new
+  parts take every right on their whole now. The kernel keeps these reports (`frozenSkipped`,
+  `requiresUnmet`, `partsWidened`) of the last sync that reported any of them with the tenant;
+  the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
@@ -818,10 +830,13 @@ person who asks, with the functions of 0.11.0 above
 * **Who asks:** the account that started the request, when it is an active person (not an agent
   or a drone) and asks with a token that was not made in a browser session: the device cookie, or
   a token made through it, answers `agent.token_required` (403), since page code of a module could
-  send it. Only the operation the request started and calls into the same module (also through
-  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
-  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
-  `activate-account` answer `agent.not_requested` (409).
+  send it. The person runs such an operation with `i3cm op <module> <operation> [--param
+  KEY=VALUE]…` or another client with a token of their own; the module's page can tell the
+  person to ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started
+  and calls into the same module (also through `impersonate`) know the person; hooks, schedules,
+  generators, view providers and calls from other modules do not, and there
+  `create-agent-account`, `issue-redeem-code` and `activate-account` answer
+  `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
   whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
@@ -1043,7 +1058,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
   only from the pane routes: the operation route and everything else answer
   `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
-  is printed as such by `i3cm showpane`.
+  is printed as such by `i3cm showpane`. Other operations run from the command line with
+  `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
   queue). The kernel writes every input word for word into the audit trail, in the operation's own
   order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
@@ -1318,7 +1334,8 @@ database but is gone for the API: values of a dropped attribute are not read, li
 the closed versions only); links of a dropped reference are not shown, not followed by
 filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
-(`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
+(`attribute.type_changed`), give it a new name. The supertypes of a type that has objects cannot
+change either (`install.supertype_changed`, see [types](types.md)). Moving values from a dropped attribute or
 reference to a new one is the module's work, in an operation run after the update.
 
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in

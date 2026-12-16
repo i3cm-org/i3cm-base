@@ -804,9 +804,11 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
-  object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
-  type) are names of the type itself, in filters as in name rules (display names);
+  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of the hosts
+  a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
+  names of the type itself, in filters as in name rules (display names); on an object that does
+  not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
+  are absent;
 * named filters: `@name` (a filter of the module that writes the view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
@@ -1265,7 +1267,9 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
   (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
   by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
-  the activation reports it as well; imprinting
+  the activation reports it as well. Both also report `requiresUnmet` (`{"example:Mark": 1}`):
+  per type with `@requires` or `@requiresAll`, the objects that carry it without what it requires
+  (see [types](types.md#when-requires-is-checked)); imprinting
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
@@ -1708,6 +1712,26 @@ request of their own (a token not made in a browser session)
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
+**Command line.** Since a module page cannot start these operations, the person runs them with a
+token of their own, for example with
+`i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]`.
+It works for any module operation: it sends `POST /v1/modules/{module}/ops/{operation}` with the
+stored token (the same one `i3cm showpane` and `i3cm sendkeys` use). A token made in a browser
+session still answers `agent.token_required`. The parameters are a JSON object: each `--param`
+sets one key, its value taken as JSON when it parses (`n=3`, `on=true`, `x=null`, `s="7"`,
+`o={"a":1}`; quote them for the shell, as in `--param 's="7"'`) and as a string otherwise
+(`name=helper`, also an integer too long for 64 bits); or
+`--json -` reads the whole object from standard input, `--json FILE` from a file; `--json` and
+`--param` exclude each other, and without either the object is empty. `--idempotency-key` is
+sent as the header `Idempotency-Key` ([Idempotent requests](#idempotent-requests)). The answer
+goes to standard output as indented JSON, and only there: the program never writes it to a file
+or a log, and it has no option to do so, because an operation marked `secretResult` answers a
+secret such as a redemption code. Redirect standard output only to a place where the secret may
+be kept. An error the server answers goes to standard error as
+`i3cm op: <description> (<status> <error_id>)`, for example `(403 agent.token_required)` or
+`(404 module.unknown_operation)`; any other error (a wrong argument, no token, the server not
+reachable) as `i3cm op: <message>`. The program exits with 2 in every case.
+
 ## Online office (WOPI)
 
 An online office (Collabora Online, ONLYOFFICE, …) edits the content of an object over WOPI. The
@@ -1959,7 +1983,9 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
     `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
 * Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
   JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
-  from standard input (it then stays out of the process list and the shell history).
+  from standard input (it then stays out of the process list and the shell history). Any other
+  module operation runs with `i3cm op <module> <operation>`
+  ([Agent accounts of a module](#agent-accounts-of-a-module)).
 
 ## Development tenants and source checks (studio)
 
