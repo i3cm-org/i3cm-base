@@ -1694,11 +1694,15 @@ administrator switches on the rest with an ordinary update (`"deactivated": fals
 the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
 administers, grants, places, removes or blocks gives it nothing, also through a group. A person
 sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
-module's carrier and its sponsor:
+module's carrier and its sponsor. One exception, for assignments only: the carrier of another
+module assigns one of that module's profiles, if the profile passes on no rights, the assignment
+lies in a room of that module's own tree, and the account's sponsor started the operation with a
+request of their own (a token not made in a browser session)
+([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)):
 
 | Error | Status | When |
 |---|---|---|
-| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`); another module's carrier assigning one of its own profiles that grants, also through an included profile (`profileGrants`), outside a room of its own tree (`foreignRoom`), or in an operation the sponsor did not start with a request of their own (`notSponsorRequest`) |
 | `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
 | `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |

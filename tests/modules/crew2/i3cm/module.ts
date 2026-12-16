@@ -7,6 +7,8 @@ export const rooms = ["crew2"];
 export const profiles: ProfileDef[] = [
   /** Reads items. */
   { name: "helper", rights: [ { sign: "+", art: ["read"], types: ["crew2:Item"], room: "root" } ] },
+  /** Includes the granter: carries grant through what it includes. */
+  { name: "deputy", includes: ["crew2:granter"], rights: [ { sign: "+", art: ["read"], types: ["crew2:Item"] } ] },
   /** Hands out rights: assignments and memberships. */
   { name: "granter", rights: [ { sign: "+", art: ["read", "create", "grant"], types: ["base:Assignment", "base:GroupMembership", "base:Group", "base:Carrier"], room: "root" } ] },
 ];
