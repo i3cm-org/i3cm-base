@@ -1418,8 +1418,10 @@ fn an_agent_account_of_a_module_never_grants() {
 /// Only a person's own request, with a token not made in a browser session, makes an agent
 /// account or gets its code: not the device cookie, not a hook, not a schedule, not a call from
 /// another module (either way), not a data source. A second module's carrier reads, switches,
-/// revokes, hands out and assigns nothing of the first module's accounts. A person sponsors at
-/// most 20 agent accounts of one module.
+/// revokes and hands out nothing of the first module's accounts, and assigns them nothing outside
+/// its own rooms (the case it may make is covered by
+/// `a_module_gives_another_modules_agent_a_profile_of_its_own`). A person sponsors at most 20
+/// agent accounts of one module.
 #[test]
 fn only_the_persons_own_request_makes_agent_accounts() {
     rt().block_on(async {
@@ -1466,10 +1468,10 @@ fn only_the_persons_own_request_makes_agent_accounts() {
             assert_eq!(code, 404, "{body}: {v}");
             assert!(matches!(v["error_id"].as_str(), Some("agent.not_found") | Some("rights.denied")), "{body}: {v}");
         }
-        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew2'", &[&e.tenant]).await;
+        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew'", &[&e.tenant]).await;
         let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": [{"op": "create", "ref": "x", "room": room, "types": {"base:Assignment": {"profile": "crew2:helper"}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": a}]})).await;
         refused_with(code, &v, 404, "grant.agent_reserved");
-        assert_eq!(v["params"]["reason"].as_str(), Some("notSponsor"), "{v}");
+        assert_eq!(v["params"]["reason"].as_str(), Some("foreignRoom"), "{v}");
 
         // at most 20 per person and module
         for i in 1..20 {
@@ -1507,7 +1509,7 @@ fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
     rt().block_on(async {
         let e = Env::crew().await;
         let n = Uuid::new_v4().simple().to_string();
-        let (p, pt) = e.person(&format!("p-{n}"), &[]).await;
+        let (p, pt) = e.person(&format!("p-{n}"), &["base:agentInviter"]).await;
         let (q, qt) = e.person(&format!("q-{n}"), &[]).await;
         let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "fleet member", "room": "crew/agents"})).await;
         assert_eq!(code, 200, "{v}");
@@ -1538,9 +1540,11 @@ fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
             )
             .await;
 
-        // 1. a profile that passes on rights
-        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:granter", own, a)})).await;
-        reason(code, &v, "profileGrants");
+        // 1. a profile that passes on rights, itself or through what it includes
+        for profile in ["crew2:granter", "crew2:deputy"] {
+            let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign(profile, own, a)})).await;
+            reason(code, &v, "profileGrants");
+        }
         // 2. a room outside crew2's tree: the root, the other module's room
         for room in [e.root, other] {
             let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", room, a)})).await;
@@ -1565,6 +1569,11 @@ fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
         )
         .await;
         reason(code, &v, "notSponsorRequest");
+        // an agent the sponsor invited, asking for the sponsor: refused (it creates no assignment)
+        let (_, _, dt) = e.invited(&pt, "own").await;
+        let (code, v) = crew2(&e, &dt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        assert_eq!(code, 404, "{v}");
+        assert!(matches!(v["error_id"].as_str(), Some("grant.reserved") | Some("rights.denied")), "{v}");
         // everything else stays `notSponsor`: a membership, and the sponsor's own handle is the
         // sponsor's case (no carrier); crew2's code on the caller's handle is no carrier
         let g = e.group(&format!("g-{n}"), &[]).await;
@@ -1585,7 +1594,7 @@ fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
         // the module that made the account gains nothing: its carrier cannot end the assignment
         // in crew2's room (it does not hold the profile's rights)
         let (code, v) = crew(&e, &pt, "orderAsSystem", json!({"order": [{"op": "delete", "id": x}]})).await;
-        assert_eq!(code, 404, "{v}");
+        refused_with(code, &v, 404, "grant.beyond_own");
         assert_eq!(held(a).await, 1);
 
         // crew2's carrier ends it, in anyone's request: ending takes rights away

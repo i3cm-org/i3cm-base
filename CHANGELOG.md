@@ -12,7 +12,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   module's own tree, and the module's operation was started by a request of the account's
   sponsor (a token not made in a browser session; never a hook, schedule or call from another
   module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
-  `profileGrants`, `foreignRoom` or `notSponsorRequest`; every other case stays `notSponsor`.
+  `profileGrants`, `foreignRoom` or `notSponsorRequest`; a membership, a profile of another
+  module and every other case stay `notSponsor`. The module ends such an assignment in any
+  request.
   Memberships, the 20 accounts per sponsor and module, and a change of sponsor are unchanged
   ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
 

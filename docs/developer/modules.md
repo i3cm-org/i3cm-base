@@ -833,19 +833,22 @@ person who asks, with the functions of 0.11.0 above
   `reserved` or `notSponsor`). Anyone with the right ends them. A person sponsors at most 20
   accounts of one module (`agent.module_limit`, 409). Only the kernel sets `origin` and
   `deactivatedBy` (`base.managed`).
-* **Another module's profile:** a module that manages agents another module made gives such an
-  account one of its own profiles
-  ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)): its
-  carrier (`impersonate`) creates the assignment in an `order` of the module's own code, when
-  the profile (named `<this module>:…`) and what it includes carry no `grant`
-  (`reason` `profileGrants`), the assignment lies in a room of the module's own tree, a declared
-  room outside the park or a room below one (`foreignRoom`), and the operation was started by a
-  request of the account's sponsor with a token not made in a browser session, passed on only to
-  calls into the same module (`notSponsorRequest`; never a hook, schedule, generator, view
-  provider or call from another module). The other limits above apply too. Only assignments:
-  a membership, a profile of another module or any other case stays `notSponsor`. The module ends
-  such an assignment in any request, as anyone with the right does; a new sponsor
-  (`set-sponsor`) leaves it in place, and from then on only the new sponsor's request makes one.
+* **A profile for another module's agent:** a module that manages agents another module made may
+  give such an account one of its own profiles
+  ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)). Your
+  module's carrier (`impersonate`) creates the assignment in an `order` of your module's code, and
+  all of these must hold: the profile is your module's (`<your module>:…`) and neither it nor a
+  profile it includes carries `grant` (`reason` `profileGrants`); the assignment lies in a room of
+  your module's own tree, a declared room outside the park or a room below one (`foreignRoom`);
+  and the operation was started by a request of the account's sponsor, with a token not made in a
+  browser session (`notSponsorRequest`). As under "Who asks", only the operation the request
+  started and calls into the same module count, never a hook, schedule, generator, view provider
+  or call from another module; a browser session answers `notSponsorRequest` here, not
+  `agent.token_required`. The limits above apply too (`admin`, `guardian`, `reserved`). A
+  membership, a profile of another module and every other case stay `notSponsor`. Your carrier
+  ends such an assignment in any request; the carrier of the module that made the account cannot
+  (it holds no rights in your rooms). `set-sponsor` leaves the assignment in place; from then on
+  only the new sponsor's request makes another.
 * **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
   The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
   `admin`). `activate-account` switches on only an account the module switched off, in a request

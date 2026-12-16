@@ -1831,10 +1831,14 @@ async fn hook_frame(
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
+    // a hook never writes for the person of the order that fired it (its own `order` sets the
+    // requester anew as well)
+    let mut hctx = ctx.clone();
+    hctx.order.requester = None;
     match Box::pin(run_frame(
         rt.clone(),
         shared.clone(),
-        ctx.clone(),
+        hctx,
         module.into(),
         op.into(),
         depth + 1,

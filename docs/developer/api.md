@@ -1694,9 +1694,10 @@ administrator switches on the rest with an ordinary update (`"deactivated": fals
 the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
 administers, grants, places, removes or blocks gives it nothing, also through a group. A person
 sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
-module's carrier and its sponsor, with one exception: another module's carrier assigns one of its
-own profiles that passes on no rights, in a room of its own tree, in an operation the account's
-sponsor started with a request of their own (a token not made in a browser session)
+module's carrier and its sponsor. One exception, for assignments only: the carrier of another
+module assigns one of that module's profiles, if the profile passes on no rights, the assignment
+lies in a room of that module's own tree, and the account's sponsor started the operation with a
+request of their own (a token not made in a browser session)
 ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)):
 
 | Error | Status | When |

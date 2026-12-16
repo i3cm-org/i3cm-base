@@ -139,13 +139,15 @@ group (`grant.reserved`).
 A module that connects agents (a messaging bridge, an assistant) may make agent accounts for the
 person who asks it to. Such an account has `origin` `module:<module>`, the person is its `sponsor`,
 and it lies in a room of the module. It is no copy of the person's rights: it starts without any
-assignment, and only the module's carrier and the sponsor give it profiles and memberships. You
+assignment, and only the module's carrier and the sponsor give it profiles and memberships (with the exception
+below). You
 cannot give it any (`grant.agent_reserved`), but you can end them, as any assignment.
 
-One more module may give it a profile: a module that manages agents another module made assigns
-one of its own profiles to such an account, in one of its own rooms, when the sponsor asks it to
-(the sponsor's own request, not through the browser). Such a profile never passes on rights. The
-assignment shows in the module's room like any other; you, or the module, can end it.
+There is one exception. A module that manages agents made by another module may assign one of its
+own profiles to such an account, in one of its own rooms, and only in an operation the sponsor
+started themselves with an access token (a browser session does not count). Such a profile never
+passes on rights. The assignment shows in that module's room like any other, with `origin`
+`module:<that module>`; you, the sponsor or that module can end it.
 
 - It never holds a profile that administers, grants, places, removes or blocks, also not through
   a group: such a profile gives it nothing.
