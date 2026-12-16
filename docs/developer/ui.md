@@ -30,7 +30,9 @@ is no build step and no server-side rendering. Deploying is copying the director
   `#p=<page>` for a page (see [Pages](#pages)) and `#invite=<secret>` for an invitation link.
   The frame writes `/` and `:` in these addresses as they are (`#a=tasks:mine&n=o:<id>`) and
   reads them percent-encoded as well. The server knows one entry point and needs no rewrite
-  rules. Selecting a node in the tree replaces the address without a new history entry; links,
+  rules. Selecting a node in the tree replaces the address without a new history entry, unless a
+  page or the search hits were shown: then the node gets an entry of its own, so Back returns to
+  them; links,
   "Open", `open(id)` and the buttons and entries of pages set the address and so add one, and
   Back returns to the view before. The page New… has no address.
 * **Components:** the frame currently uses Fluent 2 Web Components (`@fluentui/web-components`;
