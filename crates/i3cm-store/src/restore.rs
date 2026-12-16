@@ -851,8 +851,9 @@ impl Store {
 
     /// Apply the redactions staged up to `--until`, in order: each names an object (`target`)
     /// and per table the columns with the values (`summary.values`, columns in camel case) that
-    /// replace those of every version of the object opened before it. A replaced content points
-    /// to its replacement, so phase `contents` loads only that. Returns what was applied.
+    /// replace those of every version of the object opened before it, and per text the
+    /// replacement (`summary.texts`; null ends the text in those versions). A replaced content
+    /// points to its replacement, so phase `contents` loads only that. Returns what was applied.
     async fn apply_redactions(&self, tx: &tokio_postgres::Transaction<'_>, cols: &HashMap<String, Vec<String>>) -> Result<Vec<Value>> {
         let mut out = vec![];
         for r in tx.query("SELECT seq, data FROM restore_row WHERE op='redacted' ORDER BY n", &[]).await.map_err(db)? {
@@ -889,7 +890,35 @@ impl Store {
                     .map_err(db)?;
                 tables.push(json!({"table": table, "versions": n}));
             }
-            out.push(json!({"seq": seq, "target": target, "tables": tables}));
+            // the texts: a string replaces the content of every earlier version, null ends the
+            // text in every earlier version, as the redaction did in the rows it found
+            let mut texts = vec![];
+            for (name, v) in d["summary"]["texts"].as_object().into_iter().flatten() {
+                let n = match v {
+                    Value::Null => tx
+                        .execute(
+                            "DELETE FROM restore_row WHERE tbl='text_part' AND op='opened' AND seq < $1 AND data->>'object_id' = $2 AND data->>'text_type' = $3",
+                            &[&seq, &target, name],
+                        )
+                        .await
+                        .map_err(db)?,
+                    Value::String(s) => tx
+                        .execute(
+                            "UPDATE restore_row SET data = jsonb_set(data, '{content}', to_jsonb($4::text)) \
+                             WHERE tbl='text_part' AND op='opened' AND seq < $1 AND data->>'object_id' = $2 AND data->>'text_type' = $3",
+                            &[&seq, &target, name, s],
+                        )
+                        .await
+                        .map_err(db)?,
+                    _ => {
+                        return Err(invalid("restore.bad_input", "the replacement of a text in a redaction is a string or null")
+                            .with("seq", seq)
+                            .with("text", name.clone()));
+                    }
+                };
+                texts.push(json!({"text": name, "versions": n}));
+            }
+            out.push(json!({"seq": seq, "target": target, "tables": tables, "texts": texts}));
         }
         Ok(out)
     }
