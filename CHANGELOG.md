@@ -7,8 +7,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## 0.12.7 (unreleased)
 
 - **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
-  `modules() -> result<string, string>`: the installed modules as JSON
-  `[{"name", "active", "mandatory", "color"}]`, the same values as `GET /v1/modules`, with
+  `modules() -> result<string, string>`: the loaded modules as JSON
+  `[{"name", "active", "mandatory", "color"}]`, with the same values as `GET /v1/modules`
+  (modules installed but not loaded are left out), with
   `active` for the caller's tenant and `color` `{"start": n}` when the module declares a start
   number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
   older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the

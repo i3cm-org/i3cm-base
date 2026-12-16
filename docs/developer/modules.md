@@ -467,7 +467,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
-| `modules()` | the installed modules (0.12.0), as `GET /v1/modules` lists them: JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
+| `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -486,7 +486,7 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the installed modules
+The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the loaded modules
 with their state in the tenant and their color start; components built against 0.11.0 keep running
 unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
 against it needs kernel 0.12.7 or later (`GET /v1/version` lists the feature `module-list`).

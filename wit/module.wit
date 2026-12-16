@@ -2,7 +2,7 @@ package i3cm:module@0.12.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
-/// 0.12.0 (kernel 0.12.7) adds `modules`, the installed modules with their state in the tenant
+/// 0.12.0 (kernel 0.12.7) adds `modules`, the loaded modules with their state in the tenant
 /// and the start number each one names in the color scheme. The kernel still runs components
 /// built against 0.11 (`wit/compat/module-0.11.0.wit`), 0.10, 0.9, 0.8, 0.7 and 0.6.
 ///
@@ -231,8 +231,9 @@ interface host {
     /// (`rights.denied` with reason `guardian`). Open codes of the account end; its assignments
     /// and tokens stay (end them with `order` and `revoke-tokens`).
     set-sponsor: func(account: string, sponsor: string) -> result<_, string>;
-    /// The modules installed in the kernel (0.12.0), as `GET /v1/modules` lists them: a JSON
-    /// array `[{"name", "active", "mandatory", "color"}]` in catalog order. `active` says whether
+    /// The modules the kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for
+    /// them (a module installed but not loaded is not listed): a JSON array
+    /// `[{"name", "active", "mandatory", "color"}]` in catalog order. `active` says whether
     /// the module is active in the handle's tenant, `mandatory` is `true`, `false` or
     /// `"development"`, and `color` is `{"start": n}` when the module declares a start number in
     /// the color scheme (`color` in `module.ts`), `null` when it declares none (the default, 0).
