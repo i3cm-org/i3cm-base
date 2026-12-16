@@ -184,3 +184,12 @@ export function compareRights(preview, answered) {
   }
   return out;
 }
+
+/**
+ * The modules loaded in this page whose version changed since `before` (name -> version, from an
+ * earlier GET /v1/modules) according to `mods` (a new answer): their code cannot be loaded beside
+ * the old one, so the page has to be reloaded.
+ */
+export function updatedModules(before, mods, loaded) {
+  return (Array.isArray(mods) ? mods : []).filter((m) => m && loaded.has(m.name) && before.get(m.name) != null && m.version != null && m.version !== before.get(m.name)).map((m) => m.name);
+}
