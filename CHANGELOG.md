@@ -6,10 +6,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
-- **Bundled mail 0.13.4.** The image bundles mail 0.13.4 instead of 0.13.3. It adds a counting mode
+- **Bundled mail 0.13.5.** The image bundles mail 0.13.5 instead of 0.13.3. It adds a counting mode
   to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
-  open mails per mailbox from the query page alone and writes nothing, and it keeps `prepareStock`
-  within its time budget on mailboxes it has not seen yet.
+  open mails per room set from the query page alone and writes nothing (on a test copy with about
+  111,500 mails: 200 mails per call in 1.3 to 4.4 seconds), and it keeps `prepareStock` within its
+  time budget on mailboxes it has not seen yet.
 
 ## 0.12.6 (2026-12-16)
 
