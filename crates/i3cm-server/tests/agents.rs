@@ -1418,8 +1418,10 @@ fn an_agent_account_of_a_module_never_grants() {
 /// Only a person's own request, with a token not made in a browser session, makes an agent
 /// account or gets its code: not the device cookie, not a hook, not a schedule, not a call from
 /// another module (either way), not a data source. A second module's carrier reads, switches,
-/// revokes, hands out and assigns nothing of the first module's accounts. A person sponsors at
-/// most 20 agent accounts of one module: switched-off ones count, deleted ones not.
+/// revokes and hands out nothing of the first module's accounts, and assigns them nothing outside
+/// its own rooms (the case it may make is covered by
+/// `a_module_gives_another_modules_agent_a_profile_of_its_own`). A person sponsors at most 20
+/// agent accounts of one module: switched-off ones count, deleted ones not.
 #[test]
 fn only_the_persons_own_request_makes_agent_accounts() {
     rt().block_on(async {
@@ -1466,10 +1468,10 @@ fn only_the_persons_own_request_makes_agent_accounts() {
             assert_eq!(code, 404, "{body}: {v}");
             assert!(matches!(v["error_id"].as_str(), Some("agent.not_found") | Some("rights.denied")), "{body}: {v}");
         }
-        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew2'", &[&e.tenant]).await;
+        let room: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew'", &[&e.tenant]).await;
         let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": [{"op": "create", "ref": "x", "room": room, "types": {"base:Assignment": {"profile": "crew2:helper"}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": a}]})).await;
         refused_with(code, &v, 404, "grant.agent_reserved");
-        assert_eq!(v["params"]["reason"].as_str(), Some("notSponsor"), "{v}");
+        assert_eq!(v["params"]["reason"].as_str(), Some("foreignRoom"), "{v}");
 
         // at most 20 per person and module
         for i in 1..20 {
@@ -1517,5 +1519,145 @@ fn a_schedule_makes_no_agent_account() {
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.call("POST", &dev.token, "/v1/modules/crew/schedules/agentTick/run", Some(json!({}))).await;
         refused_with(code, &v, 409, "agent.not_requested");
+    });
+}
+
+/// A module assigns one of its own profiles to another module's agent account (here `crew2` to
+/// an account `crew` made) only when the profile passes on no rights, the assignment lies in a
+/// room of its own tree, and the person who started its operation with a request of their own is
+/// the account's sponsor. Each failed condition has its own `reason`; every other case stays
+/// `notSponsor`. The module ends such an assignment in any request; the other module's carrier
+/// gains nothing; assignments to other accounts are not affected; after a change of sponsor the
+/// assignment stays until someone with the right ends it, and only the new sponsor's request
+/// makes another.
+#[test]
+fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let n = Uuid::new_v4().simple().to_string();
+        let (p, pt) = e.person(&format!("p-{n}"), &["base:agentInviter"]).await;
+        let (q, qt) = e.person(&format!("q-{n}"), &[]).await;
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "fleet member", "room": "crew/agents"})).await;
+        assert_eq!(code, 200, "{v}");
+        let a = uuid_at(&v, "account");
+        let own: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew2'", &[&e.tenant]).await;
+        let other: Uuid = e.sql_one("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='crew'", &[&e.tenant]).await;
+        let assign = |profile: &str, room: Uuid, holder: Uuid| json!([{"op": "create", "ref": "x", "room": room, "types": {"base:Assignment": {"profile": profile}}}, {"op": "link", "reference": "base:Assignment.holder", "from": "x", "to": holder}]);
+        let held = |holder: Uuid| {
+            let e = &e;
+            async move {
+                e.sql_one::<i64>("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='crew2:helper'", &[&e.tenant, &holder])
+                    .await
+            }
+        };
+        let reason = |code: u16, v: &Value, why: &str| {
+            refused_with(code, v, 404, "grant.agent_reserved");
+            assert_eq!(v["params"]["reason"].as_str(), Some(why), "{v}");
+        };
+
+        // allowed: crew2's own profile without grant, in crew2's room, in the sponsor's request
+        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(a).await, 1);
+        let x: Uuid = e
+            .sql_one(
+                "SELECT assignment_id FROM room_grant WHERE tenant_id=$1 AND holder=$2 AND profile='crew2:helper'",
+                &[&e.tenant, &a],
+            )
+            .await;
+
+        // 1. a profile that passes on rights, itself or through what it includes
+        for profile in ["crew2:granter", "crew2:deputy"] {
+            let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign(profile, own, a)})).await;
+            reason(code, &v, "profileGrants");
+        }
+        // 2. a room outside crew2's tree: the root, the other module's room
+        for room in [e.root, other] {
+            let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", room, a)})).await;
+            reason(code, &v, "foreignRoom");
+        }
+        // 3. not started by the sponsor's own request: another person, the administrator, the
+        // sponsor's browser session, a call from the other module in the sponsor's request
+        for token in [&qt, &e.token] {
+            let (code, v) = crew2(&e, token, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+            reason(code, &v, "notSponsorRequest");
+        }
+        let cookie = e.cookie(&pt).await;
+        let (code, v) = e
+            .with_cookie("POST", &cookie, "/v1/modules/crew2/ops/orderAsSystem", Some(json!({"order": assign("crew2:helper", own, a)})))
+            .await;
+        reason(code, &v, "notSponsorRequest");
+        let (code, v) = crew(
+            &e,
+            &pt,
+            "callAny",
+            json!({"op": "crew2:orderAsSystem", "params": {"order": assign("crew2:helper", own, a)}}),
+        )
+        .await;
+        reason(code, &v, "notSponsorRequest");
+        // an agent the sponsor invited, asking for the sponsor: refused (it creates no assignment)
+        let (_, _, dt) = e.invited(&pt, "own").await;
+        let (code, v) = crew2(&e, &dt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        assert_eq!(code, 404, "{v}");
+        assert!(matches!(v["error_id"].as_str(), Some("grant.reserved") | Some("rights.denied")), "{v}");
+        // everything else stays `notSponsor`: a membership, and the sponsor's own handle is the
+        // sponsor's case (no carrier); crew2's code on the caller's handle is no carrier
+        let g = e.group(&format!("g-{n}"), &[]).await;
+        let (code, v) = crew2(
+            &e,
+            &pt,
+            "orderAsSystem",
+            json!({"order": [
+                {"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}},
+                {"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": g},
+                {"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": a}
+            ]}),
+        )
+        .await;
+        reason(code, &v, "notSponsor");
+        assert_eq!(held(a).await, 1, "nothing more was assigned");
+
+        // the module that made the account gains nothing: its carrier cannot end the assignment
+        // in crew2's room (it does not hold the profile's rights)
+        let (code, v) = crew(&e, &pt, "orderAsSystem", json!({"order": [{"op": "delete", "id": x}]})).await;
+        refused_with(code, &v, 404, "grant.beyond_own");
+        assert_eq!(held(a).await, 1);
+
+        // crew2's carrier ends it, in anyone's request: ending takes rights away
+        let (code, v) = crew2(&e, &qt, "orderAsSystem", json!({"order": [{"op": "delete", "id": x}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(a).await, 0);
+
+        // other accounts are not affected: a person, by crew2's carrier in anyone's request
+        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", own, q)})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(q).await, 1);
+
+        // a new sponsor: the assignment stays until someone with the right ends it; only the new
+        // sponsor's request makes another
+        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = crew(&e, &e.token, "agent", json!({"action": "setSponsor", "account": a, "sponsor": q})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(a).await, 1);
+        let (code, v) = crew2(&e, &pt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        reason(code, &v, "notSponsorRequest");
+        let (code, v) = crew2(&e, &qt, "orderAsSystem", json!({"order": assign("crew2:helper", own, a)})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(a).await, 2);
+        let ends: Vec<Uuid> = {
+            let c = e.store.client().await.unwrap();
+            c.query("SELECT assignment_id FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &a])
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
+        let ops: Vec<Value> = ends.iter().map(|x| json!({"op": "delete", "id": x})).collect();
+        let (code, v) = e.order(&e.token, json!(ops)).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(held(a).await, 0);
+        let _ = p;
     });
 }

@@ -808,10 +808,13 @@ person who asks, with the functions of 0.11.0 above
 * **Who asks:** the account that started the request, when it is an active person (not an agent
   or a drone) and asks with a token that was not made in a browser session: the device cookie, or
   a token made through it, answers `agent.token_required` (403), since page code of a module could
-  send it. Only the operation the request started and calls into the same module (also through
-  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
-  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
-  `activate-account` answer `agent.not_requested` (409).
+  send it. The person runs such an operation with `i3cm op <module> <operation> [--param
+  KEY=VALUE]…` or another client with a token of their own; the module's page can tell the
+  person to ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started
+  and calls into the same module (also through `impersonate`) know the person; hooks, schedules,
+  generators, view providers and calls from other modules do not, and there
+  `create-agent-account`, `issue-redeem-code` and `activate-account` answer
+  `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
   whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
@@ -835,6 +838,22 @@ person who asks, with the functions of 0.11.0 above
   never of such a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`,
   `reserved` or `notSponsor`). Anyone with the right ends them. Only the kernel sets `origin` and `deactivatedBy`
   (`base.managed`).
+* **A profile for another module's agent:** a module that manages agents another module made may
+  give such an account one of its own profiles
+  ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)). Your
+  module's carrier (`impersonate`) creates the assignment in an `order` of your module's code, and
+  all of these must hold: the profile is your module's (`<your module>:…`) and neither it nor a
+  profile it includes carries `grant` (`reason` `profileGrants`); the assignment lies in a room of
+  your module's own tree, a declared room outside the park or a room below one (`foreignRoom`);
+  and the operation was started by a request of the account's sponsor, with a token not made in a
+  browser session (`notSponsorRequest`). As under "Who asks", only the operation the request
+  started and calls into the same module count, never a hook, schedule, generator, view provider
+  or call from another module; a browser session answers `notSponsorRequest` here, not
+  `agent.token_required`. The limits above apply too (`admin`, `guardian`, `reserved`). A
+  membership, a profile of another module and every other case stay `notSponsor`. Your carrier
+  ends such an assignment in any request; the carrier of the module that made the account cannot
+  (it holds no rights in your rooms). `set-sponsor` leaves the assignment in place; from then on
+  only the new sponsor's request makes another.
 * **How many:** a person sponsors at most 20 accounts of one module (`agent.module_limit`, 409).
   Switched-off accounts count, whoever switched them off: they can be switched on again. Deleted
   accounts do not count: a module that replaces an agent deletes the old account rather than
@@ -873,6 +892,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
+| `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
 | `agent.inactive` | 409 | a code for a deactivated account |
@@ -1016,7 +1036,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
   only from the pane routes: the operation route and everything else answer
   `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
-  is printed as such by `i3cm showpane`.
+  is printed as such by `i3cm showpane`. Other operations run from the command line with
+  `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
   queue). The kernel writes every input word for word into the audit trail, in the operation's own
   order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:

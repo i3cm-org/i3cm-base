@@ -1696,15 +1696,39 @@ administrator switches on the rest with an ordinary update (`"deactivated": fals
 the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
 administers, grants, places, removes or blocks gives it nothing, also through a group. A person
 sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
-module's carrier and its sponsor:
+module's carrier and its sponsor. One exception, for assignments only: the carrier of another
+module assigns one of that module's profiles, if the profile passes on no rights, the assignment
+lies in a room of that module's own tree, and the account's sponsor started the operation with a
+request of their own (a token not made in a browser session)
+([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)):
 
 | Error | Status | When |
 |---|---|---|
-| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`); another module's carrier assigning one of its own profiles that grants, also through an included profile (`profileGrants`), outside a room of its own tree (`foreignRoom`), or in an operation the sponsor did not start with a request of their own (`notSponsorRequest`) |
 | `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
 | `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
+
+**Command line.** Since a module page cannot start these operations, the person runs them with a
+token of their own, for example with
+`i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]`.
+It works for any module operation: it sends `POST /v1/modules/{module}/ops/{operation}` with the
+stored token (the same one `i3cm showpane` and `i3cm sendkeys` use). A token made in a browser
+session still answers `agent.token_required`. The parameters are a JSON object: each `--param`
+sets one key, its value taken as JSON when it parses (`n=3`, `on=true`, `x=null`, `s="7"`,
+`o={"a":1}`; quote them for the shell, as in `--param 's="7"'`) and as a string otherwise
+(`name=helper`, also an integer too long for 64 bits); or
+`--json -` reads the whole object from standard input, `--json FILE` from a file; `--json` and
+`--param` exclude each other, and without either the object is empty. `--idempotency-key` is
+sent as the header `Idempotency-Key` ([Idempotent requests](#idempotent-requests)). The answer
+goes to standard output as indented JSON, and only there: the program never writes it to a file
+or a log, and it has no option to do so, because an operation marked `secretResult` answers a
+secret such as a redemption code. Redirect standard output only to a place where the secret may
+be kept. An error the server answers goes to standard error as
+`i3cm op: <description> (<status> <error_id>)`, for example `(403 agent.token_required)` or
+`(404 module.unknown_operation)`; any other error (a wrong argument, no token, the server not
+reachable) as `i3cm op: <message>`. The program exits with 2 in every case.
 
 ## Online office (WOPI)
 
@@ -1957,7 +1981,9 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
     `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
 * Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
   JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
-  from standard input (it then stays out of the process list and the shell history).
+  from standard input (it then stays out of the process list and the shell history). Any other
+  module operation runs with `i3cm op <module> <operation>`
+  ([Agent accounts of a module](#agent-accounts-of-a-module)).
 
 ## Development tenants and source checks (studio)
 

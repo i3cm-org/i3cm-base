@@ -1831,10 +1831,14 @@ async fn hook_frame(
     }
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
+    // a hook never writes for the person of the order that fired it (its own `order` sets the
+    // requester anew as well)
+    let mut hctx = ctx.clone();
+    hctx.order.requester = None;
     match Box::pin(run_frame(
         rt.clone(),
         shared.clone(),
-        ctx.clone(),
+        hctx,
         module.into(),
         op.into(),
         depth + 1,
@@ -1984,6 +1988,10 @@ impl HostState {
         let (mut ctx, depth, module, op_name) = (c.ctx.clone(), c.depth, c.module.clone(), c.op.clone());
         // what this order creates is made by this module's code (`origin` of assignments)
         ctx.order.module = Some(module.clone());
+        // the person whose own request started this module's operation, never one a browser
+        // session carries; always set anew, so a frame without a requester (a hook, a call from
+        // another module) never writes with one it inherited
+        ctx.order.requester = c.asked.requester.filter(|r| !r.session).map(|r| r.account);
         // a list of operations, or {"ops": [...], "expectVersions": {"<id>": n}} (0.6.5)
         let bad = |detail: String| {
             BaseError::invalid("order.bad_ops", "ops must be a JSON array of operations, or an object with ops and expectVersions")
