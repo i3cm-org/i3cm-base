@@ -842,6 +842,22 @@ person who asks, with the functions of 0.11.0 above
   never of such a profile (`grant.agent_reserved`, 404, with `reason` `admin`, `guardian`,
   `reserved` or `notSponsor`). Anyone with the right ends them. Only the kernel sets `origin` and `deactivatedBy`
   (`base.managed`).
+* **A profile for another module's agent:** a module that manages agents another module made may
+  give such an account one of its own profiles
+  ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)). Your
+  module's carrier (`impersonate`) creates the assignment in an `order` of your module's code, and
+  all of these must hold: the profile is your module's (`<your module>:…`) and neither it nor a
+  profile it includes carries `grant` (`reason` `profileGrants`); the assignment lies in a room of
+  your module's own tree, a declared room outside the park or a room below one (`foreignRoom`);
+  and the operation was started by a request of the account's sponsor, with a token not made in a
+  browser session (`notSponsorRequest`). As under "Who asks", only the operation the request
+  started and calls into the same module count, never a hook, schedule, generator, view provider
+  or call from another module; a browser session answers `notSponsorRequest` here, not
+  `agent.token_required`. The limits above apply too (`admin`, `guardian`, `reserved`). A
+  membership, a profile of another module and every other case stay `notSponsor`. Your carrier
+  ends such an assignment in any request; the carrier of the module that made the account cannot
+  (it holds no rights in your rooms). `set-sponsor` leaves the assignment in place; from then on
+  only the new sponsor's request makes another.
 * **How many:** a person sponsors at most 20 accounts of one module (`agent.module_limit`, 409).
   Switched-off accounts count, whoever switched them off: they can be switched on again. Deleted
   accounts do not count: a module that replaces an agent deletes the old account rather than
@@ -880,6 +896,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
+| `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
 | `agent.inactive` | 409 | a code for a deactivated account |

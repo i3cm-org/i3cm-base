@@ -148,7 +148,7 @@ impl Exec<'_> {
 
     /// Whether `room` lies in a room the carrier's module declares under `root` (or is one): the
     /// part of the tree a module's carrier hands out reserved profiles in.
-    async fn in_module_tree(&self, module: &str, room: Uuid) -> Result<bool> {
+    pub(super) async fn in_module_tree(&self, module: &str, room: Uuid) -> Result<bool> {
         let carrier = self
             .tx
             .query_opt(
