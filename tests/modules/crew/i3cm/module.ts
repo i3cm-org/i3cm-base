@@ -18,8 +18,10 @@ export const profiles: ProfileDef[] = [
   { name: "deputy", includes: ["crew:granter"], rights: [ { sign: "+", art: ["read"], types: ["crew:Task"] } ] },
   /** Hands out rights: assignments and memberships. */
   { name: "granter", rights: [ { sign: "+", art: ["read", "create", "grant"], types: ["base:Assignment", "base:GroupMembership", "base:Group", "base:Carrier"], room: "root" } ] },
+  /** Deletes agent accounts in the room where the module puts them. */
+  { name: "agentKeeper", rights: [ { sign: "+", art: ["read", "delete"], types: ["base:AgentAccount"], room: "crew/agents" } ] },
 ];
-export const carriers: CarrierDef[] = [ { name: "system", profiles: ["granter", "worker", "mover"] } ];
+export const carriers: CarrierDef[] = [ { name: "system", profiles: ["granter", "worker", "mover", "agentKeeper"] } ];
 export const operations: OperationDef[] = [
   /** Answers its parameters. */
   { name: "echo" },

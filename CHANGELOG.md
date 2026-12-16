@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **Agent accounts of a module can be deleted:** deleting one (by an administrator, or by module
+  code through its carrier with `delete` on `base:AgentAccount` in its room) failed with
+  `object.not_found`: the kernel still took the deleted account for a module agent and tried to
+  record it as switched off by an administrator. Since a person sponsors at most 20 agent
+  accounts of one module, this made the limit a lifetime limit for a person whose module
+  replaces agents. A deleted account is no longer taken for a module agent (also not by the host
+  functions, which answer `agent.not_found` for it) and leaves the limit; switched-off accounts
+  keep counting.
+  modules.md describes what counts and how such an account is deleted, and the hint of
+  `agent.module_limit` says that switched-off accounts count.
 - **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
   `work` pages in the header, `self` pages in the person menu, the administration levels under a
   node Administration at the end of the tree; a page opens beside the tree and has an address
@@ -13,6 +23,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cannot be read, the frame does not start and names the failing request. A call waiting to be
   repeated after a 503 is not sent again once the session has ended, and the pasted token is
   cleared from the sign-in field with the session.
+- **Pages: guardians and tenant administrators pass `requires.profiles`:** a page whose
+  `requires` names `profiles` is listed for guardians and tenant administrators also when they hold
+  none of the profiles; drones and agents a person invited still need one. `may` and `tenantAdmin`
+  in the same `requires` are still checked for them.
 - **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
   [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
   stored token, as `i3cm sendkeys` does. This is how a person starts operations that a browser
