@@ -2123,6 +2123,17 @@ async fn hints_agree_with_the_rules() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error_id"], json!("idempotency.bad_key"), "{v}");
     assert!(hint(&v).contains("1 to 255"), "{v}");
+    // only visible ASCII: a space inside the key is refused as well
+    let r = http
+        .post(format!("{base}/v1/orders"))
+        .bearer_auth(&env.init.token)
+        .header("idempotency-key", "two words")
+        .json(&json!({"ops": []}))
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], json!("idempotency.bad_key"), "{v}");
     // unlink without reference and end: the hint names the two forms with their fields
     let r = http
         .post(format!("{base}/v1/orders"))

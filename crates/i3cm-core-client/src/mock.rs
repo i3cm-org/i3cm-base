@@ -297,6 +297,8 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
             s.puts_ok += 1;
             let n: u64 = n.parse().unwrap_or(0);
             match s.sessions.get_mut(*id) {
+                // as the core: a part is kept once, other bytes under its number are refused
+                Some(u) if u.get(&n).is_some_and(|b| b.as_slice() != body) => (409, r#"{"error_id":"upload.part_conflict"}"#.into(), false),
                 Some(u) => {
                     u.insert(n, body.to_vec());
                     (200, format!(r#"{{"part":{n}}}"#), false)
@@ -306,7 +308,7 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
         }
         ("GET", ["upload", _, "sessions", id]) => match s.sessions.get(*id) {
             Some(u) => {
-                let parts: Vec<String> = u.keys().map(|n| n.to_string()).collect();
+                let parts: Vec<String> = u.iter().map(|(n, b)| format!(r#"{{"part":{n},"size":{}}}"#, b.len())).collect();
                 (200, format!(r#"{{"session":"{id}","parts":[{}]}}"#, parts.join(",")), false)
             }
             None => (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false),
@@ -325,6 +327,11 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
             ticket(s, all)
         }
         ("GET", ["v1", "objects", id]) => (200, format!(r#"{{"id":"{id}","_version":1,"frozen":{}}}"#, s.frozen.contains(*id)), false),
+        ("POST", ["v1", "tickets", "release"]) => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let released = v.get("ticket").and_then(|t| t.as_str()).is_some_and(|t| s.tickets.remove(t).is_some());
+            (200, format!(r#"{{"released":{released}}}"#), false)
+        }
         ("POST", ["v1", "objects", id, "content", "ticket"]) => ticket(s, format!("content of {id}").into_bytes()),
         _ => (404, r#"{"error_id":"route.not_found"}"#.into(), false),
     }

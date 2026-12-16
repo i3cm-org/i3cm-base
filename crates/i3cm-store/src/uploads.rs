@@ -173,8 +173,9 @@ impl Store {
     /// stored answer. The same key with another body, or while the first request still runs,
     /// is a conflict.
     pub async fn idem_begin(&self, ctx: &Ctx, key: &str, scope: &str, body_sha: &str) -> Result<IdemStart> {
-        if key.is_empty() || key.len() > 255 || key.chars().any(|ch| ch.is_control()) {
-            return Err(BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be 1 to 255 visible characters"));
+        // visible ASCII only (0x21 to 0x7E): no spaces, no control or other characters
+        if key.is_empty() || key.len() > 255 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(BaseError::invalid("idempotency.bad_key", "Idempotency-Key must be 1 to 255 visible ASCII characters"));
         }
         let c = self.client().await?;
         // a key older than the retention counts as new
