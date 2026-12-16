@@ -24,6 +24,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
   no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
   Treat `null` as start 0.
+- **`@movesWithHost`:** a facet's own module may mark it (only on a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`); on an object that carries its host, `place` and `remove` (people,
+  module code, placement rules) need the right on the object's other explicit types, not on the
+  facet, as for an implied type. Blocks on the facet still refuse. A placement rule of the host's
+  module no longer fails with `placement.denied` at objects carrying such a facet; module code's
+  `may(id, "remove")` answers accordingly.
 - **`@requires` where types change:** the end state of an order checks `@requires` and
   `@requiresAll` only for objects whose types it changed (created, attached, detached). Objects
   older than a requirement that a new module version added can be written and linked again; the

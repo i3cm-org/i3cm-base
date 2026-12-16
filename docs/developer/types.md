@@ -51,6 +51,17 @@ export class JournalLine {
   type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
   not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
   `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
+  `@movesWithHost` (only on a facet, a type with `@requires`, `@requiresAll` or `@imprintsOn`;
+  elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`): on an
+  object that carries a host of the facet, `place` and `remove` (by people, module code and
+  placement rules alike) need the right on the object's other explicit types, not on the facet,
+  as for an implied type. The facet's own module gives this consent in its catalog; a module
+  cannot give it for another module's facet. A block on `place` or `remove` of the facet's type
+  still stops the move, and the rights to read and write the facet stay as they are. Not
+  inherited: a subtype that wants it declares `@movesWithHost` and its own `@requires`,
+  `@requiresAll` or `@imprintsOn` again. The host must be carried by a type that is not itself
+  marked; without it, or when the object has no other explicit type (its host is only implied),
+  the facet counts as before.
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked

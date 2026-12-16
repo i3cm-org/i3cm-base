@@ -33,3 +33,5 @@ structural objects lie.
 
 - Sharing is placing, so `place` is handed out with care.
 - States of a process can be rooms; moving an object changes who may see it.
+- A facet may move with its host when its module consents
+  ([0046](0046-facets-move-with-their-host-by-consent.md)).

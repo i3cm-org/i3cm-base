@@ -539,6 +539,12 @@ pub struct TypeDef {
     /// An object carrying this type cannot be frozen (`@noFreeze`).
     #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_freeze: bool,
+    /// A facet that moves with its host (`@movesWithHost`, only on a type with `@requires`,
+    /// `@requiresAll` or `@imprintsOn`): on an object that carries a host, placing and removing
+    /// need no `place` or `remove` on it, as for an implied type. The facet's own module gives
+    /// this consent; blocks on it still count. Not inherited by subtypes.
+    #[serde(rename = "movesWithHost", default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves_with_host: bool,
     /// How an object of this type shows in mixed lists (`@defaultView`); subtypes without their
     /// own inherit it (see [`Model::default_view`]).
     #[serde(rename = "defaultView", default, skip_serializing_if = "Option::is_none")]
@@ -1334,6 +1340,40 @@ impl Model {
         set.into_iter().any(|t| self.ancestors(t).iter().any(|d| d.auto_freeze))
     }
 
+    /// Whether type `t`, carried by an object with the types `set`, moves with its host there
+    /// (`@movesWithHost`): the object carries what `t` requires (or a type `t` imprints on)
+    /// through types that are not themselves marked facets (no facet is its own host, and two
+    /// marked facets do not carry each other).
+    pub fn moves_with_host<'a>(&self, t: &str, set: impl IntoIterator<Item = &'a String>) -> bool {
+        let Some(d) = self.type_def(t) else { return false };
+        if !d.moves_with_host {
+            return false;
+        }
+        let hosts: Vec<&String> = set.into_iter().filter(|x| self.type_def(x).is_none_or(|xd| !xd.moves_with_host)).collect();
+        let set = hosts.iter().copied();
+        let req = &d.requires;
+        let required = !req.types.is_empty()
+            && match req.mode {
+                RequireMode::Any => req.types.iter().any(|x| self.set_is_a(set.clone(), x)),
+                RequireMode::All => req.types.iter().all(|x| self.set_is_a(set.clone(), x)),
+            };
+        required || d.imprints_on.iter().any(|x| self.set_is_a(set.clone(), x))
+    }
+
+    /// The types `place` and `remove` are needed on for an object with the types `types`
+    /// (`true`: implied): its explicit types, without facets that move with a host it carries
+    /// (`@movesWithHost`); all explicit ones when only such facets are explicit (their host is
+    /// implied), `*` when the object has no explicit type.
+    pub fn placing_types<'a>(&self, types: &'a BTreeMap<String, bool>) -> Vec<&'a str> {
+        let explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
+        let own: Vec<&str> = explicit.iter().copied().filter(|t| !self.moves_with_host(t, types.keys())).collect();
+        match (own.is_empty(), explicit.is_empty()) {
+            (false, _) => own,
+            (true, false) => explicit,
+            (true, true) => vec![ANY],
+        }
+    }
+
     /// The first type of `set` (or a supertype) marked `@noFreeze`.
     pub fn no_freeze<'a>(&self, set: impl IntoIterator<Item = &'a String>) -> Option<String> {
         set.into_iter().find_map(|t| self.ancestors(t).iter().find(|d| d.no_freeze).map(|d| d.name.clone()))
@@ -1481,5 +1521,45 @@ mod mandatory_tests {
         let set = m.default_modules_in(false).into_iter().collect::<Vec<_>>();
         assert_eq!(set, vec!["base", "ringa", "ringb", "ringc", "selfish", "usesselfish"]);
         assert!(!m.is_default_module("outside"));
+    }
+}
+
+#[cfg(test)]
+mod moves_with_host_tests {
+    use super::*;
+
+    fn ty(name: &str, requires: &[&str], moves: bool) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        serde_json::json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": null, "attributes": [],
+            "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": [],
+            "movesWithHost": moves})
+    }
+
+    fn model(types: Vec<serde_json::Value>) -> Result<Model> {
+        let modules = vec![serde_json::json!({"name": "x", "requires": [], "rooms": [], "profiles": [], "i18n": {}})];
+        let c: Catalog =
+            serde_json::from_value(serde_json::json!({"format": 1, "modules": modules, "types": types, "references": [], "textTypes": []}))
+                .unwrap();
+        Model::new(c)
+    }
+
+    #[test]
+    fn a_marked_facet_on_its_host_needs_no_place_of_its_own() {
+        let m = model(vec![ty("x:Task", &[], false), ty("x:Step", &["x:Task"], true), ty("x:Plain", &["x:Task"], false)]).unwrap();
+        let set = |ts: &[(&str, bool)]| ts.iter().map(|(t, i)| (t.to_string(), *i)).collect::<BTreeMap<String, bool>>();
+        assert_eq!(m.placing_types(&set(&[("x:Task", false), ("x:Step", false)])), vec!["x:Task"]);
+        assert_eq!(m.placing_types(&set(&[("x:Task", false), ("x:Plain", false)])), vec!["x:Plain", "x:Task"]);
+        // without its host the facet counts as before (only explicit types: all of them)
+        assert_eq!(m.placing_types(&set(&[("x:Step", false)])), vec!["x:Step"]);
+        assert_eq!(m.placing_types(&set(&[("x:Task", true)])), vec![ANY]);
+        // two marked facets do not carry each other, and a marked facet is not its own host
+        let pair = model(vec![ty("x:C", &[], false), ty("x:A", &["x:B"], true), ty("x:B", &["x:A"], true)]).unwrap();
+        assert_eq!(pair.placing_types(&set(&[("x:A", false), ("x:B", false), ("x:C", false)])), vec!["x:A", "x:B", "x:C"]);
+        let mut sub = ty("x:Sub", &["x:Task"], true);
+        sub["extends"] = serde_json::json!("x:Task");
+        let own = model(vec![ty("x:Task", &[], false), sub, ty("x:C", &[], false)]).unwrap();
+        assert_eq!(own.placing_types(&set(&[("x:Sub", false), ("x:C", false)])), vec!["x:C", "x:Sub"]);
+        // the checker refuses the mark on a type without a host
+        assert_eq!(model(vec![ty("x:Alone", &[], true)]).unwrap_err().error_id, "type.moves_with_host_not_facet");
     }
 }
