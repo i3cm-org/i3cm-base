@@ -7229,7 +7229,8 @@ fn module_code_lists_the_modules_with_their_color_start() {
         let (code, v) = e.op("modules", json!({})).await;
         assert_eq!(code, 200, "{v}");
         let list = v["modules"].as_array().unwrap_or_else(|| panic!("an array: {v}")).clone();
-        let find = |list: &[Value], n: &str| list.iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} missing: {list:?}"));
+        let find =
+            |list: &[Value], n: &str| list.iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} missing: {list:?}"));
         // a module that names a start number, one that names none, one not active in the tenant
         assert_eq!(find(&list, "example"), json!({"name": "example", "active": true, "mandatory": false, "color": {"start": 7}}));
         assert_eq!(find(&list, "base"), json!({"name": "base", "active": true, "mandatory": true, "color": null}));
