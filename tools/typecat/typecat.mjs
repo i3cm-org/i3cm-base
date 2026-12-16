@@ -1055,7 +1055,8 @@ export function checkPlacementWarnings(catalog) {
 // An operation marked `hookOnly` is left out: no account starts it, it runs inside the order that
 // fires the hook, where the kernel refuses assignments, memberships and tokens for invited agents
 // (`grant.reserved`), and it cannot be `humanOnly` anyway. An operation a hook or schedule runs
-// without `hookOnly` is still warned about, since a request can start it.
+// without `hookOnly` is still warned about, since a request can start it; the description names
+// the way out (a schedule rules out `hookOnly` too).
 export function checkGrantsWithoutHuman(catalog) {
   const issues = [];
   const profiles = new Map(catalog.modules.flatMap((m) => m.profiles.map((p) => [p.name, p])));
@@ -1075,12 +1076,14 @@ export function checkGrantsWithoutHuman(catalog) {
       if (o.humanOnly === true || o.hookOnly === true) continue;
       const granting = (o.impersonates ?? []).filter((c) => (carrier(c)?.profiles ?? []).some((p) => rightsOf(p).some((r) => r.sign === "+" && (r.art ?? []).includes("grant"))));
       if (!granting.length) continue;
-      // a hook or schedule that runs the operation keeps it from being humanOnly
-      const ranBy = (m.hooks ?? []).some((h) => h.op === o.name) || (m.schedules ?? []).some((s) => s.op === o.name);
-      issues.push({ severity: "warning", source: "typecat", error_id: "operation.grants_without_human",
-        description: ranBy
-          ? "the operation acts as a carrier that may grant rights and a request can start it, so an agent account could; a hook or schedule runs it, so it cannot be humanOnly: mark it hookOnly when only hooks run it, or give requests a separate operation marked humanOnly"
-          : "the operation acts as a carrier that may grant rights and is not humanOnly: an agent account could start it",
+      // a hook or schedule that runs the operation keeps it from being humanOnly, a schedule also from being hookOnly
+      const base = "the operation acts as a carrier that may grant rights and a request can start it, so an agent account could";
+      const description = (m.schedules ?? []).some((s) => s.op === o.name)
+        ? `${base}; a schedule runs it, so it can be neither humanOnly nor hookOnly: let the schedule run an operation that acts as a carrier without grant`
+        : (m.hooks ?? []).some((h) => h.op === o.name)
+          ? `${base}; a hook runs it, so it cannot be humanOnly: mark it hookOnly, or give requests a separate operation marked humanOnly`
+          : "the operation acts as a carrier that may grant rights and is not humanOnly: an agent account could start it";
+      issues.push({ severity: "warning", source: "typecat", error_id: "operation.grants_without_human", description,
         params: { module: m.name, operation: o.name, carriers: granting.join(", ") } });
     }
   }

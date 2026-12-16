@@ -1339,5 +1339,7 @@ test("an operation for hooks only is not warned about; one a hook runs without h
   fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("gh") export class Doc { title?: string; }\n`);
   const w = checkGrantsWithoutHuman(buildCatalog(typesDir, { modules: [repo] }));
   assert.deepEqual(w.map((i) => i.params.operation), ["both", "nightly"], JSON.stringify(w));
-  assert.ok(w.every((i) => i.severity === "warning" && /hookOnly/.test(i.description)), JSON.stringify(w));
+  assert.ok(w.every((i) => i.severity === "warning"), JSON.stringify(w));
+  assert.match(w[0].description, /mark it hookOnly/);
+  assert.match(w[1].description, /neither humanOnly nor hookOnly: let the schedule run an operation that acts as a carrier without grant/);
 });

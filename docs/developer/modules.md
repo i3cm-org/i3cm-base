@@ -648,9 +648,10 @@ export const filters: Record<string, FilterDef> = {
   starts it, it runs in the order that fires the hook, and it cannot be `humanOnly`. An operation
   a hook or schedule runs without `hookOnly` is still warned about, since a request can start it:
   mark it `hookOnly` when only hooks run it, or give requests a separate operation marked
-  `humanOnly`. Operations that create assignments, memberships, tokens
-  or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
-  bundled modules have no such operation today); this includes the operations that make agent
+  `humanOnly`. A schedule cannot run either kind, so let it run an operation that acts as a
+  carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
+  or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
+  (`base` and the bundled modules have no such operation today); this includes the operations that make agent
   accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
   assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
