@@ -91,7 +91,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "only the agent account's sponsor gets a code or switches it on again; ask that person, or pass the account to another sponsor first",
     ),
     ("agent.token_required", "ask with a token that was not made in a browser session, not with the device cookie"),
-    ("agent.module_limit", "a person sponsors at most 20 agent accounts of one module; delete one you no longer use"),
+    (
+        "agent.module_limit",
+        "a person sponsors at most 20 agent accounts of one module, switched-off ones included; delete one you no longer use",
+    ),
     (
         "agent.deactivated_outside",
         "the account was switched off outside the module; a tenant administrator switches it on again while its sponsor is active",
