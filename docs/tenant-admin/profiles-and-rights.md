@@ -206,7 +206,12 @@ headers); that needs a right on mails.
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
-  where a module did not declare `@inheritsRights` before.
+  where a module did not declare `@inheritsRights` before. The rights pass to the part's type that
+  declares the part reference (and to its supertypes and subtypes), not to further types the same
+  object carries: when an object is a part through a facet (a type attached to it), the whole's
+  rights reach the facet's data, not the data of the object's other types. Those need rights on
+  their types; a right in a room of the whole reaches them, since parts lie in every room of
+  their whole.
 - Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
   with the types that imply them).
 

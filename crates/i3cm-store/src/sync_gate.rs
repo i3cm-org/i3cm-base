@@ -1044,15 +1044,15 @@ impl Store {
         self.sync_queued(tenant, true, true).await
     }
 
-    /// What a sync reported beyond its changes (frozen objects its hooks left out, parts whose
-    /// whole's rights now reach them), kept with the tenant's record for the running catalog so
+    /// What a sync reported beyond its changes (frozen objects its hooks left out, objects missing
+    /// what one of their types requires, parts whose whole's rights now reach them), kept with the tenant's record for the running catalog so
     /// that `upgrade-012` names it after the start synced the tenant. A sync that reported
-    /// neither leaves the kept report as it was. A failure to keep it is logged, the sync stays.
+    /// none of them leaves the kept report as it was. A failure to keep it is logged, the sync stays.
     async fn keep_sync_report(&self, tenant: Uuid, s: &ModuleSync) {
-        if s.frozen_skipped.is_empty() && s.parts_widened.is_empty() {
+        if s.frozen_skipped.is_empty() && s.requires_unmet.is_empty() && s.parts_widened.is_empty() {
             return;
         }
-        let report = serde_json::json!({"frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "at": Utc::now().to_rfc3339()});
+        let report = serde_json::json!({"frozenSkipped": s.frozen_skipped, "requiresUnmet": s.requires_unmet, "partsWidened": s.parts_widened, "at": Utc::now().to_rfc3339()});
         let res = async {
             let c = self.client().await?;
             c.execute("UPDATE tenant_sync SET report=$3 WHERE tenant_id=$1 AND catalog=$2", &[&tenant, &self.gate.catalog, &report])
@@ -1062,7 +1062,7 @@ impl Store {
         }
         .await;
         if let Err(e) = res {
-            tracing::warn!(%tenant, error = %e.description, "the report of a module sync (frozenSkipped, partsWidened) could not be kept");
+            tracing::warn!(%tenant, error = %e.description, "the report of a module sync (frozenSkipped, requiresUnmet, partsWidened) could not be kept");
         }
     }
 

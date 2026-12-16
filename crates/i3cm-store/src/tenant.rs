@@ -656,6 +656,10 @@ pub struct Activation {
     /// its types) and operations of the module's `activate` hooks.
     #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub frozen_skipped: std::collections::BTreeMap<String, u64>,
+    /// Per type of the module with `@requires`: live objects that carry it without what it
+    /// requires after the activation (see [`ModuleSync::requires_unmet`]).
+    #[serde(rename = "requiresUnmet", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub requires_unmet: std::collections::BTreeMap<String, u64>,
     /// A dry run: everything was checked and computed, nothing was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
@@ -933,6 +937,13 @@ impl Store {
                 for (t, n) in sess.frozen_skipped() {
                     *frozen_skipped.entry(t.clone()).or_default() += n;
                 }
+                let requires_unmet = match requires_unmet(sess.client(), &self.model, tenant, name).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        sess.abort().await;
+                        return Err(e);
+                    }
+                };
                 sess.finish(self, &mut gctx, !dry_run).await?;
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
@@ -961,7 +972,19 @@ impl Store {
                             .push(format!("{}: no deployment was requested for the drone forms of {name}: {}", e.error_id, e.description)),
                     }
                 }
-                Ok(Activation { module: name.into(), txn, rooms, profiles, carriers, rights, imprinted, frozen_skipped, dry_run, warnings })
+                Ok(Activation {
+                    module: name.into(),
+                    txn,
+                    rooms,
+                    profiles,
+                    carriers,
+                    rights,
+                    imprinted,
+                    frozen_skipped,
+                    requires_unmet,
+                    dry_run,
+                    warnings,
+                })
             }
             Err(e) => {
                 sess.abort().await;
@@ -1133,6 +1156,52 @@ fn profile_rows(
 }
 
 /// Write a profile that does not exist yet: the profile, its rights and includes.
+/// Per type of `module` with `@requires`: the live objects that carry it without what it
+/// requires (`requiresUnmet`). An order checks `@requires` only where it changes an object's
+/// types, so objects older than a requirement keep their types until the module's upgrade (or a
+/// later order) attaches the host; frozen objects keep them for good.
+pub(crate) async fn requires_unmet<C: tokio_postgres::GenericClient>(
+    c: &C,
+    model: &Model,
+    tenant: Uuid,
+    module: &str,
+) -> Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    for t in model.catalog.types.iter().filter(|t| Model::module_of(&t.name) == module && !t.requires.types.is_empty()) {
+        // one set of acceptable type names per required type (the type or one of its subtypes)
+        let need: Vec<Vec<String>> = t.requires.types.iter().map(|x| model.subtypes_closure(x)).collect();
+        let lacks = |i: usize| {
+            format!(
+                "NOT EXISTS (SELECT 1 FROM object_type x WHERE x.tenant_id=$1 AND x.object_id=ot.object_id AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.type_name = ANY(${}))",
+                i + 3
+            )
+        };
+        let cond = match t.requires.mode {
+            // every acceptable name of every required type in one list: missing all of them
+            i3cm_core::catalog::RequireMode::Any => lacks(0),
+            i3cm_core::catalog::RequireMode::All => (0..need.len()).map(lacks).collect::<Vec<_>>().join(" OR "),
+        };
+        let lists: Vec<Vec<String>> = match t.requires.mode {
+            i3cm_core::catalog::RequireMode::Any => vec![need.concat()],
+            i3cm_core::catalog::RequireMode::All => need,
+        };
+        let sql = format!(
+            "SELECT count(DISTINCT ot.object_id) FROM object_type ot \
+             JOIN object_state st ON st.tenant_id=ot.tenant_id AND st.object_id=ot.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+             WHERE ot.tenant_id=$1 AND ot.type_name=$2 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL AND ({cond})"
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&tenant, &t.name];
+        for l in &lists {
+            params.push(l);
+        }
+        let n: i64 = c.query_one(&sql, &params).await.map_err(db)?.get(0);
+        if n > 0 {
+            out.insert(t.name.clone(), n as u64);
+        }
+    }
+    Ok(out)
+}
+
 async fn write_profile<C: tokio_postgres::GenericClient>(
     c: &C,
     tenant: Uuid,
@@ -1331,6 +1400,12 @@ pub struct ModuleSync {
     /// frozen (frozen objects keep their data; new required attributes do not reach them).
     #[serde(rename = "frozenSkipped", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub frozen_skipped: std::collections::BTreeMap<String, u64>,
+    /// Per type with `@requires` of a synced module: live objects that still carry it without
+    /// what it requires once the module's hooks ran (objects from before the requirement that
+    /// the upgrade did not reach, frozen ones among them). Orders on them go on; an order that
+    /// changes their types must meet the requirement.
+    #[serde(rename = "requiresUnmet", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub requires_unmet: std::collections::BTreeMap<String, u64>,
     /// Parts whose whole's rights now reach them (`@partOf` without `@inheritsRights`), per
     /// module that reached a new version in the tenant (not at its first activation):
     /// `{"part", "end", "whole", "reference"}` each.
@@ -1817,10 +1892,18 @@ impl Store {
                 let mut sess = sess?;
                 sess.mark_wrote();
                 let skipped = sess.frozen_skipped().clone();
+                let unmet = match requires_unmet(sess.client(), &self.model, tenant, &name).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        sess.abort().await;
+                        return Err(e);
+                    }
+                };
                 sess.finish(self, &mut gctx, true).await?;
                 for (t, n) in skipped {
                     *out.frozen_skipped.entry(t).or_default() += n;
                 }
+                out.requires_unmet.extend(unmet);
                 out.parts_widened.extend(widened);
                 out.changes.extend(changes);
                 // searchable attributes, display names or imprinted types may have changed

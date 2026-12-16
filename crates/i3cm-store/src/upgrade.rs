@@ -11,7 +11,7 @@
 //! * [`Store::upgrade_apply`] completes what the start leaves out, each step idempotent and per
 //!   tenant in a transaction of its own: the `seq` of transactions written before it was
 //!   counted, the history index `object_change` for old versions, and the module sync of tenants
-//!   not yet synced for the running catalog (its `frozenSkipped` and `partsWidened` kept), and
+//!   not yet synced for the running catalog (its `frozenSkipped`, `requiresUnmet` and `partsWidened` kept), and
 //!   the move of the generators the start makes, for tenants it left (the same code);
 //! * [`Store::upgrade_finish`] removes what one release kept: the renamed tables (by exact
 //!   name, and the generator tables renamed with a time stamp by a strict pattern), the former
@@ -747,6 +747,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             widened.extend(crate::tenant::parts_widened_of(model, Some(&m)));
         }
         let mut frozen = Map::new();
+        let mut unmet = Map::new();
         if let Some(k) = &kept {
             for p in k.get("partsWidened").and_then(Value::as_array).into_iter().flatten() {
                 if !widened.contains(p) {
@@ -755,6 +756,9 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             }
             if let Some(f) = k.get("frozenSkipped").and_then(Value::as_object) {
                 frozen = f.clone();
+            }
+            if let Some(f) = k.get("requiresUnmet").and_then(Value::as_object) {
+                unmet = f.clone();
             }
         }
         let state = if !outstanding.is_empty() {
@@ -781,6 +785,7 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
             "sync": {"state": sync_state, "syncedAt": synced_at, "held": held},
             "partsWidened": widened,
             "frozenSkipped": frozen,
+            "requiresUnmet": unmet,
             "dropped": dropped,
             "seconds": t0.elapsed().as_secs_f64(),
         }));
@@ -879,6 +884,10 @@ pub fn summary(r: &Value) -> String {
         let f: u64 = t["frozenSkipped"].as_object().map(|m| m.values().filter_map(Value::as_u64).sum()).unwrap_or(0);
         if f > 0 {
             bits.push(format!("{f} write(s) to frozen objects skipped"));
+        }
+        let r: u64 = t["requiresUnmet"].as_object().map(|m| m.values().filter_map(Value::as_u64).sum()).unwrap_or(0);
+        if r > 0 {
+            bits.push(format!("{r} object(s) missing a required type"));
         }
         let u: i64 = t["unmoved"].as_object().map(|m| m.values().filter_map(Value::as_i64).sum()).unwrap_or(0);
         if u > 0 {
@@ -1124,7 +1133,7 @@ impl Store {
                 match self.sync_modules(id).await {
                     Ok(s) => {
                         sync_failed = !s.failed.is_empty();
-                        json!({"ran": true, "failed": s.failed, "frozenSkipped": s.frozen_skipped, "partsWidened": s.parts_widened, "changes": s.changes.len()})
+                        json!({"ran": true, "failed": s.failed, "frozenSkipped": s.frozen_skipped, "requiresUnmet": s.requires_unmet, "partsWidened": s.parts_widened, "changes": s.changes.len()})
                     }
                     Err(e) => {
                         sync_failed = true;
