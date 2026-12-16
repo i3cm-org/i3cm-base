@@ -1133,16 +1133,71 @@ test("icons: a missing file, script, handlers, outside references and foreign fi
   assert.deepEqual(one('<use href="&#x23;x"/><title>A &amp; B</title>'), []);
   assert.deepEqual(one('<rect fill="&nbsp;" width="1" height="1"/>'), [["error", "icon.element"]]);
   assert.deepEqual(checkSvg('<svg xmlns="http://www.w3.org/1999/xhtml"/>').map((i) => i.error_id), ["icon.external"]);
-  assert.deepEqual(one('<rect fill="#ff0000" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  // free colours are a hint, named colours (icon-colors.json) none, unknown names a warning
+  assert.deepEqual(one('<rect fill="#ff0000" width="1" height="1"/>'), [["info", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="rgb(255, 0, 0)" stroke="hsl(0 100% 50%)" width="1" height="1"/>'), [["info", "icon.color"], ["info", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="red" width="1" height="1"/>'), [["info", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="var(--i3cm-scheme-03)" stroke="var(--i3cm-scheme-23, currentColor)" width="1" height="1"/>'), []);
+  assert.deepEqual(one('<rect fill="var(--i3cm-scheme-03, #3498db)" width="1" height="1"/>'), [["info", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="var(--i3cm-scheme-24)" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="var(--i3cm-shceme-03, red)" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="var(--other)" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="12" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="oklch(0.7 0.1 200)" width="1" height="1"/>'), [["error", "icon.external"]]);
+  // a style declares named colours with their defaults, in :root rules only
+  const multi = '<style>\n  :root { --i3cm-scheme-03: #3498db; --i3cm-scheme-04: rgba(46 204 113 / 80%); }\n</style><path d="M0 0" fill="var(--i3cm-scheme-03)" stroke="var(--i3cm-scheme-04)"/>';
+  assert.deepEqual(one(multi), []);
+  assert.deepEqual(one('<style/><style></style><style>:root{}</style>'), []);
+  assert.deepEqual(one('<style>:root{--i3cm-scheme-3:red}</style>'), [["warning", "icon.color"]]);
+  for (const bad of [
+    ":root{--i3cm-a:url(https://example.org/x)}",
+    "@import url(https://example.org/x.css);",
+    ":root{--i3cm-scheme-00:red}@import 'x.css';",
+    "path{fill:red}",
+    ":root,path{--i3cm-scheme-00:red}",
+    ":root path{--i3cm-scheme-00:red}",
+    ":root{fill:red}",
+    ":root{--other:red}",
+    ":root{--i3cm-scheme-00:r\\65 d}",
+    ":root{--i3cm-scheme-00:red}/* x */",
+    ":root{--i3cm-scheme-00:expression(alert(1))}",
+    ":root{--i3cm-scheme-00:rgb(1,2,url(x))}",
+    ":root{--i3cm-scheme-00:red !important}",
+    ":root{--i3cm-scheme-00:#12}",
+    ":root{--i3cm-scheme-00:red",
+    ":root{--i3cm-scheme-00:&#114;ed}",
+    ":root{--i3cm-scheme-00:red}<!-- x -->",
+    "<g/>",
+  ]) assert.deepEqual(one(`<style>${bad}</style>`).map((i) => i[1]).slice(0, 1), ["icon.style"], bad);
+  assert.deepEqual(one('<style><![CDATA[:root{--i3cm-scheme-00:red}]]></style>').map((i) => i[1]).slice(0, 1), ["icon.style"]);
+  assert.deepEqual(one('<style media="print">:root{}</style>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<defs><style>:root{--i3cm-scheme-00:red}</style ></defs><style>:root{--i3cm-scheme-01:blue}</style>'), []);
+  assert.deepEqual(one('<STYLE>:root{}</STYLE>')[0], ["error", "icon.element"]);
+  // a CSS escape would hide a url(; an encoding other than UTF-8 would be read differently
+  for (const v of ["\\75rl(https://example.org/x)", "var(--i3cm-scheme-00, u\\72l(//example.org/x))", "&#92;75rl(https://example.org/x)"])
+    assert.deepEqual(one(`<rect fill="${v}" clip-path="${v}" width="1" height="1"/>`), [["error", "icon.external"], ["error", "icon.external"]], v);
+  assert.deepEqual(checkSvg('<?xml version="1.0" encoding="ibm037"?><svg/>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<?xml version="1.0" encoding="utf-8"?><svg/>'), []);
+  assert.deepEqual(checkSvg("<?xml version='1.0' encoding = 'UTF-8' standalone=\"no\"?><svg/>"), []);
+  for (const d of ['<?xml version="1.0" encoding=ibm037?>', `<?xml version="1.0 encoding='utf-8'" encoding="ibm037"?>`, '<?XML version="1.0"?>'])
+    assert.deepEqual(checkSvg(`${d}<svg/>`).map((i) => i.error_id), ["icon.element"], d);
+  // only functions of references, colours and transforms: image-set() and src() could load a URL
+  for (const v of ["image-set('https://example.org/a.png' 1x)", "-webkit-image-set(&quot;https://example.org/a&quot;)", "src('https://example.org/a')"])
+    assert.deepEqual(one(`<rect mask="${v}" width="1" height="1"/>`), [["error", "icon.external"]], v);
+  assert.deepEqual(one('<g transform="translate(1 2) rotate(45) skewX(3)"><rect fill="url( #g)" mask="url(#m)" width="1" height="1"/></g>'), []);
+  assert.deepEqual(one('<use href="&#xa0;#x"/>'), [["error", "icon.external"]]);
+  assert.deepEqual(one('<path style="fill:var(--i3cm-scheme-00)" d="M0 0"/>'), [["error", "icon.attribute"]]);
   assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
   assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);
   assert.deepEqual(checkSvg('<html><svg/></html>').map((i) => i.error_id), ["icon.element"]);
   assert.deepEqual(checkSvg('<svg><g></svg>').map((i) => i.error_id), ["icon.element"]);
   assert.deepEqual(checkSvg(`<svg>${"<!-- x -->".repeat(4000)}</svg>`).map((i) => i.error_id), ["icon.too_large"]);
   assert.deepEqual(checkSvg('<?xml version="1.0"?>\n<!-- icon -->\n<svg xmlns="http://www.w3.org/2000/svg"><title>A</title></svg>'), []);
-  // in check mode a colour is a warning, the build goes on
-  const warned = issuesOf(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<rect fill="red" width="1" height="1"/>') } }));
+  // in check mode an unknown colour name is a warning, a free colour a hint; the build goes on
+  const warned = issuesOf(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<rect fill="var(--i3cm-nope)" width="1" height="1"/>') } }));
   assert.deepEqual(warned.map((i) => [i.severity, i.error_id]), [["warning", "icon.color"]]);
+  const hinted = issuesOf(dvTypes({ files: { "modules/m/ui/icons/a.svg": SVG('<rect fill="red" width="1" height="1"/>') } }));
+  assert.deepEqual(hinted.map((i) => [i.severity, i.error_id]), [["info", "icon.color"]]);
 });
 
 test("default views against the build: iconRule, views, texts and weight are checked", () => {

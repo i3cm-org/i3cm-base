@@ -1,0 +1,31 @@
+{
+  "$comment": "Named colours of module icons: an icon declares --i3cm-<name> in a :root block of a <style> element and uses it as var(--i3cm-<name>); the frame replaces the values with those of the chosen colour scheme. PROVISIONAL: the final list (with role names) is still to be decided.",
+  "provisional": true,
+  "prefix": "--i3cm-",
+  "names": [
+    "scheme-00",
+    "scheme-01",
+    "scheme-02",
+    "scheme-03",
+    "scheme-04",
+    "scheme-05",
+    "scheme-06",
+    "scheme-07",
+    "scheme-08",
+    "scheme-09",
+    "scheme-10",
+    "scheme-11",
+    "scheme-12",
+    "scheme-13",
+    "scheme-14",
+    "scheme-15",
+    "scheme-16",
+    "scheme-17",
+    "scheme-18",
+    "scheme-19",
+    "scheme-20",
+    "scheme-21",
+    "scheme-22",
+    "scheme-23"
+  ]
+}

@@ -200,7 +200,16 @@ A module may bring its own web components and further code for the browser:
   takes the page's colour as `currentColor` would (an `<img>` would draw it black), for example a
   `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
   `url(<icon>) center / contain no-repeat`. The frame's search hits show icons this way; its tree
-  and lists do not use the default views yet.
+  and lists do not use the default views yet. A mask shows only the shape: an icon in several
+  colours declares **named colours** in a `style` element (`:root { --i3cm-scheme-03: #3498db; }`,
+  used as `fill="var(--i3cm-scheme-03)"`; [types.md](types.md#default-views) has the form and the
+  list file `tools/typecat/icon-colors.json`). To show its colours, read the SVG text, replace the
+  values of those declarations in its `:root` rules with the scheme's (only values in the same
+  colour grammar, so that a value cannot end the rule) and show the result as an image (`<img>` of
+  a `blob:` URL of type `image/svg+xml`). Do not insert the SVG into the page: its `:root` rule
+  would set the properties of the whole page. Without replacement the image shows the icon's
+  defaults; in an image `currentColor` is black. The frame shows all icons as masks for now and
+  does not offer the scheme's values yet.
 * **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
   plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
   `state` (`null` without one). Show the fields as text below the description, in the order

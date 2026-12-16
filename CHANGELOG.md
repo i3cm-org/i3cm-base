@@ -13,6 +13,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cannot be read, the frame does not start and names the failing request. A call waiting to be
   repeated after a 503 is not sent again once the session has ended, and the pasted token is
   cleared from the sign-in field with the session.
+- **Named colours in icons:** an icon may be multi-coloured with named colours meant to follow
+  the colour scheme: it declares `--i3cm-<name>` with defaults in a `style` element
+  (`:root { --i3cm-scheme-03: #3498db; }`) and uses them as `fill="var(--i3cm-scheme-03)"`; a
+  frame that shows colours replaces the values with the scheme's. The frame does not show the
+  colours yet; it still draws icons as masks. The names are in `tools/typecat/icon-colors.json`
+  (provisional: `scheme-00` to `scheme-23`, role names follow). `style` is accepted only as
+  `:root` rules of `--i3cm-` declarations with plain colour values; anything else (`url(`,
+  `@import`, other selectors, comments, backslashes) is the error `icon.style` in `typecat`, and
+  the server answers 404 for such an icon. `icon.color` is now a warning only for names not in
+  the list and values outside the accepted forms; a free colour is reported with severity `info`.
+  Icons with a backslash in an attribute value (a CSS escape could hide a `url(`), a function in
+  an attribute other than `url`, `var`, colours and transforms (such as `image-set()`), or an XML
+  declaration of another encoding than UTF-8 are now refused.
 
 ## 0.12.6 (2026-12-16)
 
