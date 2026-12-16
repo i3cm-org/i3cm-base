@@ -1421,7 +1421,7 @@ fn an_agent_account_of_a_module_never_grants() {
 /// revokes and hands out nothing of the first module's accounts, and assigns them nothing outside
 /// its own rooms (the case it may make is covered by
 /// `a_module_gives_another_modules_agent_a_profile_of_its_own`). A person sponsors at most 20
-/// agent accounts of one module.
+/// agent accounts of one module: switched-off ones count, deleted ones not.
 #[test]
 fn only_the_persons_own_request_makes_agent_accounts() {
     rt().block_on(async {
@@ -1480,6 +1480,32 @@ fn only_the_persons_own_request_makes_agent_accounts() {
         }
         let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
         refused_with(code, &v, 409, "agent.module_limit");
+        // a switched-off account still counts: it can come back
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "switch", "account": a, "active": false})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        refused_with(code, &v, 409, "agent.module_limit");
+        // a deleted one does not: the module deletes it through its carrier, which holds delete on
+        // agent accounts in its room
+        let (code, v) = crew(&e, &pt, "orderAsSystem", json!({"order": [{"op": "delete", "id": a}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let gone: bool = e
+            .sql_one("SELECT deleted_at IS NOT NULL FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &a])
+            .await;
+        assert!(gone, "the account is deleted");
+        // and is no account of the module any more
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "info", "account": a})).await;
+        refused_with(code, &v, 404, "agent.not_found");
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        assert_eq!(code, 200, "{v}");
+        let b = uuid_at(&v, "account");
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        refused_with(code, &v, 409, "agent.module_limit");
+        // an administrator deletes one too
+        let (code, v) = e.admin("DELETE", &format!("/v1/objects/{b}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = crew(&e, &pt, "agent", create.clone()).await;
+        assert_eq!(code, 200, "{v}");
     });
 }
 

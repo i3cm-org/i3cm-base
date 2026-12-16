@@ -46,6 +46,8 @@
   header .title { font-weight: var(--fontWeightSemibold); font-size: var(--fontSizeBase400); }
   header .spacer { flex: 1; }
   #pages { display: flex; flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; }
+  /* the buttons keep their width: what does not fit goes into "More" (a shrinking button would overlap the next) */
+  #pages > * { flex: none; }
   #more .menu { left: 0; right: auto; }
   .page-gone:not(:empty), .page-notice:not(:empty) { margin-bottom: 12px; }
   header .user { opacity: .9; cursor: pointer; list-style: none; padding: 4px 8px; border-radius: var(--borderRadiusMedium); }
