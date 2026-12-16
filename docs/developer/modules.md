@@ -808,10 +808,13 @@ person who asks, with the functions of 0.11.0 above
 * **Who asks:** the account that started the request, when it is an active person (not an agent
   or a drone) and asks with a token that was not made in a browser session: the device cookie, or
   a token made through it, answers `agent.token_required` (403), since page code of a module could
-  send it. Only the operation the request started and calls into the same module (also through
-  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
-  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
-  `activate-account` answer `agent.not_requested` (409).
+  send it. The person runs such an operation with `i3cm op <module> <operation> [--param
+  KEY=VALUE]…` or another client with a token of their own; the module's page can tell the
+  person to ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started
+  and calls into the same module (also through `impersonate`) know the person; hooks, schedules,
+  generators, view providers and calls from other modules do not, and there
+  `create-agent-account`, `issue-redeem-code` and `activate-account` answer
+  `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
   whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
@@ -1033,7 +1036,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
   only from the pane routes: the operation route and everything else answer
   `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
-  is printed as such by `i3cm showpane`.
+  is printed as such by `i3cm showpane`. Other operations run from the command line with
+  `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
   queue). The kernel writes every input word for word into the audit trail, in the operation's own
   order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
