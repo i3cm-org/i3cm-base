@@ -313,6 +313,10 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8], au
             }
             None => (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false),
         },
+        ("DELETE", ["upload", _, "sessions", id]) => {
+            let released = s.sessions.remove(*id).is_some();
+            (200, format!(r#"{{"id":"{id}","released":{released}}}"#), false)
+        }
         ("POST", ["upload", _, "sessions", id, "complete"]) => {
             let Some(u) = s.sessions.get(*id) else { return (404, r#"{"error_id":"upload.session_not_found"}"#.into(), false) };
             let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();

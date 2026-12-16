@@ -552,20 +552,26 @@ impl Store {
         }
         let _slot = self.take_slot(tok, false).await?;
         let (tmp, sha, size) = fs.write_upload(body, MAX_UPLOAD_PART).await?;
+        let conflict = |old_size: u64| {
+            BaseError::conflict("upload.part_conflict", "this part was received before with other bytes")
+                .with("part", n.to_string())
+                .with("size", old_size.to_string())
+        };
         let res = async {
+            // a kept part never changes until its session goes: it is compared before any lock is
+            // taken, so hashing it holds up no other upload of the tenant
+            if let Some((old_sha, old_size)) = fs.session_part_sha256(s, n).await? {
+                return if old_sha == sha && old_size == size { Ok(()) } else { Err(conflict(old_size)) };
+            }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
             self.token_alive(&*tx, tok.tenant, tok.account).await?;
             Self::lock_staging(&*tx, tok.tenant).await?;
             let (issued_by, bytes) = Self::session_row(&*tx, tok, s, true).await?;
-            // the session row is held: a kept part is not written meanwhile
+            // the session row is held: no part is kept meanwhile; one kept since the look above
+            // (two requests for the same part at once) is compared here
             if let Some((old_sha, old_size)) = fs.session_part_sha256(s, n).await? {
-                if old_sha == sha && old_size == size {
-                    return Ok(());
-                }
-                return Err(BaseError::conflict("upload.part_conflict", "this part was received before with other bytes")
-                    .with("part", n.to_string())
-                    .with("size", old_size.to_string()));
+                return if old_sha == sha && old_size == size { Ok(()) } else { Err(conflict(old_size)) };
             }
             let total = bytes as u64 + size;
             if total > MAX_UPLOAD_SIZE {
@@ -576,7 +582,11 @@ impl Store {
             self.check_staging(&*tx, tok.tenant, issued_by, size).await?;
             tx.execute("UPDATE upload_session SET bytes=$2 WHERE id=$1", &[&s, &(total as i64)]).await.map_err(db)?;
             fs.keep_session_part(s, n, &tmp)?;
-            tx.commit().await.map_err(db)?;
+            if let Err(e) = tx.commit().await {
+                // the bytes were not counted: the part goes, a repeat keeps it anew
+                fs.drop_session_part(s, n);
+                return Err(db(e));
+            }
             Ok(())
         }
         .await;

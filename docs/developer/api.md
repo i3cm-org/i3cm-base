@@ -611,7 +611,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
   `ticket.too_many` as infrastructure errors. It resumes a session with the missing parts. It skips a part
   only when its size fits this attempt. When a resumed session answers `upload.part_conflict` (a part
   of another size was received before) or `complete` answers `upload.checksum_mismatch` (the file
-  changed between attempts), it opens a new session and sends the whole file. `release_ticket`
+  changed between attempts), it releases that session, opens a new one and sends the whole file. `release_ticket`
   gives up a ticket it does not need.
 * The answer for content the tenant has already looks like any other: an upload tells nothing about
   what else is stored.
@@ -628,8 +628,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`; no spaces; e.g. a
-UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
+it are trimmed; no spaces inside; e.g. a UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat

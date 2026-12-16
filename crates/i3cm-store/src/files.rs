@@ -240,6 +240,11 @@ impl FileStore {
         .map_err(|e| BaseError::internal(format!("hash task: {e}")))?
     }
 
+    /// Remove a kept part of a session (its count did not commit).
+    pub fn drop_session_part(&self, session: &str, n: i32) {
+        let _ = std::fs::remove_file(self.session_dir(session).join(format!("part-{n}")));
+    }
+
     /// Remove a session with its parts.
     pub fn remove_session(&self, session: &str) {
         let _ = std::fs::remove_dir_all(self.session_dir(session));

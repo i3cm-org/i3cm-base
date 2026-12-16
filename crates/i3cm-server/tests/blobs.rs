@@ -363,6 +363,12 @@ async fn tickets_and_sessions_are_released_by_their_owner() {
     env.attach(&env.admin, f, &t2).await.unwrap();
     assert_eq!(release(&u1, &t2).await.unwrap(), json!({"released": false}), "an attached ticket");
     assert_eq!(env.admin.get_content(f).await.unwrap(), vec![2u8; 60], "its content stays");
+    // a ticket of another tenant is not found there and stays valid in its own
+    let other = env_in(&env.dir).await;
+    let foreign = other.admin.upload(b"foreign").await.unwrap();
+    assert_eq!(release(&env.admin, &foreign).await.unwrap(), json!({"released": false}));
+    let g = other.file().await;
+    other.attach(&other.admin, g, &foreign).await.expect("untouched by the other tenant");
     let e = release(&u1, "not-a-ticket").await.unwrap_err();
     assert_eq!((e.status(), e.error_id()), (Some(400), Some("request.invalid")));
     // a ticket for existing content counts in ticket.too_many until released

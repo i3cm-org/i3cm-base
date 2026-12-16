@@ -9,14 +9,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Uploads: a part is kept once:** a part of an upload session sent again with other bytes is now
   refused with 409 `upload.part_conflict`, as documented, instead of silently replacing the part
   received first (compared by SHA-256); a repeat with the same bytes still answers as the first
-  time. `i3cm-core-client` opens a new session when a resumed one answers `upload.part_conflict`.
+  time. `i3cm-core-client` releases a resumed session that answers `upload.part_conflict` (or
+  `upload.checksum_mismatch` on completion) and sends the file through a new one.
 - **Uploads: release what is not needed:** `POST /v1/tickets/release {"ticket"}` gives up a pickup
   ticket and `DELETE /upload/{tenant}/sessions/{id}` an open upload session, by the account they
   belong to only (404 `rights.denied` for another). Their bytes stop counting against
   `upload.staging_full` (and a content ticket against `ticket.too_many`) at once instead of after
   a day. A second release, or releasing a ticket an order already attached, answers
   `released: false` and touches nothing. A released ticket is `ticket.invalid`, a released session
-  `upload.session_not_found`. `i3cm-core-client` has `release_ticket`.
+  `upload.session_not_found`. `i3cm-core-client` has `release_ticket` and `release_session`.
 - **Docs and checks:** `ticket.too_many` counts only tickets for existing content
   (`content/ticket` and module code), not tickets of uploads; the API reference says so. An
   `Idempotency-Key` must be visible ASCII (`!` to `~`) as documented; a key with a space or other

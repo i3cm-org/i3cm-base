@@ -920,6 +920,9 @@ impl Client {
             Err(e @ Error::Refused { .. })
                 if resumed && (session_gone(&e) || ["upload.checksum_mismatch", "upload.part_conflict"].contains(&e.error_id())) =>
             {
+                // the abandoned session stops counting against the staging limit now (best effort:
+                // it expires within a day anyway)
+                let _ = self.release_session(&session);
                 let (session, _) = self.open_session(media_type, &meta, on_open)?;
                 let r = self.send_session(path, &session, &[], part, parts, &complete, &meta)?;
                 uploaded_of(&r.body, sha256, size)
@@ -985,6 +988,15 @@ impl Client {
         let path = format!("/v1/objects/{object}/content/ticket");
         let r = self.retrying(false, || self.req("POST", &path).send_json(json!({})))?;
         uploaded_of(&r.body, "", 0)
+    }
+
+    /// Ends an upload session this account opened and no longer needs
+    /// (`DELETE <upload url>/sessions/{id}`): its parts go and stop counting against
+    /// `upload.staging_full`. `true` when it was released, `false` when it was gone already.
+    pub fn release_session(&self, session: &str) -> Result<bool, Error> {
+        let p = format!("/sessions/{session}");
+        let r = self.with_upload_token(|t| self.with_retries(|| self.up_req("DELETE", t, &p).call()))?;
+        Ok(r.body.get("released").and_then(Value::as_bool).unwrap_or(false))
     }
 
     /// Gives up a pickup ticket this account no longer needs (`POST /v1/tickets/release`),
@@ -1643,6 +1655,7 @@ mod tests {
         assert_ne!(opened[0], first);
         assert_eq!(m.assembled(&u.ticket), data);
         assert!(m.log().iter().any(|r| r.starts_with(&format!("PUT /upload/t1/sessions/{first}/parts/1 "))));
+        assert!(m.log().iter().any(|r| r.starts_with(&format!("DELETE /upload/t1/sessions/{first} "))), "the old session is released");
     }
 
     #[test]
