@@ -8,6 +8,7 @@ use i3cm_core::Model;
 use i3cm_core::catalog::Catalog;
 use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
+use i3cm_store::redact::Redaction;
 use i3cm_store::restore::{Phase, RestoreOptions};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -74,6 +75,19 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
         .unwrap(),
     );
+    // a note with two texts, for the redaction of texts
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Note", "ns": "f", "local": "Note", "abstract": false, "extends": null,
+            "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null,
+            "textTypes": ["f:body", "f:extra"]}))
+        .unwrap(),
+    );
+    for name in ["f:body", "f:extra"] {
+        c.text_types.push(
+            serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "f:Note", "grep": true, "derived": false}))
+                .unwrap(),
+        );
+    }
     // settings of a person: the first write makes the person's own room
     c.types.push(
         serde_json::from_value(json!({"name": "f:Settings", "ns": "f", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
@@ -991,6 +1005,53 @@ async fn redactions_are_applied() {
     assert_eq!(shas, vec![second.clone(), second]);
     let logged: i64 = c.query_one("SELECT count(*) FROM purge_log WHERE tenant_id=$1 AND kind='redact'", &[&id]).await.unwrap().get(0);
     assert_eq!(logged, 1);
+}
+
+#[tokio::test]
+async fn redacted_texts_stay_redacted() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    // a note whose texts have two versions, read by the backup before the redaction
+    let w = format!("secret{}", Uuid::new_v4().simple());
+    let mut o = Order::new();
+    o.create("n", None, json!({"f:Note": {}}));
+    o.text("n", "f:body", &format!("{w} body one"));
+    o.text("n", "f:extra", &format!("{w} extra one"));
+    let n = t.admin.order(&o).await.unwrap().created["n"];
+    let mut o = Order::new();
+    o.text(n, "f:body", &format!("{w} body two"));
+    o.text(n, "f:extra", &format!("{w} extra two"));
+    t.admin.order(&o).await.unwrap();
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    fetch(&base, &token, &dir, 1000).await;
+    // the redaction: one text replaced, the other ended; the next fetch reads only the redaction
+    let r = Redaction::parse(&json!({"object": n, "reason": "r", "texts": {"f:body": "[removed]", "f:extra": null}})).unwrap();
+    src.redact(t.id, &r, false, "test").await.unwrap();
+    fetch(&base, &token, &dir, 1000).await;
+    let cdir = dir.join("changes").join(t.id.to_string());
+    let read: Vec<String> = walk(&cdir).iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    assert!(read.iter().any(|x| x.contains(&w)), "the directory holds the texts as read before the redaction");
+    assert!(read.iter().any(|x| x.contains("\"redacted\"")), "the directory holds the redaction");
+    let (dst, _) = served(&urls().1).await;
+    let new = format!("red-{}", Uuid::new_v4());
+    let r = dst.restore(&opts(&dir, &[], &[(&t.name, &new)], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let id = dst.tenant_by_name(&new).await.unwrap();
+    let c = dst.client().await.unwrap();
+    let rows: Vec<(String, String)> = c
+        .query("SELECT text_type, content FROM text_part WHERE tenant_id=$1 AND object_id=$2 ORDER BY text_type, valid_from", &[&id, &n])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(rows, vec![("f:body".to_string(), "[removed]".to_string()); 2], "{r:#}");
+    assert_eq!(
+        r["tenants"][0]["redactions"][0]["texts"],
+        json!([{"text": "f:body", "versions": 2}, {"text": "f:extra", "versions": 2}]),
+        "{r:#}"
+    );
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

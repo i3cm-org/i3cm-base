@@ -57,6 +57,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `purge_log` names it (new column `txn`).
 - **Build:** the workspace is formatted with rustfmt (`rustfmt.toml`: width 140) and clippy-clean;
   CI checks both again (`cargo fmt --check`, `cargo clippy -- -D warnings`). No behaviour change.
+- **Fixed: a restore no longer brings back redacted texts.** A restore re-applied the values a
+  redaction replaced (`summary.values`) but not its texts (`summary.texts`), so a text redacted
+  after the backup read its rows came back in the restored tenant. Now each text gets its
+  replacement in every version opened before the redaction, and a text the redaction ended
+  (`null`) is gone from those versions. The restore's answer lists per redaction the texts and how
+  many versions each touched (`texts`).
 
 ### Upgrade notes
 
