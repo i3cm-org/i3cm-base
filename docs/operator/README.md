@@ -745,6 +745,9 @@ JSON on stdout and a short summary on stderr.
       sync reported them;
     * `frozenSkipped`: writes of `upgrade` hooks to frozen objects that were left out, as the last
       sync reported them;
+    * `requiresUnmet`: per type with `@requires` or `@requiresAll`, objects that carry it without what it requires
+      (older than the requirement and not reached by the module's upgrade, frozen ones among
+      them), as the last sync reported them;
     * `dropped` (below), and the `seconds` the check took for the tenant;
   * `partsWidened` for the whole catalog;
   * `oldTables`: tables kept for one release, with their rows. `token_moved`,

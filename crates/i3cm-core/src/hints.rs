@@ -264,7 +264,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
-    ("operation.grants_without_human", "mark the operation humanOnly: true, or let its carrier go without a profile that carries grant"),
+    (
+        "operation.grants_without_human",
+        "mark the operation humanOnly: true (hookOnly: true when only hooks run it), or let its carrier go without a profile that carries grant",
+    ),
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
@@ -377,6 +380,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.requires", "install or activate the modules the package requires first"),
     ("install.active", "an active module cannot be taken back yet"),
     ("install.mandatory", "a mandatory module stays in every tenant"),
+    (
+        "install.supertype_changed",
+        "keep the supertypes (extends) of a type that has objects; for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
+    ),
     (
         "install.rate",
         "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",
