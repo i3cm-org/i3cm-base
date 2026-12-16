@@ -11,7 +11,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   content row, the path of the replacement's bytes (compare them with
   `row.summary.values.content.sha256`); a redaction of attributes or texts alone carries none. A
   reader that checks every `download` against `row.sha256` takes the hash from the summary for
-  these lines. The developer documentation no longer says that redactions are not written to the
+  these lines, and expects a mismatch for a line of an object whose content a later redaction
+  replaced. The developer documentation no longer says that redactions are not written to the
   backup and describes the line in full.
 - **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
   `work` pages in the header, `self` pages in the person menu, the administration levels under a

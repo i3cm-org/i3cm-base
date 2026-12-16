@@ -943,7 +943,9 @@ else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
   write the removed value or the person's name into it.
 * Backups taken before the redaction (database dump and file copies) keep the old values and
   files; restoring one undoes the redaction together with its log entry. Keep the redaction file
-  and the answer outside the instance, and redact again after such a restore.
+  and the answer outside the instance, and redact again after such a restore. The directory of a
+  backup reader keeps the lines and files it fetched before the redaction until you remove them
+  there; the redaction reaches it as a `redacted` line, which a restore applies.
 * Not reached: old row versions in the database until vacuum (run `VACUUM` on the changed tables;
   WAL archives and replicas follow their own retention), the server's log output, earlier audit
   lines, other objects holding the same value or file (`blobShared: true` names that case), what

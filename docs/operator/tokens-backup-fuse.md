@@ -50,7 +50,8 @@ Keep each redaction file outside the instance and redact again after a restore, 
 that hold redacted values expire by your retention. An application backup (a backup reader) that
 runs on receives the redaction as a `redacted` line with the replacements, and for a replaced
 content a link to the replacement's bytes; a restore from it applies the redaction
-([api.md](../developer/api.md#the-rows-of-changes)).
+([api.md](../developer/api.md#the-rows-of-changes)). The reader's directory still holds the lines
+and files it fetched before the redaction, with the old values, until you remove them there.
 
 Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
 word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken

@@ -1337,7 +1337,9 @@ old versions and hide the values instead. Only the operator redacts, with
   word), other objects holding the same value (a module may have copied it), what modules,
   workers and drones received earlier and stored, and copies outside the instance.
 * A backup taken before the redaction holds the old values; restoring it brings them back. Keep
-  the redaction file outside the instance and redact again after such a restore.
+  the redaction file outside the instance and redact again after such a restore. This includes
+  the directory of a backup reader: the lines and files it fetched before keep the old values
+  until they are removed there.
 * Refused, with nothing written: `redact.required` (`null` for a required attribute),
   `redact.unknown_attribute` (an unknown name, or a type the object never carried),
   `redact.invalid_value` (a replacement that does not fit), `value.not_unique` and
@@ -2080,7 +2082,9 @@ continue with `after` set to that `seq`. A line without `end` belongs to one tra
     content version up to the redaction); compare them with `row.summary.values.content.sha256`. A
     redaction cannot remove a content, only replace it, so a redaction of attributes or texts
     alone carries no `download`. A restore applies the redaction; a replaced content then names its
-    replacement, and the earlier versions' bytes are no longer needed.
+    replacement, so a restore does not need the replaced bytes. The reader's own directory still
+    holds them (the files it fetched and the content lines naming their hashes) until it removes
+    them; the feed never asks it to.
 
 Examples, one per kind (shortened):
 
@@ -2101,7 +2105,9 @@ reference tables by name), then by key, `closed` before `opened`. A `content` ro
 (`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`
 (for a `redacted` line with `row.summary.values.content.sha256`). A link serves the content as it
 stands when it is fetched: after a redaction every link to the object's content, also one read
-before, serves the replacement, never the replaced bytes.
+before, serves the replacement, never the replaced bytes. So the bytes match the line's hash only
+while no later redaction replaced the content; a mismatch for an object with a later `redacted`
+line is expected, not damage: the newest redaction's hash is the one to compare with.
 Reading writes nothing.
 
 ### A restored tenant waiting for its contents
