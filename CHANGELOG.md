@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **A module gives another module's agent account a profile of its own.** A carrier of a module
+  may now assign one of that module's own profiles to an agent account another module made, when
+  the profile and what it includes carry no `grant`, the assignment lies in a room of the
+  module's own tree, and the module's operation was started by a request of the account's
+  sponsor (a token not made in a browser session; never a hook, schedule or call from another
+  module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
+  `profileGrants`, `foreignRoom` or `notSponsorRequest`; a membership, a profile of another
+  module and every other case stay `notSponsor`. The module ends such an assignment in any
+  request. The 20 accounts per sponsor and module and a change of sponsor are unchanged
+  ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
 - **Agent accounts of a module can be deleted:** deleting one (by an administrator, or by module
   code through its carrier with `delete` on `base:AgentAccount` in its room) failed with
   `object.not_found`: the kernel still took the deleted account for a module agent and tried to
@@ -27,6 +37,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `requires` names `profiles` is listed for guardians and tenant administrators also when they hold
   none of the profiles; drones and agents a person invited still need one. `may` and `tenantAdmin`
   in the same `requires` are still checked for them.
+- **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
+  [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
+  stored token, as `i3cm sendkeys` does. This is how a person starts operations that a browser
+  session may not (`agent.token_required`), such as making an agent account or its redemption
+  code; the stored token must itself not have been made in a browser session. `--param` values
+  are taken as JSON when they parse and as strings otherwise; `--json` reads the parameter object
+  from standard input (`-`) or a file, not together with `--param`. `--idempotency-key` goes as
+  the header `Idempotency-Key`. The answer goes as JSON to standard output only, never to a file
+  or a log, since an operation marked `secretResult` answers a secret. An error goes to standard
+  error with the kernel's error code, and the program exits with 2.
 - **Fixed:** `typecat check` no longer warns with `operation.grants_without_human` about an
   operation marked `hookOnly`: no account starts it and it cannot be `humanOnly`
   (`typecat.direct_only_hook`), so the warning could not be fixed. An operation a hook or schedule
