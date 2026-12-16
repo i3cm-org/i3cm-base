@@ -1077,11 +1077,13 @@ room. Rooms lie in their parent and form a tree under the root room.
 
 * `{"op": "place", "id": "<id>", "room": "<room id>"}` puts the object into one more room. It needs
   `place` in the target room for each explicit type of the object (a right on `*` covers every
-  type; a right on a supertype does not place an object of a subtype). The caller must be able to
+  type; a right on a supertype does not place an object of a subtype; a facet marked
+  `@movesWithHost` goes with its host like an implied type, a block on it still refuses). The caller must be able to
   read the object, otherwise the answer is `object.not_found`. An object created in the same order
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
-  that room for each explicit type. The last placement is never removed (`object.last_room`), and
+  that room for each explicit type (again without facets marked `@movesWithHost` whose host the
+  object carries). The last placement is never removed (`object.last_room`), and
   neither is one the object has through its whole or through a placement rule of a module
   (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
