@@ -32,6 +32,7 @@ pub mod read;
 pub mod registry;
 pub mod rights;
 pub mod purge;
+pub mod redact;
 pub mod restore;
 pub mod rules_run;
 pub mod schema;

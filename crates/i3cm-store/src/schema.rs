@@ -283,7 +283,7 @@ DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_sche
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
 -- backup: the reader finds the changes of a transaction through these indexes (objects changed,
--- objects created, purges), and the tables a module sync writes name the transaction that wrote
+-- objects created, purges and redactions), and the tables a module sync writes name the transaction that wrote
 -- their row
 CREATE INDEX IF NOT EXISTS object_change_txn ON object_change (tenant_id, txn);
 CREATE INDEX IF NOT EXISTS object_created ON object (tenant_id, created_txn);

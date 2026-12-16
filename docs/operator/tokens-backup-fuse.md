@@ -43,6 +43,12 @@ ends the room and the settings at the API but keeps their versions in the databa
 purge the account (`purge-object` on the account removes its personal room and everything that
 ever lay there), and in every backup taken before.
 
+A redaction (`i3cm-server redact`, [README.md](README.md#redacting-an-object)) replaces values in
+the database and, with `deleteBlob`, removes the replaced files; it does not reach backups taken
+before it. Restoring such a backup brings the old values back and the redaction's log entry goes.
+Keep each redaction file outside the instance and redact again after a restore, and let backups
+that hold redacted values expire by your retention.
+
 Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
 word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken
 after it. Anyone who can read backups or the database reads those inputs. A password or token

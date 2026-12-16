@@ -51,6 +51,7 @@ New records start from [the template](0000-template.md).
 | [0040](0040-modules-make-agent-accounts-for-the-person-who-asks.md) | Modules make agent accounts for the person who asks; secret answers are never kept | proposed |
 | [0041](0041-generators-and-tenant-settings-are-objects.md) | Generators, their templates and the settings of a tenant are objects; each run is a version | proposed |
 | [0042](0042-backup-reads-transactions-restore-in-two-phases.md) | Backup reads the tenant's numbered transactions; restore writes rows, then contents | proposed |
+| [0043](0043-redaction-replaces-in-place-and-always-freezes.md) | Redaction replaces values in place, in every version, and always freezes | proposed |
 | [0044](0044-upgrade-012-checks-and-completes-the-start-migration.md) | `upgrade-012` checks and completes the migration the start makes | proposed |
 
 Records 0014 to 0022 and 0024 to 0044 belong to milestone 0.12, which is in progress: what they decide is built on the
