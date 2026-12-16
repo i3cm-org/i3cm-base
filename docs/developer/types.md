@@ -17,7 +17,12 @@ export class JournalLine {
 * Optional attributes use `?`; all others are required.
 * `extends` makes a subtype. It inherits attributes, references, `@hasContent` and `@texts` along
   the chain; in the catalog a subtype shows `content: null` and only its own text types, and the
-  checker resolves content and texts through the ancestors.
+  checker resolves content and texts through the ancestors. The supertypes of a type are fixed
+  once objects carry it, in any tenant (deleted objects still kept count): an install that adds,
+  removes or changes `extends` anywhere in its chain is refused with `install.supertype_changed`.
+  The existing objects would have no row in a new supertype, so writing its attributes would
+  fail with `type.not_attached`. To give existing objects more data, declare a new type with
+  `@requires` and attach it to them in the module's `upgrade` hook.
 * `Ref<T, "end", "card">` references an object carrying type `T`; the second argument names the
   opposite end, the optional third one its cardinality (`"0..n"` by default, also `"1..n"`,
   `"0..1"`, `"1"`). Cardinality at this end follows the form: `Ref` = 1, `Ref?` = 0..1,
@@ -26,7 +31,9 @@ export class JournalLine {
   pointing to it, including those of its supertypes. A name may occur only once within a module
   and against the base; equal names from unrelated modules are allowed and told apart by
   qualification in paths (``person.`verein:memberships` ``). Names starting with `_` are reserved.
-* Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`,
+* Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`
+  (a type with `@requires`, `@requiresAll` or `@imprintsOn` is attached to objects of its host
+  types: a *facet*; see [When `@requires` is checked](#when-requires-is-checked)),
   `@brings(B)` (every object of this type is also a B), `@imprintsOn(A)` (every A is also of
   this type), `@hasContent(mediaType?)`, `@texts("name:mediaType", ...)`, `@noGrep("name", ...)` (text
   types not searched by `grep`, e.g. the OCR layer of a scan), `@noSearch("name", ...)` (text types
@@ -78,7 +85,12 @@ export class JournalLine {
   rooms of their own in addition) and are deleted with it. A part always takes the rights the
   caller has on the whole (catalog `"inheritRights": true` on every `@partOf`): `read`, `write`,
   `delete`, `freeze`, `hide`, `derive` and `history`, never `create`, `place`, `remove` or `grant`; over a
-  chain of parts up to four levels; a block on the part's type still stops it. Freezing a whole
+  chain of parts up to four levels; a block on the part's type still stops it. These rights reach
+  the part's data of the type that declares the `@partOf` reference (and of its supertypes and
+  subtypes), not of every type the part carries: when a facet `projects:Step`
+  (`@requires(tasks:Task)`) declares a `@partOf` reference `project`, rights on the project reach
+  the step's `projects:Step` data but not its `tasks:Task` data. Rights on `tasks:Task` in the rooms of the project reach that part (a part
+  lies in every room of its whole). Freezing a whole
   freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
   none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
@@ -403,6 +415,21 @@ sets it, and it never changes (`409 base.managed`). Such an account also carries
 deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
 (`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
+
+## When `@requires` is checked
+
+`@requires` and `@requiresAll` are checked on the end state of an order, for each object whose
+types the order changed: created, a type attached, a type detached. Such an object must then carry
+what each of its types requires (`409 integrity.violated` with `type.precondition`): a facet is
+not attached without its host, and the host is not detached while a facet requires it. An order
+that leaves the types of an object alone (writing attributes, linking, placing, freezing) does
+not check them. So when a new version of a module adds `@requires` to a type, its existing
+objects stay usable until the module's `upgrade` hook attaches the host; frozen objects keep
+their types as they are. The module sync and the activation report, per type, the objects that
+carry it without what it requires as `requiresUnmet` (counted after the module's hooks ran,
+frozen objects included); the next order that changes the types of such an object must attach
+the host as well (or detach the type).
+
 ## Aspects (views)
 
 An aspect describes how objects are traversed and shown (a view: objects are stored once,
@@ -491,9 +518,14 @@ mail-mailbox--mail-Mail-name = { $sender } - { $subject }
     .fallback = { $sender } - { $subject } ({ $receivedAt })
 ```
 
-At a type with `@requires(X)` (one type) or `@requiresAll(...)`, paths, filters and grouping
-rules may also use the names of the required host types: the object is guaranteed to carry them
-(e.g. at `tasks:Deadline` the attributes `due` and `status` of `tasks:Task`). Filters can shift
+At a type with `@requires(X)` (one type), `@requiresAll(...)` or `@imprintsOn(X)` (one type),
+paths, filters and grouping rules may also use the names of the required host types: the object
+carries them (e.g. at `tasks:Deadline` the attributes `due` and `status` of `tasks:Task`). An
+object older than the requirement that does not carry the host yet (see
+[When `@requires` is checked](#when-requires-is-checked)) has no value there. A name the facet
+declares itself hides the host's attribute of that name: paths, filters and grouping at the facet
+read the facet's own (`typecat check` warns `name.shadows_host`); writing is unaffected, values go
+to the type that declares them. Filters can shift
 `now()`, `today()` and date attributes by a quantity: `due <= today() + 7 days` (minutes, hours,
 days, weeks, months, years; SQL intervals). Enum values get display texts from Fluent messages
 `<ns>-<Type>-<attr>-<value>`; node details return them as `display` next to `values`.

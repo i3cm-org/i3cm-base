@@ -479,6 +479,9 @@ pub(crate) struct Exec<'a> {
     /// their cardinalities are checked on the end state.
     pub(crate) ends: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
+    /// Existing objects a type was attached to in this order: with those created and those a
+    /// type was detached from, the objects whose `@requires` the end state checks.
+    pub(crate) attached: BTreeSet<Uuid>,
     /// Rooms and wholes taken from model objects (`sameRoomsAs`, `sameWholeAs`): errors,
     /// also those of the end state, never name them.
     pub(crate) unnamed: BTreeSet<Uuid>,
@@ -2554,6 +2557,7 @@ impl Exec<'_> {
                     }
                 }
                 self.touched.insert(id);
+                self.attached.insert(id);
                 self.searched.insert(id);
             }
             Op::Detach { id, type_name } => {
@@ -3572,7 +3576,14 @@ impl Exec<'_> {
                 _ => continue, // deleted objects only matter for their neighbours
             }
             let set: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
-            for t in &set {
+            // `@requires` is checked where the order changed the object's types (created,
+            // attached, detached): an object never gains or loses a type into a set that misses
+            // what one of its types requires. An object whose types the order left alone is not
+            // held to a requirement that a newer catalog added (the module's upgrade attaches
+            // the host; frozen objects keep their types); the module sync counts them
+            // (`requiresUnmet`).
+            let retyped = self.new_objects.contains(&id) || self.attached.contains(&id) || self.detached.contains(&id);
+            for t in set.iter().filter(|_| retyped) {
                 let def = self.m.require_type(t)?;
                 let req = &def.requires;
                 if req.types.is_empty() {

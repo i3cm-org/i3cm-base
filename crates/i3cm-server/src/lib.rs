@@ -309,7 +309,7 @@ pub fn operator_router(op: Operator) -> axum::Router {
                     Err(e) => {
                         // refusals with their own error id (`<id>: <text>`) keep it
                         let msg = format!("{e:#}");
-                        let id = ["attribute.type_changed", "profile.guardian_not_allowed"]
+                        let id = ["attribute.type_changed", "install.supertype_changed", "profile.guardian_not_allowed"]
                             .into_iter()
                             .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
                             .unwrap_or("operator.install_failed");

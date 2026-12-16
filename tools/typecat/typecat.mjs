@@ -663,6 +663,7 @@ export function buildCatalog(typesDir, opts = {}) {
   }
   for (const m of modules) checkPlacements(m, types, references, issues);
   guarded(issues, null, () => checkNames(types, references, moduleOf));
+  checkShadowsHost(types, positions, issues);
   checkDefaultViews(types, modules, moduleOf, positions, issues);
   checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
@@ -1273,6 +1274,31 @@ function checkNames(types, references, moduleOf) {
       }
       seen.set(e.name, [...(seen.get(e.name) ?? []), e]);
     }
+  }
+}
+
+// A facet (a type with `@requires` or `@imprintsOn`) whose attribute has the name of an attribute
+// of a host (or a host's supertype): paths, filters and grouping at the facet read its own, the
+// host's is out of reach there. Writing is unaffected (values go to the type that declares them).
+function checkShadowsHost(types, positions, issues) {
+  if (!issues) return;
+  const byName = new Map(types.map((t) => [t.name, t]));
+  const chain = (t) => {
+    const out = [];
+    for (let cur = byName.get(t), depth = 0; cur && depth < 64; cur = byName.get(cur.extends), depth++) out.push(cur);
+    return out;
+  };
+  for (const t of types) {
+    const hosts = [...new Set([...t.requires.types, ...t.imprintsOn])];
+    if (hosts.length === 0) continue;
+    for (const a of t.attributes)
+      for (const h of hosts) {
+        const owner = chain(h).find((x) => x.attributes.some((b) => b.name === a.name));
+        if (!owner) continue;
+        issues.push({ severity: "warning", source: "typecat", error_id: "name.shadows_host",
+          description: `the attribute ${a.name} hides ${owner.name}.${a.name} of the host ${h}: paths, filters and grouping at ${t.name} read its own`,
+          params: { type: t.name, attribute: a.name, host: h, hidden: `${owner.name}.${a.name}` }, ...(positions[`type:${t.name}`] ?? {}) });
+      }
   }
 }
 

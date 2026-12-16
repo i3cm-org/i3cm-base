@@ -719,6 +719,23 @@ test("parts always take the rights of their whole; chains deeper than four level
   assert.ok(!four.some((i) => i.error_id === "partOf.too_deep"), "four levels are fine");
 });
 
+test("an attribute of a facet named like one of its host warns name.shadows_host", () => {
+  const src = `import { ns, requires, imprintsOn } from "../../lib";
+@ns("x") export class Item { status!: string; }
+@ns("x") export class Task extends Item { subject!: string; }
+@ns("x") @requires(Task) export class Step { status?: string; phase?: string; }
+@ns("x") @imprintsOn(Task) export class Mark { subject?: string; }
+@ns("x") @requires(Task) export class Clean { phase?: string; }
+`;
+  const issues = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  const hits = issues.filter((i) => i.error_id === "name.shadows_host");
+  assert.ok(hits.every((i) => i.severity === "warning"), JSON.stringify(hits));
+  assert.deepEqual(hits.map((i) => `${i.params.type}.${i.params.attribute}>${i.params.hidden}`).sort(),
+    ["x:Mark.subject>x:Task.subject", "x:Step.status>x:Item.status"], "the host's supertypes count too: " + JSON.stringify(issues));
+  assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
+});
+
 test("a part of any object takes no rights", () => {
   const src = `import { ns, partOf, AnyObject, Ref } from "../../lib";
 @ns("x") export class Note { @partOf about!: Ref<AnyObject, "notes">; }
