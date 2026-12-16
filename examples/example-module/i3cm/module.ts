@@ -90,6 +90,8 @@ export const operations: OperationDef[] = [
   { name: "uniqueProbe" },
   /** 0.10: the settings of the person who asks (`person-settings`), and what the carrier gets. */
   { name: "mySettings", impersonates: ["system"] },
+  /** 0.12: the installed modules, active or not, with their color start (`modules`). */
+  { name: "modules" },
   /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */

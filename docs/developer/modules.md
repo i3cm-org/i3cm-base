@@ -121,7 +121,8 @@ export const color = { start: 7 };
 `color.start` is the number in the color scheme the module starts at, an integer from 0
 (`color.bad_start` otherwise); without it 0. The kernel does not check it against the length of a
 scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
-module names it, `GET /v1/modules` always (`{"start": 0}` by default).
+module names it; `GET /v1/modules` and the host function `modules` (WIT 0.12.0) give it as
+`{"start": n}` when the module names it and as `null` when it does not (the default, 0).
 
 ### Placement rules
 
@@ -466,6 +467,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
+| `modules()` | the installed modules (0.12.0), as `GET /v1/modules` lists them: JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -484,24 +486,27 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.11.0` (kernel 0.12.4): it adds the functions for the agent
-accounts of a module (`create-agent-account`, `issue-redeem-code`, `deactivate-account`,
-`activate-account`, `revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`); components built
-against 0.10.0 keep running unchanged (`wit/compat/module-0.10.0.wit`). 0.11.0 changes no
-existing function; a component built against it needs kernel 0.12.4 or later (`GET /v1/version`
-lists the feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
+The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the installed modules
+with their state in the tenant and their color start; components built against 0.11.0 keep running
+unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
+against it needs kernel 0.12.7 or later (`GET /v1/version` lists the feature `module-list`).
+0.11.0 (kernel 0.12.4) added the functions for the agent accounts of a module
+(`create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
+`revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`; feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
 parameter, the fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room
 id or the path of a room of the module; an unknown path is `room.unknown`; other arts ignore it);
 `create@ns:Type` on an object that is not a room has a **changed meaning** (below). 0.9.0 (kernel
 0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
-new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.9.0`,
-`0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
-the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.10.0.wit`,
+new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.10.0`,
+`0.9.0`, `0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.11.0.wit`,
+`wit/compat/module-0.10.0.wit`,
 `wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
-`wit/compat/module-0.6.6.wit` beside 0.11.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+`wit/compat/module-0.6.6.wit` beside 0.12.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
-or the fallback room of `may`, to 0.11.0 when it makes agent accounts.
+or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
+the module list with `modules`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -1025,7 +1030,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.11.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.12.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files

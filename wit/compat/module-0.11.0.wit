@@ -1,0 +1,238 @@
+package i3cm:module@0.11.0;
+
+/// What the kernel offers module code: a handle on the open order, nothing more.
+///
+/// 0.11.0 (kernel 0.12.4) adds the agent accounts a module makes for a person:
+/// `create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
+/// `revoke-tokens`, `account-info`, `sponsor-of` and `set-sponsor`. The kernel still runs
+/// components built against 0.10 (`wit/compat/module-0.10.0.wit`), 0.9, 0.8, 0.7 and 0.6.
+///
+/// 0.10.0 (kernel 0.12.2) adds `qr`, a QR code as SVG for a text or a SEPA credit transfer, and
+/// `person-settings`, the settings of the person who made the request, for the calling module.
+/// `may` takes a third parameter, the fallback room of `create@ns:Type` asked on a model object,
+/// and that question has a changed meaning: would a create like that object succeed (see `may`).
+/// Components built against 0.9 and older keep the meaning they were built for. The kernel still
+/// runs components built against 0.9 (`wit/compat/module-0.9.0.wit`), 0.8, 0.7 and 0.6.
+///
+/// 0.9.0 (kernel 0.12) adds `search`, the full-text search with the rights of the handle. The
+/// kernel still runs components built against 0.8 (`wit/compat/module-0.8.0.wit`), 0.7 and 0.6.
+///
+/// 0.8.0 (kernel 0.12): files travel as pickup tickets (`tk_…`). `put-upload` and `run-worker`
+/// answer tickets, `upload` reads the bytes of a ticket without taking it, `content-ticket` is
+/// new, and a worker input names a `ticket`. The kernel still runs components built against 0.7
+/// (`wit/compat/module-0.7.0.wit`) and 0.6; for them the strings `put-upload` answers are tickets
+/// as well, passed on as `upload` in a `content` operation.
+///
+/// 0.7.0 (kernel 0.11.1) adds `call-data`, `run-worker` and `aspect-data`. The kernel still
+/// runs components built against 0.6 (`wit/compat/module-0.6.6.wit`); a component moves to 0.7
+/// when it needs one of the new functions.
+///
+/// 0.6.1 (kernel 0.8) is a compatible extension of 0.6.0: `get` also reports reference ends,
+/// `query` takes a filter expression with paging, `ends` is new. 0.6.2 (kernel 0.9) adds
+/// `rooms`, `content`, `text`, `upload` and `put-upload`; 0.6.3 adds `generator`, 0.6.4 adds `may`, 0.6.5 lets `order` take
+/// `expectVersions` and errors carry an optional `status`; 0.6.6 adds `room-children`. Components built
+/// against earlier 0.6 versions keep running unchanged.
+///
+/// Errors are JSON objects `{"error_id", "description", "params", "hint"?, "status"?}`; `hint`,
+/// when present, names the next step. `status` (0.6.5) is the HTTP status a module error
+/// answers with: 400, 404, 409 or 422 (default 400; kernel errors passed through keep theirs).
+interface host {
+  /// One input of `run-worker`: `name` is the input the worker reads (a role it declares:
+  /// `content`, or the name of a text such as `md`); exactly one of `object` (an object the
+  /// handle's identity may read: its content for `content`, else its text of that name) and
+  /// `ticket` (a valid ticket of the tenant, not taken, with `media-type`).
+  record worker-input { name: string, object: option<string>, ticket: option<string>, media-type: option<string> }
+
+  resource connection {
+    /// The account (identity) this handle acts as.
+    me: func() -> string;
+    /// Read one object as JSON (only what the identity may read). `references` maps each filled
+    /// reference end to the ids of its readable targets (at most 100 per end; ends with more are
+    /// listed in `referencesTruncated`, read them with `ends`).
+    get: func(id: string) -> result<string, string>;
+    /// Objects of a type, JSON. Two forms of `filter`:
+    /// - `{"where": "<filter expression of the aspects>", "after": "<id>", "limit": 100}`: objects
+    ///   matching the expression (same language as an aspect's `where`, with `now()`, `today()`,
+    ///   `%me`, date arithmetic and names of the host type), ordered by id, paged by key; answers
+    ///   `{"items": [...], "next": "<id>" | null}`;
+    /// - any other JSON object: objects whose own attributes equal the given values, at most 200,
+    ///   as a JSON array (0.6.0 form).
+    query: func(%type: string, filter: string) -> result<string, string>;
+    /// Ids of the readable objects at the named reference end of an object, in the order of the
+    /// end, from `offset`, at most `limit` (1..=500); JSON array.
+    ends: func(id: string, end: string, offset: u32, limit: u32) -> result<string, string>;
+    /// Apply operations (JSON array, same form as `POST /v1/orders` ops) immediately in the open
+    /// order; returns the created objects as a JSON object `{local name: id}`. Any error aborts
+    /// the whole order. Handles of `before` hooks may only read. Since 0.6.5 also
+    /// `{"ops": [...], "expectVersions": {"<id>": <version>}}`: a stale version aborts the whole
+    /// order with `version.changed`, as in `POST /v1/orders`.
+    order: func(ops: string) -> result<string, string>;
+    /// Call an operation of a module (`ns:op`) through the kernel, same order, same identity.
+    call: func(op: string, params: string) -> result<string, string>;
+    /// A new handle acting as a carrier of this module; only for operations marked for it.
+    impersonate: func(carrier: string) -> result<connection, string>;
+    /// The rooms of this module as JSON `{name: id}`. In `order`, `room` of `create` and `move`
+    /// may also be the name of a room of this module.
+    rooms: func() -> result<string, string>;
+    /// The content of an object (only if the identity may read it), at most 16 MiB; larger
+    /// content gives `module.content_too_large`.
+    content: func(id: string) -> result<list<u8>, string>;
+    /// A text of an object (only if the identity may read it), at most 16 MiB.
+    text: func(id: string, text-type: string) -> result<string, string>;
+    /// The bytes of a valid ticket of the tenant, at most 16 MiB; the ticket stays valid.
+    upload: func(ticket: string) -> result<list<u8>, string>;
+    /// Store bytes (at most 16 MiB) and return a ticket for them; attach it in the same order
+    /// with a `content` operation (`"ticket": ticket`). A rolled back order leaves no ticket.
+    /// The bytes count against the not yet attached bytes of the identity until attached.
+    put-upload: func(data: list<u8>) -> result<string, string>;
+    /// A new ticket for the content of object `id` (only if the identity may read it), to attach
+    /// the same content to another object (0.8.0). At most 1000 open tickets of this kind per
+    /// identity (`ticket.too_many`).
+    content-ticket: func(id: string) -> result<string, string>;
+    /// The generators of this module (time orders), in the open order. Request JSON:
+    /// - `{"action": "create", "rrule": "FREQ=WEEKLY;BYDAY=MO", "target": {"op": "ns:op", "params": {}}, "name"?: "..."}`:
+    ///   runs an operation of this module after the rule, as this handle's identity (a carrier of
+    ///   the module, or the user the code runs for); answers `{"id"}`;
+    /// - `{"action": "update", "id", "rrule"?, "target"?, "state"?: "active" | "resting"}`;
+    /// - `{"action": "remove", "id"}`; `{"action": "list"}` (JSON array).
+    /// Only this module changes its generators; tenant administrators may resume resting ones.
+    generator: func(request: string) -> result<string, string>;
+    /// May this handle's identity do `art` (`read`, `write`, `remove`, `delete`, `freeze`,
+    /// `derive` or `history`) on object
+    /// `id` now, in the open order? `read`: on at least one type of the object; `write`: on
+    /// each explicit type; `art@ns:Type` asks for one type: `read@`/`write@` also for a
+    /// supertype part the object carries (a mail is a document), `remove@`/`delete@` only for a
+    /// type of the object itself. `remove`: as a move checks it, for the object and its parts;
+    /// `delete`: as a delete needs it; `freeze`: as a freeze needs it (false if the object or a
+    /// part cannot be frozen); `derive` (write derived texts, also on a frozen object) and
+    /// `history` (read earlier versions): on at least one type. `create@ns:Type`, as an order's create and attach check
+    /// it: on a room, may an object of the type be created in it (also when the room is not
+    /// readable, as the order decides); a type that needs a host
+    /// (`@requires`, `@requiresAll`): may it be attached to this object (false if the object
+    /// does not meet the requirement or already carries the type); any other type: would a
+    /// `create` with `sameRoomsAs` and `sameWholeAs` of this object succeed (create in each room
+    /// the object lies in of its own, else in `fallback`; linking to each of the object's wholes);
+    /// `create@ns:A+ns:B` likewise for one object carrying all the types.
+    /// Rights for supertypes and brought types with
+    /// required attributes count too. Only types the identity can read count; a create right
+    /// that holds only under a condition counts as `false` (the order decides). Unknown objects
+    /// and objects the identity cannot see give `false`; `may` reveals no more than the order
+    /// would. `fallback` (a room id or the path of a room of this module, else `room.unknown`)
+    /// counts only for `create@…` on an object that is not a room; without it, such an object
+    /// that lies in no room of its own gives `false`. An order checks more than rights (park
+    /// rooms, its end state, hooks) and can still refuse.
+    /// A failed `order` or `call` aborts the whole order at its end, even when the module goes
+    /// on and returns success.
+    may: func(id: string, art: string, fallback: option<string>) -> result<bool, string>;
+    /// What lies directly in room `room` (0.6.6): `{"objects": [{"id", "types"}], "rooms":
+    /// [{"id"}], "roomsMore", "next"}`, only what the identity may read (`types`: the types it may read,
+    /// supertype parts included). Objects come in id order, at most `limit` (1 to 500, else
+    /// `value.out_of_range`) per call; pass `next` (opaque) as `cursor` for the following page ("" for
+    /// the first). A page may hold fewer objects than `limit` and still carry `next` (a call looks at
+    /// most 10 × `limit` objects). Child rooms come only under `rooms`, with the first page, at most 500;
+    /// `roomsMore` is true when there are more. A room the identity cannot read is `object.not_found`.
+    /// Lets a module clear and delete rooms it no longer needs.
+    room-children: func(room: string, limit: u32, cursor: string) -> result<string, string>;
+    /// Call a data source (0.7.0): an operation `ns:op` marked `dataSource: true` in its module,
+    /// same order, same identity, read only (as every data source runs). Any other operation is
+    /// refused with `module.not_data_source` before it runs, so a wrongly named operation can
+    /// never write.
+    call-data: func(op: string, params: string) -> result<string, string>;
+    /// Run an installed worker without tools in the open order (0.7.0), on inputs the identity
+    /// may read, with the task as JSON. Answers JSON `{"worker", "version", "verdict", "texts":
+    /// {name: text}, "files": [{"name", "mediaType", "size", "sha256", "ticket"}], "metrics",
+    /// "note", "toolVersion", "log", "logTruncated", "durationMs"}`: each file the worker wrote
+    /// comes as a ticket (`ticket`; `upload` carries the same for older components), attached in
+    /// the same order with a `content` operation like one from `put-upload`. Limits: the order's deadline (at most
+    /// 10 s), 256 MiB memory, 16 MiB of outputs, one worker at a time per order. A worker that
+    /// runs tools is refused with `worker.needs_tools`. Not on a read-only handle.
+    run-worker: func(name: string, task: string, inputs: list<worker-input>) -> result<string, string>;
+    /// The data of an aspect node as JSON (0.7.0), raw values with the rights of the view:
+    /// `{"aspect", "node", "id", "types", "attributes": {key: [values]}, "tabs": {key: [{"node",
+    /// "id", "cells": {key: [values]}}]}}`, keys as the aspect names them. What the identity
+    /// cannot read is absent. Reads on the order's connection: what the open order wrote so far
+    /// is seen.
+    aspect-data: func(aspect: string, node: string) -> result<string, string>;
+    /// Full-text search (0.9.0) over the objects the identity may read, as `GET /v1/search`.
+    /// `request` is JSON `{"q", "types": [..], "room", "where", "cfg", "limit", "after",
+    /// "prefix"}` (only `q` is needed); the answer is the JSON of `GET /v1/search` with the
+    /// marker of the next page in `next` (pass it as `after`). The index holds what was
+    /// committed: what the open order wrote is found only after its commit.
+    search: func(request: string) -> result<string, string>;
+    /// A QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of
+    /// `{"text": "...", "ecLevel"?: "L" | "M" | "Q" | "H"}` (default M, at most 2048 bytes) and
+    /// `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?,
+    /// "info"?}}`, a SEPA credit transfer as EPC069-12 version 002 describes it (level M, at most
+    /// 331 bytes of payload). Reads and writes nothing; errors `qr.bad_iban`, `qr.bad_amount`, …
+    qr: func(request: string) -> result<string, string>;
+    /// The settings of the person who made this request, for the calling module only (0.10.0):
+    /// JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers
+    /// (`id` null, `version` 0 and `values` `{}` before the person first wrote them), read on the
+    /// order's connection. Errors: `settings.not_person` when the handle's account is no person
+    /// (an agent, a drone, a carrier after `impersonate`), `settings.not_requested` when the code
+    /// does not run in a request of the person (schedules, generators), `settings.no_type` when
+    /// the module declares no settings.
+    person-settings: func() -> result<string, string>;
+    /// Agent accounts a module makes for a person (0.11.0). The functions that write need a
+    /// handle acting as a carrier of this module (after `impersonate`, else
+    /// `module.not_carrier`) that may write (`module.read_only`); a failed one aborts the whole
+    /// order, like a failed `order`, also for a bad argument and also when the code catches the
+    /// error. The reading ones (`account-info`, `sponsor-of`) never abort. `account` is always an
+    /// agent account this module made (`agent.not_found` otherwise). "The person who asks" is the
+    /// account that started the request, when it is an active person asking with a token not
+    /// made in a browser session (`agent.token_required` for the device cookie or a token made
+    /// through it); the operation the request started and what it calls of its own module (also
+    /// through `impersonate`) know it, hooks, schedules, generators, view providers and calls from
+    /// other modules do not (`agent.not_requested`). Such an account never grants: it holds no
+    /// right `grant` and never the guardian role; a profile that administers or carries `grant`,
+    /// `place`, `remove` or a block gives it nothing, also through a group, and only a carrier of
+    /// its module and its sponsor make its assignments and memberships, never of such a profile
+    /// (`grant.agent_reserved`). When its sponsor is deactivated or deleted, the kernel
+    /// deactivates it.
+    ///
+    /// A new agent account (`base:AgentAccount`, `purpose` = `name`, 1 to 100 characters,
+    /// `origin` `module:<this module>`) in `room` (a room of this module's own tree: a declared
+    /// path or id, or the id of a room below one; not a park room), without assignments; its
+    /// sponsor is the person who asks (see above). A person sponsors at most 20 agent accounts
+    /// of one module (`agent.module_limit`). Errors: `agent.bad_name`, `agent.bad_room`. Answers
+    /// the account's id.
+    create-agent-account: func(name: string, room: string) -> result<string, string>;
+    /// A redemption code for `account` (a `base:Invitation` of kind `agent`, mode `module`, 1 to
+    /// 60 minutes), only for its sponsor as the person who asks (`agent.not_sponsor`), only while
+    /// the account is active (`agent.inactive`); open codes of the account end. Answers JSON
+    /// `{"invitation", "secret", "expires"}`: the secret once, the kernel keeps only its hash.
+    /// `POST /v1/invitations/redeem` turns it into a token of 90 days. Only in an operation marked
+    /// `secretResult` (`module.secret_result_needed`), whose answer the kernel never keeps.
+    issue-redeem-code: func(account: string, ttl-minutes: u32) -> result<string, string>;
+    /// Switch `account` off: its tokens stop working. The kernel records that the module did it.
+    deactivate-account: func(account: string) -> result<_, string>;
+    /// Switch `account` on again: only in a request of its sponsor (`agent.not_sponsor`), an
+    /// active person, and only when this module switched it off (`agent.deactivated_outside`
+    /// when an administrator or the sponsor's deactivation did; only an administrator switches
+    /// such an account on, while its sponsor is active).
+    activate-account: func(account: string) -> result<_, string>;
+    /// Revoke every token and every open redemption code of `account`; answers how many tokens
+    /// were valid.
+    revoke-tokens: func(account: string) -> result<u32, string>;
+    /// The state of `account` as JSON `{"account", "active", "sponsor", "redeemedAt",
+    /// "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}` (`redeemedAt` and
+    /// `attemptsAfterUse` of its last code, `tokens` the number of valid tokens). Reads only: on
+    /// a carrier's handle, or on the handle of the caller when the caller is the account's
+    /// sponsor or holds the guardian role, also in a data source.
+    account-info: func(account: string) -> result<string, string>;
+    /// The sponsor of `account` (none: `none`), for the same handles as `account-info`.
+    sponsor-of: func(account: string) -> result<option<string>, string>;
+    /// Pass `account` to another sponsor, an active person account (`agent.bad_sponsor`); only in
+    /// an operation a person with the guardian role started with a request of their own
+    /// (`rights.denied` with reason `guardian`). Open codes of the account end; its assignments
+    /// and tokens stay (end them with `order` and `revoke-tokens`).
+    set-sponsor: func(account: string, sponsor: string) -> result<_, string>;
+  }
+}
+
+world module {
+  import host;
+  use host.{connection};
+  /// Run operation `op` of this module with JSON `params`; returns JSON.
+  export run: func(conn: borrow<connection>, op: string, params: string) -> result<string, string>;
+}

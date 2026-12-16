@@ -4,6 +4,19 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
+  `modules() -> result<string, string>`: the installed modules as JSON
+  `[{"name", "active", "mandatory", "color"}]`, the same values as `GET /v1/modules`, with
+  `active` for the caller's tenant and `color` `{"start": n}` when the module declares a start
+  number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
+  older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the
+  feature `module-list`. The example module builds against 0.12.0 with `--features v12`.
+- **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
+  no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
+  Treat `null` as start 0.
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from

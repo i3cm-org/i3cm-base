@@ -37,8 +37,20 @@ wasmtime::component::bindgen!({
 
 use i3cm::module::host::{Host, HostConnection, WorkerInput};
 
+/// The world `i3cm:module@0.11.0` (`wit/compat`): components built against 0.11 keep running.
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
+mod v11 {
+    wasmtime::component::bindgen!({
+        path: "../../wit/compat/module-0.11.0.wit",
+        world: "module",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: { "i3cm:module/host.connection": super::ConnRep },
+    });
+}
+
 /// The world `i3cm:module@0.10.0` (`wit/compat`): components built against 0.10 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
 mod v10 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.10.0.wit",
@@ -50,7 +62,7 @@ mod v10 {
 }
 
 /// The world `i3cm:module@0.9.0` (`wit/compat`): components built against 0.9 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
 mod v09 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.9.0.wit",
@@ -62,7 +74,7 @@ mod v09 {
 }
 
 /// The world `i3cm:module@0.8.0` (`wit/compat`): components built against 0.8 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
 mod v08 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.8.0.wit",
@@ -74,7 +86,7 @@ mod v08 {
 }
 
 /// The world `i3cm:module@0.7.0` (`wit/compat`): components built against 0.7 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.11 implementation
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation
 /// (the strings `put-upload` and `run-worker` answer are tickets there too).
 mod v07 {
     wasmtime::component::bindgen!({
@@ -87,7 +99,7 @@ mod v07 {
 }
 
 /// The world `i3cm:module@0.6.6` (`wit/compat`): components built against 0.6 keep running.
-/// Their `connection` is the same host resource; every function goes to the 0.11 implementation.
+/// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
 mod v06 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.6.6.wit",
@@ -365,6 +377,8 @@ impl Runtime {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
         Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
             .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+        v11::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+            .map_err(|e| BaseError::internal(format!("linker (0.11): {e}")))?;
         v10::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
             .map_err(|e| BaseError::internal(format!("linker (0.10): {e}")))?;
         v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
@@ -2911,10 +2925,29 @@ impl HostConnection for HostState {
         Ok(agent_done(&order, sess, &c, "agent.set_sponsor", res).await)
     }
 
+    async fn modules(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        Ok(Ok(module_list(&self.rt.model, &c.ctx.inactive).to_string()))
+    }
+
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())
     }
+}
+
+/// The installed modules for module code (`modules`, 0.12.0), as `GET /v1/modules` names them:
+/// name, active in the tenant (not in `inactive`), `mandatory`, and `color` (`{"start": n}` when
+/// the module declares one, else null). Needs no right.
+fn module_list(model: &Model, inactive: &BTreeSet<String>) -> Value {
+    Value::Array(
+        model
+            .catalog
+            .modules
+            .iter()
+            .map(|m| json!({ "name": m.name, "active": !inactive.contains(&m.name), "mandatory": m.listed_mandatory(), "color": m.color }))
+            .collect(),
+    )
 }
 
 impl v06::i3cm::module::host::Host for HostState {}
@@ -3409,6 +3442,163 @@ impl v10::i3cm::module::host::HostConnection for HostState {
     }
     async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
         HostConnection::person_settings(self, s).await
+    }
+    async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
+        HostConnection::drop(self, rep).await
+    }
+}
+
+impl v11::i3cm::module::host::Host for HostState {}
+
+/// 0.11 components: the same functions as 0.12, without `modules`.
+impl v11::i3cm::module::host::HostConnection for HostState {
+    async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
+        HostConnection::me(self, s).await
+    }
+    async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::get(self, s, id).await
+    }
+    async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::query(self, s, t, filter).await
+    }
+    async fn ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        end: String,
+        offset: u32,
+        limit: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::ends(self, s, id, end, offset, limit).await
+    }
+    async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::order(self, s, ops).await
+    }
+    async fn call(&mut self, s: Resource<ConnRep>, op: String, params: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call(self, s, op, params).await
+    }
+    async fn impersonate(
+        &mut self,
+        s: Resource<ConnRep>,
+        carrier: String,
+    ) -> wasmtime::Result<std::result::Result<Resource<ConnRep>, String>> {
+        HostConnection::impersonate(self, s, carrier).await
+    }
+    async fn rooms(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::rooms(self, s).await
+    }
+    async fn content(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::content(self, s, id).await
+    }
+    async fn text(&mut self, s: Resource<ConnRep>, id: String, text_type: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::text(self, s, id, text_type).await
+    }
+    async fn upload(&mut self, s: Resource<ConnRep>, handle: String) -> wasmtime::Result<std::result::Result<Vec<u8>, String>> {
+        HostConnection::upload(self, s, handle).await
+    }
+    async fn put_upload(&mut self, s: Resource<ConnRep>, data: Vec<u8>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::put_upload(self, s, data).await
+    }
+    async fn content_ticket(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::content_ticket(self, s, id).await
+    }
+    async fn generator(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::generator(self, s, request).await
+    }
+    async fn may(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+        fallback: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        HostConnection::may(self, s, id, art, fallback).await
+    }
+    async fn room_children(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        limit: u32,
+        cursor: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::room_children(self, s, room, limit, cursor).await
+    }
+    async fn call_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        op: String,
+        params: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::call_data(self, s, op, params).await
+    }
+    async fn run_worker(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        task: String,
+        inputs: Vec<v11::i3cm::module::host::WorkerInput>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let inputs = inputs
+            .into_iter()
+            .map(|i| WorkerInput { name: i.name, object: i.object, ticket: i.ticket, media_type: i.media_type })
+            .collect();
+        HostConnection::run_worker(self, s, name, task, inputs).await
+    }
+    async fn aspect_data(
+        &mut self,
+        s: Resource<ConnRep>,
+        aspect: String,
+        node: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::aspect_data(self, s, aspect, node).await
+    }
+    async fn search(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::search(self, s, request).await
+    }
+    async fn qr(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::qr(self, s, request).await
+    }
+    async fn person_settings(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::person_settings(self, s).await
+    }
+    async fn create_agent_account(
+        &mut self,
+        s: Resource<ConnRep>,
+        name: String,
+        room: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::create_agent_account(self, s, name, room).await
+    }
+    async fn issue_redeem_code(
+        &mut self,
+        s: Resource<ConnRep>,
+        account: String,
+        ttl_minutes: u32,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::issue_redeem_code(self, s, account, ttl_minutes).await
+    }
+    async fn deactivate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
+        HostConnection::deactivate_account(self, s, account).await
+    }
+    async fn activate_account(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<(), String>> {
+        HostConnection::activate_account(self, s, account).await
+    }
+    async fn revoke_tokens(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<u32, String>> {
+        HostConnection::revoke_tokens(self, s, account).await
+    }
+    async fn account_info(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        HostConnection::account_info(self, s, account).await
+    }
+    async fn sponsor_of(&mut self, s: Resource<ConnRep>, account: String) -> wasmtime::Result<std::result::Result<Option<String>, String>> {
+        HostConnection::sponsor_of(self, s, account).await
+    }
+    async fn set_sponsor(
+        &mut self,
+        s: Resource<ConnRep>,
+        account: String,
+        sponsor: String,
+    ) -> wasmtime::Result<std::result::Result<(), String>> {
+        HostConnection::set_sponsor(self, s, account, sponsor).await
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await

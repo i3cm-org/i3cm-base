@@ -7027,7 +7027,8 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
 
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
-/// ends with the scheme object. The module list and the catalog name the start color.
+/// ends with the scheme object. The module list and the catalog name the start color (null in the
+/// module list for a module that names none).
 #[test]
 fn the_module_configuration_is_one_object_per_tenant() {
     use reqwest::Method;
@@ -7092,7 +7093,7 @@ fn the_module_configuration_is_one_object_per_tenant() {
         assert_eq!(ex["color"], json!({"start": 7}), "{ex}");
         assert_eq!((ex["settingsType"].as_str(), ex["configType"].as_str()), (Some("example:Settings"), Some("example:Config")), "{ex}");
         let base = list.as_array().unwrap().iter().find(|m| m["name"] == "base").unwrap();
-        assert_eq!(base["color"], json!({"start": 0}), "no start given: 0");
+        assert_eq!(base["color"], Value::Null, "no start given: null (the default, 0)");
         let (_, cat) = e.get("/v1/catalog").await;
         let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
         assert_eq!(ex["color"], json!({"start": 7}));
@@ -7188,6 +7189,67 @@ fn module_code_reads_the_settings_of_the_person_who_asks() {
             call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+    });
+}
+
+/// The example component built against WIT `i3cm:module@0.12.0` (once per test run).
+fn v12_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v12-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v12", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "building the example component against 0.12.0 failed");
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.12.0".len()).any(|w| w == b"i3cm:module/host@0.12.0"), "built against 0.12.0");
+        wasm
+    })
+}
+
+/// Module code lists the installed modules with `modules` (0.12.0): name, whether the module is
+/// active in the tenant, `mandatory` as `GET /v1/modules` gives it, and `color`: `{"start": n}`
+/// when the module declares a start number, null when it declares none. The list is the one of
+/// `GET /v1/modules`, and it follows an activation.
+#[test]
+fn module_code_lists_the_modules_with_their_color_start() {
+    rt().block_on(async {
+        let (cat, _) = example().clone();
+        let dir = std::env::temp_dir().join(format!("i3cm-v12-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e.op("modules", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let list = v["modules"].as_array().unwrap_or_else(|| panic!("an array: {v}")).clone();
+        let find = |list: &[Value], n: &str| list.iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} missing: {list:?}"));
+        // a module that names a start number, one that names none, one not active in the tenant
+        assert_eq!(find(&list, "example"), json!({"name": "example", "active": true, "mandatory": false, "color": {"start": 7}}));
+        assert_eq!(find(&list, "base"), json!({"name": "base", "active": true, "mandatory": true, "color": null}));
+        assert_eq!(find(&list, "fibu"), json!({"name": "fibu", "active": false, "mandatory": false, "color": null}));
+        // the same modules, in the same order, with the same values as GET /v1/modules
+        let (code, api) = e.get("/v1/modules").await;
+        assert_eq!(code, 200, "{api}");
+        let api: Vec<Value> = api
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| json!({"name": m["name"], "active": m["active"], "mandatory": m["mandatory"], "color": m["color"]}))
+            .collect();
+        assert_eq!(list, api);
+        // an activation shows in the next order
+        let (code, r) = e.post("/v1/modules/fibu/activate", json!({})).await;
+        assert_eq!(code, 200, "{r}");
+        let (code, v) = e.op("modules", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(find(v["modules"].as_array().unwrap(), "fibu")["active"], json!(true), "{v}");
     });
 }
 
