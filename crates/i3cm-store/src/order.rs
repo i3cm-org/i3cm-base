@@ -1344,7 +1344,8 @@ impl Exec<'_> {
     /// only a carrier of that module or the account's sponsor (a person acting as such) makes it,
     /// not even a tenant administrator; an assignment never of a profile that carries `grant`,
     /// `place`, `remove`, a block or the guardian role, or of administration
-    /// (`grant.agent_reserved`).
+    /// (`grant.agent_reserved`). One exception for another module `x`: see
+    /// [`Self::check_foreign_module_grant`].
     async fn check_module_agent_grant(&self, reference: &str, from: &str, target: Uuid, origin: &str) -> Result<()> {
         let module = origin.strip_prefix(crate::module_agents::ORIGIN_PREFIX).unwrap_or_default();
         if !self.ctx.subject.kernel() {
@@ -1352,7 +1353,7 @@ impl Exec<'_> {
             let carrier = self.ctx.order.as_module && self.store.is_carrier_of(self.tx, self.tenant(), module, me).await?;
             let sponsor =
                 self.ctx.delegated.is_none() && !me.is_nil() && self.store.sponsor_on(self.tx, self.tenant(), target).await? == Some(me);
-            if !carrier && !sponsor {
+            if !carrier && !sponsor && !self.check_foreign_module_grant(reference, from, target).await? {
                 return Err(crate::module_agents::agent_reserved(target, "notSponsor")
                     .with("module", module.to_string())
                     .hint("a carrier of the module or the sponsor of the agent account makes its assignments and memberships"));
@@ -1367,6 +1368,60 @@ impl Exec<'_> {
             }
         }
         Ok(())
+    }
+
+    /// An assignment for an agent account of another module, made by the code of module `x` as
+    /// one of `x`'s carriers, of one of `x`'s own profiles: `Ok(false)` when it is not such a
+    /// case (the caller refuses with `notSponsor`), `Ok(true)` when all three conditions hold,
+    /// otherwise `grant.agent_reserved` with the condition that failed as `reason`:
+    /// - `profileGrants`: the profile, or one it includes, carries `grant`;
+    /// - `foreignRoom`: the assignment does not lie in a room of `x`'s own tree (a declared room
+    ///   outside the park, or a room below one);
+    /// - `notSponsorRequest`: the operation of `x` writing it was not started by a request of the
+    ///   agent account's sponsor themself, an active person ([`OrderCtx::requester`], set by the
+    ///   module runtime, never by the caller).
+    ///
+    /// The other limits of a module agent's assignments and of granting apply as for any other.
+    ///
+    /// [`OrderCtx::requester`]: crate::context::OrderCtx::requester
+    async fn check_foreign_module_grant(&self, reference: &str, from: &str, target: Uuid) -> Result<bool> {
+        if reference != ASSIGNMENT_HOLDER || !self.ctx.order.as_module || self.ctx.delegated.is_some() {
+            return Ok(false);
+        }
+        let Some(x) = self.ctx.order.module.as_deref() else { return Ok(false) };
+        let me = self.ctx.me();
+        if me.is_nil() || !self.store.is_carrier_of(self.tx, self.tenant(), x, me).await? {
+            return Ok(false);
+        }
+        let a = self.resolve(from)?;
+        let Some(g) = self.grant_of_any(a).await? else { return Ok(false) };
+        if Model::module_of(&g.profile) != x {
+            return Ok(false);
+        }
+        let refused = |why: &str, hint: &str| {
+            crate::module_agents::agent_reserved(target, why).with("profile", g.profile.clone()).with("module", x.to_string()).hint(hint)
+        };
+        let passes_on = profile_info(self.tx, self.tenant(), &g.profile)
+            .await?
+            .is_some_and(|i| i.rights.iter().any(|r| r.sign == i3cm_core::catalog::Sign::Plus && r.arts.contains(&Art::Grant)));
+        if passes_on {
+            return Err(refused("profileGrants", "assign another module's agent account only a profile that passes on no rights"));
+        }
+        if g.room.is_nil() || !self.in_module_tree(x, g.room).await? {
+            return Err(refused("foreignRoom", "place the assignment in a room of the module's own tree").with("room", g.room.to_string()));
+        }
+        let sponsor = self.store.sponsor_on(self.tx, self.tenant(), target).await?;
+        let asked = match (sponsor, self.ctx.order.requester) {
+            (Some(s), Some(r)) if s == r => self.store.is_human(self.tx, self.tenant(), s).await?,
+            _ => false,
+        };
+        if !asked {
+            return Err(refused(
+                "notSponsorRequest",
+                "only an operation the agent account's sponsor started with a request of their own (a token not made in a browser session) assigns it a profile of another module",
+            ));
+        }
+        Ok(true)
     }
 
     /// A text attribute of agent account `id` as it is in this order (`None`: empty or no account).

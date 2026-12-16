@@ -24,6 +24,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
   no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
   Treat `null` as start 0.
+- **A module gives another module's agent account a profile of its own.** A carrier of a module
+  may now assign one of that module's own profiles to an agent account another module made, when
+  the profile and what it includes carry no `grant`, the assignment lies in a room of the
+  module's own tree, and the module's operation was started by a request of the account's
+  sponsor (a token not made in a browser session; never a hook, schedule or call from another
+  module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
+  `profileGrants`, `foreignRoom` or `notSponsorRequest`; a membership, a profile of another
+  module and every other case stay `notSponsor`. The module ends such an assignment in any
+  request. The 20 accounts per sponsor and module and a change of sponsor are unchanged
+  ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
 - **Agent accounts of a module can be deleted:** deleting one (by an administrator, or by module
   code through its carrier with `delete` on `base:AgentAccount` in its room) failed with
   `object.not_found`: the kernel still took the deleted account for a module agent and tried to

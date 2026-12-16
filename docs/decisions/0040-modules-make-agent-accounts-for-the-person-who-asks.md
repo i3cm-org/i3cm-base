@@ -69,7 +69,8 @@ the same `Idempotency-Key`), and an account lives on after the person it works f
    profiles, no profile that carries `grant`, `place`, `remove` or a block itself or through what it
    includes. A block gives it nothing either: a module agent's rights are exactly what its module
    and sponsor gave it, so a block of a group it joins does not reach it. Its assignments and memberships are made only by the module's carrier and
-   by its sponsor (not delegated); never with a profile that moves, blocks, grants or administers
+   by its sponsor (not delegated; one exception for another module's own profile:
+   [0045](0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)); never with a profile that moves, blocks, grants or administers
    (`grant.agent_reserved` with `reason`). Ending them stays open to anyone with the right. A module
    agent never creates assignments, memberships or tokens for others (it has no grant).
 7. **Lifecycle:** deactivating or deleting the sponsor deactivates the sponsor's module agents in
