@@ -4,6 +4,16 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
+  `work` pages in the header, `self` pages in the person menu, the administration levels under a
+  node Administration at the end of the tree; a page opens beside the tree and has an address
+  (`#p=<module>/<name>`, optionally for a node). The fixed header buttons are gone; if the list
+  cannot be read, the frame does not start and names the failing request. A call waiting to be
+  repeated after a 503 is not sent again once the session has ended, and the pasted token is
+  cleared from the sign-in field with the session.
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from
@@ -823,7 +833,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
   title, optional `titleKey` and `requires`), checked by `typecat` and the server.
   `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
-  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  the modules' operator pages. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
 - **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
