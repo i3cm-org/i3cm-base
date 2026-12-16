@@ -2958,7 +2958,10 @@ fn tenant_time(zone: &i3cm_core::i18n::Zone, now: chrono::DateTime<chrono::Utc>,
         (1, Some(Value::String(l))) => {
             let local = chrono::NaiveDateTime::parse_from_str(l, "%Y-%m-%dT%H:%M:%S")
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(l, "%Y-%m-%dT%H:%M"))
-                .map_err(|_| {
+                .ok()
+                // years 1 to 9999 only: RFC 3339 has no others, and the offset never overflows
+                .filter(|t| (1..=9999).contains(&chrono::Datelike::year(t)))
+                .ok_or_else(|| {
                     BaseError::invalid("time.bad_local", "local is not a wall-clock time YYYY-MM-DDTHH:MM[:SS]")
                         .with("local", l.clone())
                         .hint("write the time without zone or offset, e.g. 2026-03-29T23:59:59")

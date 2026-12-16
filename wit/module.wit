@@ -249,7 +249,9 @@ interface host {
     ///   the instant as RFC 3339 in UTC. A time in the gap when summer time starts moves forward
     ///   by the length of the gap (02:30 on such a day in Berlin is 03:30 summer time); a time
     ///   that exists twice when summer time ends is the earlier instant.
-    /// Errors: `time.bad_request` (not such an object), `time.bad_local` (not such a time).
+    /// Errors: `time.bad_request` (neither of the two objects, or `local` not a string),
+    /// `time.bad_local` (not a time of that form, or a year outside 1 to 9999; a zone or an
+    /// offset in it is refused).
     /// Needs no right.
     tenant-time: func(request: string) -> result<string, string>;
   }

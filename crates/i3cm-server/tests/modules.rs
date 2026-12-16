@@ -7274,7 +7274,7 @@ fn module_code_reads_the_time_in_the_tenant_zone() {
         assert_eq!(utc("2026-07-01T00:00").await, "2026-06-30T22:00:00Z", "summer time");
         assert_eq!(utc("2026-03-29T02:30").await, "2026-03-29T01:30:00Z", "in the gap: forward by the gap");
         assert_eq!(utc("2026-10-25T02:30:00").await, "2026-10-25T00:30:00Z", "doubled: the earlier instant");
-        for (bad, id) in [(json!({"local": "2026-01-16"}), "time.bad_local"), (json!({"local": "2026-01-16T10:00:00+01:00"}), "time.bad_local"), (json!({"at": "x"}), "time.bad_request"), (json!({"local": 1}), "time.bad_request")] {
+        for (bad, id) in [(json!({"local": "2026-01-16"}), "time.bad_local"), (json!({"local": "2026-01-16T10:00:00+01:00"}), "time.bad_local"), (json!({"local": "262142-12-31T23:59"}), "time.bad_local"), (json!({"at": "x"}), "time.bad_request"), (json!({"local": 1}), "time.bad_request")] {
             let (code, v) = e.op("tenantTime", bad.clone()).await;
             assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{bad}: {v}");
         }
