@@ -1882,7 +1882,10 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
   hidden page is simply absent. A `tenantadmin` page without `requires` is listed for every tenant
-  administrator; another page without `requires` for every caller who sees the module. The single
+  administrator; another page without `requires` for every caller who sees the module. A page
+  whose `requires` names `profiles` is listed for guardians and tenant administrators also without
+  one of the profiles (not for drones or agents a person invited; `may` and `tenantAdmin` still
+  hold for them). The single
   tool page of a module that declares no pages is listed for every signed-in account, drones
   included.
 * The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
