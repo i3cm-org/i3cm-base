@@ -63,8 +63,8 @@ export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
 /** A facet that moves with its host: on an object carrying a host (`@requires`, `@requiresAll`,
- *  `@imprintsOn`), placing and removing need `place` and `remove` on the host's types, not on
- *  this one, as for an implied type. Blocks on this type still stop it. Only on such facets. */
+ *  `@imprintsOn`), placing and removing need `place` and `remove` on the object's other explicit
+ *  types, not on this one, as for an implied type. Blocks on this type still stop it. Only on such facets. */
 export const movesWithHost: ClassDeco = noopC;
 /** The default view of a type: how an object of it shows in a mixed list (search hits, the header
  *  of a viewer, generic lists). `icon`: an SVG file of the module under `ui/icons/`; `iconRule`:

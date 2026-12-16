@@ -370,7 +370,18 @@ impl Exec<'_> {
         for room in &leave {
             let path = anc_path(self.tx, self.tenant(), *room).await?;
             let places = one(&path);
-            for t in self.m.placing_types(&types) {
+            // a facet that moves with its host needs no `remove` of its own, but a block on it
+            // (or on any other type of the object) still stops it
+            if types.keys().any(|t| self.m.moves_with_host(t, types.keys())) {
+                for t in types.keys() {
+                    for a in self.m.ancestors(t) {
+                        if matches!(carrier.subject.decide(Art::Remove, &a.name, &places), Decision::Blocked { .. }) {
+                            return Err(placement_denied(rule, Art::Remove, *room));
+                        }
+                    }
+                }
+            }
+            for t in self.m.placing_types(&types).into_iter().filter(|t| *t != i3cm_core::catalog::ANY) {
                 if !carrier.subject.may(Art::Remove, t, &places) {
                     return Err(placement_denied(rule, Art::Remove, *room));
                 }

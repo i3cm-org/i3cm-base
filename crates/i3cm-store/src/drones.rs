@@ -914,9 +914,12 @@ impl Store {
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    // a facet marked `@movesWithHost` goes with its host
+                    // a facet marked `@movesWithHost` goes with its host; without an explicit type
+                    // a right on `*` is needed
                     for t in self.model.placing_types(&tx) {
-                        if !ctx.subject.may(Art::Remove, t, &p) && !self.may_obj(c, ctx, Art::Remove, t, &p, x).await? {
+                        let ok = ctx.subject.may(Art::Remove, t, &p)
+                            || (t != i3cm_core::catalog::ANY && self.may_obj(c, ctx, Art::Remove, t, &p, x).await?);
+                        if !ok {
                             return Ok(false);
                         }
                     }

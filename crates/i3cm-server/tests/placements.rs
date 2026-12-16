@@ -390,7 +390,7 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
 }
 
 /// The catalog with `rules` filing done notes of `example` into its archive, and two facets of
-/// `example` on notes: `example:Tag` moves with its host (`@movesWithHost`), `example:Label` does
+/// `example` on notes: `example:Tag` moves with its host (`@movesWithHost`), `example:Stamp` does
 /// not; `block` adds a block on `place` of tags to the carrier of `rules`.
 fn facet_catalog(tag: &str, block: bool) -> PathBuf {
     let (cat, dir) = build();
@@ -405,7 +405,7 @@ fn facet_catalog(tag: &str, block: bool) -> PathBuf {
         t
     };
     v["types"].as_array_mut().unwrap().push(facet("Tag", true));
-    v["types"].as_array_mut().unwrap().push(facet("Label", false));
+    v["types"].as_array_mut().unwrap().push(facet("Stamp", false));
     let m = v["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
     m["requires"].as_array_mut().unwrap().push(json!("example"));
     for p in m["profiles"].as_array_mut().unwrap() {
@@ -415,7 +415,7 @@ fn facet_catalog(tag: &str, block: bool) -> PathBuf {
             p["rights"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"sign": "+", "art": ["read"], "types": ["example:Tag", "example:Label"], "room": "root"}));
+                .push(json!({"sign": "+", "art": ["read"], "types": ["example:Tag", "example:Stamp"], "room": "root"}));
             if block {
                 p["rights"]
                     .as_array_mut()
@@ -448,7 +448,7 @@ fn facets_that_move_with_their_host_need_no_place_of_their_own() {
         assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
         // with an unmarked facet the carrier lacks `place` on it: refused, naming the rule
         let (code, v) = e
-            .order(json!([{"op": "create", "ref": "l", "types": {"example:Note": {"title": "labelled", "status": "done"}, "example:Label": {"mark": "l"}}}]))
+            .order(json!([{"op": "create", "ref": "l", "types": {"example:Note": {"title": "labelled", "status": "done"}, "example:Stamp": {"mark": "l"}}}]))
             .await;
         refused(code, &v, "placement.denied");
         assert_eq!((v["params"]["rule"].as_str(), v["params"]["art"].as_str()), (Some("rules:doneNotes"), Some("place")), "{v}");
@@ -456,7 +456,7 @@ fn facets_that_move_with_their_host_need_no_place_of_their_own() {
         // the note with the marked facet on `place` and `remove` on notes
         let (code, v) = e
             .order(json!([{"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "status": "open"}, "example:Tag": {"mark": "a"}}},
-                {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "status": "open"}, "example:Label": {"mark": "b"}}}]))
+                {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "status": "open"}, "example:Stamp": {"mark": "b"}}}]))
             .await;
         assert_eq!(code, 200, "{v}");
         let (a, b) = (id(&v["created"]["a"]), id(&v["created"]["b"]));

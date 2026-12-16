@@ -9,14 +9,14 @@ Placing an object is sharing it ([0019](0019-placements-are-equal.md)): whoever 
 target room sees the object's type parts. So `place` and `remove` are needed on each explicit type
 of the object, for people and for placement rules alike; only implied types go along.
 
-A facet is a type of one module attached to objects of another module's type (`@requires`,
+A facet is a type attached to objects of another type, usually of another module (`@requires`,
 `@requiresAll`, `@imprintsOn`), for example a step of a project attached to a task. Then a
 placement rule of the host's module fails at every object that carries the facet
 (`placement.denied`): its carrier holds `place` on the host's types, not on a facet it does not
 know. The host's module cannot fix that, and handing every host module `place` on `*` would share
 far more than intended.
 
-Leaving out facets "without rights of their own" is not sound: that is no property of the catalog,
+Letting every facet that has no rights of its own in a profile move along is not sound: that is no property of the catalog,
 and a foreign carrier could then share a facet's data into any room without the facet's module
 having agreed.
 
@@ -30,7 +30,9 @@ having agreed.
 3. Blocks keep their effect: a block on `place` or `remove` of the facet's type (or a supertype)
    still refuses the move.
 4. Nothing else changes: reading and writing the facet need the rights on its type as before. The
-   mark is not inherited; on an object without the facet's host the facet counts as before.
+   mark is not inherited. The host must be carried by a type that is not itself marked; on an
+   object without it, or with no other explicit type (the host only implied), the facet counts as
+   before.
 
 ## Alternatives considered
 

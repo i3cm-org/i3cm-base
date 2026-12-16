@@ -1335,12 +1335,16 @@ impl Model {
     }
 
     /// Whether type `t`, carried by an object with the types `set`, moves with its host there
-    /// (`@movesWithHost`): the object carries what `t` requires (or a type `t` imprints on).
-    pub fn moves_with_host<'a>(&self, t: &str, set: impl IntoIterator<Item = &'a String> + Clone) -> bool {
+    /// (`@movesWithHost`): the object carries what `t` requires (or a type `t` imprints on)
+    /// through types that are not themselves marked facets (no facet is its own host, and two
+    /// marked facets do not carry each other).
+    pub fn moves_with_host<'a>(&self, t: &str, set: impl IntoIterator<Item = &'a String>) -> bool {
         let Some(d) = self.type_def(t) else { return false };
         if !d.moves_with_host {
             return false;
         }
+        let hosts: Vec<&String> = set.into_iter().filter(|x| self.type_def(x).is_none_or(|xd| !xd.moves_with_host)).collect();
+        let set = hosts.iter().copied();
         let req = &d.requires;
         let required = !req.types.is_empty()
             && match req.mode {
@@ -1542,6 +1546,13 @@ mod moves_with_host_tests {
         // without its host the facet counts as before (only explicit types: all of them)
         assert_eq!(m.placing_types(&set(&[("x:Step", false)])), vec!["x:Step"]);
         assert_eq!(m.placing_types(&set(&[("x:Task", true)])), vec![ANY]);
+        // two marked facets do not carry each other, and a marked facet is not its own host
+        let pair = model(vec![ty("x:C", &[], false), ty("x:A", &["x:B"], true), ty("x:B", &["x:A"], true)]).unwrap();
+        assert_eq!(pair.placing_types(&set(&[("x:A", false), ("x:B", false), ("x:C", false)])), vec!["x:A", "x:B", "x:C"]);
+        let mut sub = ty("x:Sub", &["x:Task"], true);
+        sub["extends"] = serde_json::json!("x:Task");
+        let own = model(vec![ty("x:Task", &[], false), sub, ty("x:C", &[], false)]).unwrap();
+        assert_eq!(own.placing_types(&set(&[("x:Sub", false), ("x:C", false)])), vec!["x:C", "x:Sub"]);
         // the checker refuses the mark on a type without a host
         assert_eq!(model(vec![ty("x:Alone", &[], true)]).unwrap_err().error_id, "type.moves_with_host_not_facet");
     }
