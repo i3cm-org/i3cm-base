@@ -4,6 +4,13 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **Bundled mail 0.13.4.** The image bundles mail 0.13.4 instead of 0.13.3. It adds a counting mode
+  to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
+  open mails per mailbox from the query page alone and writes nothing, and it keeps `prepareStock`
+  within its time budget on mailboxes it has not seen yet.
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from
