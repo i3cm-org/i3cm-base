@@ -644,7 +644,11 @@ export const filters: Record<string, FilterDef> = {
   [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
   `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
-  an agent a person invited could start it. Operations that create assignments, memberships, tokens
+  an agent a person invited could start it. An operation marked `hookOnly` is left out: no account
+  starts it, it runs in the order that fires the hook, and it cannot be `humanOnly`. An operation
+  a hook or schedule runs without `hookOnly` is still warned about, since a request can start it:
+  mark it `hookOnly` when only hooks run it, or give requests a separate operation marked
+  `humanOnly`. Operations that create assignments, memberships, tokens
   or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
   bundled modules have no such operation today); this includes the operations that make agent
   accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create

@@ -261,7 +261,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
-    ("operation.grants_without_human", "mark the operation humanOnly: true, or let its carrier go without a profile that carries grant"),
+    ("operation.grants_without_human", "mark the operation humanOnly: true (hookOnly: true when only hooks run it), or let its carrier go without a profile that carries grant"),
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),

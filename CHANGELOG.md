@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **Fixed:** `typecat check` no longer warns with `operation.grants_without_human` about an
+  operation marked `hookOnly`: no account starts it and it cannot be `humanOnly`
+  (`typecat.direct_only_hook`), so the warning could not be fixed. An operation a hook or schedule
+  runs without `hookOnly` is still warned about, since a request can start it; the warning then
+  says to mark it `hookOnly` or to give requests a separate `humanOnly` operation.
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from

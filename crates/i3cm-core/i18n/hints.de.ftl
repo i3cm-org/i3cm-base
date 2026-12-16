@@ -426,4 +426,4 @@ agent-limit = eine Person hat höchstens 20 Agenten, die nicht widerrufen sind; 
 agent-token_expired = das Token des Agenten ist abgelaufen; lade den Agenten neu ein (POST /v1/agent-invitations)
 assignment-bad_mask = lass "mask" weg oder setze es auf "read"
 invitation-ttl = gib ttlMinutes von 1 bis 60 und tokenDays von 1 bis 365
-operation-grants_without_human = markiere die Operation mit humanOnly: true, oder gib ihrem Träger kein Profil mit grant
+operation-grants_without_human = markiere die Operation mit humanOnly: true (hookOnly: true, wenn nur Hooks sie ausführen), oder gib ihrem Träger kein Profil mit grant
