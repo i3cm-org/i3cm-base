@@ -2065,12 +2065,22 @@ continue with `after` set to that `seq`. A line without `end` belongs to one tra
     keeps the last one of each key;
   - `purged`: an object or tenant was removed for good (`table` is `purge_log`); its rows are no
     longer served, and a restore removes the rows of earlier transactions;
-  - `redacted`: values of an object were replaced in place (`table` is `purge_log`, `row.kind` is
-    `redact`). `row.target` is the object's id; `row.summary.values` names per table the columns
-    (camel case) and the values that replace those of every earlier version of the object, for
-    example `{"t_f_file": {"title": "xxx"}, "content": {"sha256": "…", "size": 19}}`. A restore
-    applies them; a replaced content then names its replacement. This version of the kernel does
-    not write redactions yet.
+  - `redacted`: values of an object were replaced in place by a redaction
+    ([Redaction](#redaction)); the line belongs to the redaction's own transaction. `table` is
+    `purge_log` and `row` the log entry: `{"id", "at", "kind": "redact", "target", "who",
+    "summary", "txn"}`. `row.target` is the object's id. `row.summary` is
+    `{"values", "texts", "reason", "frozen"}`: `values` names per table (as the database names it)
+    the columns (camel case) with the values that now stand in every version of the object, for
+    example `{"t_f_file": {"title": "xxx"}, "content": {"sha256": "…", "size": 19, "mediaType":
+    "text/plain", "filename": "removed.txt"}}` (`content` only when the content was replaced);
+    `texts` maps each text type named to its replacement (`null`: the text is gone from every
+    version); `frozen` lists the ids frozen by it. Old values are never in the line. When the
+    content was replaced, the line carries `"download"` like a content row: the path of the
+    replacement's bytes (`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`, the newest
+    content version up to the redaction); compare them with `row.summary.values.content.sha256`. A
+    redaction cannot remove a content, only replace it, so a redaction of attributes or texts
+    alone carries no `download`. A restore applies the redaction; a replaced content then names its
+    replacement, and the earlier versions' bytes are no longer needed.
 
 Examples, one per kind (shortened):
 
@@ -2082,13 +2092,16 @@ Examples, one per kind (shortened):
 {"seq": 7, "table": "content", "op": "opened", "row": {"objectId": "…", "sha256": "…", "mediaType": "text/plain", "size": 19, "filename": "a.txt", "validFrom": 1042, "validTo": null}, "download": "/v1/objects/…/content?at=1042&tenant=…"}
 {"seq": 7, "table": "module_version", "op": "state", "row": {"name": "f", "version": "1.2.0", "txn": 1042}}
 {"seq": 9, "table": "purge_log", "op": "purged", "row": {"kind": "object", "target": "…", "who": "…", "at": "…", "summary": {"ids": ["…"]}, "txn": 1077}}
-{"seq": 9, "table": "purge_log", "op": "redacted", "row": {"kind": "redact", "target": "…", "summary": {"values": {"t_f_file": {"title": "xxx"}}}, "txn": 1077}}
+{"seq": 9, "table": "purge_log", "op": "redacted", "row": {"kind": "redact", "target": "…", "summary": {"values": {"t_f_file": {"title": "xxx"}, "content": {"sha256": "…", "size": 19, "mediaType": "text/plain", "filename": "removed.txt"}}, "texts": {}, "reason": "…", "frozen": []}, "txn": 1077}, "download": "/v1/objects/…/content?at=1042&tenant=…"}
 ```
 
 Columns are named in camel case (`objectId`, `validFrom`); numbers keep every digit. Rows of a
 transaction come in a fixed order: by table in the order of the backup's table list (type and
 reference tables by name), then by key, `closed` before `opened`. A `content` row that opens carries `"download"`: the path of its bytes
-(`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`.
+(`/v1/objects/{id}/content?at=<version>&tenant=<tenant>`); compare the bytes with the row's `sha256`
+(for a `redacted` line with `row.summary.values.content.sha256`). A link serves the content as it
+stands when it is fetched: after a redaction every link to the object's content, also one read
+before, serves the replacement, never the replaced bytes.
 Reading writes nothing.
 
 ### A restored tenant waiting for its contents

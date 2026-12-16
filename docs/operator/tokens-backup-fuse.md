@@ -47,7 +47,10 @@ A redaction (`i3cm-server redact`, [README.md](README.md#redacting-an-object)) r
 the database and, with `deleteBlob`, removes the replaced files; it does not reach backups taken
 before it. Restoring such a backup brings the old values back and the redaction's log entry goes.
 Keep each redaction file outside the instance and redact again after a restore, and let backups
-that hold redacted values expire by your retention.
+that hold redacted values expire by your retention. An application backup (a backup reader) that
+runs on receives the redaction as a `redacted` line with the replacements, and for a replaced
+content a link to the replacement's bytes; a restore from it applies the redaction
+([api.md](../developer/api.md#the-rows-of-changes)).
 
 Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
 word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken

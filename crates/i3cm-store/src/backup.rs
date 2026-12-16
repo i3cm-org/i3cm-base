@@ -299,7 +299,17 @@ fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
                         Part::State => ("txn", "'state'::text".to_string()),
                         _ => ("txn", "CASE WHEN x.kind='redact' THEN 'redacted' ELSE 'purged' END".to_string()),
                     };
-                    parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, {op}, ({full})::text, NULL::text FROM {q} x JOIN r ON r.id=x.{col} WHERE x.tenant_id=$1"));
+                    // a redaction that replaced the content links its replacement: the redaction
+                    // rewrote every version in place, so the newest version up to the redaction
+                    // names the replacement (never the bytes before it); no link without one
+                    let download = if spec.part == Part::Purge {
+                        "CASE WHEN x.kind='redact' AND (x.summary->'values') ? 'content' THEN \
+                         (SELECT '/v1/objects/' || x.target || '/content?at=' || max(c.valid_from) || '&tenant=' || x.tenant_id \
+                          FROM content c WHERE c.tenant_id=x.tenant_id AND c.object_id=x.target::uuid AND c.valid_from <= x.txn) END"
+                    } else {
+                        "NULL::text"
+                    };
+                    parts.push(format!("SELECT r.seq, {rank}, {t}, {key}, 1, {op}, ({full})::text, {download} FROM {q} x JOIN r ON r.id=x.{col} WHERE x.tenant_id=$1"));
                 }
                 Part::PerObject | Part::TypeTables | Part::RefTables => {
                     // a row of an object counts for the transactions that changed the object

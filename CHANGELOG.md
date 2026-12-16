@@ -6,6 +6,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **Backup: a redaction links its replacement content.** A `redacted` line of
+  `GET /v1/backup/tenants/{id}/changes` that replaced the content now carries `"download"` like a
+  content row, the path of the replacement's bytes (compare them with
+  `row.summary.values.content.sha256`); a redaction of attributes or texts alone carries none. A
+  reader that checks every `download` against `row.sha256` takes the hash from the summary for
+  these lines. The developer documentation no longer says that redactions are not written to the
+  backup and describes the line in full.
 - **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
   `work` pages in the header, `self` pages in the person menu, the administration levels under a
   node Administration at the end of the tree; a page opens beside the tree and has an address
