@@ -11,7 +11,10 @@
 //!   assignment whose profile (or one it includes) carries `grant`, `place`, `remove`, a block or
 //!   the guardian role is refused for it (`grant.agent_reserved`) and, if it got one otherwise
 //!   (through a group), gives it nothing. Only a carrier of its module and its sponsor make
-//!   assignments and memberships for it; anyone who may end an assignment ends one of them.
+//!   assignments and memberships for it; a carrier of another module assigns it one of that
+//!   module's own profiles without `grant`, in that module's rooms, in an operation the sponsor
+//!   started (see `Exec::check_foreign_module_grant`); anyone who may end an assignment ends one
+//!   of them.
 //! - When its sponsor is deactivated or deleted, the kernel deactivates it in the same order. The
 //!   kernel records who switched it off (`deactivatedBy`: `module`, `sponsor`, `admin`): module
 //!   code brings back only an account it switched off itself, in a request of the sponsor; any

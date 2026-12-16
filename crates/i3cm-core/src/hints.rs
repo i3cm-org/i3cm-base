@@ -102,7 +102,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     (
         "grant.agent_reserved",
-        "only the module's carrier or the account's sponsor assign it, and never a profile that administers, grants, places, removes or blocks",
+        "only the module's carrier or the account's sponsor assign it (another module only its own profile in its own room, in the sponsor's request), and never a profile that administers, grants, places, removes or blocks",
     ),
     ("module.not_carrier", "call this on a handle of a carrier of the module (impersonate)"),
     ("module.secret_result_needed", "mark the operation the request starts with secretResult: true"),

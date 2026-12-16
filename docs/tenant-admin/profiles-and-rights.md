@@ -142,6 +142,11 @@ and it lies in a room of the module. It is no copy of the person's rights: it st
 assignment, and only the module's carrier and the sponsor give it profiles and memberships. You
 cannot give it any (`grant.agent_reserved`), but you can end them, as any assignment.
 
+One more module may give it a profile: a module that manages agents another module made assigns
+one of its own profiles to such an account, in one of its own rooms, when the sponsor asks it to
+(the sponsor's own request, not through the browser). Such a profile never passes on rights. The
+assignment shows in the module's room like any other; you, or the module, can end it.
+
 - It never holds a profile that administers, grants, places, removes or blocks, also not through
   a group: such a profile gives it nothing.
 - A person sponsors at most 20 accounts of one module.

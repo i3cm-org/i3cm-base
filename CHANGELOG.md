@@ -4,6 +4,18 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.7 (unreleased)
+
+- **A module gives another module's agent account a profile of its own.** A carrier of a module
+  may now assign one of that module's own profiles to an agent account another module made, when
+  the profile and what it includes carry no `grant`, the assignment lies in a room of the
+  module's own tree, and the module's operation was started by a request of the account's
+  sponsor (a token not made in a browser session; never a hook, schedule or call from another
+  module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
+  `profileGrants`, `foreignRoom` or `notSponsorRequest`; every other case stays `notSponsor`.
+  Memberships, the 20 accounts per sponsor and module, and a change of sponsor are unchanged
+  ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
+
 ## 0.12.6 (2026-12-16)
 
 - **Bundled dms and mail from their packages:** The image bundles dms 0.5.3 and mail 0.13.3 from

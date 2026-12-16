@@ -833,6 +833,19 @@ person who asks, with the functions of 0.11.0 above
   `reserved` or `notSponsor`). Anyone with the right ends them. A person sponsors at most 20
   accounts of one module (`agent.module_limit`, 409). Only the kernel sets `origin` and
   `deactivatedBy` (`base.managed`).
+* **Another module's profile:** a module that manages agents another module made gives such an
+  account one of its own profiles
+  ([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)): its
+  carrier (`impersonate`) creates the assignment in an `order` of the module's own code, when
+  the profile (named `<this module>:…`) and what it includes carry no `grant`
+  (`reason` `profileGrants`), the assignment lies in a room of the module's own tree, a declared
+  room outside the park or a room below one (`foreignRoom`), and the operation was started by a
+  request of the account's sponsor with a token not made in a browser session, passed on only to
+  calls into the same module (`notSponsorRequest`; never a hook, schedule, generator, view
+  provider or call from another module). The other limits above apply too. Only assignments:
+  a membership, a profile of another module or any other case stays `notSponsor`. The module ends
+  such an assignment in any request, as anyone with the right does; a new sponsor
+  (`set-sponsor`) leaves it in place, and from then on only the new sponsor's request makes one.
 * **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
   The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
   `admin`). `activate-account` switches on only an account the module switched off, in a request
@@ -854,6 +867,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor |
+| `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
 | `agent.inactive` | 409 | a code for a deactivated account |
