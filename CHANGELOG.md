@@ -13,6 +13,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cannot be read, the frame does not start and names the failing request. A call waiting to be
   repeated after a 503 is not sent again once the session has ended, and the pasted token is
   cleared from the sign-in field with the session.
+- **Named colours in icons:** an icon may be multi-coloured with named colours that follow the
+  colour scheme: it declares `--i3cm-<name>` with defaults in a `style` element
+  (`:root { --i3cm-scheme-03: #3498db; }`) and uses them as `fill="var(--i3cm-scheme-03)"`; the
+  frame can replace the values with the scheme's. The names are in
+  `tools/typecat/icon-colors.json` (provisional: `scheme-00` to `scheme-23`, role names follow).
+  `typecat` and the server accept `style` only as `:root` rules of `--i3cm-` declarations with
+  plain colour values (anything else, such as `url(`, `@import`, other selectors, comments or
+  backslashes, is the error `icon.style` and the server does not serve the icon). `icon.color` is
+  now a warning only for names not in the list or values that are no colour; a free colour is a
+  hint (`info`).
 
 ## 0.12.6 (2026-12-16)
 
