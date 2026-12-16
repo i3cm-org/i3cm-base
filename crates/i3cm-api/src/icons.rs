@@ -160,7 +160,13 @@ pub fn icon_is_safe(text: &str) -> bool {
                 }
             }
             Event::Comment(_) => {}
-            Event::Decl(_) if !root => {}
+            // the XML declaration only for UTF-8: another encoding would be read differently by
+            // the browser than checked here
+            Event::Decl(ref d) if !root => match d.encoding() {
+                None => {}
+                Some(Ok(e)) if e.eq_ignore_ascii_case(b"utf-8") => {}
+                _ => return false,
+            },
             Event::Eof => return root && stack.is_empty(),
             _ => return false,
         }
@@ -179,7 +185,8 @@ fn value_is_local(key: &str, v: &str) -> bool {
     if key == "href" || key == "xlink:href" {
         return v.trim().starts_with('#');
     }
-    if low.contains("javascript:") || low.contains("data:") {
+    // a CSS escape (`\75rl(`) would hide a url( from the check below; no attribute needs one
+    if v.contains('\\') || low.contains("javascript:") || low.contains("data:") {
         return false;
     }
     // every url( must be url(#…)
@@ -260,6 +267,7 @@ mod tests {
     fn allowlist() {
         let ok = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>A &amp; B</title><defs><linearGradient id="g"/></defs><path d="M1 1h2" fill="url(#g)" stroke="currentColor"/></svg>"##;
         assert!(icon_is_safe(ok));
+        assert!(icon_is_safe(r##"<?xml version="1.0" encoding="UTF-8"?><svg/>"##));
         for bad in [
             r##"<svg><script>alert(1)</script></svg>"##,
             r##"<svg onload="alert(1)"/>"##,
@@ -277,6 +285,12 @@ mod tests {
             r##"<svg/><svg/>"##,
             r##"<svg><g></svg>"##,
             r##"<svg><a href="#x"/></svg>"##,
+            r##"<svg><path d="M0 0" fill="\75rl(https://x.example/a.svg#p)"/></svg>"##,
+            r##"<svg><path d="M0 0" clip-path="u\72l(//x.example/a#c)"/></svg>"##,
+            r##"<svg><path d="M0 0" fill="var(--i3cm-a, \75rl(https://x.example/a))"/></svg>"##,
+            r##"<svg><path d="M0 0" fill="&#92;75rl(https://x.example/a)"/></svg>"##,
+            r##"<?xml version="1.0" encoding="ibm037"?><svg/>"##,
+            r##"<?xml version="1.0" encoding="UTF-16"?><svg/>"##,
         ] {
             assert!(!icon_is_safe(bad), "{bad}");
         }
@@ -350,6 +364,10 @@ mod tests {
         ] {
             assert!(!icon_is_safe(bad), "{bad}");
         }
+        // case, prefixes, whitespace in the end tag, several styles, a style in defs
+        assert!(icon_is_safe(r##"<svg><defs><style>:root{--i3cm-a:red}</style ></defs><style>:root{--i3cm-b:blue}</style></svg>"##));
+        assert!(!icon_is_safe(r##"<svg><STYLE>:root{--i3cm-a:red}</STYLE></svg>"##));
+        assert!(!icon_is_safe(r##"<svg xmlns:svg="http://www.w3.org/2000/svg"><svg:style>:root{--i3cm-a:red}</svg:style></svg>"##));
         // var() in colour attributes is fine; style attributes stay refused
         assert!(icon_is_safe(r##"<svg><path d="M0 0" fill="var(--i3cm-scheme-00, red)"/></svg>"##));
         assert!(!icon_is_safe(r##"<svg><path d="M0 0" style="fill:var(--i3cm-scheme-00)"/></svg>"##));

@@ -216,10 +216,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("i18n.duplicate", "remove the duplicate message from the module's translations and pack it again"),
     ("i18n.lang", "name translation files by language code, e.g. de.ftl"),
     ("i18n.parse", "correct the Fluent syntax in the module's translations and pack it again"),
-    ("icon.attribute", "remove the attribute: icons take presentation attributes only, no style and no event handlers"),
+    ("icon.attribute", "remove the attribute: icons take presentation attributes only, no style attribute and no event handlers"),
     (
         "icon.color",
-        "colour the icon with currentColor or a named colour: declare it in <style>:root { --i3cm-scheme-03: #3498db; }</style> and use fill=\"var(--i3cm-scheme-03)\"; the names are in tools/typecat/icon-colors.json",
+        "colour the icon with currentColor, none or a named colour: declare it in <style>:root{--i3cm-scheme-03:#3498db}</style> and use fill=\"var(--i3cm-scheme-03)\"; the names are in tools/typecat/icon-colors.json",
     ),
     ("icon.element", "keep to the elements of plain vector icons (svg, g, path, circle, rect, style, …): no script, image or text"),
     ("icon.external", "refer only to elements of the same file (#id, url(#id))"),
@@ -227,7 +227,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("icon.not_svg", "keep only .svg files in ui/icons/"),
     (
         "icon.style",
-        "write a style only as :root { --i3cm-<name>: <colour>; } with #hex, rgb(), rgba(), hsl(), hsla() or a colour keyword: no other selector, url(), @, backslash, comment or entity",
+        "write a style only as :root{--i3cm-<name>:<colour>} rules with #hex, rgb(), rgba(), hsl(), hsla() or a colour keyword: no other selector, url(), @, backslash, comment or entity",
     ),
     ("icon.too_large", "simplify the icon to at most 32 KiB"),
     ("idempotency.bad_key", "send an Idempotency-Key of 1 to 255 visible ASCII characters"),

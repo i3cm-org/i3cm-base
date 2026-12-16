@@ -144,12 +144,12 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
   in the form below (`icon.style`). A file named in `icon`, `iconRule` or an aspect's `icons` that
   is not a checked file of the module is `icon.missing`. The checked files travel in the catalog
   (`icons` of the module).
-* **Colours of an icon.** The frame decides the colours (see [ui.md](ui.md)). An icon in one colour
-  uses `currentColor` (or `none`); it takes the colour of the text. An icon in several colours
-  uses **named colours**: custom properties `--i3cm-<name>` with the names of
-  [`tools/typecat/icon-colors.json`](../../tools/typecat/icon-colors.json). The icon declares each
-  one it uses with its default value in a `style` element and refers to it with `var()` in a
-  colour attribute (`fill`, `stroke`, `stop-color`, `color`):
+* **Colours of an icon.** An icon in one colour uses `currentColor` (or `none`) and takes the
+  colour of the text. An icon in several colours uses **named colours**: custom properties
+  `--i3cm-<name>` with the names of
+  [`tools/typecat/icon-colors.json`](../../tools/typecat/icon-colors.json). It declares each one it
+  uses, with its default value, in a `style` element and refers to it with `var()` in a colour
+  attribute (`fill`, `stroke`, `stop-color`, `color`):
 
   ```svg
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
@@ -157,27 +157,39 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
       :root { --i3cm-scheme-03: #3498db; --i3cm-scheme-04: #2ecc71; }
     </style>
     <path d="M4 4h16v8H4z" fill="var(--i3cm-scheme-03)"/>
-    <path d="M4 14h16v6H4z" fill="var(--i3cm-scheme-04)" stroke="currentColor"/>
+    <path d="M4 14h16v6H4z" fill="var(--i3cm-scheme-04)"/>
   </svg>
   ```
 
-  The defaults are what the icon shows on its own (opened directly, or where the frame does not
-  replace them); the frame replaces the values with those of the chosen colour scheme, so an icon
-  follows the scheme without knowing it. `var()` may carry a fallback
-  (`var(--i3cm-scheme-04, currentColor)`). The list is **provisional**: it holds `scheme-00` to
-  `scheme-23` for now, role names follow. The `style` element holds only text of `:root` rules
-  whose declarations are `--i3cm-<name>: <colour>` (`<name>` of `a`-`z`, `0`-`9` and `-`; the
-  colour `#` with 3, 4, 6 or 8 hex digits, `rgb()`, `rgba()`, `hsl()` or `hsla()` of plain
-  numbers with `%` or `deg`, or a colour keyword such as `red`), separated by `;`. Anything else
-  is `icon.style`, an error: another selector, another property, `url(`, an at-rule (`@import`),
-  a backslash, a CSS or XML comment, `!important`, an entity, CDATA, an attribute on `style` or an
-  element inside it. The server checks the same grammar before it serves an icon (it does not
-  check the names against the list). The warning `icon.color` names `var()` of a name not in the
-  list (a typo; also any other custom property), a declared `--i3cm-` name not in the list, and a
-  value of a colour attribute that is no colour at all. A free colour (`#3498db`, `rgb()`, `hsl()`,
-  a colour keyword) in a colour attribute or as the fallback of `var()` is allowed; it is the
-  hint (`info`) `icon.color`, as it stays the same in every scheme. `currentColor`, `none`,
-  `inherit`, `transparent` and `url(#id)` give no issue.
+  The defaults are what the icon shows on its own. A frame that shows colours replaces them with
+  the values of the chosen colour scheme, so the icon follows the scheme without knowing it (see
+  [ui.md](ui.md)). **For now the frame shows every icon as a one-colour shape (a mask)**, so the
+  areas of a multi-colour icon must still read as a silhouette. `var()` may carry a fallback
+  (`var(--i3cm-scheme-04, #2ecc71)`). `typecat` does not check that a used name is declared;
+  without a declaration or fallback the area is black. Avoid `currentColor` in a multi-colour
+  icon: shown as an image, it is black, not the colour of the text. The list is
+  **provisional**: it holds `scheme-00` to `scheme-23` for now; role names follow.
+* **The `style` element** holds only text of `:root` rules (`:root { … }`, several allowed, also
+  none) whose declarations are `--i3cm-<name>: <colour>`, separated by `;` (the last `;` may be
+  left out). `<name>` is of `a`-`z`, `0`-`9` and `-`. The colour is `#` with 3, 4, 6 or 8 hex
+  digits; `rgb()`, `rgba()`, `hsl()` or `hsla()` of plain numbers (optionally with `%` or `deg`;
+  no exponent, no other unit) separated by whitespace, `,` or `/`; or a word of letters (a colour
+  keyword such as `red`; the word itself is not checked). `:root` and the function names are
+  lower case; whitespace is space, tab and line break. Anything else is the error `icon.style`:
+  another selector or property, `url(`, an at-rule (`@import`), a backslash, a CSS or XML comment,
+  `!important`, an entity, CDATA or an element inside `style`. `style` takes no `type` or `media`
+  attribute (`icon.attribute`): write a bare `<style>`. The server checks the same grammar before
+  it serves an icon and answers 404 otherwise; it does not check the names against the list. No
+  attribute value may hold a backslash (a CSS escape could hide a `url(`), and an XML declaration
+  names no encoding other than UTF-8 (`icon.external` and `icon.element`).
+* **What `icon.color` reports** in a colour attribute or a `style`:
+  * a warning: `var()` of a custom property not in the list (a typo such as `--i3cm-shceme-03`,
+    or a property of your own), a declared `--i3cm-` name not in the list, and a value that is
+    none of the forms above (also other CSS colours, such as `oklch()` or an upper-case `RGB()`);
+  * severity `info`: a free colour (`#3498db`, `rgb()`, `hsl()`, a word of letters) in a colour
+    attribute or as the fallback of `var()`, as it stays the same in every scheme;
+  * nothing: `currentColor`, `none`, `inherit`, `transparent`, `url(#id)` and `var()` of a name
+    in the list (with such a fallback, or none).
 * `@iconWeight(n)`, 0 to 1000 (default 0, else `defaultView.icon_weight`), orders the entries of
   an object (and with them its icons), highest first, then by type name.
 * `views` names aspects of the module or of a module in its `requires` (`defaultView.view_unknown`)

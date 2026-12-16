@@ -1,22 +1,23 @@
 // Icons of a module (i3cm/ui/icons/*.svg): read, checked against an allowlist and carried in the
 // catalog, so the kernel serves exactly what typecat checked (and checks once more). An icon must
-// not run code or load anything. Its colours come from the frame: currentColor, or the named
-// colours of icon-colors.json, which the icon declares with defaults in a <style> block
-// (`:root { --i3cm-scheme-03: #3498db; }`) and uses as `var(--i3cm-scheme-03)`; the frame replaces
-// the values with those of the chosen scheme. Checks:
+// not run code or load anything. Its colours follow the frame: currentColor, or the named colours
+// of icon-colors.json, which the icon declares with defaults in a <style> block
+// (`:root { --i3cm-scheme-03: #3498db; }`) and uses as `var(--i3cm-scheme-03)`; a frame that shows
+// colours replaces the values with those of the chosen scheme. Checks:
 // - icon.not_svg     a file in ui/icons/ that is no .svg file (or a directory or a link)
 // - icon.too_large   more than 32 KiB
 // - icon.element     an element outside the allowlist (script, foreignObject, image, a,
 //                    animations, text outside title/desc/style), a DOCTYPE or CDATA section, or a
 //                    file that is no well-formed SVG with <svg> as its root
-// - icon.attribute   an attribute outside the allowlist (event handlers, style)
+// - icon.attribute   an attribute outside the allowlist (event handlers, the style attribute)
 // - icon.external    a reference out of the file (href other than #id, url() other than url(#id),
-//                    entities decoded first; xmlns other than the SVG and XLink namespaces)
+//                    a backslash, entities decoded first; xmlns other than the SVG and XLink
+//                    namespaces)
 // - icon.style       a <style> other than `:root { --i3cm-<name>: <colour>; … }` rules (no other
 //                    selector, no url(), @, backslash, comment, entity or child element)
 // - icon.color       (warning) var() of a name not in icon-colors.json, a declared --i3cm- name
-//                    not in it, or a value that is no colour; (info) a free colour (#hex, rgb(),
-//                    hsl(), a colour keyword) where a named one would follow the scheme
+//                    not in it, or a value outside the accepted forms; (info) a free colour (#hex,
+//                    rgb(), hsl(), a word of letters), also as the fallback of var()
 import fs from "node:fs";
 import path from "node:path";
 
@@ -171,6 +172,9 @@ export function checkSvg(text) {
     if (text.startsWith("<?", lt)) {
       const end = text.indexOf("?>", lt + 2);
       if (end < 0 || root || !/^<\?xml\s/.test(text.slice(lt, end))) { malformed(lt, "processing instruction"); return issues; }
+      // only UTF-8: another encoding would be read differently by the browser than checked here
+      const enc = /\sencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(text.slice(lt, end));
+      if (enc && (enc[1] ?? enc[2]).toLowerCase() !== "utf-8") { malformed(lt, "an encoding other than UTF-8"); return issues; }
       i = end + 2;
       continue;
     }
@@ -210,7 +214,7 @@ export function checkSvg(text) {
         add("icon.external", `${an} names only ${NAMESPACES[an]}`, j, { element: name, attribute: an });
       else if ((low === "href" || low === "xlink:href") && !value.trim().startsWith("#"))
         add("icon.external", "an icon refers only to its own elements (#id)", j, { element: name, attribute: an });
-      else if (/url\(\s*(?!#)/i.test(value) || /javascript:|data:/i.test(value))
+      else if (/url\(\s*(?!#)/i.test(value) || /javascript:|data:/i.test(value) || value.includes("\\"))
         add("icon.external", "an icon refers only to its own elements (url(#id))", j, { element: name, attribute: an });
       else if (COLOR_ATTRIBUTES.has(low)) {
         const c = colorIssue(value);

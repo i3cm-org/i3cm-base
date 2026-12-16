@@ -1170,6 +1170,13 @@ test("icons: a missing file, script, handlers, outside references and foreign fi
   ]) assert.deepEqual(one(`<style>${bad}</style>`).map((i) => i[1]).slice(0, 1), ["icon.style"], bad);
   assert.deepEqual(one('<style><![CDATA[:root{--i3cm-scheme-00:red}]]></style>').map((i) => i[1]).slice(0, 1), ["icon.style"]);
   assert.deepEqual(one('<style media="print">:root{}</style>'), [["error", "icon.attribute"]]);
+  assert.deepEqual(one('<defs><style>:root{--i3cm-scheme-00:red}</style ></defs><style>:root{--i3cm-scheme-01:blue}</style>'), []);
+  assert.deepEqual(one('<STYLE>:root{}</STYLE>')[0], ["error", "icon.element"]);
+  // a CSS escape would hide a url(; an encoding other than UTF-8 would be read differently
+  for (const v of ["\\75rl(https://example.org/x)", "var(--i3cm-scheme-00, u\\72l(//example.org/x))", "&#92;75rl(https://example.org/x)"])
+    assert.deepEqual(one(`<rect fill="${v}" clip-path="${v}" width="1" height="1"/>`), [["error", "icon.external"], ["error", "icon.external"]], v);
+  assert.deepEqual(checkSvg('<?xml version="1.0" encoding="ibm037"?><svg/>').map((i) => i.error_id), ["icon.element"]);
+  assert.deepEqual(checkSvg('<?xml version="1.0" encoding="utf-8"?><svg/>'), []);
   assert.deepEqual(one('<path style="fill:var(--i3cm-scheme-00)" d="M0 0"/>'), [["error", "icon.attribute"]]);
   assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
   assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);
