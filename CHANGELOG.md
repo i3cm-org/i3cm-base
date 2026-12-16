@@ -13,6 +13,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cannot be read, the frame does not start and names the failing request. A call waiting to be
   repeated after a 503 is not sent again once the session has ended, and the pasted token is
   cleared from the sign-in field with the session.
+- **Pages: guardians and tenant administrators pass `requires.profiles`:** a page whose
+  `requires` names `profiles` is listed for guardians and tenant administrators also when they hold
+  none of the profiles; drones and agents a person invited still need one. `may` and `tenantAdmin`
+  in the same `requires` are still checked for them.
 
 ## 0.12.6 (2026-12-16)
 

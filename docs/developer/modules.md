@@ -386,8 +386,11 @@ export const pages: PageDef[] = [
   profiles unqualified), directly or through `includes`, at any room;
   this is visibility, not a right, so a narrower condition takes `may`. Only profiles the caller
   actually holds count, as for its rights: none of a module that is not loaded, none that gives
-  nothing. Tenant administrators and guardians are no exception: they pass every `may`, but a page
-  with `profiles` is listed for them only if they hold one of the profiles. `may`: the caller has
+  nothing. Guardians and tenant administrators pass `profiles` without holding any of them;
+  drones and agents a person invited do not, they need one of the profiles. The exception is only for
+  `profiles`: `may` and `tenantAdmin` are checked for them as for everyone (a guardian passes
+  every `may` through its rights, a tenant administrator who is no guardian only those its rights
+  give). `may`: the caller has
   `art` (one art, not `*`) on `type` at `room` (`root` or a room of the module). Profiles and
   types are those of the module itself, of `base` or of a module it lists in `requires`, so a page
   never outlives a module that is left out. `tenantAdmin: true`: tenant

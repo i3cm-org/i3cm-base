@@ -725,10 +725,11 @@ fn page_names(v: &Value) -> Vec<String> {
 #[tokio::test]
 async fn ui_pages_follow_level_requires_and_language() {
     let env = env().await;
-    // the tenant administrator: the frame's pages and every module page but one asking for a profile it does not hold
+    // the tenant administrator (a guardian): the frame's pages and every module page, also one
+    // asking for a profile it does not hold
     let (st, tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people", "t/setup", "_/modules", "_/drones", "t/tenant"], "{v}");
     assert!(!v.to_string().contains("health"), "never an operator page: {v}");
     let prefs = v.as_array().unwrap().iter().find(|p| p["name"] == "prefs").unwrap();
     assert_eq!(
@@ -819,11 +820,25 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     let (st, admin_tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
     drop(template);
     assert_eq!(st, 200);
-    // the tenant administrator: no page of the inactive module, the tool page of the module
-    // without declared pages, a module's pages in the order it declares them, tenantAdmin pages
+    // the tenant administrator (a guardian): no page of the inactive module, the tool page of the
+    // module without declared pages, a module's pages in the order it declares them, pages asking
+    // for a profile it does not hold (alone or with a right it has), tenantAdmin pages
     assert_eq!(
         page_names(&v),
-        ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/admins", "t/setup", "t/sub", "_/modules", "_/drones", "t/tenant"],
+        [
+            "t/main",
+            "zzpages/main",
+            "_/devices",
+            "t/prefs",
+            "t/people",
+            "t/both",
+            "t/admins",
+            "t/setup",
+            "t/sub",
+            "_/modules",
+            "_/drones",
+            "t/tenant"
+        ],
         "{v}"
     );
     let legacy = v.as_array().unwrap().iter().find(|p| p["module"] == "zzpages").unwrap();
@@ -863,11 +878,57 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"], "{v}");
 
     // a tenant administrator who is no guardian and does not use the module: the frame's and
-    // the module's tenant administration pages, nothing that asks for the module's use
+    // the module's tenant administration pages and the page asking only for a profile it does not
+    // hold; `may` still holds for it: not the pages asking for a right it lacks (`both` with the
+    // profile, `setup`, `sub`), nor the module's pages without `requires`
     let (aid, admin) = env.person("plainadmin", &[]).await;
     env.admin.assign("zzpages:tenant-granter", aid).await.unwrap();
     let (_, _, v) = ui_pages(&env, admin.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "t/admins", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "t/people", "t/admins", "_/modules", "_/drones", "t/tenant"], "{v}");
+
+    // a guardian who is a person of its own, without the module's profiles: the pages asking for a
+    // profile; an agent it invites gets none of them (no guardian role, no administration)
+    let (gid, guard) = env.person("guard", &[]).await;
+    env.admin.assign("base:admin", gid).await.unwrap();
+    env.admin.assign("base:agentInviter", gid).await.unwrap();
+    let (_, _, v) = ui_pages(&env, guard.token(), "en", None).await;
+    assert!(page_names(&v).contains(&"t/people".to_string()) && page_names(&v).contains(&"t/both".to_string()), "{v}");
+    let http = reqwest::Client::new();
+    let r = http
+        .post(format!("{}/v1/agent-invitations", env.admin.base_url()))
+        .bearer_auth(guard.token())
+        .json(&json!({"label": "pages agent", "mode": "own"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let inv: Value = r.json().await.unwrap();
+    let r = http
+        .post(format!("{}/v1/invitations/redeem", env.admin.base_url()))
+        .header("x-i3cm-request", "1")
+        .header("x-real-ip", "10.9.77.7")
+        .json(&json!({"secret": inv["secret"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let agent: Value = r.json().await.unwrap();
+    let (st, _, v) = ui_pages(&env, agent["token"].as_str().unwrap(), "en", None).await;
+    assert_eq!(st, 200);
+    assert!(!page_names(&v).iter().any(|p| p == "t/people" || p == "t/both" || p == "t/admins"), "{v}");
+
+    // a drone without the profile does not see a page asking for it
+    let r = http
+        .post(format!("{}/v1/drones", env.admin.base_url()))
+        .bearer_auth(&env.init.token)
+        .json(&json!({"name": "pages-drone-writer", "profiles": ["t:team-writer"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let d: Value = r.json().await.unwrap();
+    let (_, _, v) = ui_pages(&env, d["token"]["token"].as_str().unwrap(), "en", None).await;
+    assert!(page_names(&v).contains(&"t/setup".to_string()) && !page_names(&v).contains(&"t/people".to_string()), "{v}");
 
     // a drone with a profile of the module: the module's pages its profile opens and the tool
     // page, not the frame's devices page, never tenant administration
