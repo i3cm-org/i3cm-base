@@ -180,12 +180,15 @@ mail-Mail--view-description = From **{ $sender }**, received { $receivedAt }
   `!important`, an entity, CDATA or an element inside `style`. `style` takes no `type` or `media`
   attribute (`icon.attribute`): write a bare `<style>`. The server checks the same grammar before
   it serves an icon and answers 404 otherwise; it does not check the names against the list. No
-  attribute value may hold a backslash (a CSS escape could hide a `url(`), and an XML declaration
-  names no encoding other than UTF-8 (`icon.external` and `icon.element`).
+  attribute value may hold a backslash (a CSS escape could hide a `url(`) or call a function other
+  than `url`, `var`, `rgb`, `rgba`, `hsl`, `hsla` and the transforms (`matrix`, `translate`,
+  `scale`, `rotate`, `skewX`, `skewY`; so no `image-set()`): `icon.external`. An XML declaration
+  holds only `version`, `encoding` UTF-8 and `standalone` (`icon.element`).
 * **What `icon.color` reports** in a colour attribute or a `style`:
   * a warning: `var()` of a custom property not in the list (a typo such as `--i3cm-shceme-03`,
     or a property of your own), a declared `--i3cm-` name not in the list, and a value that is
-    none of the forms above (also other CSS colours, such as `oklch()` or an upper-case `RGB()`);
+    none of the forms above (also an upper-case `RGB()`; other colour functions such as
+    `oklch()` are refused as `icon.external`, see above);
   * severity `info`: a free colour (`#3498db`, `rgb()`, `hsl()`, a word of letters) in a colour
     attribute or as the fallback of `var()`, as it stays the same in every scheme;
   * nothing: `currentColor`, `none`, `inherit`, `transparent`, `url(#id)` and `var()` of a name

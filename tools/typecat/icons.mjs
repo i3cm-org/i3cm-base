@@ -11,8 +11,8 @@
 //                    file that is no well-formed SVG with <svg> as its root
 // - icon.attribute   an attribute outside the allowlist (event handlers, the style attribute)
 // - icon.external    a reference out of the file (href other than #id, url() other than url(#id),
-//                    a backslash, entities decoded first; xmlns other than the SVG and XLink
-//                    namespaces)
+//                    a backslash, a function other than url/var/colours/transforms, entities
+//                    decoded first; xmlns other than the SVG and XLink namespaces)
 // - icon.style       a <style> other than `:root { --i3cm-<name>: <colour>; … }` rules (no other
 //                    selector, no url(), @, backslash, comment, entity or child element)
 // - icon.color       (warning) var() of a name not in icon-colors.json, a declared --i3cm- name
@@ -125,6 +125,11 @@ function colorIssue(value) {
   return ["warning", "an icon takes its colour from the frame: use currentColor, none or a named colour (var(--i3cm-…))"];
 }
 
+// The functions an attribute value may call: references into the file, colours and transforms
+// (image-set(), src() and the like could load a URL). The same list as the server's.
+const FUNCTIONS = new Set(["url", "var", "rgb", "rgba", "hsl", "hsla", "matrix", "translate", "scale", "rotate", "skewx", "skewy"]);
+const callsOnly = (v) => v.toLowerCase().split("(").slice(0, -1).every((f) => FUNCTIONS.has(/[a-z0-9-]*$/.exec(f)[0]));
+
 /** The issues of one SVG text: `{ error_id, severity, description, params, line }`. */
 export function checkSvg(text) {
   const issues = [];
@@ -173,8 +178,9 @@ export function checkSvg(text) {
       const end = text.indexOf("?>", lt + 2);
       if (end < 0 || root || !/^<\?xml\s/.test(text.slice(lt, end))) { malformed(lt, "processing instruction"); return issues; }
       // only UTF-8: another encoding would be read differently by the browser than checked here
-      const enc = /\sencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(text.slice(lt, end));
-      if (enc && (enc[1] ?? enc[2]).toLowerCase() !== "utf-8") { malformed(lt, "an encoding other than UTF-8"); return issues; }
+      if (!/^<\?xml\s+version\s*=\s*("[^"]*"|'[^']*')(\s+encoding\s*=\s*("utf-8"|'utf-8'))?(\s+standalone\s*=\s*("yes"|"no"|'yes'|'no'))?\s*$/i.test(text.slice(lt, end))) {
+        malformed(lt, "an XML declaration other than version, encoding UTF-8 and standalone"); return issues;
+      }
       i = end + 2;
       continue;
     }
@@ -210,11 +216,12 @@ export function checkSvg(text) {
       }
       if (low.startsWith("on") || low === "style" || !ICON_ATTRIBUTES.has(an))
         add("icon.attribute", `attribute ${an} is not allowed in an icon`, j, { element: name, attribute: an });
-      if (an in NAMESPACES && value !== NAMESPACES[an])
+      // a refused attribute is reported once
+      else if (an in NAMESPACES && value !== NAMESPACES[an])
         add("icon.external", `${an} names only ${NAMESPACES[an]}`, j, { element: name, attribute: an });
-      else if ((low === "href" || low === "xlink:href") && !value.trim().startsWith("#"))
+      else if ((low === "href" || low === "xlink:href") && !value.replace(/^[ \t\r\n\f]+/, "").startsWith("#"))
         add("icon.external", "an icon refers only to its own elements (#id)", j, { element: name, attribute: an });
-      else if (/url\(\s*(?!#)/i.test(value) || /javascript:|data:/i.test(value) || value.includes("\\"))
+      else if (/url\(\s*(?![\s#])/i.test(value) || /javascript:|data:/i.test(value) || value.includes("\\") || !callsOnly(value))
         add("icon.external", "an icon refers only to its own elements (url(#id))", j, { element: name, attribute: an });
       else if (COLOR_ATTRIBUTES.has(low)) {
         const c = colorIssue(value);

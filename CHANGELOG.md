@@ -23,7 +23,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `@import`, other selectors, comments, backslashes) is the error `icon.style` in `typecat`, and
   the server answers 404 for such an icon. `icon.color` is now a warning only for names not in
   the list and values outside the accepted forms; a free colour is reported with severity `info`.
-  Icons with a backslash in an attribute value (a CSS escape could hide a `url(`) or an XML
+  Icons with a backslash in an attribute value (a CSS escape could hide a `url(`), a function in
+  an attribute other than `url`, `var`, colours and transforms (such as `image-set()`), or an XML
   declaration of another encoding than UTF-8 are now refused.
 
 ## 0.12.6 (2026-12-16)

@@ -1142,7 +1142,8 @@ test("icons: a missing file, script, handlers, outside references and foreign fi
   assert.deepEqual(one('<rect fill="var(--i3cm-scheme-24)" width="1" height="1"/>'), [["warning", "icon.color"]]);
   assert.deepEqual(one('<rect fill="var(--i3cm-shceme-03, red)" width="1" height="1"/>'), [["warning", "icon.color"]]);
   assert.deepEqual(one('<rect fill="var(--other)" width="1" height="1"/>'), [["warning", "icon.color"]]);
-  assert.deepEqual(one('<rect fill="bogus(1)" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="12" width="1" height="1"/>'), [["warning", "icon.color"]]);
+  assert.deepEqual(one('<rect fill="oklch(0.7 0.1 200)" width="1" height="1"/>'), [["error", "icon.external"]]);
   // a style declares named colours with their defaults, in :root rules only
   const multi = '<style>\n  :root { --i3cm-scheme-03: #3498db; --i3cm-scheme-04: rgba(46 204 113 / 80%); }\n</style><path d="M0 0" fill="var(--i3cm-scheme-03)" stroke="var(--i3cm-scheme-04)"/>';
   assert.deepEqual(one(multi), []);
@@ -1177,6 +1178,14 @@ test("icons: a missing file, script, handlers, outside references and foreign fi
     assert.deepEqual(one(`<rect fill="${v}" clip-path="${v}" width="1" height="1"/>`), [["error", "icon.external"], ["error", "icon.external"]], v);
   assert.deepEqual(checkSvg('<?xml version="1.0" encoding="ibm037"?><svg/>').map((i) => i.error_id), ["icon.element"]);
   assert.deepEqual(checkSvg('<?xml version="1.0" encoding="utf-8"?><svg/>'), []);
+  assert.deepEqual(checkSvg("<?xml version='1.0' encoding = 'UTF-8' standalone=\"no\"?><svg/>"), []);
+  for (const d of ['<?xml version="1.0" encoding=ibm037?>', `<?xml version="1.0 encoding='utf-8'" encoding="ibm037"?>`, '<?XML version="1.0"?>'])
+    assert.deepEqual(checkSvg(`${d}<svg/>`).map((i) => i.error_id), ["icon.element"], d);
+  // only functions of references, colours and transforms: image-set() and src() could load a URL
+  for (const v of ["image-set('https://example.org/a.png' 1x)", "-webkit-image-set(&quot;https://example.org/a&quot;)", "src('https://example.org/a')"])
+    assert.deepEqual(one(`<rect mask="${v}" width="1" height="1"/>`), [["error", "icon.external"]], v);
+  assert.deepEqual(one('<g transform="translate(1 2) rotate(45) skewX(3)"><rect fill="url( #g)" mask="url(#m)" width="1" height="1"/></g>'), []);
+  assert.deepEqual(one('<use href="&#xa0;#x"/>'), [["error", "icon.external"]]);
   assert.deepEqual(one('<path style="fill:var(--i3cm-scheme-00)" d="M0 0"/>'), [["error", "icon.attribute"]]);
   assert.deepEqual(one('<image href="#x"/>'), [["error", "icon.element"]]);
   assert.deepEqual(checkSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>').map((i) => i.error_id), ["icon.element"]);

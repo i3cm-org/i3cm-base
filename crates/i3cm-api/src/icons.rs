@@ -100,6 +100,10 @@ const ATTRIBUTES: &[&str] = &[
     "visibility",
 ];
 
+/// The functions an attribute value may call (lower case): references into the file, colours and
+/// transforms.
+const FUNCTIONS: &[&str] = &["url", "var", "rgb", "rgba", "hsl", "hsla", "matrix", "translate", "scale", "rotate", "skewx", "skewy"];
+
 /// Whether the SVG text keeps to the allowlist: one `svg` root, allowed elements and attributes
 /// only, no DOCTYPE, CDATA or processing instruction (but the XML declaration), text only in
 /// `title` and `desc`, references only into the file (`#id`, `url(#id)`; entities decoded first),
@@ -183,11 +187,20 @@ fn value_is_local(key: &str, v: &str) -> bool {
         return v == "http://www.w3.org/1999/xlink";
     }
     if key == "href" || key == "xlink:href" {
-        return v.trim().starts_with('#');
+        return v.trim_start_matches(|c: char| c.is_ascii_whitespace()).starts_with('#');
     }
     // a CSS escape (`\75rl(`) would hide a url( from the check below; no attribute needs one
     if v.contains('\\') || low.contains("javascript:") || low.contains("data:") {
         return false;
+    }
+    // a function only of those icons need (image-set(), src() and the like could load a URL)
+    let mut fns = low.split('(');
+    fns.next_back();
+    for f in fns {
+        let name = f.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap_or("");
+        if !FUNCTIONS.contains(&name) {
+            return false;
+        }
     }
     // every url( must be url(#…)
     let mut rest = low.as_str();
@@ -268,6 +281,9 @@ mod tests {
         let ok = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>A &amp; B</title><defs><linearGradient id="g"/></defs><path d="M1 1h2" fill="url(#g)" stroke="currentColor"/></svg>"##;
         assert!(icon_is_safe(ok));
         assert!(icon_is_safe(r##"<?xml version="1.0" encoding="UTF-8"?><svg/>"##));
+        assert!(icon_is_safe(
+            r##"<svg><g transform="translate(1 2) rotate(45) scale(2) skewX(3) matrix(1 0 0 1 0 0)"><rect width="1" height="1" fill="url( #g)" stroke="rgb(1,2,3)" mask="url(#m)"/></g></svg>"##
+        ));
         for bad in [
             r##"<svg><script>alert(1)</script></svg>"##,
             r##"<svg onload="alert(1)"/>"##,
@@ -291,6 +307,11 @@ mod tests {
             r##"<svg><path d="M0 0" fill="&#92;75rl(https://x.example/a)"/></svg>"##,
             r##"<?xml version="1.0" encoding="ibm037"?><svg/>"##,
             r##"<?xml version="1.0" encoding="UTF-16"?><svg/>"##,
+            r##"<?xml version="1.0" encoding=ibm037?><svg/>"##,
+            r##"<svg><rect width="1" height="1" mask="image-set('https://x.example/a.png' 1x)"/></svg>"##,
+            r##"<svg><rect width="1" height="1" mask="-webkit-image-set(&quot;https://x.example/a.png&quot;)"/></svg>"##,
+            r##"<svg><rect width="1" height="1" clip-path="src('https://x.example/a')"/></svg>"##,
+            r##"<svg><use href="&#xa0;#x"/></svg>"##,
         ] {
             assert!(!icon_is_safe(bad), "{bad}");
         }
