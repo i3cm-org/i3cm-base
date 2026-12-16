@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **Agent accounts of a module can be deleted:** deleting one (by an administrator, or by module
+  code through its carrier with `delete` on `base:AgentAccount` in its room) failed with
+  `object.not_found`: the kernel still took the deleted account for a module agent and tried to
+  record it as switched off by an administrator. Since a person sponsors at most 20 agent
+  accounts of one module, this made the limit a lifetime limit for a person whose module
+  replaces agents. A deleted account is no longer taken for a module agent (also not by the host
+  functions, which answer `agent.not_found` for it) and leaves the limit; switched-off accounts
+  keep counting.
+  modules.md describes what counts and how such an account is deleted, and the hint of
+  `agent.module_limit` says that switched-off accounts count.
 - **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
   `work` pages in the header, `self` pages in the person menu, the administration levels under a
   node Administration at the end of the tree; a page opens beside the tree and has an address
