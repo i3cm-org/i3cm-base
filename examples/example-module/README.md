@@ -11,7 +11,7 @@ wit-0.6/       the 0.6.6 world, for `--features v06` (the kernel's test that 0.6
 wit-0.9/       the 0.9.0 world, for `--features v09` (`search`)
 wit-0.10/      the 0.10.0 world, for `--features v10` (`search`, `qr`, `may` with a fallback room)
 wit-0.11/      the 0.11.0 world, for `--features v11` (as 0.10, with the agent accounts of the module)
-wit-0.12/      the 0.12.0 world, for `--features v12` (as 0.11, with `modules`)
+wit-0.12/      the 0.12.0 world, for `--features v12` (as 0.11, with `modules` and `tenant-time`)
 ```
 
 Releases: a tag `v*` builds and signs `example-<version>.tar.gz` (see

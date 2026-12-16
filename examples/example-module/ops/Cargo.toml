@@ -17,7 +17,7 @@ v09 = []
 v10 = []
 # build against i3cm:module@0.11.0 (wit-0.11): as v10, with the agent accounts of the module
 v11 = ["v10"]
-# build against i3cm:module@0.12.0 (wit-0.12): as v11, with `modules`
+# build against i3cm:module@0.12.0 (wit-0.12): as v11, with `modules` and `tenant-time`
 v12 = ["v11"]
 
 [dependencies]

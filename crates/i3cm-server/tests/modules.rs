@@ -7213,6 +7213,74 @@ fn v12_component() -> &'static PathBuf {
     })
 }
 
+/// An environment running the example component built against 0.12.0.
+async fn v12_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v12-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Module code reads the time in the tenant's zone with `tenant-time` (0.12.0): the zone, now and
+/// today as `today()` has it in a filter, and wall-clock times in the zone as instants, across
+/// both changes of summer time (a time in the gap moves forward, a doubled time is the earlier).
+#[test]
+fn module_code_reads_the_time_in_the_tenant_zone() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v12_env().await;
+        e.activate().await;
+        let (code, v) = call(&e, Method::PUT, &e.token, "/v1/tenant/time-zone", Some(json!({"timeZone": "Europe/Berlin"}))).await;
+        assert_eq!(code, 200, "{v}");
+        // Berlin midnight of the 16th is 23:00 UTC on the 15th
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "after", "room": room, "types": {"example:Note": {"title": "after", "due": "2026-01-15T23:10:00Z"}}},
+                    {"op": "create", "ref": "before", "room": room, "types": {"example:Note": {"title": "before", "due": "2026-01-15T22:50:00Z"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let after = v["created"]["after"].as_str().unwrap().to_string();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        e.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
+        let (code, v) = e.op("tenantTime", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(
+            (v["zone"].as_str(), v["now"].as_str(), v["today"].as_str()),
+            (Some("Europe/Berlin"), Some("2026-01-15T23:30:00Z"), Some("2026-01-16")),
+            "{v}"
+        );
+        // the same day as today() in a filter
+        let (code, list) = e.get("/v1/types/example:Note/objects?where=due%20%3E%3D%20today()&limit=500").await;
+        assert_eq!(code, 200, "{list}");
+        let ids: Vec<&str> = list.as_array().unwrap().iter().filter_map(|o| o["id"].as_str()).collect();
+        assert_eq!(ids, vec![after.as_str()], "{list}");
+        e.store.set_test_clock(None);
+        let utc = |local: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.op("tenantTime", json!({"local": local})).await;
+                assert_eq!(code, 200, "{local}: {v}");
+                v["utc"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        assert_eq!(utc("2026-01-16T23:59:59").await, "2026-01-16T22:59:59Z", "end of a winter day");
+        assert_eq!(utc("2026-07-01T00:00").await, "2026-06-30T22:00:00Z", "summer time");
+        assert_eq!(utc("2026-03-29T02:30").await, "2026-03-29T01:30:00Z", "in the gap: forward by the gap");
+        assert_eq!(utc("2026-10-25T02:30:00").await, "2026-10-25T00:30:00Z", "doubled: the earlier instant");
+        for (bad, id) in [(json!({"local": "2026-01-16"}), "time.bad_local"), (json!({"local": "2026-01-16T10:00:00+01:00"}), "time.bad_local"), (json!({"at": "x"}), "time.bad_request"), (json!({"local": 1}), "time.bad_request")] {
+            let (code, v) = e.op("tenantTime", bad.clone()).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{bad}: {v}");
+        }
+    });
+}
+
 /// Module code lists the installed modules with `modules` (0.12.0): name, whether the module is
 /// active in the tenant, `mandatory` as `GET /v1/modules` gives it, and `color`: `{"start": n}`
 /// when the module declares a start number, null when it declares none. The list is the one of
@@ -7220,11 +7288,7 @@ fn v12_component() -> &'static PathBuf {
 #[test]
 fn module_code_lists_the_modules_with_their_color_start() {
     rt().block_on(async {
-        let (cat, _) = example().clone();
-        let dir = std::env::temp_dir().join(format!("i3cm-v12-mods-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
-        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        let e = v12_env().await;
         e.activate().await;
         let (code, v) = e.op("modules", json!({})).await;
         assert_eq!(code, 200, "{v}");

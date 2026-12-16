@@ -5,7 +5,7 @@
 // `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
 // `qr` and `may` with a fallback room; `--features v11` against `i3cm:module@0.11.0`, with the
 // agent accounts of the module as well; `--features v12` against `i3cm:module@0.12.0`, with
-// `modules` as well.
+// `modules` and `tenant-time` as well.
 #[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
@@ -161,6 +161,9 @@ impl Guest for Example {
             // 0.12: the installed modules, passed on as the kernel answers
             #[cfg(feature = "v12")]
             "modules" => Ok(json!({ "modules": serde_json::from_str::<Value>(&conn.modules()?).map_err(|e| e.to_string())? }).to_string()),
+            // 0.12: the time in the tenant's zone (the request passed on as it came)
+            #[cfg(feature = "v12")]
+            "tenantTime" => conn.tenant_time(&args.to_string()),
             // 0.11: the agent accounts of the module, as its carrier `system` (`carrier: false`:
             // on the caller's own handle)
             #[cfg(feature = "v11")]

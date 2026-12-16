@@ -2930,9 +2930,42 @@ impl HostConnection for HostState {
         Ok(Ok(module_list(&self.rt.model, &c.ctx.inactive).to_string()))
     }
 
+    async fn tenant_time(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let store = &self.order.store;
+        Ok(tenant_time(&store.zone_of(&c.ctx), store.now(), &request).map(|v| v.to_string()).map_err(err))
+    }
+
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())
+    }
+}
+
+/// `tenant-time` (0.12.0): `{}` answers the zone, now in UTC and the calendar day in the zone;
+/// `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers the instant of that wall-clock time in the zone
+/// (see [`i3cm_core::i18n::Zone::instant_of`] for summer time gaps and overlaps).
+fn tenant_time(zone: &i3cm_core::i18n::Zone, now: chrono::DateTime<chrono::Utc>, request: &str) -> IResult<Value> {
+    let bad = || {
+        BaseError::invalid("time.bad_request", "the request is {} or {\"local\": \"YYYY-MM-DDTHH:MM[:SS]\"}")
+            .hint("send {} for now and today in the tenant's zone, or {\"local\": …} for a wall-clock time there")
+    };
+    let req: Value = if request.trim().is_empty() { json!({}) } else { serde_json::from_str(request).map_err(|_| bad())? };
+    let Some(o) = req.as_object() else { return Err(bad()) };
+    let utc = |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match (o.len(), o.get("local")) {
+        (0, _) => Ok(json!({ "zone": zone.label(), "now": utc(now), "today": zone.day_at(now).format("%Y-%m-%d").to_string() })),
+        (1, Some(Value::String(l))) => {
+            let local = chrono::NaiveDateTime::parse_from_str(l, "%Y-%m-%dT%H:%M:%S")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(l, "%Y-%m-%dT%H:%M"))
+                .map_err(|_| {
+                    BaseError::invalid("time.bad_local", "local is not a wall-clock time YYYY-MM-DDTHH:MM[:SS]")
+                        .with("local", l.clone())
+                        .hint("write the time without zone or offset, e.g. 2026-03-29T23:59:59")
+                })?;
+            Ok(json!({ "utc": utc(zone.instant_of(local)) }))
+        }
+        _ => Err(bad()),
     }
 }
 
@@ -3450,7 +3483,7 @@ impl v10::i3cm::module::host::HostConnection for HostState {
 
 impl v11::i3cm::module::host::Host for HostState {}
 
-/// 0.11 components: the same functions as 0.12, without `modules`.
+/// 0.11 components: the same functions as 0.12, without `modules` and `tenant-time`.
 impl v11::i3cm::module::host::HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         HostConnection::me(self, s).await

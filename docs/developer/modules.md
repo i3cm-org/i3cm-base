@@ -468,6 +468,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 | `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
+| `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). Errors: `time.bad_request` (another key, or not an object), `time.bad_local` (not such a time; no zone or offset in it). Needs no right |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -487,7 +488,8 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 carrier writes with the locks and expected versions of the order that called it.
 
 The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the loaded modules
-with their state in the tenant and their color start; components built against 0.11.0 keep running
+with their state in the tenant and their color start, and `tenant-time`, now and today in the
+tenant's time zone and wall-clock times there as instants; components built against 0.11.0 keep running
 unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
 against it needs kernel 0.12.7 or later (`GET /v1/version` lists the feature `module-list`).
 0.11.0 (kernel 0.12.4) added the functions for the agent accounts of a module
@@ -506,7 +508,7 @@ the meaning of `may` they were built for (the kernel offers `wit/compat/module-0
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
 or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
-the module list with `modules`.
+the module list with `modules` or the tenant's time with `tenant-time`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -791,7 +793,9 @@ export const filters: Record<string, FilterDef> = {
   objects only the kernel writes (`base:Generator`, `base:GeneratorTemplate`): a change through
   `generator` is a version under the order's transaction, and an order that writes either type
   directly is `base.managed`. The tenant's time zone is in `base:TenantSettings`, which only
-  `base:admin` reads; module code keeps taking it from its context or `today()`.
+  `base:admin` reads; module code gets the zone, now and today in it, and the instant of a
+  wall-clock time there with `tenant-time` (WIT 0.12.0; `me()` answers only the account id), and
+  filters compare with `today()`.
 
 Build and run:
 

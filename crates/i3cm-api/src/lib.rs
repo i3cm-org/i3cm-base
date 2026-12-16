@@ -267,7 +267,9 @@ struct Mods {
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
 /// modules with their state and color start for module code), `redact` (`i3cm-server redact` and
-/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen).
+/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
+/// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
+/// for module code).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -287,6 +289,7 @@ pub const FEATURES: &[&str] = &[
     "operator-tenant",
     "redact",
     "solo-http",
+    "tenant-time",
     "ui-pages",
 ];
 

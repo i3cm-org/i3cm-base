@@ -14,6 +14,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
   older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the
   feature `module-list`. The example module builds against 0.12.0 with `--features v12`.
+- **Tenant time for module code:** the same WIT `i3cm:module@0.12.0` adds
+  `tenant-time(request) -> result<string, string>`. `{}` answers `{"zone", "now", "today"}` in
+  the zone `today()` uses (the tenant's `timeZone`, else `I3CM_TIMEZONE`, else UTC);
+  `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in
+  the zone. A time in the summer-time gap moves forward by the gap; a doubled time is the earlier
+  instant. Errors `time.bad_request`, `time.bad_local`. `GET /v1/version` lists the feature
+  `tenant-time`. Earlier docs said module code took the time zone from its context; it had none.
 - **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
   no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
   Treat `null` as start 0.

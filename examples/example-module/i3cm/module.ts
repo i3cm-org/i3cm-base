@@ -92,6 +92,8 @@ export const operations: OperationDef[] = [
   { name: "mySettings", impersonates: ["system"] },
   /** 0.12: the installed modules, active or not, with their color start (`modules`). */
   { name: "modules" },
+  /** 0.12: now, today and wall-clock times in the tenant's time zone (`tenant-time`). */
+  { name: "tenantTime" },
   /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */

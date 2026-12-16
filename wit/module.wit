@@ -3,7 +3,8 @@ package i3cm:module@0.12.0;
 /// What the kernel offers module code: a handle on the open order, nothing more.
 ///
 /// 0.12.0 (kernel 0.12.7) adds `modules`, the loaded modules with their state in the tenant
-/// and the start number each one names in the color scheme. The kernel still runs components
+/// and the start number each one names in the color scheme, and `tenant-time`, now and today in
+/// the tenant's time zone and wall-clock times there as instants. The kernel still runs components
 /// built against 0.11 (`wit/compat/module-0.11.0.wit`), 0.10, 0.9, 0.8, 0.7 and 0.6.
 ///
 /// 0.11.0 (kernel 0.12.4) adds the agent accounts a module makes for a person:
@@ -239,6 +240,18 @@ interface host {
     /// the color scheme (`color` in `module.ts`), `null` when it declares none (the default, 0).
     /// Needs no right and reads nothing of the tenant beyond which modules are active.
     modules: func() -> result<string, string>;
+    /// The time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`,
+    /// else the server's `I3CM_TIMEZONE` (an IANA name or a fixed offset such as `+01:00`), else
+    /// UTC (reported as `+00:00`). `request` is JSON:
+    /// - `{}` (or an empty string): answers `{"zone", "now", "today"}`, the zone's name, now as
+    ///   RFC 3339 in UTC (`2026-03-29T01:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone;
+    /// - `{"local": "YYYY-MM-DDTHH:MM[:SS]"}`: a wall-clock time in the zone, answers `{"utc"}`,
+    ///   the instant as RFC 3339 in UTC. A time in the gap when summer time starts moves forward
+    ///   by the length of the gap (02:30 on such a day in Berlin is 03:30 summer time); a time
+    ///   that exists twice when summer time ends is the earlier instant.
+    /// Errors: `time.bad_request` (not such an object), `time.bad_local` (not such a time).
+    /// Needs no right.
+    tenant-time: func(request: string) -> result<string, string>;
   }
 }
 
