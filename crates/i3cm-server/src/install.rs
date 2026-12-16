@@ -1145,6 +1145,35 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
             );
         }
     }
+    // a type whose chain of supertypes changes (an `extends` added, removed or pointing
+    // elsewhere, here or further up) while objects carry it is refused: they have no row in a
+    // new supertype's table (writes would fail with `type.not_attached`), and one dropped would
+    // leave rows nothing reads
+    if let Some(before) = &before {
+        let chain = |m: &Model, t: &str| m.ancestors(t).iter().skip(1).map(|d| d.name.clone()).collect::<Vec<_>>();
+        let changed: Vec<(String, Vec<String>, Vec<String>)> = model
+            .catalog
+            .types
+            .iter()
+            .filter(|t| before.type_def(&t.name).is_some())
+            .map(|t| (t.name.clone(), chain(before, &t.name), chain(&model, &t.name)))
+            .filter(|(_, old, new)| old != new)
+            .collect();
+        for (t, old, new) in changed {
+            let n: i64 = tx
+                .query_one("SELECT count(DISTINCT (tenant_id, object_id)) FROM object_type WHERE type_name=$1 AND valid_to IS NULL", &[&t])
+                .await?
+                .get(0);
+            if n > 0 {
+                let show = |c: &[String]| if c.is_empty() { "none".to_string() } else { c.join(" < ") };
+                bail!(
+                    "install.supertype_changed: the type {t} has {n} object(s); its supertypes were {}, the package makes them {}; keep the supertypes of a type with objects, or declare a new type (a facet with @requires attaches to the existing objects)",
+                    show(&old),
+                    show(&new)
+                );
+            }
+        }
+    }
     Box::pin(ensure::ensure(&tx, &ddl, Mode::Transaction)).await.map_err(be)?;
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",

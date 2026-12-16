@@ -375,6 +375,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.active", "an active module cannot be taken back yet"),
     ("install.mandatory", "a mandatory module stays in every tenant"),
     (
+        "install.supertype_changed",
+        "keep the supertypes (extends) of a type that has objects; for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
+    ),
+    (
         "install.rate",
         "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",
     ),

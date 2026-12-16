@@ -371,6 +371,7 @@ worker-trap = lies das Log des Workers; ihm ging vielleicht der Speicher aus (25
 worker-unknown = liste die installierten Worker mit GET /v1/workers; Worker installiert der Betreiber
 write-unchanged = nichts zu schreiben: die Werte sind schon gesetzt
 attribute-type_changed = gib dem Attribut einen neuen Namen: eine frühere Version hat es mit einem anderen Typ gespeichert
+install-supertype_changed = behalte die Obertypen (extends) eines Typs, der Objekte hat; für Daten, die die vorhandenen Objekte brauchen, deklariere einen neuen Typ mit @requires und hänge ihn im upgrade-Hook des Moduls an
 module-code_changed = lass das Modulverzeichnis nur vom Server beschreiben und starte neu
 tenant-bad_time_zone = nimm einen IANA-Namen wie Europe/Berlin
 module-bad_part = installiere das Modul neu; ein Teil ist <module>.json mit nur diesem Modul, base kommt mit dem Kern

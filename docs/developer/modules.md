@@ -747,13 +747,20 @@ export const filters: Record<string, FilterDef> = {
   unknown), from imprinting the objects left out per imprinted type. An object written twice
   counts twice. A data migration therefore never stops
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
-  frozen objects without the new type. Every other order still gets the error. A derived text is
+  frozen objects without the new type. Every other order still gets the error.
+* A new version that adds `@requires` to a type (or changes what it requires) does not stop the
+  type's existing objects: `@requires` is checked only for objects whose types an order changes
+  (see [Types](types.md)). Attach the host in the `upgrade` hook; what it does not reach (frozen
+  objects among them) the sync and the activation report per type as `requiresUnmet`, the count
+  of objects that carry the type without what it requires once the hooks ran. A supertype cannot
+  be added that way: an install that changes `extends` of a type with objects is refused
+  (`install.supertype_changed`). A derived text is
   written as usual (it does not fail at a frozen object with `derive`).
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
-  parts take every right on their whole now. The kernel keeps both lists (`frozenSkipped`,
-  `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
+  parts take every right on their whole now. The kernel keeps these lists (`frozenSkipped`,
+  `requiresUnmet`, `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
   shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
