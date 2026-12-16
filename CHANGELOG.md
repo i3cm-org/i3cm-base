@@ -8,8 +8,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **`@requires` where types change:** the end state of an order checks `@requires` and
   `@requiresAll` only for objects whose types it changed (created, attached, detached). Objects
-  older than a requirement a new module version added can be written and linked again until the
-  module's `upgrade` hook attaches the host; frozen ones for good. A facet is still not attached
+  older than a requirement that a new module version added can be written and linked again; the
+  module's `upgrade` hook attaches the host, and frozen objects keep their types as they are. A facet is still not attached
   without its host, nor the host detached while a facet requires it. The module sync and the
   activation report the objects still missing what a type requires as `requiresUnmet` (per type,
   kept for `upgrade-012` like `frozenSkipped`).
@@ -17,7 +17,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   supertype chain of a type that has objects in any tenant is refused (the objects would have no
   row in a new supertype, writes failed with `type.not_attached`).
 - **typecat `name.shadows_host`:** a warning when a facet (`@requires`, `@imprintsOn`) declares an
-  attribute named like one of its host's: paths and filters at the facet read the facet's own.
+  attribute named like one of its host's: paths, filters and grouping at the facet read the
+  facet's own.
 - **Docs:** rights of a whole reach the type part that declares the `@partOf` reference, not every
   type of the part (behaviour unchanged, the wording was wider).
 - **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:

@@ -7671,10 +7671,12 @@ fn requires_is_checked_where_types_change_and_unmet_ones_are_counted() {
         // facet and host together: fine
         let (code, v) = order(json!([{"op": "create", "ref": "x", "types": {"example:Doc": {"name": "x"}, "example:Mark": {"label": "a"}}},
             {"op": "create", "ref": "y", "types": {"example:Doc": {"name": "y"}, "example:Mark": {"label": "b"}}},
-            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "d"}}}]))
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "d"}}},
+            {"op": "create", "ref": "t", "types": {"example:Template": {"purpose": "requires-test", "title": "t"}}}]))
         .await;
         assert_eq!(code, 200, "{v}");
         let (x, y, d) = (v["created"]["x"].as_str().unwrap().to_string(), v["created"]["y"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+        let t = v["created"]["t"].as_str().unwrap().to_string();
         // the facet alone: refused at create
         let (code, v) = order(json!([{"op": "create", "ref": "m", "types": {"example:Mark": {"label": "alone"}}}])).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
@@ -7694,11 +7696,11 @@ fn requires_is_checked_where_types_change_and_unmet_ones_are_counted() {
         let (code, v) = order(json!([{"op": "link", "reference": "example:Doc.about", "from": d, "to": x}])).await;
         assert_eq!(code, 200, "a link at its lookup end neither: {v}");
         // a facet attached to an object without the host: refused
-        let (code, v) = order(json!([{"op": "attach", "id": d, "type": "example:Mark", "values": {"label": "no host"}}])).await;
+        let (code, v) = order(json!([{"op": "attach", "id": t, "type": "example:Mark", "values": {"label": "no host"}}])).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
         assert!(precondition(&v), "{v}");
         // the old object's types change: then it must meet the requirement
-        let (code, v) = order(json!([{"op": "attach", "id": x, "type": "example:Note", "values": {"title": "t"}}])).await;
+        let (code, v) = order(json!([{"op": "attach", "id": x, "type": "example:Template", "values": {"purpose": "requires-test-x", "title": "x"}}])).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
         assert!(precondition(&v), "{v}");
         // the module sync of a new version counts it

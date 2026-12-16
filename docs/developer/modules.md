@@ -747,21 +747,21 @@ export const filters: Record<string, FilterDef> = {
   unknown), from imprinting the objects left out per imprinted type. An object written twice
   counts twice. A data migration therefore never stops
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
-  frozen objects without the new type. Every other order still gets the error.
+  frozen objects without the new type. Every other order still gets the error. A derived text is
+  written as usual (it does not fail at a frozen object with `derive`).
 * A new version that adds `@requires` to a type (or changes what it requires) does not stop the
   type's existing objects: `@requires` is checked only for objects whose types an order changes
-  (see [Types](types.md)). Attach the host in the `upgrade` hook; what it does not reach (frozen
-  objects among them) the sync and the activation report per type as `requiresUnmet`, the count
-  of objects that carry the type without what it requires once the hooks ran. A supertype cannot
-  be added that way: an install that changes `extends` of a type with objects is refused
-  (`install.supertype_changed`). A derived text is
-  written as usual (it does not fail at a frozen object with `derive`).
+  (see [Types](types.md#when-requires-is-checked)). Attach the host in the `upgrade` hook; what it
+  does not reach (frozen objects among them) the sync and the activation report per type as
+  `requiresUnmet`, the count of objects that carry the type without what it requires once the
+  hooks ran. A supertype cannot be added that way: an install that changes `extends` of a type
+  with objects is refused (`install.supertype_changed`).
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
-  parts take every right on their whole now. The kernel keeps these lists (`frozenSkipped`,
-  `requiresUnmet`, `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
-  shows them. A profile whose earlier rows had a condition, a minus right or a block the new
+  parts take every right on their whole now. The kernel keeps these reports (`frozenSkipped`,
+  `requiresUnmet`, `partsWidened`) of the last sync that reported any of them with the tenant;
+  the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
@@ -1279,7 +1279,8 @@ database but is gone for the API: values of a dropped attribute are not read, li
 the closed versions only); links of a dropped reference are not shown, not followed by
 filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
-(`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
+(`attribute.type_changed`), give it a new name. The supertypes of a type that has objects cannot
+change either (`install.supertype_changed`, see [types](types.md)). Moving values from a dropped attribute or
 reference to a new one is the module's work, in an operation run after the update.
 
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in

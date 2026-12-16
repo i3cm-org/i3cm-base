@@ -1148,7 +1148,8 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     // a type whose chain of supertypes changes (an `extends` added, removed or pointing
     // elsewhere, here or further up) while objects carry it is refused: they have no row in a
     // new supertype's table (writes would fail with `type.not_attached`), and one dropped would
-    // leave rows nothing reads
+    // leave rows nothing reads. Every current type row counts, also of a detached type or a
+    // deleted object: both can come back and would then miss the row as well
     if let Some(before) = &before {
         let chain = |m: &Model, t: &str| m.ancestors(t).iter().skip(1).map(|d| d.name.clone()).collect::<Vec<_>>();
         let changed: Vec<(String, Vec<String>, Vec<String>)> = model

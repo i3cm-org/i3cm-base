@@ -804,9 +804,11 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
-  object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
-  type) are names of the type itself, in filters as in name rules (display names);
+  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of the hosts
+  a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
+  names of the type itself, in filters as in name rules (display names); on an object that does
+  not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
+  are absent;
 * named filters: `@name` (a filter of the module that writes the view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
@@ -1265,7 +1267,9 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
   (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
   by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
-  the activation reports it as well; imprinting
+  the activation reports it as well. Both also report `requiresUnmet` (`{"example:Mark": 1}`):
+  per type with `@requires` or `@requiresAll`, the objects that carry it without what it requires
+  (see [types](types.md#when-requires-is-checked)); imprinting
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
