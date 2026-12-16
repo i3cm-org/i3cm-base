@@ -1053,6 +1053,9 @@ async fn a_large_transaction_streams_whole() {
     assert_eq!(&all[..rows.len()], rows);
     assert!(all[rows.len()]["seq"].as_i64().unwrap() > big, "{}", all[rows.len()]);
     assert!(all.iter().any(|r| r["seq"] == next && r["table"] == "object"), "the small transaction follows");
+    // and the answer reaches the end of the tenant's transactions
+    let end = all.last().unwrap();
+    assert!(end["end"] == true && end["more"] != true && end["seq"].as_i64().unwrap() >= next, "{end}");
     // and they restore, compared up to the last transaction the directory holds
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 3).await;
