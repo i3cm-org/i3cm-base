@@ -71,6 +71,8 @@ fn op_runs_a_module_operation_with_the_callers_token() {
     let v = json_out(&out);
     assert_eq!(v["params"], json!({"n": 3, "on": true, "none": null, "o": {"a": [1]}}), "{v}");
     assert!(v["me"].is_string(), "{v}");
+    let out = env.run("i3cm", &["op", "agents", "echo", "--param", "big=123456789012345678901234567890"], &[], None);
+    assert_eq!(json_out(&out)["params"], json!({"big": "123456789012345678901234567890"}), "digits beyond 64 bits stay a string: {out:?}");
     let out = env.run("i3cm", &["op", "agents", "echo", "--param", "s=\"7\"", "--param", "w=hello world", "--param", "e="], &[], None);
     assert_eq!(json_out(&out)["params"], json!({"s": "7", "w": "hello world", "e": ""}), "{out:?}");
     // the answer is pretty-printed and stands alone on standard output

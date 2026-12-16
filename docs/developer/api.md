@@ -1708,18 +1708,21 @@ module's carrier and its sponsor:
 token of their own, for example with
 `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]`.
 It works for any module operation: it sends `POST /v1/modules/{module}/ops/{operation}` with the
-token `i3cm init` stored (the same one `i3cm showpane` and `i3cm sendkeys` use). The parameters
-are a JSON object: each `--param` sets one key, its value taken as JSON when it parses (`n=3`,
-`on=true`, `x=null`, `s="7"`, `o={"a":1}`) and as a string otherwise (`name=helper`); or
+stored token (the same one `i3cm showpane` and `i3cm sendkeys` use). A token made in a browser
+session still answers `agent.token_required`. The parameters are a JSON object: each `--param`
+sets one key, its value taken as JSON when it parses (`n=3`, `on=true`, `x=null`, `s="7"`,
+`o={"a":1}`; quote them for the shell, as in `--param 's="7"'`) and as a string otherwise
+(`name=helper`, also an integer too long for 64 bits); or
 `--json -` reads the whole object from standard input, `--json FILE` from a file; `--json` and
 `--param` exclude each other, and without either the object is empty. `--idempotency-key` is
 sent as the header `Idempotency-Key` ([Idempotent requests](#idempotent-requests)). The answer
 goes to standard output as indented JSON, and only there: the program never writes it to a file
 or a log, and it has no option to do so, because an operation marked `secretResult` answers a
-secret such as a redemption code. Redirect standard output only where the secret may lie. An
-error goes to standard error as `i3cm op: <description> (<status> <error_id>)`, for example
-`(403 agent.token_required)` or `(404 module.unknown_operation)`, and the program exits with 2,
-as it does for a wrong argument.
+secret such as a redemption code. Redirect standard output only to a place where the secret may
+be kept. An error the server answers goes to standard error as
+`i3cm op: <description> (<status> <error_id>)`, for example `(403 agent.token_required)` or
+`(404 module.unknown_operation)`; any other error (a wrong argument, no token, the server not
+reachable) as `i3cm op: <message>`. The program exits with 2 in every case.
 
 ## Online office (WOPI)
 

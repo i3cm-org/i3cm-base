@@ -55,9 +55,10 @@ after it. Anyone who can read backups or the database reads those inputs. A pass
 typed into a pane lies there: treat it as disclosed and rotate it; it leaves the backups only by
 restoring without it. A snapshot (`pane.show`) records who looked, not what they saw.
 
-A module operation marked `secretResult` (one that issues a redemption code for an agent account,
-for example) answers its secret once. The server keeps no copy: its idempotency store holds only
-a marker, the audit line names the account and not the code, and backups hold the code's hash.
+A module operation marked `secretResult` answers its secret once: the kernel does not keep the
+answer, and its idempotency store holds only a marker. For a redemption code of an agent account,
+the audit line names the account and not the code, and the database and backups hold only the
+code's hash.
 `i3cm op`, which people use to run such operations with their own token, prints the answer on
 standard output only and never writes it to a file or a log.
 

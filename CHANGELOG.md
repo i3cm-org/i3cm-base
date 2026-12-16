@@ -8,9 +8,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
   [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
-  token `i3cm init` stored, as `i3cm sendkeys` does. This is how a person starts operations that a
-  browser session may not (`agent.token_required`), such as making an agent account or its
-  redemption code. `--param` values are taken as JSON when they parse and as strings otherwise;
+  stored token, as `i3cm sendkeys` does. This is how a person starts operations that a browser
+  session may not (`agent.token_required`), such as making an agent account or its redemption
+  code; the stored token must itself not have been made in a browser session. `--param` values are taken as JSON when they parse and as strings otherwise;
   `--json` reads the parameter object from standard input (`-`) or a file, not together with
   `--param`. `--idempotency-key` goes as the header `Idempotency-Key`. The answer goes as JSON to
   standard output only, never to a file or a log, since an operation marked `secretResult` answers

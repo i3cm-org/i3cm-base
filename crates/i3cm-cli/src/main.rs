@@ -73,8 +73,8 @@ fn usage() -> i32 {
          i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-   type into an agent's pane (- reads standard input;\n       \
                                             audited word for word: never type secrets)\n       \
          i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]\n       \
-                                            run a module operation with your token; the answer as JSON\n       \
-                                            on standard output only (also a secret one)\n       \
+                                            run a module operation with your token; the answer, also a\n       \
+                                            secret one, as JSON on standard output only\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -626,10 +626,18 @@ fn op(args: &[String]) -> i32 {
                 match a.as_str() {
                     "--param" => {
                         let Some((k, raw)) = v.split_once('=').filter(|(k, _)| !k.is_empty()) else {
-                            return fail(NAME, &format!("--param {v}: expected KEY=VALUE"));
+                            return fail(NAME, &format!("--param {}: expected KEY=VALUE", v.split('=').next().unwrap_or_default()));
                         };
-                        let value =
-                            serde_json::from_str::<serde_json::Value>(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_string()));
+                        let value = match serde_json::from_str::<serde_json::Value>(raw) {
+                            // an integer beyond 64 bits would lose digits as a number
+                            Ok(serde_json::Value::Number(n))
+                                if raw.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) && n.to_string() != raw =>
+                            {
+                                serde_json::Value::String(raw.to_string())
+                            }
+                            Ok(v) => v,
+                            Err(_) => serde_json::Value::String(raw.to_string()),
+                        };
                         if params.insert(k.to_string(), value).is_some() {
                             return fail(NAME, &format!("--param {k} given twice"));
                         }
@@ -694,6 +702,11 @@ fn op(args: &[String]) -> i32 {
                 Err(e) => fail(NAME, &format!("standard output: {e}")),
             }
         }
+        // the request may have reached the server and run there: say so
+        Err(e) if e.starts_with("server not reachable") => fail(
+            NAME,
+            &format!("{e} (the operation may have run; repeat with the same --idempotency-key to get its answer without running it twice)"),
+        ),
         Err(e) => fail(NAME, &e),
     }
 }

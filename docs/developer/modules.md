@@ -806,11 +806,12 @@ person who asks, with the functions of 0.11.0 above
   or a drone) and asks with a token that was not made in a browser session: the device cookie, or
   a token made through it, answers `agent.token_required` (403), since page code of a module could
   send it. The person runs such an operation with `i3cm op <module> <operation> [--param
-  KEY=VALUE]…` or another client with a token of their own; the module's page can say so
-  ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started and calls into the same module (also through
-  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
-  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
-  `activate-account` answer `agent.not_requested` (409).
+  KEY=VALUE]…` or another client with a token of their own; the module's page can tell the
+  person to ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started
+  and calls into the same module (also through `impersonate`) know the person; hooks, schedules,
+  generators, view providers and calls from other modules do not, and there
+  `create-agent-account`, `issue-redeem-code` and `activate-account` answer
+  `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
   whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
