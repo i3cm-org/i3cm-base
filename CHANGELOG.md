@@ -14,9 +14,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
   `profileGrants`, `foreignRoom` or `notSponsorRequest`; a membership, a profile of another
   module and every other case stay `notSponsor`. The module ends such an assignment in any
-  request.
-  Memberships, the 20 accounts per sponsor and module, and a change of sponsor are unchanged
+  request. The 20 accounts per sponsor and module and a change of sponsor are unchanged
   ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
+- **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
+  `work` pages in the header, `self` pages in the person menu, the administration levels under a
+  node Administration at the end of the tree; a page opens beside the tree and has an address
+  (`#p=<module>/<name>`, optionally for a node). The fixed header buttons are gone; if the list
+  cannot be read, the frame does not start and names the failing request. A call waiting to be
+  repeated after a 503 is not sent again once the session has ended, and the pasted token is
+  cleared from the sign-in field with the session.
 
 ## 0.12.6 (2026-12-16)
 
@@ -837,7 +843,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
   title, optional `titleKey` and `requires`), checked by `typecat` and the server.
   `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
-  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  the modules' operator pages. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
 - **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
