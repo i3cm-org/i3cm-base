@@ -1341,3 +1341,22 @@ test("an operation that acts as a granting carrier and is not humanOnly is warne
   assert.deepEqual(w.map((i) => [i.error_id, i.severity, i.params.operation]), [["operation.grants_without_human", "warning", "promote"]], JSON.stringify(w));
   assert.deepEqual(checkGrantsWithoutHuman(buildCatalog(typesDir)), [], "base and the bundled types are clean");
 });
+
+test("an operation for hooks only is not warned about; one a hook runs without hookOnly is, with the fix", async () => {
+  const { checkGrantsWithoutHuman } = await import("../typecat.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-grants-hook-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+    `export const module = { name: "gh", requires: ["base"] };\n` +
+    `export const profiles = [{ name: "granter", rights: [{ sign: "+", art: ["grant"], types: ["base:Assignment"] }] }];\n` +
+    `export const carriers = [{ name: "boss", profiles: ["granter"] }];\n` +
+    `export const operations = [{ name: "staff", impersonates: ["boss"], hookOnly: true }, { name: "both", impersonates: ["boss"] }, { name: "nightly", impersonates: ["boss"] }];\n` +
+    `export const hooks = [{ type: "gh:Doc", on: "create", op: "staff" }, { type: "gh:Doc", on: "update", op: "both" }];\n` +
+    `export const schedules = [{ op: "nightly", rrule: "FREQ=DAILY" }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("gh") export class Doc { title?: string; }\n`);
+  const w = checkGrantsWithoutHuman(buildCatalog(typesDir, { modules: [repo] }));
+  assert.deepEqual(w.map((i) => i.params.operation), ["both", "nightly"], JSON.stringify(w));
+  assert.ok(w.every((i) => i.severity === "warning"), JSON.stringify(w));
+  assert.match(w[0].description, /mark it hookOnly/);
+  assert.match(w[1].description, /neither humanOnly nor hookOnly: let the schedule run an operation that acts as a carrier without grant/);
+});

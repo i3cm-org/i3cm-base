@@ -62,6 +62,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the header `Idempotency-Key`. The answer goes as JSON to standard output only, never to a file
   or a log, since an operation marked `secretResult` answers a secret. An error goes to standard
   error with the kernel's error code, and the program exits with 2.
+- **Fixed:** `typecat check` no longer warns with `operation.grants_without_human` about an
+  operation marked `hookOnly`: no account starts it and it cannot be `humanOnly`
+  (`typecat.direct_only_hook`), so the warning could not be fixed. An operation a hook or schedule
+  runs without `hookOnly` is still warned about, since a request can start it; the warning then
+  names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
+  it, a carrier without `grant` for what a schedule runs.
 
 ## 0.12.6 (2026-12-16)
 
