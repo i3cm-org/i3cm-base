@@ -173,6 +173,12 @@ impl Module {
     pub fn tree_rooms(&self) -> impl Iterator<Item = &String> {
         self.rooms.iter().filter(|r| !is_park_path(r))
     }
+
+    /// `mandatory` as the kernel lists it (`GET /v1/modules`, WIT `modules`): `base` is always
+    /// mandatory, whatever its declaration says.
+    pub fn listed_mandatory(&self) -> Mandatory {
+        if self.name == "base" { Mandatory::Yes } else { self.mandatory }
+    }
 }
 
 /// Whether a declared room path lies in the module's park room (`park` or `park/...`).

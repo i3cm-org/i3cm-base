@@ -6,14 +6,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
-- **Backup: a redaction links its replacement content.** A `redacted` line of
-  `GET /v1/backup/tenants/{id}/changes` that replaced the content now carries `"download"` like a
-  content row, the path of the replacement's bytes (compare them with
-  `row.summary.values.content.sha256`); a redaction of attributes or texts alone carries none. A
-  reader that checks every `download` against `row.sha256` takes the hash from the summary for
-  these lines, and expects a mismatch for a line of an object whose content a later redaction
-  replaced. The developer documentation no longer says that redactions are not written to the
-  backup and describes the line in full.
+- **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
+  `modules() -> result<string, string>`: the loaded modules as JSON
+  `[{"name", "active", "mandatory", "color"}]`, with the same values as `GET /v1/modules`
+  (modules installed but not loaded are left out), with
+  `active` for the caller's tenant and `color` `{"start": n}` when the module declares a start
+  number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
+  older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the
+  feature `module-list`. The example module builds against 0.12.0 with `--features v12`.
+- **Tenant time for module code:** the same WIT `i3cm:module@0.12.0` adds
+  `tenant-time(request) -> result<string, string>`. `{}` answers `{"zone", "now", "today"}` in
+  the zone `today()` uses (the tenant's `timeZone`, else `I3CM_TIMEZONE`, else UTC);
+  `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in
+  the zone. A time in the summer-time gap moves forward by the gap; a doubled time is the earlier
+  instant. Errors `time.bad_request`, `time.bad_local`. `GET /v1/version` lists the feature
+  `tenant-time`. Earlier docs said module code took the time zone from its context; it had none.
+- **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
+  no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
+  Treat `null` as start 0.
 - **`@movesWithHost`:** a facet's own module may mark it (only on a type with `@requires`,
   `@requiresAll` or `@imprintsOn`); on an object that carries its host, `place` and `remove` (people,
   module code, placement rules) need the right on the object's other explicit types, not on the
@@ -82,6 +92,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   runs without `hookOnly` is still warned about, since a request can start it; the warning then
   names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
   it, a carrier without `grant` for what a schedule runs.
+- **Backup: a redaction links its replacement content.** A `redacted` line of
+  `GET /v1/backup/tenants/{id}/changes` that replaced the content now carries `"download"` like a
+  content row, the path of the replacement's bytes (compare them with
+  `row.summary.values.content.sha256`); a redaction of attributes or texts alone carries none. A
+  reader that checks every `download` against `row.sha256` takes the hash from the summary for
+  these lines, and expects a mismatch for a line of an object whose content a later redaction
+  replaced. The developer documentation no longer says that redactions are not written to the
+  backup and describes the line in full.
 
 ## 0.12.6 (2026-12-16)
 
