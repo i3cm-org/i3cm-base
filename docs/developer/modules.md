@@ -854,7 +854,10 @@ person who asks, with the functions of 0.11.0 above
   sponsor gets a code (`agent.not_sponsor`, 404), only for an active account (`agent.inactive`);
   `ttl-minutes` outside 1 to 60 is `invitation.ttl`. A code yields a token of 90 days; the account
   renews only with a new code from its sponsor (`POST /v1/tokens` for itself never outlives its
-  current token). These codes do not show in `GET /v1/agent-invitations`.
+  current token). Neither a new code nor redeeming it ends the account's earlier tokens: each
+  redemption adds one more. To replace the tokens, call `revoke-tokens` first (it also ends the
+  open code), then `issue-redeem-code`. These codes do not show in
+  `GET /v1/agent-invitations`.
 * **Limits:** such an account never grants and has no guardian role. A profile that administers,
   grants, places, removes or blocks (itself or through what it includes) gives it nothing, also
   through a group; only the module's carrier and its sponsor make its assignments and memberships,
