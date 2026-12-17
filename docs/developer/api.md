@@ -30,8 +30,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active | a leaked token is useless soon | `upload.token_expired` |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
-| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | 409 `upload.staging_full` |
-| tickets not yet attached per account | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired | protects the storage | 409 `upload.staging_full` |
+| tickets for existing content not yet attached per account: those from `POST /v1/objects/{id}/content/ticket` and those module code hands out for stored content; tickets of uploads do not count here (they count in bytes, above) | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
@@ -543,6 +543,9 @@ curl -X POST -H "Authorization: Upload $UT" -H "X-Filename: r-1.pdf" --data-bina
 curl -X POST -H "Authorization: Upload $UT" $URL/sessions
 curl -X PUT  -H "Authorization: Upload $UT" --data-binary @part1 $URL/sessions/<id>/parts/1
 curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optional>"}' $URL/sessions/<id>/complete
+# not needed after all: release the session, or a ticket
+curl -X DELETE -H "Authorization: Upload $UT" $URL/sessions/<id>
+curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER/v1/tickets/release
 ```
 
 * The token's signature is checked first, before the database is asked: one of another tenant
@@ -553,8 +556,8 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   asks the database whether the tenant still exists and the account is active. A token of a purged
   tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
-  rights on the object decide (409 `ticket.invalid` for an unknown, used or expired ticket, also one
-  of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+  rights on the object decide (409 `ticket.invalid` for an unknown, used, released or expired
+  ticket, also one of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
 * A file in one request (`?single=1`) is at most 64 MiB (`upload.part_too_large` above that);
   larger files go through a session.
 * `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
@@ -568,8 +571,11 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   with `parts` names missing parts (`upload.incomplete`, `missing`); a checksum mismatch keeps the
   session open (send a missing or wrong part and complete again). Always send `parts`, or `sha256`:
   without `parts` the highest part received counts as the last one, so a missing last part is not
-  noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. Other bytes under a part number
-  already sent are `upload.part_conflict`. `GET $URL/sessions/<id>` lists the parts received, so an
+  noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. A part
+  is kept once: sending it again with the same bytes answers as the first time and changes nothing;
+  other bytes under a part number already received (compared by SHA-256, also of another size) are
+  409 `upload.part_conflict` and the part received first stays. A file that changed goes through a
+  new session. `GET $URL/sessions/<id>` lists the parts received, so an
   interrupted transfer resumes with the missing ones. Sessions belong to the tenant they were opened in
   (`upload.session_not_found` in another one).
 * The limit of uploads per token counts running requests. A single file and opening a session
@@ -578,15 +584,35 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   together. A session is completed by one request at a time: a second
   `complete` meanwhile is 409 `upload.completing`. Wait for the running one; its answer carries the
   ticket.
+* Releasing: a ticket or session not needed any more (say, the module answered that the file is a
+  duplicate) is released by its owner instead of waiting a day for it to expire. Its bytes stop
+  counting against `upload.staging_full` at once.
+  * `POST /v1/tickets/release` with `{"ticket": "tk_…"}` (bearer token or session; the ticket goes
+    in the body, never in the address) releases a ticket the calling account was issued, whether
+    from an upload (the account that asked for the upload token) or from `content/ticket`. It then
+    counts no longer against `upload.staging_full` or `ticket.too_many`. The answer is
+    `{"released": true}`. A ticket that is gone already answers `{"released": false}` and touches
+    nothing: attached by an order, released before, expired, unknown or of another tenant. Releasing
+    a ticket an order attached never touches the stored content. A ticket issued to another account
+    is 404 `rights.denied`; a body without a `tk_…` ticket is 400 `request.invalid`. A released
+    ticket attaches nothing (409 `ticket.invalid`). Its bytes are removed by the collector when
+    nothing else names them.
+  * `DELETE $URL/sessions/<id>` (with `Authorization: Upload <token>` of the account that opened the
+    session; any of its tokens) ends an open session and removes its parts at once. The answer is
+    `{"id", "released": true}`. A session that is gone already answers `"released": false`:
+    released, completed, expired, unknown or of another tenant. A session opened by another account
+    is 404 `rights.denied`; one being completed at that moment is 409 `upload.completing`. Parts and
+    `complete` for a released session are 404 `upload.session_not_found`.
 * Repeat later: `upload.too_many`, `upload.staging_full`, `ticket.too_many` and `upload.completing`
-  (all 409) pass when uploads end, tickets are attached or expire. Not by repeating:
+  (all 409) pass when uploads end, tickets are attached, released or expire. Not by repeating:
   `ticket.invalid` (409; upload again or ask for a new ticket) and the token errors (401; ask for
   a new token).
 * The drones' client (`i3cm-core-client`) repeats `upload.too_many`, `upload.staging_full` and
   `ticket.too_many` as infrastructure errors. It resumes a session with the missing parts. It skips a part
-  only when its size fits this attempt, and when `complete` of a resumed session answers
-  `upload.checksum_mismatch` (the file changed between attempts) it opens a new session and sends
-  the whole file.
+  only when its size fits this attempt. When a resumed session answers `upload.part_conflict` (a part
+  of another size was received before) or `complete` answers `upload.checksum_mismatch` (the file
+  changed between attempts), it releases that session, opens a new one and sends the whole file. `release_ticket`
+  gives up a ticket it does not need.
 * The answer for content the tenant has already looks like any other: an upload tells nothing about
   what else is stored.
 * `POST /v1/objects/{id}/content/ticket` gives a fresh ticket for the content of an object the
@@ -602,8 +628,8 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
-UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
+it are trimmed; no spaces inside; e.g. a UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
@@ -629,7 +655,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
-| `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
+| `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `DELETE …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket`, `POST /v1/tickets/release` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
@@ -1680,7 +1706,7 @@ idempotency store, a URL or a log.
 | `profile.unknown` | 400 | adding an unknown profile |
 | `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
-| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
+| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, releasing a pickup ticket or upload session of another account, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
 | `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
 
 ### Agent accounts of a module

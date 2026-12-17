@@ -291,6 +291,118 @@ async fn tickets_are_attached_once() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// A request of an upload session with `Authorization: Upload <token>`: status and answer.
+async fn session_req(method: reqwest::Method, url: &str, token: &str, body: Vec<u8>) -> (u16, Value) {
+    let r = reqwest::Client::new().request(method, url).header("authorization", format!("Upload {token}")).body(body).send().await.unwrap();
+    let st = r.status().as_u16();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// Url and token of a fresh upload token of `c`.
+async fn token_of(c: &Client) -> (String, String) {
+    let t = c.upload_token().await.unwrap();
+    (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string())
+}
+
+/// A part sent again: the same bytes answer as the first time and change nothing, other bytes
+/// (of the same or another size) are `upload.part_conflict`; the session completes with the
+/// bytes received first.
+#[tokio::test]
+async fn a_part_is_kept_once() {
+    use reqwest::Method;
+    let env = env().await;
+    let (url, tok) = token_of(&env.admin).await;
+    let (st, s) = session_req(Method::POST, &format!("{url}/sessions"), &tok, vec![]).await;
+    assert_eq!(st, 200, "{s}");
+    let sid = s["id"].as_str().unwrap().to_string();
+    let part = |n: i32| format!("{url}/sessions/{sid}/parts/{n}");
+    let first = session_req(Method::PUT, &part(1), &tok, b"first part ".to_vec()).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(session_req(Method::PUT, &part(1), &tok, b"first part ".to_vec()).await, first, "an identical repeat");
+    for other in [b"other bytes".to_vec(), b"short".to_vec(), b"a longer other part".to_vec()] {
+        let (st, v) = session_req(Method::PUT, &part(1), &tok, other).await;
+        assert_eq!((st, v["error_id"].as_str()), (409, Some("upload.part_conflict")), "{v}");
+    }
+    assert_eq!(session_req(Method::PUT, &part(2), &tok, b"second".to_vec()).await.0, 200);
+    let (_, info) = session_req(Method::GET, &format!("{url}/sessions/{sid}"), &tok, vec![]).await;
+    assert_eq!(info["bytes"], json!(17), "{info}");
+    let (st, done) = session_req(Method::POST, &format!("{url}/sessions/{sid}/complete"), &tok, br#"{"parts": 2}"#.to_vec()).await;
+    assert_eq!(st, 200, "{done}");
+    assert_eq!(done["sha256"], json!(sha_hex(b"first part second")));
+    let left: Vec<_> = std::fs::read_dir(env.dir.join("tmp")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "repeated and refused parts leave no copies: {left:?}");
+}
+
+/// The owner releases a ticket or a session it no longer needs: the bytes no longer count against
+/// `upload.staging_full`, a second release is no error, a released ticket or session is not used
+/// afterwards, another account is refused, and releasing an attached ticket touches nothing.
+#[tokio::test]
+async fn tickets_and_sessions_are_released_by_their_owner() {
+    use reqwest::Method;
+    let env = env().await;
+    let mut l = env.store.blob_limits();
+    l.staged_per_account = 100;
+    env.store.set_blob_limits(l);
+    let u1 = env.user(None).await;
+    let u2 = env.user(None).await;
+    let release = |c: &Client, t: &str| {
+        let (c, body) = (c.clone(), json!({"ticket": t}));
+        async move { c.post_value("/tickets/release", &body).await }
+    };
+
+    // tickets
+    let t1 = u1.upload(&[1u8; 60]).await.unwrap();
+    assert_eq!(err_id(u1.upload(&[2u8; 60]).await.unwrap_err()), "upload.staging_full");
+    let e = release(&u2, &t1).await.unwrap_err();
+    assert_eq!((e.status(), e.error_id()), (Some(404), Some("rights.denied")), "another account");
+    assert_eq!(release(&u1, &t1).await.unwrap(), json!({"released": true}));
+    assert_eq!(release(&u1, &t1).await.unwrap(), json!({"released": false}), "a second release");
+    let t2 = u1.upload(&[2u8; 60]).await.expect("the released bytes no longer count");
+    let f = env.file().await;
+    assert_eq!(env.attach(&env.admin, f, &t1).await, Err("ticket.invalid".into()), "a released ticket attaches nothing");
+    env.attach(&env.admin, f, &t2).await.unwrap();
+    assert_eq!(release(&u1, &t2).await.unwrap(), json!({"released": false}), "an attached ticket");
+    assert_eq!(env.admin.get_content(f).await.unwrap(), vec![2u8; 60], "its content stays");
+    // a ticket of another tenant is not found there and stays valid in its own
+    let other = env_in(&env.dir).await;
+    let foreign = other.admin.upload(b"foreign").await.unwrap();
+    assert_eq!(release(&env.admin, &foreign).await.unwrap(), json!({"released": false}));
+    let g = other.file().await;
+    other.attach(&other.admin, g, &foreign).await.expect("untouched by the other tenant");
+    let e = release(&u1, "not-a-ticket").await.unwrap_err();
+    assert_eq!((e.status(), e.error_id()), (Some(400), Some("request.invalid")));
+    // a ticket for existing content counts in ticket.too_many until released
+    let mut l = env.store.blob_limits();
+    l.tickets_per_account = 1;
+    env.store.set_blob_limits(l);
+    let ct = env.admin.content_ticket(f).await.unwrap();
+    assert_eq!(err_id(env.admin.content_ticket(f).await.unwrap_err()), "ticket.too_many");
+    assert_eq!(release(&env.admin, &ct).await.unwrap(), json!({"released": true}));
+    env.admin.content_ticket(f).await.expect("the released ticket no longer counts");
+
+    // sessions
+    let (url, tok) = token_of(&u1).await;
+    let (_, s) = session_req(Method::POST, &format!("{url}/sessions"), &tok, vec![]).await;
+    let sid = s["id"].as_str().unwrap().to_string();
+    let at = format!("{url}/sessions/{sid}");
+    assert_eq!(session_req(Method::PUT, &format!("{at}/parts/1"), &tok, vec![3u8; 60]).await.0, 200);
+    assert_eq!(err_id(u1.upload(&[4u8; 60]).await.unwrap_err()), "upload.staging_full");
+    let (url2, tok2) = token_of(&u2).await;
+    let (st, v) = session_req(Method::DELETE, &format!("{url2}/sessions/{sid}"), &tok2, vec![]).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("rights.denied")), "another account: {v}");
+    assert!(env.dir.join("staging").join(format!("session-{sid}")).is_dir());
+    assert_eq!(session_req(Method::DELETE, &at, &tok, vec![]).await, (200, json!({"id": sid, "released": true})));
+    assert!(!env.dir.join("staging").join(format!("session-{sid}")).exists(), "the parts go at once");
+    assert_eq!(session_req(Method::DELETE, &at, &tok, vec![]).await, (200, json!({"id": sid, "released": false})));
+    let (st, v) = session_req(Method::PUT, &format!("{at}/parts/2"), &tok, vec![5u8; 10]).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("upload.session_not_found")), "{v}");
+    let (st, v) = session_req(Method::POST, &format!("{at}/complete"), &tok, br#"{"parts": 1}"#.to_vec()).await;
+    assert_eq!((st, v["error_id"].as_str()), (404, Some("upload.session_not_found")), "{v}");
+    u1.upload(&[4u8; 60]).await.expect("the released session no longer counts");
+    let (_, bad) = env.refs_match().await;
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
 /// 126: the same content in two tenants lies twice; purging one tenant leaves the other's
 /// content readable; the counters match a recount after many random operations.
 #[tokio::test]

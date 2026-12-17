@@ -225,6 +225,31 @@ pub(crate) async fn upload_session_info(
     Ok(Json(s.session_info(&tok, &sid).await?))
 }
 
+/// `DELETE /upload/{tenant}/sessions/{s}`: the account that opened a session releases it.
+pub(crate) async fn upload_session_release(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((tenant, sid)): Path<(String, String)>,
+) -> R<Json<Value>> {
+    let tok = upload_auth(&s, &h, &tenant)?;
+    Ok(Json(s.release_session(&tok, &sid).await?))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReleaseBody {
+    ticket: String,
+}
+
+/// `POST /v1/tickets/release` (JSON `{ticket}`): the account a ticket was issued to gives it up;
+/// the ticket goes in the body, never in the address.
+pub(crate) async fn ticket_release(State(s): State<Store>, h: HeaderMap, body: axum::body::Bytes) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let b: ReleaseBody = serde_json::from_slice(&body).map_err(|e| {
+        BaseError::invalid("request.invalid", "the body must be JSON like {\"ticket\": \"tk_…\"}").with("detail", e.to_string())
+    })?;
+    Ok(Json(s.release_ticket(&r.ctx, &b.ticket).await?))
+}
+
 /// `POST /upload/{tenant}/sessions/{s}/complete` (JSON `{sha256?, parts?, mediaType?}`, name in
 /// `X-Filename`).
 pub(crate) async fn upload_complete(
