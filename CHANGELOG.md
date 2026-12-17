@@ -121,6 +121,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   open mails per room set from the query page alone and writes nothing (on a test copy with about
   111,500 mails: 200 mails per call in 1.3 to 4.4 seconds), and it keeps `prepareStock` within its
   time budget on mailboxes it has not seen yet.
+- **Docs: renewing an agent account's tokens.** The module docs now say that a new redemption
+  code does not end the tokens the account already holds, and that `revoke-tokens` comes first when
+  the tokens should be replaced.
 
 ## 0.12.6 (2026-12-16)
 
