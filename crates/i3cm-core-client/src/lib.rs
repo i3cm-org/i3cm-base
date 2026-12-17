@@ -914,9 +914,15 @@ impl Client {
         match self.send_session(path, &session, &have, part, parts, &complete, &meta) {
             // a resumed session that has gone (expired, or completed with
             // its answer lost): once more, anew
-            // or that holds other bytes than this file (the file changed between attempts):
-            // completing it again would fail the same way
-            Err(e @ Error::Refused { .. }) if resumed && (session_gone(&e) || e.error_id() == "upload.checksum_mismatch") => {
+            // or that holds other bytes than this file (the file changed between attempts, or a
+            // part of another size is kept: the core keeps a part once and refuses other bytes
+            // under its number): completing it again would fail the same way
+            Err(e @ Error::Refused { .. })
+                if resumed && (session_gone(&e) || ["upload.checksum_mismatch", "upload.part_conflict"].contains(&e.error_id())) =>
+            {
+                // the abandoned session stops counting against the staging limit now (best effort:
+                // it expires within a day anyway)
+                let _ = self.release_session(&session);
                 let (session, _) = self.open_session(media_type, &meta, on_open)?;
                 let r = self.send_session(path, &session, &[], part, parts, &complete, &meta)?;
                 uploaded_of(&r.body, sha256, size)
@@ -982,6 +988,24 @@ impl Client {
         let path = format!("/v1/objects/{object}/content/ticket");
         let r = self.retrying(false, || self.req("POST", &path).send_json(json!({})))?;
         uploaded_of(&r.body, "", 0)
+    }
+
+    /// Ends an upload session this account opened and no longer needs
+    /// (`DELETE <upload url>/sessions/{id}`): its parts go and stop counting against
+    /// `upload.staging_full`. `true` when it was released, `false` when it was gone already.
+    pub fn release_session(&self, session: &str) -> Result<bool, Error> {
+        let p = format!("/sessions/{session}");
+        let r = self.with_upload_token(|t| self.with_retries(|| self.up_req("DELETE", t, &p).call()))?;
+        Ok(r.body.get("released").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    /// Gives up a pickup ticket this account no longer needs (`POST /v1/tickets/release`),
+    /// e.g. after the module answered that the file is a duplicate, so it no longer counts
+    /// against `upload.staging_full`. `true` when it was released, `false` when it was gone
+    /// already (attached, released or expired).
+    pub fn release_ticket(&self, ticket: &str) -> Result<bool, Error> {
+        let r = self.post("/v1/tickets/release", &json!({"ticket": ticket}), None)?;
+        Ok(r.body.get("released").and_then(Value::as_bool).unwrap_or(false))
     }
 
     /// Streams the content of an object into `out`; returns the bytes written.
@@ -1608,6 +1632,38 @@ mod tests {
         let mut reopened = false;
         c.upload(&f, &sha, None, None, Some("../../v1/x"), &mut |_| reopened = true).unwrap();
         assert!(reopened, "a resume id that is no session id opens a new session");
+    }
+
+    #[test]
+    fn a_resume_with_another_part_size_starts_anew_on_a_part_conflict() {
+        let m = Mock::start();
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 249) as u8).collect();
+        let (f, sha) = file("resize.bin", &data);
+        let mut c = client(&m);
+        c.single_limit = 1000;
+        c.part_size = 3000;
+        m.fail_put_after(2);
+        let mut first = String::new();
+        c.upload(&f, &sha, None, None, None, &mut |id| first = id.to_string()).unwrap_err();
+        m.fail_put_after(u32::MAX);
+        // the next attempt cuts other parts: part 1 is sent again with other bytes, refused, and
+        // the file goes through a new session
+        c.part_size = 4000;
+        let mut opened = vec![];
+        let u = c.upload(&f, &sha, None, None, Some(&first), &mut |id| opened.push(id.to_string())).unwrap();
+        assert_eq!(opened.len(), 1, "one new session");
+        assert_ne!(opened[0], first);
+        assert_eq!(m.assembled(&u.ticket), data);
+        assert!(m.log().iter().any(|r| r.starts_with(&format!("PUT /upload/t1/sessions/{first}/parts/1 "))));
+        assert!(m.log().iter().any(|r| r.starts_with(&format!("DELETE /upload/t1/sessions/{first} "))), "the old session is released");
+    }
+
+    #[test]
+    fn a_ticket_not_needed_is_released_once() {
+        let m = Mock::start();
+        let u = client(&m).content_ticket("obj1").unwrap();
+        assert!(client(&m).release_ticket(&u.ticket).unwrap());
+        assert!(!client(&m).release_ticket(&u.ticket).unwrap(), "a second release is no error");
     }
 
     #[test]

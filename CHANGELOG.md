@@ -6,6 +6,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **Uploads: a part is kept once:** a part of an upload session sent again with other bytes is now
+  refused with 409 `upload.part_conflict`, as documented, instead of silently replacing the part
+  received first (compared by SHA-256); a repeat with the same bytes still answers as the first
+  time. `i3cm-core-client` releases a resumed session that answers `upload.part_conflict` (or
+  `upload.checksum_mismatch` on completion) and sends the file through a new one.
+- **Uploads: release what is not needed:** `POST /v1/tickets/release {"ticket"}` gives up a pickup
+  ticket and `DELETE /upload/{tenant}/sessions/{id}` an open upload session, by the account they
+  belong to only (404 `rights.denied` for another). Their bytes stop counting against
+  `upload.staging_full` (and a content ticket against `ticket.too_many`) at once instead of after
+  a day. A second release, or releasing a ticket an order already attached, answers
+  `released: false` and touches nothing. A released ticket is `ticket.invalid`, a released session
+  `upload.session_not_found`. `i3cm-core-client` has `release_ticket` and `release_session`.
+- **Docs and checks:** `ticket.too_many` counts only tickets for existing content
+  (`content/ticket` and module code), not tickets of uploads; the API reference says so. An
+  `Idempotency-Key` must be visible ASCII (`!` to `~`) as documented; a key with a space or other
+  characters is 400 `idempotency.bad_key`.
 - **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
   `modules() -> result<string, string>`: the loaded modules as JSON
   `[{"name", "active", "mandatory", "color"}]`, with the same values as `GET /v1/modules`
@@ -100,6 +116,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   these lines, and expects a mismatch for a line of an object whose content a later redaction
   replaced. The developer documentation no longer says that redactions are not written to the
   backup and describes the line in full.
+- **Bundled mail 0.13.5.** The image bundles mail 0.13.5 instead of 0.13.3. It adds a counting mode
+  to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
+  open mails per room set from the query page alone and writes nothing (on a test copy with about
+  111,500 mails: 200 mails per call in 1.3 to 4.4 seconds), and it keeps `prepareStock` within its
+  time budget on mailboxes it has not seen yet.
 
 ## 0.12.6 (2026-12-16)
 

@@ -46,6 +46,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects/{id}/content/ticket", "A new pickup ticket for the content of a readable object"),
     (
         "post",
+        "/v1/tickets/release",
+        "Release a pickup ticket not attached yet (JSON {ticket}; the account it was issued to only); {released}",
+    ),
+    (
+        "post",
         "/v1/objects/{id}/wopi-session",
         "Session pass for an online office (WOPI): {mode: view|edit} -> access_token, access_token_ttl, wopiSrc, actionUrl",
     ),
@@ -70,6 +75,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("post", "/upload/{tenant}/sessions", "Open an upload session for a file in parts (Authorization: Upload <token>)"),
     ("get", "/upload/{tenant}/sessions/{s}", "Parts received by an upload session"),
+    ("delete", "/upload/{tenant}/sessions/{s}", "Release an upload session (its opener only): parts go at once; {id, released}"),
     ("put", "/upload/{tenant}/sessions/{s}/parts/{n}", "Send part n (from 1) of a session as the body"),
     (
         "post",
@@ -356,8 +362,9 @@ Every write is one order: rights, required attributes and checks apply, all or n
 * Files: upload first, attach afterwards. `POST /v1/upload-tokens` gives `url` and `token`;
   `POST <url>?single=1&mediaType=…` with `Authorization: Upload <token>` and the file as body
   returns a ticket `tk_…` (large files: `POST <url>/sessions`, `PUT …/parts/{n}`, `…/complete`);
-  the order's `content` operation takes it as `ticket`, once. Base64 content is deprecated and
-  limited.
+  the order's `content` operation takes it as `ticket`, once. A ticket not needed (e.g. the
+  module answered "duplicate") is released with `POST /v1/tickets/release {"ticket"}`, so it no
+  longer counts against the staging limit. Base64 content is deprecated and limited.
 * Through views and files (also in a mount):
   - a file of a node (`PUT /v1/aspects/{a}/file?node=&name=`) writes the content or text
     behind it;
