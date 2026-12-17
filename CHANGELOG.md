@@ -108,6 +108,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   runs without `hookOnly` is still warned about, since a request can start it; the warning then
   names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
   it, a carrier without `grant` for what a schedule runs.
+- **Bundled mail 0.13.5.** The image bundles mail 0.13.5 instead of 0.13.3. It adds a counting mode
+  to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
+  open mails per room set from the query page alone and writes nothing (on a test copy with about
+  111,500 mails: 200 mails per call in 1.3 to 4.4 seconds), and it keeps `prepareStock` within its
+  time budget on mailboxes it has not seen yet.
 
 ## 0.12.6 (2026-12-16)
 
