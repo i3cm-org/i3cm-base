@@ -508,8 +508,10 @@ another tenant, or one already used is `ticket.invalid`. Module code cannot see 
 a hash of each is stored. Module code that reads an object may ask for a fresh ticket of its content
 (`content-ticket`); with it the content is attached elsewhere without copying bytes.
 
-Tickets not attached expire after `I3CM_TICKET_TTL` (24 hours); an account may hold 1 000 of them
-(`ticket.too_many`) and 8 GiB of bytes not yet attached (`upload.staging_full`). Details:
+Tickets not attached expire after `I3CM_TICKET_TTL` (24 hours), or are released earlier by their
+account (`POST /v1/tickets/release`). An account may hold 1 000 tickets for existing content
+(`ticket.too_many`; tickets of uploads do not count there) and 8 GiB of uploaded bytes not yet
+attached (`upload.staging_full`). Details:
 [the API reference](../developer/api.md#uploads).
 
 ## Module sync and several containers

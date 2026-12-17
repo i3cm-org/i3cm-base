@@ -30,8 +30,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active | a leaked token is useless soon | `upload.token_expired` |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
-| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; open sessions count | protects the storage | 409 `upload.staging_full` |
-| tickets not yet attached per account | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired | protects the storage | 409 `upload.staging_full` |
+| tickets for existing content not yet attached per account: those from `POST /v1/objects/{id}/content/ticket` and those module code hands out for stored content; tickets of uploads do not count here (they count in bytes, above) | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
@@ -543,6 +543,9 @@ curl -X POST -H "Authorization: Upload $UT" -H "X-Filename: r-1.pdf" --data-bina
 curl -X POST -H "Authorization: Upload $UT" $URL/sessions
 curl -X PUT  -H "Authorization: Upload $UT" --data-binary @part1 $URL/sessions/<id>/parts/1
 curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optional>"}' $URL/sessions/<id>/complete
+# not needed after all: release the session, or a ticket
+curl -X DELETE -H "Authorization: Upload $UT" $URL/sessions/<id>
+curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER/v1/tickets/release
 ```
 
 * The token's signature is checked first, before the database is asked: one of another tenant
@@ -553,8 +556,8 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   asks the database whether the tenant still exists and the account is active. A token of a purged
   tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
-  rights on the object decide (409 `ticket.invalid` for an unknown, used or expired ticket, also one
-  of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+  rights on the object decide (409 `ticket.invalid` for an unknown, used, released or expired
+  ticket, also one of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
 * A file in one request (`?single=1`) is at most 64 MiB (`upload.part_too_large` above that);
   larger files go through a session.
 * `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
@@ -568,8 +571,11 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   with `parts` names missing parts (`upload.incomplete`, `missing`); a checksum mismatch keeps the
   session open (send a missing or wrong part and complete again). Always send `parts`, or `sha256`:
   without `parts` the highest part received counts as the last one, so a missing last part is not
-  noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. Other bytes under a part number
-  already sent are `upload.part_conflict`. `GET $URL/sessions/<id>` lists the parts received, so an
+  noticed and a shorter file gets a ticket. A part received above `parts` is put in as well. A part
+  is kept once: sending it again with the same bytes answers as the first time and changes nothing;
+  other bytes under a part number already received (compared by SHA-256, also of another size) are
+  409 `upload.part_conflict` and the part received first stays. A file that changed goes through a
+  new session. `GET $URL/sessions/<id>` lists the parts received, so an
   interrupted transfer resumes with the missing ones. Sessions belong to the tenant they were opened in
   (`upload.session_not_found` in another one).
 * The limit of uploads per token counts running requests. A single file and opening a session
@@ -578,15 +584,35 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
   together. A session is completed by one request at a time: a second
   `complete` meanwhile is 409 `upload.completing`. Wait for the running one; its answer carries the
   ticket.
+* Releasing: a ticket or session not needed any more (say, the module answered that the file is a
+  duplicate) is released by its owner instead of waiting a day for it to expire. Its bytes stop
+  counting against `upload.staging_full` at once.
+  * `POST /v1/tickets/release` with `{"ticket": "tk_…"}` (bearer token or session; the ticket goes
+    in the body, never in the address) releases a ticket the calling account was issued, whether
+    from an upload (the account that asked for the upload token) or from `content/ticket`. It then
+    counts no longer against `upload.staging_full` or `ticket.too_many`. The answer is
+    `{"released": true}`. A ticket that is gone already answers `{"released": false}` and touches
+    nothing: attached by an order, released before, expired, unknown or of another tenant. Releasing
+    a ticket an order attached never touches the stored content. A ticket issued to another account
+    is 404 `rights.denied`; a body without a `tk_…` ticket is 400 `request.invalid`. A released
+    ticket attaches nothing (409 `ticket.invalid`). Its bytes are removed by the collector when
+    nothing else names them.
+  * `DELETE $URL/sessions/<id>` (with `Authorization: Upload <token>` of the account that opened the
+    session; any of its tokens) ends an open session and removes its parts at once. The answer is
+    `{"id", "released": true}`. A session that is gone already answers `"released": false`:
+    released, completed, expired, unknown or of another tenant. A session opened by another account
+    is 404 `rights.denied`; one being completed at that moment is 409 `upload.completing`. Parts and
+    `complete` for a released session are 404 `upload.session_not_found`.
 * Repeat later: `upload.too_many`, `upload.staging_full`, `ticket.too_many` and `upload.completing`
-  (all 409) pass when uploads end, tickets are attached or expire. Not by repeating:
+  (all 409) pass when uploads end, tickets are attached, released or expire. Not by repeating:
   `ticket.invalid` (409; upload again or ask for a new ticket) and the token errors (401; ask for
   a new token).
 * The drones' client (`i3cm-core-client`) repeats `upload.too_many`, `upload.staging_full` and
   `ticket.too_many` as infrastructure errors. It resumes a session with the missing parts. It skips a part
-  only when its size fits this attempt, and when `complete` of a resumed session answers
-  `upload.checksum_mismatch` (the file changed between attempts) it opens a new session and sends
-  the whole file.
+  only when its size fits this attempt. When a resumed session answers `upload.part_conflict` (a part
+  of another size was received before) or `complete` answers `upload.checksum_mismatch` (the file
+  changed between attempts), it releases that session, opens a new one and sends the whole file. `release_ticket`
+  gives up a ticket it does not need.
 * The answer for content the tenant has already looks like any other: an upload tells nothing about
   what else is stored.
 * `POST /v1/objects/{id}/content/ticket` gives a fresh ticket for the content of an object the
@@ -602,8 +628,8 @@ curl -X POST -H "Authorization: Upload $UT" -d '{"parts": 2, "sha256": "<optiona
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, e.g. a
-UUID). Keys belong to the account. The first request with a key runs; a repeat with the same key on
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
+it are trimmed; no spaces inside; e.g. a UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
 the data, so a repeat after a crash or a lost connection finds it. The same key with another endpoint or body is `409 idempotency.conflict`; a repeat
@@ -629,7 +655,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
-| `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket` | uploads and tickets (see [Uploads](#uploads)) |
+| `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `DELETE …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket`, `POST /v1/tickets/release` | uploads and tickets (see [Uploads](#uploads)) |
 | `PUT`/`GET`/`DELETE /v1/objects/{id}/texts/{textType}` | texts, e.g. `base:mail.md` (DELETE ends the text; `GET` takes `?at=` and `?at=&via=&end=` as the object, a derived text comes as it is now); `GET` names the text `<id>.<textType with : and / as ->.md` in `Content-Disposition` |
 | `POST /v1/references`, `DELETE /v1/references/{reference}/{id}` | link / unlink |
 | `GET /v1/me`, `GET /v1/me/groups` | me and my groups (resolved through subgroups); `GET /v1/me` carries `_tenant: {id, name, development, developmentSince, timeZone, effectiveTimeZone}` (`developmentSince`: when the tenant became a development tenant, null for an ordinary one) (`effectiveTimeZone`: the tenant's zone, else the server's `I3CM_TIMEZONE`, else `UTC`) |
@@ -654,7 +680,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `redact`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -804,9 +830,11 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
-  object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
-  type) are names of the type itself, in filters as in name rules (display names);
+  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of the hosts
+  a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
+  names of the type itself, in filters as in name rules (display names); on an object that does
+  not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
+  are absent;
 * named filters: `@name` (a filter of the module that writes the view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
@@ -1075,11 +1103,13 @@ room. Rooms lie in their parent and form a tree under the root room.
 
 * `{"op": "place", "id": "<id>", "room": "<room id>"}` puts the object into one more room. It needs
   `place` in the target room for each explicit type of the object (a right on `*` covers every
-  type; a right on a supertype does not place an object of a subtype). The caller must be able to
+  type; a right on a supertype does not place an object of a subtype; a facet marked
+  `@movesWithHost` goes with its host like an implied type, a block on it still refuses). The caller must be able to
   read the object, otherwise the answer is `object.not_found`. An object created in the same order
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
-  that room for each explicit type. The last placement is never removed (`object.last_room`), and
+  that room for each explicit type (again without facets marked `@movesWithHost` whose host the
+  object carries). The last placement is never removed (`object.last_room`), and
   neither is one the object has through its whole or through a placement rule of a module
   (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
@@ -1265,7 +1295,9 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
   (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
   by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
-  the activation reports it as well; imprinting
+  the activation reports it as well. Both also report `requiresUnmet` (`{"example:Mark": 1}`):
+  per type with `@requires` or `@requiresAll`, the objects that carry it without what it requires
+  (see [types](types.md#when-requires-is-checked)); imprinting
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
@@ -1674,7 +1706,7 @@ idempotency store, a URL or a log.
 | `profile.unknown` | 400 | adding an unknown profile |
 | `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
-| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
+| `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, releasing a pickup ticket or upload session of another account, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
 | `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
 
 ### Agent accounts of a module
@@ -1694,15 +1726,39 @@ administrator switches on the rest with an ordinary update (`"deactivated": fals
 the sponsor is inactive. Such an account never grants, has no guardian role, and a profile that
 administers, grants, places, removes or blocks gives it nothing, also through a group. A person
 sponsors at most 20 such accounts per module. Its assignments and memberships are made only by the
-module's carrier and its sponsor:
+module's carrier and its sponsor. One exception, for assignments only: the carrier of another
+module assigns one of that module's profiles, if the profile passes on no rights, the assignment
+lies in a room of that module's own tree, and the account's sponsor started the operation with a
+request of their own (a token not made in a browser session)
+([0045](../decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)):
 
 | Error | Status | When |
 |---|---|---|
-| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`) |
+| `grant.agent_reserved` | 404 | an assignment or membership for an agent account of a module by anyone but the module's carrier or the sponsor (`reason: notSponsor`), or of a profile that administers (`admin`), carries the guardian role (`guardian`), or grants, places, removes or blocks, also through an included profile (`reserved`); another module's carrier assigning one of its own profiles that grants, also through an included profile (`profileGrants`), outside a room of its own tree (`foreignRoom`), or in an operation the sponsor did not start with a request of their own (`notSponsorRequest`) |
 | `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
 | `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
+
+**Command line.** Since a module page cannot start these operations, the person runs them with a
+token of their own, for example with
+`i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]`.
+It works for any module operation: it sends `POST /v1/modules/{module}/ops/{operation}` with the
+stored token (the same one `i3cm showpane` and `i3cm sendkeys` use). A token made in a browser
+session still answers `agent.token_required`. The parameters are a JSON object: each `--param`
+sets one key, its value taken as JSON when it parses (`n=3`, `on=true`, `x=null`, `s="7"`,
+`o={"a":1}`; quote them for the shell, as in `--param 's="7"'`) and as a string otherwise
+(`name=helper`, also an integer too long for 64 bits); or
+`--json -` reads the whole object from standard input, `--json FILE` from a file; `--json` and
+`--param` exclude each other, and without either the object is empty. `--idempotency-key` is
+sent as the header `Idempotency-Key` ([Idempotent requests](#idempotent-requests)). The answer
+goes to standard output as indented JSON, and only there: the program never writes it to a file
+or a log, and it has no option to do so, because an operation marked `secretResult` answers a
+secret such as a redemption code. Redirect standard output only to a place where the secret may
+be kept. An error the server answers goes to standard error as
+`i3cm op: <description> (<status> <error_id>)`, for example `(403 agent.token_required)` or
+`(404 module.unknown_operation)`; any other error (a wrong argument, no token, the server not
+reachable) as `i3cm op: <message>`. The program exits with 2 in every case.
 
 ## Online office (WOPI)
 
@@ -1782,7 +1838,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
-| `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
+| `GET /v1/modules` (settings, colors) | Each module also carries `color`, `settingsType` and `configType`. `color` is `{"start": n}`, the number the module starts at in the color scheme, when it declares `color`, and `null` when it declares none (it then starts at 0; before 0.12.7 such a module showed `{"start": 0}`). `settingsType` and `configType` are its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null |
 | `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
@@ -1882,7 +1938,10 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
   `tenantadmin` pages for anyone but tenant administrators, and `operator` pages, in no tenant. A
   hidden page is simply absent. A `tenantadmin` page without `requires` is listed for every tenant
-  administrator; another page without `requires` for every caller who sees the module. The single
+  administrator; another page without `requires` for every caller who sees the module. A page
+  whose `requires` names `profiles` is listed for guardians and tenant administrators also without
+  one of the profiles (not for drones or agents a person invited; `may` and `tenantAdmin` still
+  hold for them). The single
   tool page of a module that declares no pages is listed for every signed-in account, drones
   included.
 * The answer carries a strong `ETag` over the caller's list and `Cache-Control: private, no-cache`;
@@ -1952,7 +2011,9 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
     `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
 * Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
   JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
-  from standard input (it then stays out of the process list and the shell history).
+  from standard input (it then stays out of the process list and the shell history). Any other
+  module operation runs with `i3cm op <module> <operation>`
+  ([Agent accounts of a module](#agent-accounts-of-a-module)).
 
 ## Development tenants and source checks (studio)
 

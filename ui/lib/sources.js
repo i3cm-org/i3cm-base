@@ -1,4 +1,5 @@
 // Finding declarations in module source files when the server gives no positions.
+import { MODULE_NAME } from "./names.js";
 
 /**
  * Position of a catalog element in the files: `{file, line, column}` (1-based) or null.
@@ -130,7 +131,7 @@ export function contentOp(id, path, text) {
  * characters (the rule of `i3cm scaffold`).
  */
 export function moduleNameOk(name) {
-  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name);
+  return typeof name === "string" && MODULE_NAME.test(name);
 }
 
 /** The first `module.ts` of a new module; the name is written as a JSON string literal. */

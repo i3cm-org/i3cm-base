@@ -11,7 +11,10 @@
 //!   assignment whose profile (or one it includes) carries `grant`, `place`, `remove`, a block or
 //!   the guardian role is refused for it (`grant.agent_reserved`) and, if it got one otherwise
 //!   (through a group), gives it nothing. Only a carrier of its module and its sponsor make
-//!   assignments and memberships for it; anyone who may end an assignment ends one of them.
+//!   assignments and memberships for it; a carrier of another module assigns it one of that
+//!   module's own profiles without `grant`, in that module's rooms, in an operation the sponsor
+//!   started (see `Exec::check_foreign_module_grant`); anyone who may end an assignment ends one
+//!   of them.
 //! - When its sponsor is deactivated or deleted, the kernel deactivates it in the same order. The
 //!   kernel records who switched it off (`deactivatedBy`: `module`, `sponsor`, `admin`): module
 //!   code brings back only an account it switched off itself, in a request of the sponsor; any
@@ -87,7 +90,8 @@ pub fn agent_reserved(account: Uuid, reason: &str) -> BaseError {
 }
 
 impl Store {
-    /// The `origin` of agent account `account` (`module:<name>`), if a module made it.
+    /// The `origin` of agent account `account` (`module:<name>`), if a module made it and it is
+    /// not deleted (a delete marks the object's state, not its type row).
     pub(crate) async fn agent_origin<C: GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<Option<String>> {
         let Some(t) = self.model.type_def(AGENT_ACCOUNT) else {
             return Ok(None);
@@ -97,7 +101,10 @@ impl Store {
         }
         let t = type_table(t);
         Ok(c.query_opt(
-            &format!("SELECT \"origin\" FROM {t} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"),
+            &format!(
+                "SELECT x.\"origin\" FROM {t} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+            ),
             &[&tenant, &account],
         )
         .await
@@ -240,7 +247,8 @@ impl Store {
             .with("max", NAME_MAX as i64));
         }
         let room = self.module_tree_room(sess.client(), h.tenant, module, room).await?;
-        // at most so many per sponsor and module, counted under the person's lock
+        // at most so many per sponsor and module, counted under the person's lock: switched-off
+        // accounts count (they can come back), deleted ones not (a delete ends their sponsor link)
         let at = type_table(self.model.require_type(AGENT_ACCOUNT)?);
         let sr = ref_table(self.model.ref_def(SPONSOR).ok_or_else(|| BaseError::internal("no sponsor reference"))?);
         let c = sess.client();
@@ -257,7 +265,7 @@ impl Store {
             return Err(BaseError::conflict("agent.module_limit", "a person sponsors at most 20 agent accounts of one module")
                 .with("max", MODULE_AGENT_LIMIT)
                 .with("module", module)
-                .hint("delete an agent account of this module you no longer use, or pass one to another sponsor"));
+                .hint("switched-off accounts count too: delete one of this module you no longer use, or pass one to another sponsor"));
         }
         let login = format!("agent:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let local = format!("moduleAgent{}", Uuid::new_v4().simple());
@@ -584,7 +592,8 @@ impl Store {
             sess.apply(self, &mut kctx, &op).await?;
         }
         // module agents this order switched off itself, outside the module: recorded so module
-        // code does not switch them on again
+        // code does not switch them on again (a deleted one has no origin any more: it never
+        // comes back)
         let mut outside = vec![];
         for a in freed {
             if sess.kernel_off.contains(a)

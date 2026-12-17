@@ -672,6 +672,23 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), ["nofreeze.part"]);
 });
 
+test("@movesWithHost only on a facet, and into the catalog", () => {
+  const src = `import { ns, requires, imprintsOn, movesWithHost } from "../../lib";
+@ns("x") export class Task { subject!: string; }
+@ns("x") @requires(Task) @movesWithHost export class Step { phase?: string; }
+@ns("x") @imprintsOn(Task) @movesWithHost export class Mark { flag?: string; }
+@ns("x") @requires(Task) export class Plain { n?: string; }
+`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
+  assert.deepEqual(cat.types.filter((t) => t.movesWithHost).map((t) => t.name).sort(), ["x:Mark", "x:Step"]);
+  assert.ok(!("movesWithHost" in cat.types.find((t) => t.name === "x:Plain")), "left out when not set");
+  const bad = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, movesWithHost } from "../../lib";\n@ns("x") @movesWithHost export class Alone {}\n` }), { issues: bad });
+  assert.deepEqual(bad.filter((i) => i.severity === "error").map((i) => i.error_id), ["movesWithHost.not_facet"], JSON.stringify(bad));
+});
+
 test("@autoFreeze on a structural type of the base is refused", () => {
   const dir = tmpTypes({ "base/module.ts": mod("base"), "base/rooms.ts": fs.readFileSync(path.join(typesDir, "base/rooms.ts"), "utf8"),
     "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze } from "../../lib";\nimport { Room } from "../../base/rooms";\n@ns("x") @autoFreeze export class Vault extends Room {}\n` });
@@ -700,6 +717,23 @@ test("parts always take the rights of their whole; chains deeper than four level
   const four = [];
   buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": chain.split("\n").slice(0, -2).join("\n") + "\n" }), { issues: four });
   assert.ok(!four.some((i) => i.error_id === "partOf.too_deep"), "four levels are fine");
+});
+
+test("an attribute of a facet named like one of its host warns name.shadows_host", () => {
+  const src = `import { ns, requires, imprintsOn } from "../../lib";
+@ns("x") export class Item { status!: string; }
+@ns("x") export class Task extends Item { subject!: string; }
+@ns("x") @requires(Task) export class Step { status?: string; phase?: string; }
+@ns("x") @imprintsOn(Task) export class Mark { subject?: string; }
+@ns("x") @requires(Task) export class Clean { phase?: string; }
+`;
+  const issues = [];
+  buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  const hits = issues.filter((i) => i.error_id === "name.shadows_host");
+  assert.ok(hits.every((i) => i.severity === "warning"), JSON.stringify(hits));
+  assert.deepEqual(hits.map((i) => `${i.params.type}.${i.params.attribute}>${i.params.hidden}`).sort(),
+    ["x:Mark.subject>x:Task.subject", "x:Step.status>x:Item.status"], "the host's supertypes count too: " + JSON.stringify(issues));
+  assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
 });
 
 test("a part of any object takes no rights", () => {
@@ -1323,4 +1357,23 @@ test("an operation that acts as a granting carrier and is not humanOnly is warne
   const w = checkGrantsWithoutHuman(cat);
   assert.deepEqual(w.map((i) => [i.error_id, i.severity, i.params.operation]), [["operation.grants_without_human", "warning", "promote"]], JSON.stringify(w));
   assert.deepEqual(checkGrantsWithoutHuman(buildCatalog(typesDir)), [], "base and the bundled types are clean");
+});
+
+test("an operation for hooks only is not warned about; one a hook runs without hookOnly is, with the fix", async () => {
+  const { checkGrantsWithoutHuman } = await import("../typecat.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-grants-hook-"));
+  fs.mkdirSync(path.join(repo, "i3cm/types"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "i3cm/module.ts"),
+    `export const module = { name: "gh", requires: ["base"] };\n` +
+    `export const profiles = [{ name: "granter", rights: [{ sign: "+", art: ["grant"], types: ["base:Assignment"] }] }];\n` +
+    `export const carriers = [{ name: "boss", profiles: ["granter"] }];\n` +
+    `export const operations = [{ name: "staff", impersonates: ["boss"], hookOnly: true }, { name: "both", impersonates: ["boss"] }, { name: "nightly", impersonates: ["boss"] }];\n` +
+    `export const hooks = [{ type: "gh:Doc", on: "create", op: "staff" }, { type: "gh:Doc", on: "update", op: "both" }];\n` +
+    `export const schedules = [{ op: "nightly", rrule: "FREQ=DAILY" }];\n`);
+  fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"), `import { ns } from "@i3cm/lib";\n@ns("gh") export class Doc { title?: string; }\n`);
+  const w = checkGrantsWithoutHuman(buildCatalog(typesDir, { modules: [repo] }));
+  assert.deepEqual(w.map((i) => i.params.operation), ["both", "nightly"], JSON.stringify(w));
+  assert.ok(w.every((i) => i.severity === "warning"), JSON.stringify(w));
+  assert.match(w[0].description, /mark it hookOnly/);
+  assert.match(w[1].description, /neither humanOnly nor hookOnly: let the schedule run an operation that acts as a carrier without grant/);
 });

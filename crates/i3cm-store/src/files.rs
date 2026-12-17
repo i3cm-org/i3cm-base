@@ -228,9 +228,21 @@ impl FileStore {
         std::fs::rename(tmp, dir.join(format!("part-{n}"))).map_err(|e| io("keep part", e))
     }
 
-    /// Size of a kept part of a session, if any.
-    pub fn session_part_size(&self, session: &str, n: i32) -> Option<u64> {
-        std::fs::metadata(self.session_dir(session).join(format!("part-{n}"))).ok().map(|m| m.len())
+    /// SHA-256 and size of a kept part of a session, if any (read in a blocking task).
+    pub async fn session_part_sha256(&self, session: &str, n: i32) -> Result<Option<(String, u64)>> {
+        let p = self.session_dir(session).join(format!("part-{n}"));
+        tokio::task::spawn_blocking(move || match Self::file_sha256(&p) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("read part", e)),
+        })
+        .await
+        .map_err(|e| BaseError::internal(format!("hash task: {e}")))?
+    }
+
+    /// Remove a kept part of a session (its count did not commit).
+    pub fn drop_session_part(&self, session: &str, n: i32) {
+        let _ = std::fs::remove_file(self.session_dir(session).join(format!("part-{n}")));
     }
 
     /// Remove a session with its parts.

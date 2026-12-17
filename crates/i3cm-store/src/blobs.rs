@@ -165,7 +165,7 @@ pub fn token_of_header(v: Option<&str>) -> Result<&str> {
 // ----------------------------------------------------------------------------------- tickets
 
 fn ticket_invalid() -> BaseError {
-    BaseError::conflict("ticket.invalid", "the ticket is unknown, used, expired or from another tenant")
+    BaseError::conflict("ticket.invalid", "the ticket is unknown, used, released, expired or from another tenant")
         .hint("upload the file again, or ask for a new ticket for existing content")
 }
 
@@ -343,7 +343,7 @@ impl Store {
                 "upload.staging_full",
                 "this account holds as many uploaded, not yet attached bytes as allowed",
             )
-            .hint("attach the tickets in orders or let them expire")
+            .hint("attach the tickets in orders, release those not needed (POST /v1/tickets/release) or let them expire")
             .with("limit", l.staged_per_account.to_string()));
         }
         if t as u64 + more > l.staged_per_tenant {
@@ -351,7 +351,7 @@ impl Store {
                 "upload.staging_full",
                 "this tenant holds as many uploaded, not yet attached bytes as allowed",
             )
-            .hint("attach the tickets in orders or let them expire")
+            .hint("attach the tickets in orders, release those not needed (POST /v1/tickets/release) or let them expire")
             .with("limit", l.staged_per_tenant.to_string()));
         }
         Ok(())
@@ -538,7 +538,9 @@ impl Store {
         Ok((r.get(0), r.get(1)))
     }
 
-    /// `PUT /upload/{tenant}/sessions/{s}/parts/{n}`: one part; sending a part again replaces it.
+    /// `PUT /upload/{tenant}/sessions/{s}/parts/{n}`: one part. A part is kept once: sending it
+    /// again with the same bytes changes nothing and answers as the first time, other bytes are
+    /// `upload.part_conflict` (compared by SHA-256 of the kept part).
     pub async fn session_part(&self, tok: &UploadToken, s: &str, n: i32, body: Chunks<'_>) -> Result<Value> {
         let fs = self.files()?;
         if !(1..=MAX_SESSION_PARTS).contains(&n) {
@@ -549,34 +551,91 @@ impl Store {
             Self::session_row(&**c, tok, s, false).await?;
         }
         let _slot = self.take_slot(tok, false).await?;
-        let (tmp, _sha, size) = fs.write_upload(body, MAX_UPLOAD_PART).await?;
+        let (tmp, sha, size) = fs.write_upload(body, MAX_UPLOAD_PART).await?;
+        let conflict = |old_size: u64| {
+            BaseError::conflict("upload.part_conflict", "this part was received before with other bytes")
+                .with("part", n.to_string())
+                .with("size", old_size.to_string())
+        };
         let res = async {
+            // a kept part never changes until its session goes: it is compared before any lock is
+            // taken, so hashing it holds up no other upload of the tenant
+            if let Some((old_sha, old_size)) = fs.session_part_sha256(s, n).await? {
+                return if old_sha == sha && old_size == size { Ok(()) } else { Err(conflict(old_size)) };
+            }
             let mut c = self.client().await?;
             let tx = c.transaction().await.map_err(db)?;
             self.token_alive(&*tx, tok.tenant, tok.account).await?;
             Self::lock_staging(&*tx, tok.tenant).await?;
             let (issued_by, bytes) = Self::session_row(&*tx, tok, s, true).await?;
-            let old = fs.session_part_size(s, n).unwrap_or(0);
-            let total = bytes as u64 - old.min(bytes as u64) + size;
+            // the session row is held: no part is kept meanwhile; one kept since the look above
+            // (two requests for the same part at once) is compared here
+            if let Some((old_sha, old_size)) = fs.session_part_sha256(s, n).await? {
+                return if old_sha == sha && old_size == size { Ok(()) } else { Err(conflict(old_size)) };
+            }
+            let total = bytes as u64 + size;
             if total > MAX_UPLOAD_SIZE {
                 return Err(
                     BaseError::invalid("upload.too_large", "the file is larger than allowed").with("limit", MAX_UPLOAD_SIZE.to_string())
                 );
             }
-            if size > old {
-                self.check_staging(&*tx, tok.tenant, issued_by, size - old).await?;
-            }
+            self.check_staging(&*tx, tok.tenant, issued_by, size).await?;
             tx.execute("UPDATE upload_session SET bytes=$2 WHERE id=$1", &[&s, &(total as i64)]).await.map_err(db)?;
             fs.keep_session_part(s, n, &tmp)?;
-            tx.commit().await.map_err(db)?;
+            if let Err(e) = tx.commit().await {
+                // the bytes were not counted: the part goes, a repeat keeps it anew
+                fs.drop_session_part(s, n);
+                return Err(db(e));
+            }
             Ok(())
         }
         .await;
-        if res.is_err() {
-            fs.drop_tmp(&tmp);
-        }
+        // a kept part was moved away; an identical repeat or a refused part leaves its copy
+        fs.drop_tmp(&tmp);
         res?;
         Ok(json!({"id": s, "part": n, "size": size}))
+    }
+
+    /// `DELETE /upload/{tenant}/sessions/{s}`: the account that opened a session ends it; its
+    /// parts go at once and its bytes no longer count against `upload.staging_full`. A session
+    /// that is gone already (released, completed, expired, unknown, another tenant's) answers
+    /// `released: false`; one opened by another account is `rights.denied`; one being completed
+    /// meanwhile is `upload.completing`.
+    pub async fn release_session(&self, tok: &UploadToken, s: &str) -> Result<Value> {
+        let fs = self.files()?;
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        self.token_alive(&*tx, tok.tenant, tok.account).await?;
+        // the same claim as `complete`: neither starts while the other runs
+        let got: bool = tx
+            .query_one("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("complete:{s}")])
+            .await
+            .map_err(db)?
+            .get(0);
+        if !got {
+            return Err(BaseError::conflict("upload.completing", "this session is being completed")
+                .hint("wait for the running completion; its answer carries the ticket"));
+        }
+        let row = tx
+            .query_opt("SELECT issued_by FROM upload_session WHERE id=$1 AND tenant_id=$2 FOR UPDATE", &[&s, &tok.tenant])
+            .await
+            .map_err(db)?;
+        let released = match row {
+            None => false,
+            Some(r) => {
+                if r.get::<_, Uuid>(0) != tok.account {
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                        .hint("only the account that opened an upload session releases it"));
+                }
+                tx.execute("DELETE FROM upload_session WHERE id=$1 AND tenant_id=$2", &[&s, &tok.tenant]).await.map_err(db)?;
+                true
+            }
+        };
+        tx.commit().await.map_err(db)?;
+        if released {
+            fs.remove_session(s);
+        }
+        Ok(json!({"id": s, "released": released}))
     }
 
     /// `GET /upload/{tenant}/sessions/{s}`: the parts received.
@@ -791,7 +850,7 @@ impl Store {
             .get(0);
         if n >= limit {
             return Err(BaseError::conflict("ticket.too_many", "this account holds as many open tickets as allowed")
-                .hint("attach them in orders or let them expire")
+                .hint("attach them in orders, release those not needed (POST /v1/tickets/release) or let them expire")
                 .with("limit", limit));
         }
         self.write_ticket(c, ctx.tenant, Some(ctx.me()), sha, size, meta, false, None).await
@@ -810,6 +869,38 @@ impl Store {
             tx.query_one("SELECT expires_at FROM pickup WHERE ticket_hash=$1", &[&ticket_hash(&ticket)]).await.map_err(db)?.get(0);
         tx.commit().await.map_err(db)?;
         Ok(json!({"ticket": ticket, "sha256": info.sha256, "size": info.size, "mediaType": info.media_type, "expiresAt": exp}))
+    }
+
+    /// `POST /v1/tickets/release`: the account a ticket was issued to gives it up before it is
+    /// attached. It counts no longer against `upload.staging_full` and `ticket.too_many`, and its
+    /// blob loses the reference (the collector removes bytes nothing else names). A ticket that is
+    /// gone already (attached by an order, released, expired, unknown, another tenant's) answers
+    /// `released: false` and touches nothing; one issued to another account is `rights.denied`.
+    pub async fn release_ticket(&self, ctx: &Ctx, ticket: &str) -> Result<Value> {
+        if !ticket.starts_with("tk_") || ticket.len() > 200 {
+            return Err(BaseError::invalid("request.invalid", "ticket must be a pickup ticket tk_…"));
+        }
+        let hash = ticket_hash(ticket);
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // an order taking the ticket holds its row: this waits and then finds it gone
+        let row = tx
+            .query_opt("SELECT issued_by FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 FOR UPDATE", &[&hash, &ctx.tenant])
+            .await
+            .map_err(db)?;
+        let released = match row {
+            None => false,
+            Some(r) => {
+                if r.get::<_, Option<Uuid>>(0) != Some(ctx.me()) {
+                    return Err(BaseError::not_found("rights.denied", "not allowed or not found")
+                        .hint("only the account a ticket was issued to releases it"));
+                }
+                tx.execute("DELETE FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2", &[&hash, &ctx.tenant]).await.map_err(db)?;
+                true
+            }
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(json!({"released": released}))
     }
 
     /// Remove expired tickets (their blobs lose the reference) and expired upload sessions with

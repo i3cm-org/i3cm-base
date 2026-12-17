@@ -91,7 +91,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "only the agent account's sponsor gets a code or switches it on again; ask that person, or pass the account to another sponsor first",
     ),
     ("agent.token_required", "ask with a token that was not made in a browser session, not with the device cookie"),
-    ("agent.module_limit", "a person sponsors at most 20 agent accounts of one module; delete one you no longer use"),
+    (
+        "agent.module_limit",
+        "a person sponsors at most 20 agent accounts of one module, switched-off ones included; delete one you no longer use",
+    ),
     (
         "agent.deactivated_outside",
         "the account was switched off outside the module; a tenant administrator switches it on again while its sponsor is active",
@@ -102,7 +105,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     (
         "grant.agent_reserved",
-        "only the module's carrier or the account's sponsor assign it, and never a profile that administers, grants, places, removes or blocks",
+        "only the module's carrier or the account's sponsor assign it (another module only its own profile in its own room, in the sponsor's request), and never a profile that administers, grants, places, removes or blocks",
     ),
     ("module.not_carrier", "call this on a handle of a carrier of the module (impersonate)"),
     ("module.secret_result_needed", "mark the operation the request starts with secretResult: true"),
@@ -261,7 +264,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
-    ("operation.grants_without_human", "mark the operation humanOnly: true, or let its carrier go without a profile that carries grant"),
+    (
+        "operation.grants_without_human",
+        "mark the operation humanOnly: true (hookOnly: true when only hooks run it), or let its carrier go without a profile that carries grant",
+    ),
     ("tenant.bad_time_zone", "use an IANA name such as Europe/Berlin"),
     ("module.bad_part", "install the module again; a part is <module>.json holding that module only, and base comes with the kernel"),
     ("module.schedule_running", "wait until the running schedule has finished, then ask again"),
@@ -374,6 +380,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.requires", "install or activate the modules the package requires first"),
     ("install.active", "an active module cannot be taken back yet"),
     ("install.mandatory", "a mandatory module stays in every tenant"),
+    (
+        "install.supertype_changed",
+        "keep the supertypes (extends) of a type that has objects; for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
+    ),
     (
         "install.rate",
         "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",
@@ -552,6 +562,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("park.write_reserved", "a park room is written only by its module (its carrier with impersonate, or the module sync)"),
     ("park.type_not_allowed", "keep only the types the module names in `park.types` in its park room"),
     ("park.rate", "wait a minute before looking again"),
+    ("type.moves_with_host_not_facet", "put @movesWithHost only on a type with @requires, @requiresAll or @imprintsOn"),
     ("type.brings_managed", "require the base type with @requires instead of bringing it"),
     ("carrier.name_taken", "rename the carrier or the room: a carrier and a declared room path share the module's names"),
     (
@@ -618,6 +629,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("qr.bad_info", "give at most 70 characters on one line for info"),
     ("qr.bad_name", "give the beneficiary's name with 1 to 70 characters on one line, without invisible characters"),
     ("qr.bad_purpose", "give a purpose code of four upper case letters, such as GDDS, or leave it out"),
+    ("time.bad_request", "send an empty object for now and today in the tenant's zone, or one with the key local and a wall-clock time"),
+    ("time.bad_local", "write the wall-clock time as YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, without zone or offset"),
     (
         "qr.bad_reference",
         "check the RF creditor reference (RF, two check digits, up to 21 letters or digits), or give the text as remittance",
@@ -684,7 +697,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("search.where_too_long", "filter with at most 4 KiB in where"),
     ("tab.bad_format", "write the tab in the format it declares"),
     ("ticket.invalid", "upload the file again, or ask for a new ticket for existing content with POST /v1/objects/{id}/content/ticket"),
-    ("ticket.too_many", "attach open tickets in orders or let them expire"),
+    ("ticket.too_many", "attach open tickets in orders, release those not needed with POST /v1/tickets/release, or let them expire"),
     ("template.bad", "a template is {\"types\": {...}, \"texts\": {...}, \"content\": {\"from\": id}, \"links\": [...]}"),
     ("template.no_clone", "set the generator's target to {\"clone\": true, \"room\": \"<room id>\"}"),
     ("template.not_found", "list the generator's templates with GET /v1/generators/{id}"),
@@ -749,8 +762,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("upload.not_found", "use an upload you opened yourself that has not expired"),
     ("upload.part_missing", "send the missing part, then complete again"),
     ("upload.session_not_found", "open a new session with POST /upload/{tenant}/sessions; sessions end after 24 hours"),
-    ("upload.part_conflict", "send each part with the same bytes when repeating it"),
-    ("upload.staging_full", "attach uploaded files in orders or let their tickets expire, then try again"),
+    ("upload.part_conflict", "send each part again with the same bytes; for a changed file open a new session"),
+    ("upload.staging_full", "attach uploaded files in orders, release tickets and sessions not needed, or let them expire, then try again"),
     ("upload.too_large", "send the file in parts within the documented limit"),
     ("upload.too_many", "wait until one of the token's uploads ends, or complete its open sessions"),
     ("upload.too_many_open", "attach uploaded files in orders; their tickets expire otherwise"),

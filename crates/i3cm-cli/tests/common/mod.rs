@@ -55,6 +55,8 @@ pub struct Env {
     pub admin: Client,
     pub store: Store,
     pub home: PathBuf,
+    /// The tenant's root room.
+    pub root: Uuid,
 }
 
 /// A server with a fresh tenant; `mails` mails per day over `days` days, two attachments each.
@@ -91,7 +93,31 @@ pub fn env(days: usize, mails: usize) -> Env {
         }
         let home = std::env::temp_dir().join(format!("i3cm-cli-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
-        Env { url: base, token: init.token, admin, store, home }
+        Env { url: base, token: init.token, admin, store, home, root: init.root_room }
+    })
+}
+
+/// A server running module code: the catalog `cat`, the components in `dir`, the `modules`
+/// activated in a fresh tenant.
+pub fn env_with_modules(cat: &Path, dir: &Path, modules: &[&str]) -> Env {
+    let url = db_url();
+    rt().block_on(async move {
+        let data = std::env::temp_dir().join(format!("i3cm-cli-data-{}", Uuid::new_v4()));
+        let store = Store::connect(&url, i3cm_server::load_catalog(cat).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
+        let runtime =
+            i3cm_server::runtime_with(&store, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
+        let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _task) = i3cm_server::serve_with(store.clone(), Some(runtime), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let base = format!("http://{addr}");
+        let admin = Client::new(&base, &init.token).with_lang("de");
+        let http = reqwest::Client::new();
+        for m in modules {
+            let r = http.post(format!("{base}/v1/modules/{m}/activate")).bearer_auth(&init.token).json(&json!({})).send().await.unwrap();
+            assert!(r.status().is_success(), "activating {m}: {}", r.text().await.unwrap_or_default());
+        }
+        let home = std::env::temp_dir().join(format!("i3cm-cli-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        Env { url: base, token: init.token, admin, store, home, root: init.root_room }
     })
 }
 

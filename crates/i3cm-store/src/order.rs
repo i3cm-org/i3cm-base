@@ -479,6 +479,9 @@ pub(crate) struct Exec<'a> {
     /// their cardinalities are checked on the end state.
     pub(crate) ends: BTreeSet<Uuid>,
     pub(crate) detached: BTreeSet<Uuid>,
+    /// Existing objects a type was attached to in this order: with those created and those a
+    /// type was detached from, the objects whose `@requires` the end state checks.
+    pub(crate) attached: BTreeSet<Uuid>,
     /// Rooms and wholes taken from model objects (`sameRoomsAs`, `sameWholeAs`): errors,
     /// also those of the end state, never name them.
     pub(crate) unnamed: BTreeSet<Uuid>,
@@ -647,15 +650,13 @@ impl Exec<'_> {
 
     /// Rights to put object `x` into a room with ancestors `path` (`Art::Place`) or take it out
     /// of one (`Art::Remove`): the art per explicit type of the object (a right on `*` covers
-    /// every type; a right on a supertype does not move a subtype object; a block on any type of
-    /// the object, implied ones and supertypes included, stops it). An object created in this
-    /// order is placed with create in the room as well.
+    /// every type; a right on a supertype does not move a subtype object; a facet marked
+    /// `@movesWithHost` goes with its host like an implied type; a block on any type of the
+    /// object, implied ones and supertypes included, stops it). An object created in this order
+    /// is placed with create in the room as well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
         let types = types_of(self.tx, self.tenant(), x, None).await?;
-        let mut explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
-        if explicit.is_empty() {
-            explicit.push(ANY);
-        }
+        let explicit = self.m.placing_types(&types);
         let places = one(path);
         let new = self.new_objects.contains(&x);
         if let Some(t) = types
@@ -1344,7 +1345,8 @@ impl Exec<'_> {
     /// only a carrier of that module or the account's sponsor (a person acting as such) makes it,
     /// not even a tenant administrator; an assignment never of a profile that carries `grant`,
     /// `place`, `remove`, a block or the guardian role, or of administration
-    /// (`grant.agent_reserved`).
+    /// (`grant.agent_reserved`). One exception for another module `x`: see
+    /// [`Self::check_foreign_module_grant`].
     async fn check_module_agent_grant(&self, reference: &str, from: &str, target: Uuid, origin: &str) -> Result<()> {
         let module = origin.strip_prefix(crate::module_agents::ORIGIN_PREFIX).unwrap_or_default();
         if !self.ctx.subject.kernel() {
@@ -1352,7 +1354,7 @@ impl Exec<'_> {
             let carrier = self.ctx.order.as_module && self.store.is_carrier_of(self.tx, self.tenant(), module, me).await?;
             let sponsor =
                 self.ctx.delegated.is_none() && !me.is_nil() && self.store.sponsor_on(self.tx, self.tenant(), target).await? == Some(me);
-            if !carrier && !sponsor {
+            if !carrier && !sponsor && !self.check_foreign_module_grant(reference, from, target).await? {
                 return Err(crate::module_agents::agent_reserved(target, "notSponsor")
                     .with("module", module.to_string())
                     .hint("a carrier of the module or the sponsor of the agent account makes its assignments and memberships"));
@@ -1367,6 +1369,60 @@ impl Exec<'_> {
             }
         }
         Ok(())
+    }
+
+    /// An assignment for an agent account of another module, made by the code of module `x` as
+    /// one of `x`'s carriers, of one of `x`'s own profiles: `Ok(false)` when it is not such a
+    /// case (the caller refuses with `notSponsor`), `Ok(true)` when all three conditions hold,
+    /// otherwise `grant.agent_reserved` with the condition that failed as `reason`:
+    /// - `profileGrants`: the profile, or one it includes, carries `grant`;
+    /// - `foreignRoom`: the assignment does not lie in a room of `x`'s own tree (a declared room
+    ///   outside the park, or a room below one);
+    /// - `notSponsorRequest`: the operation of `x` writing it was not started by a request of the
+    ///   agent account's sponsor themself, an active person ([`OrderCtx::requester`], set by the
+    ///   module runtime, never by the caller).
+    ///
+    /// The other limits of a module agent's assignments and of granting apply as for any other.
+    ///
+    /// [`OrderCtx::requester`]: crate::context::OrderCtx::requester
+    async fn check_foreign_module_grant(&self, reference: &str, from: &str, target: Uuid) -> Result<bool> {
+        if reference != ASSIGNMENT_HOLDER || !self.ctx.order.as_module || self.ctx.delegated.is_some() {
+            return Ok(false);
+        }
+        let Some(x) = self.ctx.order.module.as_deref() else { return Ok(false) };
+        let me = self.ctx.me();
+        if me.is_nil() || !self.store.is_carrier_of(self.tx, self.tenant(), x, me).await? {
+            return Ok(false);
+        }
+        let a = self.resolve(from)?;
+        let Some(g) = self.grant_of_any(a).await? else { return Ok(false) };
+        if Model::module_of(&g.profile) != x {
+            return Ok(false);
+        }
+        let refused = |why: &str, hint: &str| {
+            crate::module_agents::agent_reserved(target, why).with("profile", g.profile.clone()).with("module", x.to_string()).hint(hint)
+        };
+        let passes_on = profile_info(self.tx, self.tenant(), &g.profile)
+            .await?
+            .is_some_and(|i| i.rights.iter().any(|r| r.sign == i3cm_core::catalog::Sign::Plus && r.arts.contains(&Art::Grant)));
+        if passes_on {
+            return Err(refused("profileGrants", "assign another module's agent account only a profile that passes on no rights"));
+        }
+        if g.room.is_nil() || !self.in_module_tree(x, g.room).await? {
+            return Err(refused("foreignRoom", "place the assignment in a room of the module's own tree").with("room", g.room.to_string()));
+        }
+        let sponsor = self.store.sponsor_on(self.tx, self.tenant(), target).await?;
+        let asked = match (sponsor, self.ctx.order.requester) {
+            (Some(s), Some(r)) if s == r => self.store.is_human(self.tx, self.tenant(), s).await?,
+            _ => false,
+        };
+        if !asked {
+            return Err(refused(
+                "notSponsorRequest",
+                "only an operation the agent account's sponsor started with a request of their own (a token not made in a browser session) assigns it a profile of another module",
+            ));
+        }
+        Ok(true)
     }
 
     /// A text attribute of agent account `id` as it is in this order (`None`: empty or no account).
@@ -2556,6 +2612,7 @@ impl Exec<'_> {
                     }
                 }
                 self.touched.insert(id);
+                self.attached.insert(id);
                 self.searched.insert(id);
             }
             Op::Detach { id, type_name } => {
@@ -3574,7 +3631,14 @@ impl Exec<'_> {
                 _ => continue, // deleted objects only matter for their neighbours
             }
             let set: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
-            for t in &set {
+            // `@requires` is checked where the order changed the object's types (created,
+            // attached, detached): an object never gains or loses a type into a set that misses
+            // what one of its types requires. An object whose types the order left alone is not
+            // held to a requirement that a newer catalog added (the module's upgrade attaches
+            // the host; frozen objects keep their types); the module sync counts them
+            // (`requiresUnmet`).
+            let retyped = self.new_objects.contains(&id) || self.attached.contains(&id) || self.detached.contains(&id);
+            for t in set.iter().filter(|_| retyped) {
                 let def = self.m.require_type(t)?;
                 let req = &def.requires;
                 if req.types.is_empty() {

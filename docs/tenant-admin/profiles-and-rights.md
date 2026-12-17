@@ -139,8 +139,15 @@ group (`grant.reserved`).
 A module that connects agents (a messaging bridge, an assistant) may make agent accounts for the
 person who asks it to. Such an account has `origin` `module:<module>`, the person is its `sponsor`,
 and it lies in a room of the module. It is no copy of the person's rights: it starts without any
-assignment, and only the module's carrier and the sponsor give it profiles and memberships. You
+assignment, and only the module's carrier and the sponsor give it profiles and memberships (with the exception
+below). You
 cannot give it any (`grant.agent_reserved`), but you can end them, as any assignment.
+
+There is one exception. A module that manages agents made by another module may assign one of its
+own profiles to such an account, in one of its own rooms, and only in an operation the sponsor
+started themselves with an access token (a browser session does not count). Such a profile never
+passes on rights. The assignment shows in that module's room like any other, with `origin`
+`module:<that module>`; you, the sponsor or that module can end it.
 
 - It never holds a profile that administers, grants, places, removes or blocks, also not through
   a group: such a profile gives it nothing.
@@ -191,7 +198,10 @@ headers); that needs a right on mails.
   `delete`, `place` or `remove` stops the whole object, whichever of its types or supertypes it
   names, and a block on a part stops deleting its whole.
 - `place` and `remove` are needed on each explicit type of the object (or on `*`). A right on a
-  supertype does not place or remove an object of a subtype.
+  supertype does not place or remove an object of a subtype. A facet (a type attached to objects
+  of another type) that its module marked `@movesWithHost` needs no `place` or `remove` of its
+  own on an object that carries its host: it goes with the host, like an implied type. A block
+  on the facet's type still stops the move.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
@@ -199,7 +209,12 @@ headers); that needs a right on mails.
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
   `place`, `remove` and `grant` do not pass to parts. This holds for every part reference to a whole
   of a named type (not for a whole of any type, `*`), also
-  where a module did not declare `@inheritsRights` before.
+  where a module did not declare `@inheritsRights` before. The rights pass to the part's type that
+  declares the part reference (and to its supertypes and subtypes), not to further types the same
+  object carries: when an object is a part through a facet (a type attached to it), the whole's
+  rights reach the facet's data, not the data of the object's other types. Those need rights on
+  their types; a right in a room of the whole reaches them, since parts lie in every room of
+  their whole.
 - Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
   with the types that imply them).
 

@@ -265,8 +265,11 @@ struct Mods {
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
-/// operations marked `secretResult`), `redact` (`i3cm-server redact` and
-/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen).
+/// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
+/// modules with their state and color start for module code), `redact` (`i3cm-server redact` and
+/// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
+/// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
+/// for module code).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -282,9 +285,11 @@ pub const FEATURES: &[&str] = &[
     "keys-by-prefix",
     "keys-reload",
     "module-agents",
+    "module-list",
     "operator-tenant",
     "redact",
     "solo-http",
+    "tenant-time",
     "ui-pages",
 ];
 
@@ -498,10 +503,11 @@ fn base_router(store: Store) -> Router {
         .route("/v1/upload-tokens", post(files::upload_token))
         .route("/upload/{tenant}", post(files::upload_single))
         .route("/upload/{tenant}/sessions", post(files::upload_session))
-        .route("/upload/{tenant}/sessions/{s}", get(files::upload_session_info))
+        .route("/upload/{tenant}/sessions/{s}", get(files::upload_session_info).delete(files::upload_session_release))
         .route("/upload/{tenant}/sessions/{s}/parts/{n}", axum::routing::put(files::upload_part))
         .route("/upload/{tenant}/sessions/{s}/complete", post(files::upload_complete))
         .route("/v1/objects/{id}/content/ticket", post(files::content_ticket))
+        .route("/v1/tickets/release", post(files::ticket_release))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock).get(held_locks))
         .route("/v1/drones", post(create_drone).get(drones))
@@ -1015,9 +1021,10 @@ async fn modules(State(m): State<Mods>, h: HeaderMap) -> R<Json<Value>> {
                 Value::Null
             };
             json!({
-                "name": x.name, "requires": x.requires, "mandatory": if x.name == "base" { i3cm_core::catalog::Mandatory::Yes } else { x.mandatory }, "developmentOnly": x.development_only,
-                // the module's start number in the color scheme (0 when it names none)
-                "color": { "start": x.color.unwrap_or_default().start },
+                "name": x.name, "requires": x.requires, "mandatory": x.listed_mandatory(), "developmentOnly": x.development_only,
+                // the module's start number in the color scheme: `{"start": n}` when it names
+                // one, null when it names none (the default, 0)
+                "color": x.color,
                 // the types of its settings per person and of its configuration in the tenant
                 "settingsType": m.store.model.settings_type(&x.name),
                 "configType": m.store.model.config_type(&x.name),

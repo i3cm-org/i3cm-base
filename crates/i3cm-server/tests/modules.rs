@@ -3183,6 +3183,67 @@ fn upgrading_a_module_removes_browser_code_the_new_package_no_longer_carries() {
     })
 }
 
+/// A type whose supertypes change while objects carry it is refused at install
+/// (`install.supertype_changed`): the objects have no row in a new supertype's table. Without
+/// objects, or with the chain unchanged, the install goes through.
+#[test]
+fn a_changed_supertype_of_a_type_with_objects_is_refused_at_install() {
+    use i3cm_server::install::{Trust, install_with};
+    rt().block_on(async {
+        let db = db_named("supertype_change_test");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-supertype-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let repo = work.join("test-module");
+        std::fs::create_dir_all(&work).unwrap();
+        let st = Command::new("cp").arg("-R").arg(root.join("tools/typecat/test/fixtures/test-module")).arg(&repo).status().unwrap();
+        assert!(st.success());
+        let pack = |version: &str| {
+            let st = Command::new("node")
+                .arg(root.join("tools/typecat/pack.mjs"))
+                .arg(root.join("types"))
+                .arg(&repo)
+                .args(["--version", version, "--out"])
+                .arg(work.join("dist"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            work.join(format!("dist/test-{version}.tar.gz"))
+        };
+        let types = |src: &str| std::fs::write(repo.join("i3cm/types/greeting.ts"), src).unwrap();
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dev = Trust::build("", &[], "", None, true);
+        let cat = i3cm_server::default_catalog();
+        install_with(&db, &cat, &mods, &pack("0.1.0"), &dev).await.unwrap();
+        // no object carries test:Greeting yet: a new supertype is allowed
+        types("import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation {\n  words?: string;\n}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting extends Salutation {\n  @indexed label!: string;\n}\n");
+        install_with(&db, &cat, &mods, &pack("0.2.0"), &dev).await.unwrap();
+        // an object of test:Greeting (in some tenant)
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c.execute(
+            "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,'test:Greeting',false,1)",
+            &[&uuid::Uuid::new_v4(), &uuid::Uuid::new_v4()],
+        )
+        .await
+        .unwrap();
+        // the chain unchanged, an attribute more: installed
+        types("import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation {\n  words?: string;\n}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting extends Salutation {\n  @indexed label!: string;\n  note?: string;\n}\n");
+        install_with(&db, &cat, &mods, &pack("0.3.0"), &dev).await.unwrap();
+        // the supertype dropped: refused, and nothing of 0.4.0 is installed
+        types("import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation {\n  words?: string;\n}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {\n  @indexed label!: string;\n  note?: string;\n}\n");
+        let e = install_with(&db, &cat, &mods, &pack("0.4.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Greeting"), "{e}");
+        let v: String = c.query_one("SELECT version FROM module_install WHERE name='test'", &[]).await.unwrap().get(0);
+        assert_eq!(v, "0.3.0");
+        // another supertype further up the chain counts as a change too
+        types("import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Utterance {\n  tone?: string;\n}\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation extends Utterance {\n  words?: string;\n}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting extends Salutation {\n  @indexed label!: string;\n  note?: string;\n}\n");
+        let e = install_with(&db, &cat, &mods, &pack("0.5.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Greeting"), "{e}");
+    })
+}
+
 /// A package with one more file (listed in SHA256SUMS), as a foreign packer could build it.
 fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
     use sha2::Digest;
@@ -7027,7 +7088,8 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
 
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
-/// ends with the scheme object. The module list and the catalog name the start color.
+/// ends with the scheme object. The module list and the catalog name the start color (null in the
+/// module list for a module that names none).
 #[test]
 fn the_module_configuration_is_one_object_per_tenant() {
     use reqwest::Method;
@@ -7092,7 +7154,7 @@ fn the_module_configuration_is_one_object_per_tenant() {
         assert_eq!(ex["color"], json!({"start": 7}), "{ex}");
         assert_eq!((ex["settingsType"].as_str(), ex["configType"].as_str()), (Some("example:Settings"), Some("example:Config")), "{ex}");
         let base = list.as_array().unwrap().iter().find(|m| m["name"] == "base").unwrap();
-        assert_eq!(base["color"], json!({"start": 0}), "no start given: 0");
+        assert_eq!(base["color"], Value::Null, "no start given: null (the default, 0)");
         let (_, cat) = e.get("/v1/catalog").await;
         let ex = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "example").unwrap();
         assert_eq!(ex["color"], json!({"start": 7}));
@@ -7188,6 +7250,132 @@ fn module_code_reads_the_settings_of_the_person_who_asks() {
             call(&e, Method::POST, d["token"]["token"].as_str().unwrap(), "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((v["settings"].is_null(), v["error"].as_str()), (true, Some("settings.not_person")), "a drone: {v}");
+    });
+}
+
+/// The example component built against WIT `i3cm:module@0.12.0` (once per test run).
+fn v12_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v12-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v12", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "building the example component against 0.12.0 failed");
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.12.0".len()).any(|w| w == b"i3cm:module/host@0.12.0"), "built against 0.12.0");
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.12.0.
+async fn v12_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v12-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
+    Env::with_dir(&cat, &db_url(), &dir).await
+}
+
+/// Module code reads the time in the tenant's zone with `tenant-time` (0.12.0): the zone, now and
+/// today as `today()` has it in a filter, and wall-clock times in the zone as instants, across
+/// both changes of summer time (a time in the gap moves forward, a doubled time is the earlier).
+#[test]
+fn module_code_reads_the_time_in_the_tenant_zone() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v12_env().await;
+        e.activate().await;
+        let (code, v) = call(&e, Method::PUT, &e.token, "/v1/tenant/time-zone", Some(json!({"timeZone": "Europe/Berlin"}))).await;
+        assert_eq!(code, 200, "{v}");
+        // Berlin midnight of the 16th is 23:00 UTC on the 15th
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "after", "room": room, "types": {"example:Note": {"title": "after", "due": "2026-01-15T23:10:00Z"}}},
+                    {"op": "create", "ref": "before", "room": room, "types": {"example:Note": {"title": "before", "due": "2026-01-15T22:50:00Z"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let after = v["created"]["after"].as_str().unwrap().to_string();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        e.store.set_test_clock(Some(at("2026-01-15T23:30:00Z")));
+        let (code, v) = e.op("tenantTime", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(
+            (v["zone"].as_str(), v["now"].as_str(), v["today"].as_str()),
+            (Some("Europe/Berlin"), Some("2026-01-15T23:30:00Z"), Some("2026-01-16")),
+            "{v}"
+        );
+        // the same day as today() in a filter
+        let (code, list) = e.get("/v1/types/example:Note/objects?where=due%20%3E%3D%20today()&limit=500").await;
+        assert_eq!(code, 200, "{list}");
+        let ids: Vec<&str> = list.as_array().unwrap().iter().filter_map(|o| o["id"].as_str()).collect();
+        assert_eq!(ids, vec![after.as_str()], "{list}");
+        e.store.set_test_clock(None);
+        let utc = |local: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.op("tenantTime", json!({"local": local})).await;
+                assert_eq!(code, 200, "{local}: {v}");
+                v["utc"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        assert_eq!(utc("2026-01-16T23:59:59").await, "2026-01-16T22:59:59Z", "end of a winter day");
+        assert_eq!(utc("2026-07-01T00:00").await, "2026-06-30T22:00:00Z", "summer time");
+        assert_eq!(utc("2026-03-29T02:30").await, "2026-03-29T01:30:00Z", "in the gap: forward by the gap");
+        assert_eq!(utc("2026-10-25T02:30:00").await, "2026-10-25T00:30:00Z", "doubled: the earlier instant");
+        for (bad, id) in [(json!({"local": "2026-01-16"}), "time.bad_local"), (json!({"local": "2026-01-16T10:00:00+01:00"}), "time.bad_local"), (json!({"local": "262142-12-31T23:59"}), "time.bad_local"), (json!({"at": "x"}), "time.bad_request"), (json!({"local": 1}), "time.bad_request")] {
+            let (code, v) = e.op("tenantTime", bad.clone()).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{bad}: {v}");
+        }
+    });
+}
+
+/// Module code lists the installed modules with `modules` (0.12.0): name, whether the module is
+/// active in the tenant, `mandatory` as `GET /v1/modules` gives it, and `color`: `{"start": n}`
+/// when the module declares a start number, null when it declares none. The list is the one of
+/// `GET /v1/modules`, and it follows an activation.
+#[test]
+fn module_code_lists_the_modules_with_their_color_start() {
+    rt().block_on(async {
+        let e = v12_env().await;
+        e.activate().await;
+        let (code, v) = e.op("modules", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let list = v["modules"].as_array().unwrap_or_else(|| panic!("an array: {v}")).clone();
+        let find =
+            |list: &[Value], n: &str| list.iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} missing: {list:?}"));
+        // a module that names a start number, one that names none, one not active in the tenant
+        assert_eq!(find(&list, "example"), json!({"name": "example", "active": true, "mandatory": false, "color": {"start": 7}}));
+        assert_eq!(find(&list, "base"), json!({"name": "base", "active": true, "mandatory": true, "color": null}));
+        assert_eq!(find(&list, "fibu"), json!({"name": "fibu", "active": false, "mandatory": false, "color": null}));
+        // the same modules, in the same order, with the same values as GET /v1/modules
+        let (code, api) = e.get("/v1/modules").await;
+        assert_eq!(code, 200, "{api}");
+        let api: Vec<Value> = api
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| json!({"name": m["name"], "active": m["active"], "mandatory": m["mandatory"], "color": m["color"]}))
+            .collect();
+        assert_eq!(list, api);
+        // an activation shows in the next order
+        let (code, r) = e.post("/v1/modules/fibu/activate", json!({})).await;
+        assert_eq!(code, 200, "{r}");
+        let (code, v) = e.op("modules", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(find(v["modules"].as_array().unwrap(), "fibu")["active"], json!(true), "{v}");
     });
 }
 
@@ -7581,6 +7769,84 @@ fn frozen_objects_in_lifecycle_hooks_auto_freeze_and_freeze_hooks() {
         assert_eq!(code, 200, "{v}");
         let (_, o) = e.get(&format!("/v1/objects/{fine}")).await;
         assert_eq!(o["frozen"], json!(true), "{o}");
+    });
+}
+
+/// `@requires` holds where an order changes an object's types (create, attach, detach): an
+/// object older than the requirement (here: its host type taken away behind the kernel's back,
+/// as after a new version added `@requires`) can still be written and linked; attaching the
+/// facet without the host, a further type without the host, and detaching the host stay refused.
+/// The module sync counts such objects per type as `requiresUnmet`.
+#[test]
+fn requires_is_checked_where_types_change_and_unmet_ones_are_counted() {
+    rt().block_on(async {
+        let cat = catalog_variant("requires-unmet", |cat| {
+            cat["types"].as_array_mut().unwrap().push(json!({"name": "example:Mark", "ns": "example", "local": "Mark", "abstract": false, "extends": null,
+                "attributes": [{"name": "label", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+                "requires": {"mode": "any", "types": ["example:Doc"]}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.about",
+                "holder": {"type": "example:Doc", "end": "about", "min": 0, "max": 1},
+                "target": {"type": "example:Mark", "end": "docs", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let order = |ops: Value| {
+            let e = &e;
+            async move { e.post("/v1/orders", json!({ "ops": ops })).await }
+        };
+        let precondition = |v: &Value| v["violations"].to_string().contains("type.precondition") || v.to_string().contains("type.precondition");
+        // facet and host together: fine
+        let (code, v) = order(json!([{"op": "create", "ref": "x", "types": {"example:Doc": {"name": "x"}, "example:Mark": {"label": "a"}}},
+            {"op": "create", "ref": "y", "types": {"example:Doc": {"name": "y"}, "example:Mark": {"label": "b"}}},
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "d"}}},
+            {"op": "create", "ref": "t", "types": {"example:Template": {"purpose": "requires-test", "title": "t"}}}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (x, y, d) = (v["created"]["x"].as_str().unwrap().to_string(), v["created"]["y"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+        let t = v["created"]["t"].as_str().unwrap().to_string();
+        // the facet alone: refused at create
+        let (code, v) = order(json!([{"op": "create", "ref": "m", "types": {"example:Mark": {"label": "alone"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
+        assert!(precondition(&v), "{v}");
+        // detaching the host while the facet requires it: refused
+        let (code, v) = order(json!([{"op": "detach", "id": y, "type": "example:Doc"}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
+        assert!(precondition(&v), "{v}");
+        // x loses its host behind the kernel's back: an object from before the requirement
+        let c = e.store.client().await.unwrap();
+        let xid = uuid::Uuid::parse_str(&x).unwrap();
+        let n = c.execute("DELETE FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name='example:Doc'", &[&e.tenant, &xid]).await.unwrap();
+        assert_eq!(n, 1);
+        // its facet's attributes are written, and it is linked at its lookup end: both go on
+        let (code, v) = order(json!([{"op": "update", "id": x, "types": {"example:Mark": {"label": "changed"}}}])).await;
+        assert_eq!(code, 200, "an update of an object whose types stay is not held to the requirement: {v}");
+        let (code, v) = order(json!([{"op": "link", "reference": "example:Doc.about", "from": d, "to": x}])).await;
+        assert_eq!(code, 200, "a link at its lookup end neither: {v}");
+        // a facet attached to an object without the host: refused
+        let (code, v) = order(json!([{"op": "attach", "id": t, "type": "example:Mark", "values": {"label": "no host"}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
+        assert!(precondition(&v), "{v}");
+        // the old object's types change: then it must meet the requirement
+        let (code, v) = order(json!([{"op": "attach", "id": x, "type": "example:Template", "values": {"purpose": "requires-test-x", "title": "x"}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("integrity.violated")), "{v}");
+        assert!(precondition(&v), "{v}");
+        // the module sync of a new version counts it
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.requires_unmet.get("example:Mark"), Some(&1), "{s:?}");
+        assert_eq!(serde_json::to_value(&s).unwrap()["requiresUnmet"]["example:Mark"], json!(1));
+        let kept: Value = c.query_one("SELECT report FROM tenant_sync WHERE tenant_id=$1 AND report IS NOT NULL", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(kept["requiresUnmet"]["example:Mark"], json!(1), "{kept}");
+        let rep = i3cm_store::upgrade::check_on(&**c, &e.store.model, None, &Default::default()).await.unwrap();
+        let t = rep["tenants"].as_array().unwrap().iter().find(|t| t["id"] == json!(e.tenant)).unwrap();
+        assert_eq!(t["requiresUnmet"]["example:Mark"], json!(1), "{t}");
+        // attaching the host heals it; the next new version counts nothing
+        let (code, v) = order(json!([{"op": "attach", "id": x, "type": "example:Doc", "values": {"name": "x again"}}])).await;
+        assert_eq!(code, 200, "{v}");
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty() && s.requires_unmet.is_empty(), "{s:?}");
     });
 }
 

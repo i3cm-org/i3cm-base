@@ -6,6 +6,108 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.7 (unreleased)
 
+- **Uploads: a part is kept once:** a part of an upload session sent again with other bytes is now
+  refused with 409 `upload.part_conflict`, as documented, instead of silently replacing the part
+  received first (compared by SHA-256); a repeat with the same bytes still answers as the first
+  time. `i3cm-core-client` releases a resumed session that answers `upload.part_conflict` (or
+  `upload.checksum_mismatch` on completion) and sends the file through a new one.
+- **Uploads: release what is not needed:** `POST /v1/tickets/release {"ticket"}` gives up a pickup
+  ticket and `DELETE /upload/{tenant}/sessions/{id}` an open upload session, by the account they
+  belong to only (404 `rights.denied` for another). Their bytes stop counting against
+  `upload.staging_full` (and a content ticket against `ticket.too_many`) at once instead of after
+  a day. A second release, or releasing a ticket an order already attached, answers
+  `released: false` and touches nothing. A released ticket is `ticket.invalid`, a released session
+  `upload.session_not_found`. `i3cm-core-client` has `release_ticket` and `release_session`.
+- **Docs and checks:** `ticket.too_many` counts only tickets for existing content
+  (`content/ticket` and module code), not tickets of uploads; the API reference says so. An
+  `Idempotency-Key` must be visible ASCII (`!` to `~`) as documented; a key with a space or other
+  characters is 400 `idempotency.bad_key`.
+- **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
+  `modules() -> result<string, string>`: the loaded modules as JSON
+  `[{"name", "active", "mandatory", "color"}]`, with the same values as `GET /v1/modules`
+  (modules installed but not loaded are left out), with
+  `active` for the caller's tenant and `color` `{"start": n}` when the module declares a start
+  number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
+  older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the
+  feature `module-list`. The example module builds against 0.12.0 with `--features v12`.
+- **Tenant time for module code:** the same WIT `i3cm:module@0.12.0` adds
+  `tenant-time(request) -> result<string, string>`. `{}` answers `{"zone", "now", "today"}` in
+  the zone `today()` uses (the tenant's `timeZone`, else `I3CM_TIMEZONE`, else UTC);
+  `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in
+  the zone. A time in the summer-time gap moves forward by the gap; a doubled time is the earlier
+  instant. Errors `time.bad_request`, `time.bad_local`. `GET /v1/version` lists the feature
+  `tenant-time`. Earlier docs said module code took the time zone from its context; it had none.
+- **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
+  no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
+  Treat `null` as start 0.
+- **`@movesWithHost`:** a facet's own module may mark it (only on a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`); on an object that carries its host, `place` and `remove` (people,
+  module code, placement rules) need the right on the object's other explicit types, not on the
+  facet, as for an implied type. Blocks on the facet still refuse. A placement rule of the host's
+  module no longer fails with `placement.denied` at objects carrying such a facet; module code's
+  `may(id, "remove")` answers accordingly.
+- **`@requires` where types change:** the end state of an order checks `@requires` and
+  `@requiresAll` only for objects whose types it changed (created, attached, detached). Objects
+  older than a requirement that a new module version added can be written and linked again; the
+  module's `upgrade` hook attaches the host, and frozen objects keep their types as they are. A facet is still not attached
+  without its host, nor the host detached while a facet requires it. The module sync and the
+  activation report the objects still missing what a type requires as `requiresUnmet` (per type,
+  kept for `upgrade-012` like `frozenSkipped`).
+- **`install.supertype_changed`:** an install that adds, removes or changes `extends` in the
+  supertype chain of a type that has objects in any tenant is refused (the objects would have no
+  row in a new supertype, writes failed with `type.not_attached`).
+- **typecat `name.shadows_host`:** a warning when a facet (`@requires`, `@imprintsOn`) declares an
+  attribute named like one of its host's: paths, filters and grouping at the facet read the
+  facet's own.
+- **Docs:** rights of a whole reach the type part that declares the `@partOf` reference, not every
+  type of the part (behaviour unchanged, the wording was wider).
+- **A module gives another module's agent account a profile of its own.** A carrier of a module
+  may now assign one of that module's own profiles to an agent account another module made, when
+  the profile and what it includes carry no `grant`, the assignment lies in a room of the
+  module's own tree, and the module's operation was started by a request of the account's
+  sponsor (a token not made in a browser session; never a hook, schedule or call from another
+  module). Otherwise `grant.agent_reserved` names the failed condition in `reason`:
+  `profileGrants`, `foreignRoom` or `notSponsorRequest`; a membership, a profile of another
+  module and every other case stay `notSponsor`. The module ends such an assignment in any
+  request. The 20 accounts per sponsor and module and a change of sponsor are unchanged
+  ([0045](docs/decisions/0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md)).
+- **Agent accounts of a module can be deleted:** deleting one (by an administrator, or by module
+  code through its carrier with `delete` on `base:AgentAccount` in its room) failed with
+  `object.not_found`: the kernel still took the deleted account for a module agent and tried to
+  record it as switched off by an administrator. Since a person sponsors at most 20 agent
+  accounts of one module, this made the limit a lifetime limit for a person whose module
+  replaces agents. A deleted account is no longer taken for a module agent (also not by the host
+  functions, which answer `agent.not_found` for it) and leaves the limit; switched-off accounts
+  keep counting.
+  modules.md describes what counts and how such an account is deleted, and the hint of
+  `agent.module_limit` says that switched-off accounts count.
+- **Frame: pages by level:** the frame reads `GET /v1/ui/pages` at the start and places the pages:
+  `work` pages in the header, `self` pages in the person menu, the administration levels under a
+  node Administration at the end of the tree; a page opens beside the tree and has an address
+  (`#p=<module>/<name>`, optionally for a node). The fixed header buttons are gone; if the list
+  cannot be read, the frame does not start and names the failing request. A call waiting to be
+  repeated after a 503 is not sent again once the session has ended, and the pasted token is
+  cleared from the sign-in field with the session.
+- **Pages: guardians and tenant administrators pass `requires.profiles`:** a page whose
+  `requires` names `profiles` is listed for guardians and tenant administrators also when they hold
+  none of the profiles; drones and agents a person invited still need one. `may` and `tenantAdmin`
+  in the same `requires` are still checked for them.
+- **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
+  [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
+  stored token, as `i3cm sendkeys` does. This is how a person starts operations that a browser
+  session may not (`agent.token_required`), such as making an agent account or its redemption
+  code; the stored token must itself not have been made in a browser session. `--param` values
+  are taken as JSON when they parse and as strings otherwise; `--json` reads the parameter object
+  from standard input (`-`) or a file, not together with `--param`. `--idempotency-key` goes as
+  the header `Idempotency-Key`. The answer goes as JSON to standard output only, never to a file
+  or a log, since an operation marked `secretResult` answers a secret. An error goes to standard
+  error with the kernel's error code, and the program exits with 2.
+- **Fixed:** `typecat check` no longer warns with `operation.grants_without_human` about an
+  operation marked `hookOnly`: no account starts it and it cannot be `humanOnly`
+  (`typecat.direct_only_hook`), so the warning could not be fixed. An operation a hook or schedule
+  runs without `hookOnly` is still warned about, since a request can start it; the warning then
+  names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
+  it, a carrier without `grant` for what a schedule runs.
 - **Bundled mail 0.13.5.** The image bundles mail 0.13.5 instead of 0.13.3. It adds a counting mode
   to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
   open mails per room set from the query page alone and writes nothing (on a test copy with about
@@ -831,7 +933,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Pages per level:** a module declares its browser pages in `module.ts` (`pages`: name, level,
   title, optional `titleKey` and `requires`), checked by `typecat` and the server.
   `GET /v1/ui/pages` lists the pages a caller may see (with `ETag`), `GET /v1/operator/ui/pages`
-  the modules' operator pages. The frame does not use the list yet. A page names profiles and
+  the modules' operator pages. A page names profiles and
   types only of its own module, of `base` or of a module it requires; a module whose pages fail the
   server's check is left out at the start, the others load.
 - **Full-text search:** `GET /v1/search` searches the display names, the attributes marked
