@@ -198,7 +198,10 @@ headers); that needs a right on mails.
   `delete`, `place` or `remove` stops the whole object, whichever of its types or supertypes it
   names, and a block on a part stops deleting its whole.
 - `place` and `remove` are needed on each explicit type of the object (or on `*`). A right on a
-  supertype does not place or remove an object of a subtype.
+  supertype does not place or remove an object of a subtype. A facet (a type attached to objects
+  of another type) that its module marked `@movesWithHost` needs no `place` or `remove` of its
+  own on an object that carries its host: it goes with the host, like an implied type. A block
+  on the facet's type still stops the move.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,

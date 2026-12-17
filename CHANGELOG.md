@@ -14,6 +14,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   these lines, and expects a mismatch for a line of an object whose content a later redaction
   replaced. The developer documentation no longer says that redactions are not written to the
   backup and describes the line in full.
+- **`@movesWithHost`:** a facet's own module may mark it (only on a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`); on an object that carries its host, `place` and `remove` (people,
+  module code, placement rules) need the right on the object's other explicit types, not on the
+  facet, as for an implied type. Blocks on the facet still refuse. A placement rule of the host's
+  module no longer fails with `placement.denied` at objects carrying such a facet; module code's
+  `may(id, "remove")` answers accordingly.
 - **`@requires` where types change:** the end state of an order checks `@requires` and
   `@requiresAll` only for objects whose types it changed (created, attached, detached). Objects
   older than a requirement that a new module version added can be written and linked again; the

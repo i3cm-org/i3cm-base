@@ -75,6 +75,14 @@ pub fn check(m: &Model) -> Result<()> {
                 }
             }
         }
+        // only a facet moves with its host: a type attached to objects of other types
+        if t.moves_with_host && t.requires.types.is_empty() && t.imprints_on.is_empty() {
+            return Err(err(
+                "type.moves_with_host_not_facet",
+                "@movesWithHost needs @requires, @requiresAll or @imprintsOn: only a facet has a host",
+            )
+            .with("type", t.name.clone()));
+        }
         // inherited attribute names must not be redefined
         for anc in m.ancestors(&t.name).iter().skip(1) {
             for a in &t.attributes {
