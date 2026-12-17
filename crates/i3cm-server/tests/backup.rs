@@ -285,7 +285,8 @@ async fn fetch(base: &str, token: &str, dir: &Path, page: i64) {
             for l in rows {
                 let v: Value = serde_json::from_str(l).unwrap();
                 if let Some(d) = v["download"].as_str() {
-                    let sha = v["row"]["sha256"].as_str().unwrap();
+                    // a content row names its hash, a redaction the hash of its replacement
+                    let sha = v["row"]["sha256"].as_str().or(v["row"]["summary"]["values"]["content"]["sha256"].as_str()).unwrap();
                     let bytes = get(&http, &format!("{base}{d}"), token).send().await.unwrap().bytes().await.unwrap();
                     assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)), sha);
                     let p = dir.join("blobs").join(&sha[0..2]).join(&sha[2..4]);
@@ -1052,6 +1053,77 @@ async fn redacted_texts_stay_redacted() {
         json!([{"text": "f:body", "versions": 2}, {"text": "f:extra", "versions": 2}]),
         "{r:#}"
     );
+}
+
+#[tokio::test]
+async fn a_redacted_content_links_its_replacement() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let f = history(&t).await;
+    let mut o = Order::new();
+    o.create("g", None, json!({"f:File": {"title": "plain"}}));
+    let g = t.admin.order(&o).await.unwrap().created["g"];
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    fetch(&base, &token, &dir, 1000).await;
+    let before = seq_of(&src, t.id).await;
+    // the content of `f` replaced, only the title of `g`
+    let ticket = t.admin.upload(b"[removed by court order]").await.unwrap();
+    let r = Redaction::parse(&json!({"object": f, "reason": "r", "attributes": {"f:File.title": "xxx"},
+        "content": {"ticket": ticket, "mediaType": "text/plain"}}))
+    .unwrap();
+    src.redact(t.id, &r, false, "test").await.unwrap();
+    let r = Redaction::parse(&json!({"object": g, "reason": "r", "attributes": {"f:File.title": "xxx"}})).unwrap();
+    src.redact(t.id, &r, false, "test").await.unwrap();
+
+    let http = reqwest::Client::new();
+    let text = get(&http, &format!("{base}/v1/backup/tenants/{}/changes?after={before}", t.id), &token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let redacted: Vec<&Value> = rows.iter().filter(|r| r["op"] == "redacted").collect();
+    assert_eq!(redacted.len(), 2, "{text}");
+    let (rf, rg) = (redacted[0], redacted[1]);
+    assert_eq!((rf["table"].as_str(), rf["row"]["kind"].as_str()), (Some("purge_log"), Some("redact")), "{rf}");
+    assert_eq!(rf["row"]["target"], f.to_string());
+    let replacement = sha(b"[removed by court order]");
+    assert_eq!(rf["row"]["summary"]["values"]["content"]["sha256"], replacement, "{rf}");
+    // the link has the form of a content row's and serves the replacement
+    let d = rf["download"].as_str().unwrap();
+    assert!(d.starts_with(&format!("/v1/objects/{f}/content?at=")) && d.ends_with(&format!("&tenant={}", t.id)), "{d}");
+    let r = get(&http, &format!("{base}{d}"), &token).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(&r.bytes().await.unwrap()[..], b"[removed by court order]");
+    // a redaction that leaves the content alone carries no link
+    assert_eq!(rg["row"]["target"], g.to_string());
+    assert!(rg.get("download").is_none(), "{rg}");
+    // the links of the content rows read before serve the replacement too, never the old bytes
+    let old: Vec<String> = walk(&dir.join("changes").join(t.id.to_string()))
+        .iter()
+        .flat_map(|p| std::fs::read_to_string(p).unwrap().lines().map(String::from).collect::<Vec<_>>())
+        .filter_map(|l| serde_json::from_str::<Value>(&l).unwrap()["download"].as_str().map(String::from))
+        .collect();
+    assert_eq!(old.len(), 2);
+    for d in &old {
+        let r = get(&http, &format!("{base}{d}"), &token).send().await.unwrap();
+        assert_eq!(&r.bytes().await.unwrap()[..], b"[removed by court order]", "{d}");
+    }
+
+    // a reader that follows every link has the replacement; the restore needs nothing else
+    fetch(&base, &token, &dir, 1000).await;
+    assert!(dir.join("blobs").join(&replacement[0..2]).join(&replacement[2..4]).join(&replacement).exists());
+    for gone in [sha(b"version one"), sha(b"version two, longer")] {
+        std::fs::remove_file(dir.join("blobs").join(&gone[0..2]).join(&gone[2..4]).join(&gone)).unwrap();
+    }
+    let (dst, _) = served(&urls().1).await;
+    let new = format!("red-{}", Uuid::new_v4());
+    let r = dst.restore(&opts(&dir, &[], &[(&t.name, &new)], None, Phase::All)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_eq!(r["tenants"][0]["contents"]["missing"], 0, "{r:#}");
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

@@ -108,6 +108,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   runs without `hookOnly` is still warned about, since a request can start it; the warning then
   names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
   it, a carrier without `grant` for what a schedule runs.
+- **Backup: a redaction links its replacement content.** A `redacted` line of
+  `GET /v1/backup/tenants/{id}/changes` that replaced the content now carries `"download"` like a
+  content row, the path of the replacement's bytes (compare them with
+  `row.summary.values.content.sha256`); a redaction of attributes or texts alone carries none. A
+  reader that checks every `download` against `row.sha256` takes the hash from the summary for
+  these lines, and expects a mismatch for a line of an object whose content a later redaction
+  replaced. The developer documentation no longer says that redactions are not written to the
+  backup and describes the line in full.
 - **Bundled mail 0.13.5.** The image bundles mail 0.13.5 instead of 0.13.3. It adds a counting mode
   to the mail stock migration's freeze step (`freezeStock {"count": true}`), which counts frozen and
   open mails per room set from the query page alone and writes nothing (on a test copy with about
