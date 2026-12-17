@@ -246,7 +246,7 @@ ALTER TABLE tenant_sync DROP COLUMN IF EXISTS epoch;
 -- command line, counts as oldest)
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS generation bigint;
 -- what the last sync for the catalog reported beyond its changes (`frozenSkipped`,
--- `partsWidened`), kept for `upgrade-012`; NULL when it reported neither
+-- `requiresUnmet`, `partsWidened`), kept for `upgrade-012`; NULL when it reported none of them
 ALTER TABLE tenant_sync ADD COLUMN IF NOT EXISTS report jsonb;
 -- profiles a module sync replaced whose rows of an earlier package carried a condition, a minus
 -- right or a block the new package lacks (their assignments act without it from then on), for

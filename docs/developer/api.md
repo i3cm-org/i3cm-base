@@ -680,7 +680,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `operator-tenant`, `redact`, `solo-http`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -830,9 +830,11 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of hosts an
-  object is guaranteed to carry (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one
-  type) are names of the type itself, in filters as in name rules (display names);
+  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of the hosts
+  a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
+  names of the type itself, in filters as in name rules (display names); on an object that does
+  not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
+  are absent;
 * named filters: `@name` (a filter of the module that writes the view or filter) or
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
@@ -1101,11 +1103,13 @@ room. Rooms lie in their parent and form a tree under the root room.
 
 * `{"op": "place", "id": "<id>", "room": "<room id>"}` puts the object into one more room. It needs
   `place` in the target room for each explicit type of the object (a right on `*` covers every
-  type; a right on a supertype does not place an object of a subtype). The caller must be able to
+  type; a right on a supertype does not place an object of a subtype; a facet marked
+  `@movesWithHost` goes with its host like an implied type, a block on it still refuses). The caller must be able to
   read the object, otherwise the answer is `object.not_found`. An object created in the same order
   is placed with `create` in the target room as well.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
-  that room for each explicit type. The last placement is never removed (`object.last_room`), and
+  that room for each explicit type (again without facets marked `@movesWithHost` whose host the
+  object carries). The last placement is never removed (`object.last_room`), and
   neither is one the object has through its whole or through a placement rule of a module
   (`placement.owned`, with `rule` for a rule's). A room the object does not
   lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
@@ -1291,7 +1295,9 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   counted, the hook goes on. The module sync reports the counts as `frozenSkipped`
   (`{"example:Template": 1}`): operations left out, per explicit type of the object (the first
   by name; `*` when the object is unknown), from imprinting objects left out per imprinted type;
-  the activation reports it as well; imprinting
+  the activation reports it as well. Both also report `requiresUnmet` (`{"example:Mark": 1}`):
+  per type with `@requires` or `@requiresAll`, the objects that carry it without what it requires
+  (see [types](types.md#when-requires-is-checked)); imprinting
   leaves frozen objects without the new type. New required attributes do not reach frozen
   objects. In every other order it stays the error.
 * Reading through a frozen object: see [Earlier versions](#earlier-versions).
@@ -1734,6 +1740,26 @@ request of their own (a token not made in a browser session)
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
+**Command line.** Since a module page cannot start these operations, the person runs them with a
+token of their own, for example with
+`i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]`.
+It works for any module operation: it sends `POST /v1/modules/{module}/ops/{operation}` with the
+stored token (the same one `i3cm showpane` and `i3cm sendkeys` use). A token made in a browser
+session still answers `agent.token_required`. The parameters are a JSON object: each `--param`
+sets one key, its value taken as JSON when it parses (`n=3`, `on=true`, `x=null`, `s="7"`,
+`o={"a":1}`; quote them for the shell, as in `--param 's="7"'`) and as a string otherwise
+(`name=helper`, also an integer too long for 64 bits); or
+`--json -` reads the whole object from standard input, `--json FILE` from a file; `--json` and
+`--param` exclude each other, and without either the object is empty. `--idempotency-key` is
+sent as the header `Idempotency-Key` ([Idempotent requests](#idempotent-requests)). The answer
+goes to standard output as indented JSON, and only there: the program never writes it to a file
+or a log, and it has no option to do so, because an operation marked `secretResult` answers a
+secret such as a redemption code. Redirect standard output only to a place where the secret may
+be kept. An error the server answers goes to standard error as
+`i3cm op: <description> (<status> <error_id>)`, for example `(403 agent.token_required)` or
+`(404 module.unknown_operation)`; any other error (a wrong argument, no token, the server not
+reachable) as `i3cm op: <message>`. The program exits with 2 in every case.
+
 ## Online office (WOPI)
 
 An online office (Collabora Online, ONLYOFFICE, …) edits the content of an object over WOPI. The
@@ -1812,7 +1838,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
 | `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
-| `GET /v1/modules` (settings, colors) | Each module also carries `color` (`{"start": n}`, the number it starts at in the color scheme, 0 when it names none), `settingsType` and `configType` (its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null) |
+| `GET /v1/modules` (settings, colors) | Each module also carries `color`, `settingsType` and `configType`. `color` is `{"start": n}`, the number the module starts at in the color scheme, when it declares `color`, and `null` when it declares none (it then starts at 0; before 0.12.7 such a module showed `{"start": 0}`). `settingsType` and `configType` are its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null |
 | `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |
 
@@ -1985,7 +2011,9 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
     `POST /v1/modules/{m}/ops/{op}`; `module.no_runtime` (404) on a server without module code.
 * Command line: `i3cm showpane <agent-account-id>` prints the answer's `text` (or the answer as
   JSON); `i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-`, where `-` reads the input
-  from standard input (it then stays out of the process list and the shell history).
+  from standard input (it then stays out of the process list and the shell history). Any other
+  module operation runs with `i3cm op <module> <operation>`
+  ([Agent accounts of a module](#agent-accounts-of-a-module)).
 
 ## Development tenants and source checks (studio)
 

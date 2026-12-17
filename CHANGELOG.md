@@ -22,6 +22,45 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`content/ticket` and module code), not tickets of uploads; the API reference says so. An
   `Idempotency-Key` must be visible ASCII (`!` to `~`) as documented; a key with a space or other
   characters is 400 `idempotency.bad_key`.
+- **Module list for module code:** WIT `i3cm:module@0.12.0` adds the host function
+  `modules() -> result<string, string>`: the loaded modules as JSON
+  `[{"name", "active", "mandatory", "color"}]`, with the same values as `GET /v1/modules`
+  (modules installed but not loaded are left out), with
+  `active` for the caller's tenant and `color` `{"start": n}` when the module declares a start
+  number, `null` when it declares none. It needs no right. Components built against 0.11.0 and
+  older keep running unchanged (`wit/compat/module-0.11.0.wit`); `GET /v1/version` lists the
+  feature `module-list`. The example module builds against 0.12.0 with `--features v12`.
+- **Tenant time for module code:** the same WIT `i3cm:module@0.12.0` adds
+  `tenant-time(request) -> result<string, string>`. `{}` answers `{"zone", "now", "today"}` in
+  the zone `today()` uses (the tenant's `timeZone`, else `I3CM_TIMEZONE`, else UTC);
+  `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in
+  the zone. A time in the summer-time gap moves forward by the gap; a doubled time is the earlier
+  instant. Errors `time.bad_request`, `time.bad_local`. `GET /v1/version` lists the feature
+  `tenant-time`. Earlier docs said module code took the time zone from its context; it had none.
+- **Changed for clients:** `GET /v1/modules` now gives `"color": null` for a module that declares
+  no `color` instead of `{"start": 0}`, so a client can tell a declared start 0 from the default.
+  Treat `null` as start 0.
+- **`@movesWithHost`:** a facet's own module may mark it (only on a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`); on an object that carries its host, `place` and `remove` (people,
+  module code, placement rules) need the right on the object's other explicit types, not on the
+  facet, as for an implied type. Blocks on the facet still refuse. A placement rule of the host's
+  module no longer fails with `placement.denied` at objects carrying such a facet; module code's
+  `may(id, "remove")` answers accordingly.
+- **`@requires` where types change:** the end state of an order checks `@requires` and
+  `@requiresAll` only for objects whose types it changed (created, attached, detached). Objects
+  older than a requirement that a new module version added can be written and linked again; the
+  module's `upgrade` hook attaches the host, and frozen objects keep their types as they are. A facet is still not attached
+  without its host, nor the host detached while a facet requires it. The module sync and the
+  activation report the objects still missing what a type requires as `requiresUnmet` (per type,
+  kept for `upgrade-012` like `frozenSkipped`).
+- **`install.supertype_changed`:** an install that adds, removes or changes `extends` in the
+  supertype chain of a type that has objects in any tenant is refused (the objects would have no
+  row in a new supertype, writes failed with `type.not_attached`).
+- **typecat `name.shadows_host`:** a warning when a facet (`@requires`, `@imprintsOn`) declares an
+  attribute named like one of its host's: paths, filters and grouping at the facet read the
+  facet's own.
+- **Docs:** rights of a whole reach the type part that declares the `@partOf` reference, not every
+  type of the part (behaviour unchanged, the wording was wider).
 - **A module gives another module's agent account a profile of its own.** A carrier of a module
   may now assign one of that module's own profiles to an agent account another module made, when
   the profile and what it includes carry no `grant`, the assignment lies in a room of the
@@ -53,6 +92,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `requires` names `profiles` is listed for guardians and tenant administrators also when they hold
   none of the profiles; drones and agents a person invited still need one. `may` and `tenantAdmin`
   in the same `requires` are still checked for them.
+- **`i3cm op`:** `i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE]
+  [--idempotency-key KEY]` runs any module operation (`POST /v1/modules/{m}/ops/{op}`) with the
+  stored token, as `i3cm sendkeys` does. This is how a person starts operations that a browser
+  session may not (`agent.token_required`), such as making an agent account or its redemption
+  code; the stored token must itself not have been made in a browser session. `--param` values
+  are taken as JSON when they parse and as strings otherwise; `--json` reads the parameter object
+  from standard input (`-`) or a file, not together with `--param`. `--idempotency-key` goes as
+  the header `Idempotency-Key`. The answer goes as JSON to standard output only, never to a file
+  or a log, since an operation marked `secretResult` answers a secret. An error goes to standard
+  error with the kernel's error code, and the program exits with 2.
+- **Fixed:** `typecat check` no longer warns with `operation.grants_without_human` about an
+  operation marked `hookOnly`: no account starts it and it cannot be `humanOnly`
+  (`typecat.direct_only_hook`), so the warning could not be fixed. An operation a hook or schedule
+  runs without `hookOnly` is still warned about, since a request can start it; the warning then
+  names the way out: `hookOnly` or a separate `humanOnly` operation for requests when a hook runs
+  it, a carrier without `grant` for what a schedule runs.
 
 ## 0.12.6 (2026-12-16)
 

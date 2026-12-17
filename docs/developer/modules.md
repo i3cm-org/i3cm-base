@@ -121,7 +121,8 @@ export const color = { start: 7 };
 `color.start` is the number in the color scheme the module starts at, an integer from 0
 (`color.bad_start` otherwise); without it 0. The kernel does not check it against the length of a
 scheme: after the scheme's last number the colors go on at 0. The catalog carries `color` when the
-module names it, `GET /v1/modules` always (`{"start": 0}` by default).
+module names it; `GET /v1/modules` and the host function `modules` (WIT 0.12.0) give it as
+`{"start": n}` when the module names it and as `null` when it does not (the default, 0).
 
 ### Placement rules
 
@@ -166,7 +167,8 @@ export const placements = [
   fallback the order fails with `placement.last_room`.
 * A reached object without the type of `end2` is passed over; one with it but without a room
   there fails the order with `placement.no_target`.
-* The carrier needs `place` in the target room for the object's types and read on the object; for
+* The carrier needs `place` in the target room for the object's types (its explicit types, without
+  facets marked `@movesWithHost` whose host the object carries) and read on the object; for
   `leave` also `remove` there; for `reparent` read on the object and `remove` and `place` on
   `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
   Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
@@ -469,6 +471,8 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
+| `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
+| `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). `zone` is the name as configured, an IANA name or an offset; `+00:00` when nothing is set. Errors: `time.bad_request` (not JSON, not an object, a key other than `local`, or `local` not a string), `time.bad_local` (`local` is not a time of that form, or its year is outside 1 to 9999; a zone, an offset or fractions of a second in it are refused). Needs no right; also on a read-only handle and in a data source |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -487,24 +491,29 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.11.0` (kernel 0.12.4): it adds the functions for the agent
-accounts of a module (`create-agent-account`, `issue-redeem-code`, `deactivate-account`,
-`activate-account`, `revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`); components built
-against 0.10.0 keep running unchanged (`wit/compat/module-0.10.0.wit`). 0.11.0 changes no
-existing function; a component built against it needs kernel 0.12.4 or later (`GET /v1/version`
-lists the feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
+The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the loaded modules
+with their state in the tenant and their color start, and `tenant-time`, now and today in the
+tenant's time zone and wall-clock times there as instants; components built against 0.11.0 keep
+running unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
+against it needs kernel 0.12.7 or later (`GET /v1/version` lists the features `module-list` and
+`tenant-time`).
+0.11.0 (kernel 0.12.4) added the functions for the agent accounts of a module
+(`create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
+`revoke-tokens`, `account-info`, `sponsor-of`, `set-sponsor`; feature `module-agents`). 0.10.0 (kernel 0.12.2) added `qr` and `person-settings`, and `may` takes a third
 parameter, the fallback room of `create@ns:Type` asked on a model object (`option<string>`: a room
 id or the path of a room of the module; an unknown path is `room.unknown`; other arts ignore it);
 `create@ns:Type` on an object that is not a room has a **changed meaning** (below). 0.9.0 (kernel
 0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
-new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.9.0`,
-`0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
-the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.10.0.wit`,
+new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.10.0`,
+`0.9.0`, `0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.11.0.wit`,
+`wit/compat/module-0.10.0.wit`,
 `wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
-`wit/compat/module-0.6.6.wit` beside 0.11.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+`wit/compat/module-0.6.6.wit` beside 0.12.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
-or the fallback room of `may`, to 0.11.0 when it makes agent accounts.
+or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
+the module list with `modules` or the tenant's time with `tenant-time`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -647,9 +656,14 @@ export const filters: Record<string, FilterDef> = {
   [0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md).
   `typecat check` warns with `operation.grants_without_human` about an operation that impersonates
   a carrier whose profiles (with what they include) carry `grant` and that is not `humanOnly`:
-  an agent a person invited could start it. Operations that create assignments, memberships, tokens
-  or accounts, or set blocks, through a carrier must be marked `humanOnly` (`base` and the
-  bundled modules have no such operation today); this includes the operations that make agent
+  an agent a person invited could start it. An operation marked `hookOnly` is left out: no account
+  starts it, it runs in the order that fires the hook, and it cannot be `humanOnly`. An operation
+  a hook or schedule runs without `hookOnly` is still warned about, since a request can start it:
+  mark it `hookOnly` when only hooks run it, or give requests a separate operation marked
+  `humanOnly`. A schedule cannot run either kind, so let it run an operation that acts as a
+  carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
+  or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
+  (`base` and the bundled modules have no such operation today); this includes the operations that make agent
   accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
   assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
@@ -752,12 +766,19 @@ export const filters: Record<string, FilterDef> = {
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
   frozen objects without the new type. Every other order still gets the error. A derived text is
   written as usual (it does not fail at a frozen object with `derive`).
+* A new version that adds `@requires` to a type (or changes what it requires) does not stop the
+  type's existing objects: `@requires` is checked only for objects whose types an order changes
+  (see [Types](types.md#when-requires-is-checked)). Attach the host in the `upgrade` hook; what it
+  does not reach (frozen objects among them) the sync and the activation report per type as
+  `requiresUnmet`, the count of objects that carry the type without what it requires once the
+  hooks ran. A supertype cannot be added that way: an install that changes `extends` of a type
+  with objects is refused (`install.supertype_changed`).
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
-  parts take every right on their whole now. The kernel keeps both lists (`frozenSkipped`,
-  `partsWidened`) of the last sync with the tenant; the operator's `i3cm-server upgrade-012`
-  shows them. A profile whose earlier rows had a condition, a minus right or a block the new
+  parts take every right on their whole now. The kernel keeps these reports (`frozenSkipped`,
+  `requiresUnmet`, `partsWidened`) of the last sync that reported any of them with the tenant;
+  the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
@@ -789,7 +810,9 @@ export const filters: Record<string, FilterDef> = {
   objects only the kernel writes (`base:Generator`, `base:GeneratorTemplate`): a change through
   `generator` is a version under the order's transaction, and an order that writes either type
   directly is `base.managed`. The tenant's time zone is in `base:TenantSettings`, which only
-  `base:admin` reads; module code keeps taking it from its context or `today()`.
+  `base:admin` reads; module code gets the zone, now and today in it, and the instant of a
+  wall-clock time there with `tenant-time` (WIT 0.12.0; `me()` answers only the account id), and
+  filters compare with `today()`.
 
 Build and run:
 
@@ -808,10 +831,13 @@ person who asks, with the functions of 0.11.0 above
 * **Who asks:** the account that started the request, when it is an active person (not an agent
   or a drone) and asks with a token that was not made in a browser session: the device cookie, or
   a token made through it, answers `agent.token_required` (403), since page code of a module could
-  send it. Only the operation the request started and calls into the same module (also through
-  `impersonate`) know the person; hooks, schedules, generators, view providers and calls from
-  other modules do not, and there `create-agent-account`, `issue-redeem-code` and
-  `activate-account` answer `agent.not_requested` (409).
+  send it. The person runs such an operation with `i3cm op <module> <operation> [--param
+  KEY=VALUE]…` or another client with a token of their own; the module's page can tell the
+  person to ([API](api.md#agent-accounts-of-a-module)). Only the operation the request started
+  and calls into the same module (also through `impersonate`) know the person; hooks, schedules,
+  generators, view providers and calls from other modules do not, and there
+  `create-agent-account`, `issue-redeem-code` and `activate-account` answer
+  `agent.not_requested` (409).
 * **As whom:** the writing functions need a handle of a carrier of the module (`impersonate`;
   `module.not_carrier` otherwise) that may write (`module.read_only`). They act only on accounts
   whose `origin` is `module:<this module>` (`agent.not_found`, 404, for any other, also for one of
@@ -1033,7 +1059,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   `{agent, object, keys, enter}`, as the kernel resolved them, in the caller's identity. They run
   only from the pane routes: the operation route and everything else answer
   `operation.pane_only`. Their answer goes back as it is; a snapshot that carries a string `text`
-  is printed as such by `i3cm showpane`.
+  is printed as such by `i3cm showpane`. Other operations run from the command line with
+  `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
   queue). The kernel writes every input word for word into the audit trail, in the operation's own
   order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
@@ -1061,7 +1088,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.11.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.12.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files
@@ -1308,7 +1335,8 @@ database but is gone for the API: values of a dropped attribute are not read, li
 the closed versions only); links of a dropped reference are not shown, not followed by
 filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
-(`attribute.type_changed`), give it a new name. Moving values from a dropped attribute or
+(`attribute.type_changed`), give it a new name. The supertypes of a type that has objects cannot
+change either (`install.supertype_changed`, see [types](types.md)). Moving values from a dropped attribute or
 reference to a new one is the module's work, in an operation run after the update.
 
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in

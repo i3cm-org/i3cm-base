@@ -26,6 +26,9 @@
 //!   prints the answer's `text`, or the answer as JSON. `i3cm sendkeys <agent-account-id> [--enter]
 //!   [--] <input>|-`: types into the pane (`POST /v1/agents/{a}/pane/keys`), `-` reads the input
 //!   from standard input; every input stands word for word in the audit trail.
+//! * `i3cm op <module> <operation> [--param k=v]… [--json -|<file>] [--idempotency-key K]`: runs
+//!   a module operation (`POST /v1/modules/{m}/ops/{op}`) with the caller's own token and prints
+//!   the answer as JSON on standard output, the only place a secret answer goes.
 
 use i3cm_cli::{api, config, fuse, scaffold, studio};
 use i3cm_tools::{Call, TOOLS, Tool, join, parse, render};
@@ -69,6 +72,9 @@ fn usage() -> i32 {
          i3cm showpane <agent-account-id>   snapshot of an agent's pane\n       \
          i3cm sendkeys <agent-account-id> [--enter] [--] <input>|-   type into an agent's pane (- reads standard input;\n       \
                                             audited word for word: never type secrets)\n       \
+         i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]\n       \
+                                            run a module operation with your token; the answer, also a\n       \
+                                            secret one, as JSON on standard output only\n       \
          i3cm <tool> args…                 tool on tree paths (tools: {})",
         TOOLS.join(" ")
     );
@@ -112,6 +118,7 @@ fn base(args: &[String]) -> i32 {
         Some("search") => search(&args[1..]),
         Some("showpane") => showpane(&args[1..]),
         Some("sendkeys") => sendkeys(&args[1..]),
+        Some("op") => op(&args[1..]),
         Some("studio") => studio_cmd(&args[1..], &start),
         Some("scaffold") => scaffold_cmd(&args[1..], &start),
         Some("config") => {
@@ -596,6 +603,111 @@ fn sendkeys(args: &[String]) -> i32 {
     match api::Api::new(&cfg).post_json(&format!("/agents/{agent}/pane/keys"), &serde_json::json!({ "keys": keys, "enter": enter })) {
         Ok(_) => 0,
         Err(e) => fail("i3cm sendkeys", &e),
+    }
+}
+
+/// `i3cm op <module> <operation> [--param k=v]… [--json -|<file>] [--idempotency-key K]`: runs
+/// the module operation with the caller's own token (`POST /v1/modules/{m}/ops/{op}`). The
+/// parameters are an object: each `--param` sets a key (the value as JSON if it parses, else as a
+/// string), or `--json` reads the whole object from standard input (`-`) or a file; not both. The
+/// answer goes to standard output as JSON, nowhere else: an operation marked `secretResult`
+/// answers a secret, which this program neither logs nor writes to a file.
+fn op(args: &[String]) -> i32 {
+    const NAME: &str = "i3cm op";
+    const USAGE: &str = "usage: i3cm op <module> <operation> [--param KEY=VALUE]… [--json -|FILE] [--idempotency-key KEY]";
+    let (mut words, mut params, mut json_src, mut key) = (vec![], serde_json::Map::new(), None::<&str>, None::<&str>);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--param" | "--json" | "--idempotency-key" => {
+                let Some(v) = it.next() else {
+                    return fail(NAME, &format!("{a} needs a value ({USAGE})"));
+                };
+                match a.as_str() {
+                    "--param" => {
+                        let Some((k, raw)) = v.split_once('=').filter(|(k, _)| !k.is_empty()) else {
+                            return fail(NAME, &format!("--param {}: expected KEY=VALUE", v.split('=').next().unwrap_or_default()));
+                        };
+                        let value = match serde_json::from_str::<serde_json::Value>(raw) {
+                            // an integer beyond 64 bits would lose digits as a number
+                            Ok(serde_json::Value::Number(n))
+                                if raw.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) && n.to_string() != raw =>
+                            {
+                                serde_json::Value::String(raw.to_string())
+                            }
+                            Ok(v) => v,
+                            Err(_) => serde_json::Value::String(raw.to_string()),
+                        };
+                        if params.insert(k.to_string(), value).is_some() {
+                            return fail(NAME, &format!("--param {k} given twice"));
+                        }
+                    }
+                    "--json" if json_src.is_some() => return fail(NAME, "--json given twice"),
+                    "--json" => json_src = Some(v),
+                    _ if key.is_some() => return fail(NAME, "--idempotency-key given twice"),
+                    _ => key = Some(v),
+                }
+            }
+            x if x.starts_with("--") => return fail(NAME, &format!("unknown option {x} ({USAGE})")),
+            _ => words.push(a.as_str()),
+        }
+    }
+    let [module, operation] = words.as_slice() else {
+        return fail(NAME, USAGE);
+    };
+    for (what, n) in [("module", module), ("operation", operation)] {
+        let ok = n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !ok {
+            return fail(NAME, &format!("{what} {n:?}: letters, digits, '-', '_' and '.' only"));
+        }
+    }
+    if let Some(k) = key
+        && (k.is_empty() || k.len() > 255 || !k.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return fail(NAME, "--idempotency-key: 1 to 255 visible ASCII characters");
+    }
+    let params = match json_src {
+        Some(_) if !params.is_empty() => return fail(NAME, "--json and --param exclude each other"),
+        Some(src) => {
+            let text = if src == "-" {
+                let mut s = String::new();
+                if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
+                    return fail(NAME, &format!("standard input: {e}"));
+                }
+                s
+            } else {
+                match std::fs::read_to_string(src) {
+                    Ok(s) => s,
+                    Err(e) => return fail(NAME, &format!("{src}: {e}")),
+                }
+            };
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                Ok(_) => return fail(NAME, &format!("--json {src}: not a JSON object")),
+                Err(e) => return fail(NAME, &format!("--json {src}: {e}")),
+            }
+        }
+        None => serde_json::Value::Object(params),
+    };
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(e) => return fail(NAME, &e),
+    };
+    match api::Api::new(&cfg).op(module, operation, &params, key) {
+        Ok(v) => {
+            let mut out = std::io::stdout().lock();
+            match writeln!(out, "{}", serde_json::to_string_pretty(&v).unwrap_or_default()).and_then(|_| out.flush()) {
+                Ok(()) => 0,
+                Err(e) => fail(NAME, &format!("standard output: {e}")),
+            }
+        }
+        // the request may have reached the server and run there: say so
+        Err(e) if e.starts_with("server not reachable") => fail(
+            NAME,
+            &format!("{e} (the operation may have run; repeat with the same --idempotency-key to get its answer without running it twice)"),
+        ),
+        Err(e) => fail(NAME, &e),
     }
 }
 

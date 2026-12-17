@@ -914,12 +914,12 @@ impl Store {
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    let ex: Vec<&String> = tx.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
-                    if ex.is_empty() && !ctx.subject.may(Art::Remove, i3cm_core::catalog::ANY, &p) {
-                        return Ok(false);
-                    }
-                    for t in ex {
-                        if !ctx.subject.may(Art::Remove, t, &p) && !self.may_obj(c, ctx, Art::Remove, t, &p, x).await? {
+                    // a facet marked `@movesWithHost` goes with its host; without an explicit type
+                    // a right on `*` is needed
+                    for t in self.model.placing_types(&tx) {
+                        let ok = ctx.subject.may(Art::Remove, t, &p)
+                            || (t != i3cm_core::catalog::ANY && self.may_obj(c, ctx, Art::Remove, t, &p, x).await?);
+                        if !ok {
                             return Ok(false);
                         }
                     }

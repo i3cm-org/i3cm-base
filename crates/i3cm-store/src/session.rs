@@ -25,6 +25,8 @@ struct State {
     /// Objects at lookup ends of links made or ended (no version; cardinalities checked).
     ends: BTreeSet<Uuid>,
     detached: BTreeSet<Uuid>,
+    /// Existing objects a type was attached to in this order.
+    attached: BTreeSet<Uuid>,
     links: Vec<Uuid>,
     /// Links ended in this order (their ids).
     unlinked: Vec<Uuid>,
@@ -502,6 +504,7 @@ impl Session {
             limits_checked: st.limits_checked,
             ends: st.ends,
             detached: st.detached,
+            attached: st.attached,
             links: st.links,
             unlinked: st.unlinked,
             inline_limit: self.inline_limit,
@@ -540,6 +543,7 @@ impl Session {
             touched: ex.touched,
             ends: ex.ends,
             detached: ex.detached,
+            attached: ex.attached,
             links: ex.links,
             unlinked: ex.unlinked,
             admin_before,
@@ -664,6 +668,7 @@ impl Session {
             limits_checked: st.limits_checked,
             ends: st.ends,
             detached: st.detached,
+            attached: st.attached,
             links: st.links,
             unlinked: st.unlinked,
             inline_limit: self.inline_limit,
@@ -694,6 +699,7 @@ impl Session {
             touched: ex.touched,
             ends: ex.ends,
             detached: ex.detached,
+            attached: ex.attached,
             links: ex.links,
             unlinked: ex.unlinked,
             admin_before,
@@ -762,6 +768,7 @@ impl Session {
                 limits_checked: st.limits_checked,
                 ends: st.ends,
                 detached: st.detached,
+                attached: st.attached,
                 links: st.links,
                 unlinked: st.unlinked,
                 inline_limit: self.inline_limit,
