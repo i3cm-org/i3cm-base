@@ -377,6 +377,49 @@ impl Zone {
         }
     }
 
+    /// The calendar day at `now` in this zone (what `today()` is for a tenant in it).
+    pub fn day_at(&self, now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+        match self {
+            Zone::Named(n) => match iana_zone(n) {
+                Some(tz) => now.with_timezone(&tz).date_naive(),
+                None => now.date_naive(),
+            },
+            Zone::Offset(secs) => now.with_timezone(&fixed(*secs)).date_naive(),
+        }
+    }
+
+    /// The instant of a wall-clock time in this zone. A time that does not exist (it falls into
+    /// the gap when summer time starts) moves forward by the length of the gap: it is read with
+    /// the offset in force before the gap (`02:30` on the day Berlin goes from `+01:00` to
+    /// `+02:00` is `03:30` summer time). A time that exists twice (summer time ends) is the
+    /// earlier instant, the one with the offset before the change.
+    pub fn instant_of(&self, local: chrono::NaiveDateTime) -> chrono::DateTime<chrono::Utc> {
+        use chrono::{LocalResult, Offset, TimeZone};
+        let tz = match self {
+            Zone::Named(n) => match iana_zone(n) {
+                Some(tz) => tz,
+                None => return local.and_utc(),
+            },
+            Zone::Offset(secs) => return (local - chrono::Duration::seconds(i64::from(*secs))).and_utc(),
+        };
+        match tz.from_local_datetime(&local) {
+            LocalResult::Single(t) => t.with_timezone(&chrono::Utc),
+            LocalResult::Ambiguous(a, b) => a.min(b).with_timezone(&chrono::Utc),
+            LocalResult::None => {
+                // the offset of the last wall-clock time before the gap that exists
+                let mut probe = local;
+                for _ in 0..(48 * 60) {
+                    probe -= chrono::Duration::minutes(1);
+                    if let Some(t) = tz.from_local_datetime(&probe).earliest() {
+                        let off = i64::from(t.offset().fix().local_minus_utc());
+                        return (local - chrono::Duration::seconds(off)).and_utc();
+                    }
+                }
+                local.and_utc()
+            }
+        }
+    }
+
     /// The name as stored and reported (`+01:00` for an offset).
     pub fn label(&self) -> String {
         match self {
@@ -387,6 +430,11 @@ impl Zone {
             }
         }
     }
+}
+
+/// A fixed offset of `secs` seconds east of UTC (UTC when out of range).
+fn fixed(secs: i32) -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(secs).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap())
 }
 
 /// A canonical IANA time zone name (the tz database's own names and its links such as
@@ -444,6 +492,25 @@ mod zone_tests {
         assert_eq!(time_in("2026-01-15T23:30:00Z", &berlin), "00:30");
         assert_eq!(time_in("2026-07-15T22:30:00Z", &berlin), "00:30");
         assert_eq!(time_in("2026-07-15T22:30:00Z", &Zone::Offset(3600)), "23:30");
+    }
+
+    #[test]
+    fn wall_clock_times_become_instants_across_summer_time() {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap();
+        let utc = |z: &Zone, s: &str| z.instant_of(at(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let berlin = Zone::Named("Europe/Berlin".into());
+        assert_eq!(utc(&berlin, "2026-01-15T23:59:59"), "2026-01-15T22:59:59Z");
+        assert_eq!(utc(&berlin, "2026-07-01T00:00:00"), "2026-06-30T22:00:00Z");
+        // the gap of 2026-03-29 (02:00 to 03:00): forward by the gap, 02:30 is 03:30 summer time
+        assert_eq!(utc(&berlin, "2026-03-29T02:30:00"), "2026-03-29T01:30:00Z");
+        assert_eq!(utc(&berlin, "2026-03-29T03:00:00"), "2026-03-29T01:00:00Z");
+        // the overlap of 2026-10-25 (03:00 back to 02:00): the earlier instant
+        assert_eq!(utc(&berlin, "2026-10-25T02:30:00"), "2026-10-25T00:30:00Z");
+        assert_eq!(utc(&Zone::Offset(-19800), "2026-01-01T00:00:00"), "2026-01-01T05:30:00Z");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-15T23:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(berlin.day_at(now).to_string(), "2026-01-16");
+        assert_eq!(Zone::Offset(0).day_at(now).to_string(), "2026-01-15");
+        assert_eq!(Zone::Offset(-3600).day_at(now).to_string(), "2026-01-15");
     }
 }
 

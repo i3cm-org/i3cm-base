@@ -393,8 +393,8 @@ reach them only through their routes, which check the origin, and otherwise they
 a backup. Their versions carry the errors and parameters of runs: a profile that read the park
 room of `base` for them would see those. `base:admin` reads `base:TenantSettings`, and so does
 code of a module that reads the park room with such rights; module code takes the time zone from
-its context or `today()`. The kernel keeps the columns of the tenant it reads on every request
-(`time_zone`, `development`, `development_since`, `search_configs`) derived from the settings
+the host function `tenant-time` (WIT 0.12.0) or compares with `today()` in a filter. The kernel
+keeps the columns of the tenant it reads on every request (`time_zone`, `development`, `development_since`, `search_configs`) derived from the settings
 object, written with it and rebuilt from it at every start; development mode stays on once on,
 whatever an object restored from an earlier state says.
 

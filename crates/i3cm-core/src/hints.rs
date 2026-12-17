@@ -629,6 +629,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ("qr.bad_info", "give at most 70 characters on one line for info"),
     ("qr.bad_name", "give the beneficiary's name with 1 to 70 characters on one line, without invisible characters"),
     ("qr.bad_purpose", "give a purpose code of four upper case letters, such as GDDS, or leave it out"),
+    ("time.bad_request", "send an empty object for now and today in the tenant's zone, or one with the key local and a wall-clock time"),
+    ("time.bad_local", "write the wall-clock time as YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, without zone or offset"),
     (
         "qr.bad_reference",
         "check the RF creditor reference (RF, two check digits, up to 21 letters or digits), or give the text as remittance",

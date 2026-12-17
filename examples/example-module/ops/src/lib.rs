@@ -4,7 +4,8 @@
 // the kernel tests that such components keep running. `--features v09` builds it against
 // `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
 // `qr` and `may` with a fallback room; `--features v11` against `i3cm:module@0.11.0`, with the
-// agent accounts of the module as well.
+// agent accounts of the module as well; `--features v12` against `i3cm:module@0.12.0`, with
+// `modules` and `tenant-time` as well.
 #[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
@@ -13,8 +14,10 @@ wit_bindgen::generate!({ path: "../wit-0.6", world: "module" });
 wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
 #[cfg(all(feature = "v10", not(feature = "v11")))]
 wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
-#[cfg(feature = "v11")]
+#[cfg(all(feature = "v11", not(feature = "v12")))]
 wit_bindgen::generate!({ path: "../wit-0.11", world: "module" });
+#[cfg(feature = "v12")]
+wit_bindgen::generate!({ path: "../wit-0.12", world: "module" });
 
 use serde_json::{json, Value};
 
@@ -155,6 +158,12 @@ impl Guest for Example {
                 let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
                 Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
             }
+            // 0.12: the installed modules, passed on as the kernel answers
+            #[cfg(feature = "v12")]
+            "modules" => Ok(json!({ "modules": serde_json::from_str::<Value>(&conn.modules()?).map_err(|e| e.to_string())? }).to_string()),
+            // 0.12: the time in the tenant's zone (the request passed on as it came)
+            #[cfg(feature = "v12")]
+            "tenantTime" => conn.tenant_time(&args.to_string()),
             // 0.11: the agent accounts of the module, as its carrier `system` (`carrier: false`:
             // on the caller's own handle)
             #[cfg(feature = "v11")]
