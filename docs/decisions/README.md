@@ -55,6 +55,7 @@ New records start from [the template](0000-template.md).
 | [0044](0044-upgrade-012-checks-and-completes-the-start-migration.md) | `upgrade-012` checks and completes the migration the start makes | proposed |
 | [0045](0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md) | A module gives another module's agent account a profile of its own, at the sponsor's request | proposed |
 | [0046](0046-facets-move-with-their-host-by-consent.md) | Facets move with their host when their module consents (`@movesWithHost`) | proposed |
+| [0047](0047-accept-then-attach-a-part-type-drones-finish.md) | Accept, attach a part type, let drones finish; no queue, clients stay simple | proposed |
 
 Records 0014 to 0022 and 0024 to 0046 belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
