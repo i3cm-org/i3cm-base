@@ -973,3 +973,8 @@ else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).
 * `i3cm-server catalog check [catalog.json]` — checks a catalog with the server's checker, no database.
+* `i3cm-server module check <package>...` — checks module packages as this kernel loads them at
+  its start: the image's catalog and bundled modules, the packages' parts, the model and the
+  modules' code. Needs no database. Run it with the image of a new release before an upgrade, on
+  the packages of the modules you installed (`.packages/<module>.tar.gz` in the modules directory).
+  See [modules.md](../developer/modules.md#checking-a-package-as-the-kernel-loads-it).

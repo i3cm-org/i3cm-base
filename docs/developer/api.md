@@ -2060,7 +2060,9 @@ and 4 per instance; one more is answered with 429 `check.busy` (`params.scope`: 
 the image sets them.
 
 `i3cm-server catalog check [catalog.json]` runs the same checker on a catalog without a database
-(exit 1 on an error).
+(exit 1 on an error). `i3cm-server module check <package>...` checks module packages with
+everything the start checks, their code included
+([modules.md](modules.md#checking-a-package-as-the-kernel-loads-it)).
 
 ## Backup readers
 

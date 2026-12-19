@@ -404,6 +404,23 @@ enum ModuleCmd {
         #[arg(long, value_delimiter = ',')]
         trusted: Vec<String>,
     },
+    /// Check module packages as this kernel does at its start and at their installation, without a
+    /// database: each package, the merge with the base catalog (--catalog) and the bundled
+    /// modules, the model, and the code of every module with operations (compiled and linked).
+    /// Signatures, the database and the module sync per tenant are not checked. Prints the report
+    /// as JSON, exit 1 when the kernel would refuse or leave out a module
+    Check {
+        /// Module packages (`<name>-<version>.tar.gz`), or module parts (`<name>.json`, catalog
+        /// only: their code is not checked); give the modules a module requires as well
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Bundled modules, joined before the files (default: those of the image)
+        #[arg(long, env = "I3CM_BUNDLED_MODULES")]
+        bundled: Option<PathBuf>,
+        /// Leave the bundled modules out
+        #[arg(long)]
+        no_bundled: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1199,6 +1216,15 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                     std::process::exit(1);
                 }
+            }
+        }
+        Cmd::Module { cmd: ModuleCmd::Check { files, bundled, no_bundled } } => {
+            let bundled = bundled.filter(|b| !no_bundled && !b.as_os_str().is_empty());
+            let r = i3cm_server::install::check_modules(&catalog, bundled.as_deref(), &files)
+                .map_err(|e| exit::fail(exit::USAGE, "module_check.usage", format!("{e:#}")))?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            if !r.ok {
+                std::process::exit(1);
             }
         }
         Cmd::Worker { cmd: WorkerCmd::Install { package, trusted } } => {

@@ -6,6 +6,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.8 (unreleased)
 
+- **`i3cm-server module check`: module packages checked as the kernel loads them.** The new
+  command runs the checks of the start and of an installation on module packages, without a
+  database. It checks each package, each part and the merge with the base catalog and the bundled
+  modules (a module the start would leave out is an error), the model, the translations, and the
+  code of every module with operations (compiled and linked against the kernel's interfaces, hook
+  filters resolved). It prints a JSON report and exits with 1 when the kernel would refuse
+  something. Module parts (`<name>.json`) are checked without code. Signatures, the database and
+  the module sync per tenant are not covered.
+  `typecat check --server` uses the command for the modules given with `--module`, and falls back
+  to `catalog check` with an older server. Module CI runs it in the kernel image (shared workflow
+  `push.yml`, input `kernel-check`), so a package the kernel would refuse no longer passes CI.
+  See [modules.md](docs/developer/modules.md#checking-a-package-as-the-kernel-loads-it).
+
 - **UI image passes uploads to the kernel.** The nginx of the UI image now forwards `/upload/` (upload
   sessions and their parts, streamed, up to 64 MiB a part) to the kernel. Before, agents and drones
   that uploaded through the UI's address got 404 or 405 from nginx.
