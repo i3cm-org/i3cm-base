@@ -212,3 +212,42 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
         assert!(s.failed.is_empty(), "{s:?}");
     });
 }
+
+/// The start of a serving instance with the image's bundle: the bundled modules are copied into
+/// an empty modules directory (`sync_bundled`) and loaded as the server loads them
+/// (`serving_model`, the parts checked one by one, signed packages required): every module of
+/// the bundle loads, none is left out, each counts as bundled, and the start migration runs.
+#[test]
+#[ignore]
+fn the_server_start_loads_every_bundled_module() {
+    let bundle = bundle();
+    rt().block_on(async {
+        let kernel = kernel();
+        let url = db_url();
+        let dir = std::env::temp_dir().join(format!("i3cm-bundle-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        i3cm_server::install::sync_bundled(&bundle, &dir).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&bundle)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.extension().is_some_and(|x| x == "json").then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+            })
+            .collect();
+        names.sort();
+        for m in ["dms", "mail", "office", "tasks"] {
+            assert!(names.iter().any(|n| n == m), "{m} in the bundle: {names:?}");
+        }
+        let trust = i3cm_server::install::Trust { keys: i3cm_server::install::Trust::builtin(), bound: vec![], allow_unsigned: false };
+        let model = i3cm_server::serving_model(&url, &kernel, &dir, Some(&bundle), &trust).await.expect("the start loads the bundle");
+        let left: Vec<String> = model.not_loaded.iter().map(|n| format!("{}: {} ({})", n.name, n.error_id, n.hint)).collect();
+        assert!(left.is_empty(), "modules left out at start: {left:?}");
+        for m in &names {
+            assert!(model.catalog.modules.iter().any(|x| &x.name == m), "{m} loads");
+            assert!(model.bundled.contains(m), "{m} counts as bundled");
+        }
+        let store = i3cm_server::connect_model(&url, model, 2).await.expect("the start migration runs");
+        i3cm_server::runtime(&store, &dir).expect("the code of the bundled modules loads");
+    });
+}
