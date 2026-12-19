@@ -414,7 +414,7 @@ test("the end of a link hook names one reference end over the type and the types
   // facet and host both declare room: the kernel refuses the module on load
   for (const [type, on] of [["m:Facet", "link"], ["m:Facet", "unlink"], ["m:Host", "link"], ["m:Stamp", "link"]])
     assert.throws(() => buildCatalog(dir(hook(type, "room", on))), (e) => e.id === "path.ambiguous" && e.params.type === type && e.params.name === "room"
-      && e.params.module === "m" && e.params.op === "guard" && /rename the end/.test(e.hint) && /create or update hook/.test(e.hint), `${type} ${on}`);
+      && e.params.module === "m" && e.params.op === "guard" && /rename the end/.test(e.hint) && /opposite end/.test(e.hint), `${type} ${on}`);
   // unique ends: the facet's own, an unrelated type's, the opposite end at the target
   for (const [type, end] of [["m:Facet", "desk"], ["m:Other", "room"], ["m:Space", "facets"]])
     assert.ok(buildCatalog(dir(hook(type, end))), `${type}.${end}`);

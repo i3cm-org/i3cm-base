@@ -7,14 +7,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## 0.12.8 (unreleased)
 
 - **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)
-  now refuses a link or unlink hook whose `end` names several reference ends of the hooked type,
-  for example a facet with `@requires(Host)` where facet and host both declare `room`, with the
-  kernel's error id `path.ambiguous` and a hint (rename the end, or move the guard to a create or
-  update hook); an end that names none is `path.unknown_step`. Ends are counted as in the kernel's
-  catalog check: over supertypes, subtypes and types that are required, brought or imprinted on.
-  typecat also refuses a hook on an unknown type (`hook.unknown_type`) and an aspect folder with a
-  `dropType` whose path is not one reference end (`aspect.bad_drop`), as the kernel does. The
-  kernel adds the same hint to `path.ambiguous` of a hook end.
+  now refuses a link or unlink hook whose `end` names more than one reference end reachable from
+  the hooked type, for example a facet with `@requires(Host)` where facet and host both declare
+  `room`, with the kernel's error id `path.ambiguous` and a hint (rename the end, or hook the
+  opposite end of the reference); an end that names none is `path.unknown_step`. Ends are counted
+  as in the kernel's catalog check: over the type, its supertypes and subtypes, and the types
+  joined to it by `@requires`, brings or `@imprintsOn` in either direction. typecat also refuses a
+  hook on an unknown type (`hook.unknown_type`) and an aspect folder with a `dropType` whose path
+  is not one reference end (`aspect.bad_drop`), as the kernel does. The kernel adds the same hint
+  to `path.ambiguous` of a hook end.
 
 ## 0.12.7 (2026-12-17)
 

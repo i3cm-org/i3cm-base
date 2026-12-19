@@ -441,7 +441,7 @@ pub fn check(m: &Model) -> Result<()> {
 
 /// The next step when the end of a link or unlink hook names several reference ends (typecat
 /// gives the same hint).
-pub const HOOK_END_AMBIGUOUS: &str = "rename the end so that it is unique over the type, its supertypes and the types it requires, brings or imprints on, or move the guard to a create or update hook of the type (phase before or commit)";
+pub const HOOK_END_AMBIGUOUS: &str = "rename the end so that it is unique over the type, its supertypes and subtypes and the types joined to it by requires, brings or imprintsOn (either way), or hook the opposite end of the reference at the other type (create and update hooks do not run on a link)";
 
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
     let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());

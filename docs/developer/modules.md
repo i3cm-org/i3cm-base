@@ -723,14 +723,17 @@ export const filters: Record<string, FilterDef> = {
 * Hooks on references (`on: "link" | "unlink"`, `type`, `end`) run when a link at end `end` of an
   object of the type is made or ended (by link id or by end), in phase `before` or `after`, with
   `{"phase", "on", "type", "id", "end", "other", "reference", "op"}` (`id` the object at the end,
-  `other` the object at the other end). `end` must be an end of the type (`path.unknown_step`).
-  `end` is the bare end name and cannot be qualified with a type (`ns:Type.end`): it must be unique
-  over the type, its supertypes and subtypes, and the types it requires, brings or imprints on (and
-  those that require, bring or imprint on it). A facet with `@requires(Host)` that declares `room`
-  while the host declares `room` too makes `end: "room"` ambiguous on both types: the catalog is
-  refused when it is loaded (`path.ambiguous`). Rename one of the ends, or move the guard to a
-  `create` or `update` hook of the type (phase `before`, or `commit` to check the end state).
-  `typecat check` resolves the end the same way, also with `--server none`.
+  `other` the object at the other end). `end` must be an end an object of the type can have
+  (`path.unknown_step`).
+  `end` is the bare end name; it cannot be qualified with a type (`ns:Type.end`). It must name
+  exactly one end among the types that can be on one object with the hooked type: the type itself,
+  its supertypes and subtypes, the types it requires, brings or imprints on, and the types that
+  require, bring or imprint on it. A facet with `@requires(Host)` that declares `room` while the
+  host declares `room` too makes `end: "room"` ambiguous for hooks on either type, and the catalog
+  is refused when it is loaded (`path.ambiguous`). Rename one of the ends, or hook the opposite end
+  of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
+  hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
+  same way, also with `--server none`.
 * Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an

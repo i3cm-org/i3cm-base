@@ -951,7 +951,7 @@ export function checkSteps(catalog) {
       try { resolveEnd(catalog, h.type, h.end); } catch (e) {
         if (!(e instanceof CatError)) throw e;
         const hint = e.id === "path.ambiguous"
-          ? "rename the end so that it is unique over the type, its supertypes and the types it requires, brings or imprints on, or move the guard to a create or update hook of the type (phase before or commit)"
+          ? "rename the end so that it is unique over the type, its supertypes and subtypes and the types joined to it by requires, brings or imprintsOn (either way), or hook the opposite end of the reference at the other type (create and update hooks do not run on a link)"
           : "name a reference end of the type, of a supertype or of a type it requires";
         errors.push(new CatError(e.id, e.message, { ...e.params, module: m.name, op: h.op }, hint));
       }
