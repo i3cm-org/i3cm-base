@@ -12,6 +12,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that require it, and listed in `GET /v1/modules` with `"loaded": false` and `loadError`; the
   server starts with the rest, and `upgrade-012 --check` reads the same model. A mandatory module
   or the base failing the check still stops the start.
+- **UI image passes uploads to the kernel.** The nginx of the UI image now forwards `/upload/` (upload
+  sessions and their parts, streamed, up to 64 MiB a part) to the kernel. Before, agents and drones
+  that uploaded through the UI's address got 404 or 405 from nginx.
 
 ## 0.12.7 (2026-12-17)
 
