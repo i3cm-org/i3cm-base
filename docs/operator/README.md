@@ -976,5 +976,7 @@ else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
 * `i3cm-server module check <package>...` — checks module packages as this kernel loads them at
   its start: the image's catalog and bundled modules, the packages' parts, the model and the
   modules' code. Needs no database. Run it with the image of a new release before an upgrade, on
-  the packages of the modules you installed (`.packages/<module>.tar.gz` in the modules directory).
+  the packages of the modules you installed (`.packages/<module>.tar.gz` in the modules directory),
+  leaving out modules the new image bundles:
+  `docker run --rm --network none -v <modules volume>:/m:ro ghcr.io/i3cm-org/i3cm-kernel:v<new> module check /m/.packages/<module>.tar.gz ...`.
   See [modules.md](../developer/modules.md#checking-a-package-as-the-kernel-loads-it).

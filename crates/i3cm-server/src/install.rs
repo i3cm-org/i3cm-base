@@ -1784,8 +1784,8 @@ impl CheckIssue {
         CheckIssue { module, error_id: e.error_id, description, params: e.params }
     }
 
-    /// A refusal written as `<error id>: <text>` (as installations report them).
-    fn from_text(module: Option<String>, fallback_id: &str, text: String) -> CheckIssue {
+    /// A refusal of the file `file` written as `<error id>: <text>` (as installations report them).
+    fn from_text(file: &str, module: Option<String>, fallback_id: &str, text: String) -> CheckIssue {
         let id = text
             .split_once(": ")
             .map(|(id, _)| id)
@@ -1794,7 +1794,11 @@ impl CheckIssue {
             Some(id) => (id.to_string(), text[id.len() + 2..].to_string()),
             None => (fallback_id.to_string(), text),
         };
-        CheckIssue { module, error_id, description, params: Default::default() }
+        let mut params = serde_json::Map::new();
+        if !file.is_empty() {
+            params.insert("file".into(), file.into());
+        }
+        CheckIssue { module, error_id, description, params }
     }
 }
 
@@ -1869,14 +1873,19 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
             let files = match unpack(&bytes) {
                 Ok(x) => x,
                 Err(e) => {
-                    errors.push(CheckIssue::from_text(Some(label), "package.unreadable", format!("{e:#}")));
+                    errors.push(CheckIssue::from_text(&label, None, "package.unreadable", format!("{e:#}")));
                     continue;
                 }
             };
             let (name, part) = match package_part(&files) {
                 Ok(x) => x,
                 Err(e) => {
-                    errors.push(CheckIssue::from_text(Some(label), "package.refused", format!("{e:#}")));
+                    // the module's name, if its part names one
+                    let module = files
+                        .get("module.json")
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                        .and_then(|v| v["modules"][0]["name"].as_str().map(str::to_string));
+                    errors.push(CheckIssue::from_text(&label, module, "package.refused", format!("{e:#}")));
                     continue;
                 }
             };
@@ -1886,13 +1895,14 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
             let part: Catalog = match serde_json::from_slice(&bytes) {
                 Ok(p) => p,
                 Err(e) => {
-                    errors.push(CheckIssue::from_text(Some(label), "module.bad_part", format!("{} is no module part: {e}", f.display())));
+                    errors.push(CheckIssue::from_text(&label, None, "module.bad_part", format!("{} is no module part: {e}", f.display())));
                     continue;
                 }
             };
             let [m] = part.modules.as_slice() else {
                 errors.push(CheckIssue::from_text(
-                    Some(label),
+                    &label,
+                    None,
                     "module.bad_part",
                     format!("{} must hold exactly one module, it holds {}", f.display(), part.modules.len()),
                 ));
@@ -1904,7 +1914,7 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
             bail!("{}: expected a module package (.tar.gz) or a module part (.json)", f.display());
         };
         if name == "base" || name.is_empty() || name.contains(['/', '\\', '.']) {
-            errors.push(CheckIssue::from_text(Some(label), "module.bad_part", format!("no module may be named {name:?} here")));
+            errors.push(CheckIssue::from_text(&label, None, "module.bad_part", format!("no module may be named {name:?} here")));
             continue;
         }
         if !named.insert(name.clone()) {
@@ -1922,7 +1932,7 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
     // as the start loads them (`load_model_checked`), but every module left out is an error
     let mut model = None;
     match merged_catalog_checked(base, Some(dir), &|_, _, _| Verdict::Load) {
-        Err(e) => errors.push(CheckIssue::from_text(None, "module.bad_part", format!("{e:#}"))),
+        Err(e) => errors.push(CheckIssue::from_text("", None, "module.bad_part", format!("{e:#}"))),
         Ok(merged) => {
             for n in merged.not_loaded {
                 errors.push(CheckIssue { module: Some(n.name), error_id: n.error_id, description: n.hint, params: Default::default() });
@@ -1970,6 +1980,11 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
                 },
             });
         }
+    }
+    // the temporary directory is gone once this returns: name the place instead
+    let shown = dir.display().to_string();
+    for e in &mut errors {
+        e.description = e.description.replace(&shown, "<modules dir>");
     }
     Ok(CheckReport { ok: errors.is_empty(), kernel: KERNEL_VERSION, modules, errors, not_checked: NOT_CHECKED.to_vec() })
 }

@@ -14,8 +14,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   filters resolved). It prints a JSON report and exits with 1 when the kernel would refuse
   something. Module parts (`<name>.json`) are checked without code. Signatures, the database and
   the module sync per tenant are not covered.
-  `typecat check --server` uses the command for the modules given with `--module`, and falls back
-  to `catalog check` with an older server. Module CI runs it in the kernel image (shared workflow
+  `typecat check --server` uses the command for the modules given with `--module` (parts only: no
+  code check), and falls back to `catalog check` with an older server. Module CI runs it in the kernel image (shared workflow
   `push.yml`, input `kernel-check`), so a package the kernel would refuse no longer passes CI.
   See [modules.md](docs/developer/modules.md#checking-a-package-as-the-kernel-loads-it).
 

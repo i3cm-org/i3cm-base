@@ -1219,7 +1219,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Module { cmd: ModuleCmd::Check { files, bundled, no_bundled } } => {
-            let bundled = bundled.filter(|b| !no_bundled && !b.as_os_str().is_empty());
+            let bundled = bundled.filter(|b| !no_bundled && !b.to_string_lossy().trim().is_empty());
             let r = i3cm_server::install::check_modules(&catalog, bundled.as_deref(), &files)
                 .map_err(|e| exit::fail(exit::USAGE, "module_check.usage", format!("{e:#}")))?;
             println!("{}", serde_json::to_string_pretty(&r)?);

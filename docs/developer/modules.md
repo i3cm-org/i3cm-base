@@ -1189,18 +1189,21 @@ organisation's key).
 ### Checking a package as the kernel loads it
 
 `i3cm-server module check` runs the checks of the kernel's start and of an installation on module
-packages, without a database. A package that passes here loads with this kernel. A package that
-fails would be refused at installation, or left out at the start:
+packages, without a database. A package that passes here passes every check the kernel makes
+without a database and without the instance's keys. A package that fails would be refused at
+installation, or left out at the start:
 
 ```sh
-i3cm-server module check dist/mail-0.14.0.tar.gz dms-0.5.0.tar.gz
+i3cm-server module check dist/mail-0.14.0.tar.gz dist/dms-0.5.0.tar.gz
 docker run --rm --network none -v "$PWD/dist:/check:ro" ghcr.io/i3cm-org/i3cm-kernel:v0.12.8 \
     module check /check/mail-0.14.0.tar.gz /check/dms-0.5.0.tar.gz
 ```
 
-Give the modules your module requires as well, as packages (`<name>-<version>.tar.gz`) or as
-module parts (`<name>.json`, the module's part of a catalog as `module.json` holds it, for the
-catalog checks only). The base catalog is `--catalog` (`I3CM_CATALOG`). The bundled modules
+The image runs as user 10001, so the files must be readable for everybody.
+
+Give the modules your module requires as well, as packages (`<name>-<version>.tar.gz` or `.tgz`)
+or as module parts (`<name>.json`, the module's part of a catalog as `module.json` holds it, for
+the catalog checks only). The base catalog is `--catalog` (`I3CM_CATALOG`). The bundled modules
 (`--bundled`, `I3CM_BUNDLED_MODULES`; `--no-bundled` leaves them out) join first, and a file
 named replaces a bundled module of its name. In the kernel image both are set, so the image checks
 against exactly the catalog and bundled modules it starts with. The check runs:
@@ -1208,35 +1211,44 @@ against exactly the catalog and bundled modules it starts with. The check runs:
 * the checks of each package, as an installation makes them: one module, never `base`, its
   `minKernel`, its drone forms, its browser files in its own places;
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
-  start would leave out (`module.kernel_too_old`, `module.conditions_unsupported`, `page.*`,
-  `profile.guardian_not_allowed`, a module it requires left out) is an error here;
-* the model (`Model::new`: paths, hooks and their ends, aspects, profiles) and the translations;
+  start would leave out (`module.bad_part`, `module.kernel_too_old`,
+  `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,
+  `profile.guardian_not_allowed`, or a module it requires left out) is an error here;
+* the model (paths, hooks and their ends, aspects, profiles) and the translations;
 * the code of every module with operations: `module.wasm` is compiled and linked against the
   kernel's interfaces (every WIT version the kernel keeps), as the start does. The named filters
-  that hooks are bound to must resolve. A module part has no code, so its code is not checked.
-* every module a module requires is among those checked (`module.requires_missing`). The start
-  loads such a module, but no tenant can activate it.
+  that hooks are bound to must resolve. A module part has no code, so its code is not checked;
+* a check that every module a module requires is among those given (`module.requires_missing`).
+  The start would load a module whose required module is missing, but no tenant could activate
+  it.
 
 Not checked: signatures and trust (the instance's keys, the packages recorded in
 `module_install`), the schema changes in the database (an attribute stored with another type, the
 supertypes of a type with objects), and the module sync per tenant.
 
-The report is JSON on stdout. With an error, the exit status is 1. A file that is neither a
-package nor a part, or that cannot be read, gives exit status 2:
+The report is JSON on stdout; with an error in it, the exit status is 1. A wrong call gives exit
+status 2 and no report: a file name that ends in neither `.tar.gz`/`.tgz` nor `.json`, a file that
+cannot be read, or a module named twice. A package that cannot be unpacked is an error in the
+report (`package.unreadable`); an error of a file names it in `params.file`.
 
 ```json
 {"ok": false, "kernel": "0.12.8",
- "modules": [{"name": "base", "from": "kernel", "code": "none"}, {"name": "dms", "version": "0.5.0", "from": "dms-0.5.0.tar.gz", "code": "checked"}],
- "errors": [{"module": "mail", "error_id": "aspect.unknown_name", "description": "path starts with a name the type does not have", "params": {"aspect": "mail:mailbox", "type": "mail:Mail", "name": "cutStatus"}}],
+ "modules": [{"name": "base", "from": "kernel", "code": "none"}, {"name": "mail", "version": "0.14.0", "from": "mail-0.14.0.tar.gz", "code": "checked"}],
+ "errors": [{"module": "mail", "error_id": "module.requires_missing", "description": "requires the module dms, which is not among the modules checked; no tenant could activate mail; give the package of dms as well"}],
  "not_checked": ["signatures and trust: …", "the database: …", "the module sync per tenant at the start …"]}
 ```
 
-`typecat check --server <i3cm-server>` runs the same command on the parts of the modules given
-with `--module`, against the catalog it built from the kernel's types. A server without
-`module check` gets `catalog check`, which covers the model only. The shared CI workflow of
-i3cm-org (`push.yml`, input `kernel-check`, on by default) packs the module on every push. It then
-runs `module check` in the kernel image of the module's `minKernel` (at least 0.12.8), with the
-modules from `module-deps` and `module-dirs`. A module repository needs no job of its own for it.
+`code` is `checked`, `none` (no operations) or `not checked` (a module part). When the model
+itself fails (for example `aspect.unknown_name`), `modules` is empty.
+
+`typecat check --server <i3cm-server>` (or `I3CM_SERVER`) runs the same command on the parts of
+the modules given with `--module`, against the catalog it built from the kernel's types and
+without the bundled modules. Parts carry no code, so this checks the catalog and the model, not
+`module.wasm`. A server without `module check` gets `catalog check`, which covers the model only.
+The shared CI workflow of i3cm-org (`push.yml`, input `kernel-check`, on by default) packs the
+module on every push. It then runs `module check` in the kernel image of the module's `minKernel`
+(at least 0.12.8), with the modules from `module-deps` (packages, code checked) and `module-dirs`
+(parts, code not checked). A module repository needs no job of its own for it.
 
 ### Drone forms
 

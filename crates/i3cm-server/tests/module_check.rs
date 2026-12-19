@@ -169,7 +169,8 @@ fn a_module_the_start_would_leave_out_fails_the_check() {
     let pkg = example_with(&dir, |v| v["modules"][0]["minKernel"] = json!("99.0.0"), None);
     let r = check(&[pkg]);
     assert_eq!(ids(&r), vec!["module.kernel_too_old".to_string()], "{:?}", r.errors);
-    assert_eq!(r.errors[0].module.as_deref(), Some("example-0.6.0.tar.gz"));
+    assert_eq!(r.errors[0].module.as_deref(), Some("example"));
+    assert_eq!(r.errors[0].params["file"], "example-0.6.0.tar.gz");
 }
 
 #[test]

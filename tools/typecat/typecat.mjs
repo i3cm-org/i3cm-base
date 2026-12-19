@@ -1456,8 +1456,8 @@ export function serverCheck(catalog, server) {
       r = spawnSync(bin, ["--catalog", baseFile, "module", "check", "--no-bundled", ...files], { encoding: "utf8", timeout: 120000 });
       if (r.error) return skipped();
       res = parse(r.stdout);
-      // exit 2 without a report: a server before `module check`
-      if (!res && r.status === 2) r = null;
+      // a server before `module check` refuses the subcommand; any other failure is reported
+      if (!res && r.status === 2 && /unrecognized subcommand|unexpected argument/.test(r.stderr ?? "")) r = null;
     }
     if (!r) {
       const file = path.join(tmp, "catalog.json");

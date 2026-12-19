@@ -450,6 +450,9 @@ test("check mode runs the server's module check on the parts of the modules give
   // a server without `module check` (exit 2, no report): the whole catalog's check
   const old = script(`if [ "$3" = module ]; then echo "error: unrecognized subcommand" >&2; exit 2; fi\necho '{"ok": false, "error_id": "aspect.unknown_name", "description": "y"}'\nexit 1`);
   assert.deepEqual(serverCheck(cat, old).map((i) => i.error_id), ["aspect.unknown_name"]);
+  // any other failure without a report is no reason to fall back to the weaker check
+  const broken = script(`if [ "$3" = module ]; then echo "cannot read x" >&2; exit 2; fi\necho '{"ok": true}'`);
+  assert.deepEqual(serverCheck(cat, broken).map((i) => i.error_id), ["typecat.server_check_failed"]);
 });
 
 // ---- browser code of modules (i3cm/ui/**/*.ts) ----
