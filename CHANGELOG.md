@@ -21,6 +21,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   there); if kernel 0.12 left that 0.5 out at start (for its conditions), resume the resting
   generators of `tasks` in every tenant afterwards (`GET /v1/generators`,
   `POST /v1/generators/{id}/resume`). See the module's changelog.
+- **Bundled mail 0.14.1.** The image bundles mail 0.14.1 instead of 0.13.5 (code built against
+  `i3cm:module@0.8.0`; 0.14.0 does not load on any kernel). Importers hand in the original as an
+  upload of any size; a mail the module cannot read or cut itself (over 16 MiB, too many parts or
+  nested too deep) is stored uncut and waits for the cutting drone, a separate program the operator
+  runs with the new profile `mail:cutter` (assigned without a room; filters `mail:readyToCut`,
+  `mail:needsCut`; `mail:waitingForCut` lists every uncut mail, failed ones too). Until it is cut,
+  `reply` and `forward` refuse the mail (`mail.not_cut`) and `freezeStock` leaves it out. A mail
+  with neither `Received` nor `Date` is taken with the time of its import (warning `mail.no_date`)
+  instead of being refused; `createMailbox` takes `sendRate` and `sendWindow`. The module sync
+  creates the new profile; no profile is dropped and no stock step is needed.
 - **Bundled dms 0.5.4.** The image bundles dms 0.5.4 instead of 0.5.3: `addParts` and
   `finishUnpack` at an archive without content answer `done: "no_content"` and end its unpacking
   work instead of failing again and again. No stock step is needed.
