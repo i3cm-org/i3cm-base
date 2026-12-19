@@ -439,6 +439,10 @@ pub fn check(m: &Model) -> Result<()> {
     Ok(())
 }
 
+/// The next step when the end of a link or unlink hook names several reference ends (typecat
+/// gives the same hint).
+pub const HOOK_END_AMBIGUOUS: &str = "rename the end so that it is unique over the type, its supertypes and the types it requires, brings or imprints on, or move the guard to a create or update hook of the type (phase before or commit)";
+
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
     let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
     if !["before", "after", "commit"].contains(&h.phase.as_str()) {
@@ -468,7 +472,11 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("type", h.type_name.clone()));
             }
             let Some(end) = &h.end else { return Err(bad("a hook on link or unlink names the reference end (`end`)")) };
-            crate::paths::step(m, &h.type_name, end).map_err(|e| e.with("module", module).with("op", h.op.clone()))?;
+            // the bare end name: it must be unique over the type and the types it can share an object with
+            crate::paths::step(m, &h.type_name, end).map_err(|e| {
+                let e = e.with("module", module).with("op", h.op.clone());
+                if e.error_id == "path.ambiguous" { e.hint(HOOK_END_AMBIGUOUS) } else { e }
+            })?;
             if h.text_type.is_some() {
                 return Err(bad("textType belongs to hooks on text"));
             }

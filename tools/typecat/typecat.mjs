@@ -38,7 +38,7 @@ function minKernelOf(v) {
 }
 
 class CatError extends Error {
-  constructor(id, description, params = {}) { super(description); this.id = id; this.params = params; }
+  constructor(id, description, params = {}, hint = null) { super(description); this.id = id; this.params = params; if (hint) this.hint = hint; }
 }
 
 // Where a node sits: absolute file, 1-based line and column.
@@ -55,7 +55,7 @@ function guarded(issues, node, fn, fallbackFile) {
   try { return fn(); } catch (e) {
     if (!(e instanceof CatError) || !issues) throw e;
     const p = posOf(node) ?? (fallbackFile ? { file: fallbackFile, line: 1, column: 1 } : {});
-    issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params, ...p });
+    issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params, ...(e.hint ? { hint: e.hint } : {}), ...p });
     return undefined;
   }
 }
@@ -220,6 +220,7 @@ export function buildCatalog(typesDir, opts = {}) {
     return best;
   };
   const uiDirs = new Map(); // module name -> ui directory
+  const moduleFiles = new Map(); // module name -> its module.ts
   for (const dir of moduleDirs) {
     const files = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile && ownerOf(path.dirname(sf.fileName)) === dir);
     const mod = { name: null, requires: [], rooms: [], profiles: [], i18n: {}, aspects: [], operations: [], hooks: [], schedules: [], carriers: [], filters: [], mandatory: false, developmentOnly: false, pages: [] };
@@ -424,6 +425,7 @@ export function buildCatalog(typesDir, opts = {}) {
       for (const f of fs.readdirSync(i18nDir).filter((f) => f.endsWith(".ftl")).sort())
         mod.i18n[path.basename(f, ".ftl")] = fs.readFileSync(path.join(i18nDir, f), "utf8");
     }
+    moduleFiles.set(mod.name, path.join(dir, "module.ts"));
     if (fs.existsSync(path.join(dir, "ui"))) uiDirs.set(mod.name, path.join(dir, "ui"));
     // icons (ui/icons/*.svg), checked here and carried in the catalog
     {
@@ -662,6 +664,7 @@ export function buildCatalog(typesDir, opts = {}) {
         });
   }
   for (const m of modules) checkPlacements(m, types, references, issues);
+  for (const m of modules) for (const e of checkSteps({ modules: [m], types, references })) guarded(issues, null, () => { throw e; }, moduleFiles.get(m.name));
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   checkShadowsHost(types, positions, issues);
   checkDefaultViews(types, modules, moduleOf, positions, issues);
@@ -905,6 +908,66 @@ export function checkUi(catalog) {
     }
   }
   return issues;
+}
+
+// The reference end `name` seen from an object of type `cur`, resolved as the kernel resolves it
+// (paths::step): every end of that name counts whose type can share an object with `cur`, that
+// is, one of the two is a subtype of the other, or one requires, brings or imprints on the other
+// (or on one of its supertypes). One end is the step; none is path.unknown_step, several are
+// path.ambiguous. The kernel compares the bare name: an end cannot be qualified with its type.
+export function resolveEnd(catalog, cur, name) {
+  const byName = new Map(catalog.types.map((t) => [t.name, t]));
+  const ancestors = (t) => {
+    const out = [];
+    for (let c = byName.get(t); c; c = c.extends ? byName.get(c.extends) : null) { out.push(c); if (out.length > 64) break; }
+    return out;
+  };
+  const isA = (t, of) => of === "*" || ancestors(t).some((a) => a.name === of);
+  const links = (x, y) => ancestors(x).some((d) => [...(d.requires?.types ?? []), ...(d.brings ?? []), ...(d.imprintsOn ?? [])].some((t) => isA(y, t) || isA(t, y)));
+  const canShare = (a, b) => a === "*" || b === "*" || isA(a, b) || isA(b, a) || links(a, b) || links(b, a);
+  const all = [];
+  for (const r of catalog.references) {
+    if (r.holder.end === name) all.push({ step: { reference: r.name, fromHolder: true, to: r.target.type }, at: r.holder.type });
+    if (r.target.end === name) all.push({ step: { reference: r.name, fromHolder: false, to: r.holder.type }, at: r.target.type });
+  }
+  const pick = all.filter((x) => canShare(cur, x.at));
+  if (pick.length === 1) return pick[0].step;
+  if (pick.length === 0) throw new CatError("path.unknown_step", "no reference end with this name", { type: cur, name });
+  throw new CatError("path.ambiguous", "several reference ends with this name", { type: cur, name, ends: pick.map((x) => `${x.at}.${name}`).join(", ") });
+}
+
+// What the kernel's catalog check resolves over reference ends when it loads a module, checked
+// the same way so that `typecat check --server none` refuses what the kernel would refuse: the
+// type of each hook (hook.unknown_type), the end of link and unlink hooks (resolveEnd) and the
+// end of an aspect folder with a dropType (aspect.bad_drop). Returns the errors as CatErrors.
+export function checkSteps(catalog) {
+  const errors = [];
+  const known = new Set(catalog.types.map((t) => t.name));
+  for (const m of catalog.modules) {
+    for (const h of m.hooks ?? []) {
+      if (!h.type) continue;
+      if (!known.has(h.type)) { errors.push(new CatError("hook.unknown_type", "a hook names an unknown type", { module: m.name, type: h.type })); continue; }
+      if (!["link", "unlink"].includes(h.on) || !h.end) continue;
+      try { resolveEnd(catalog, h.type, h.end); } catch (e) {
+        if (!(e instanceof CatError)) throw e;
+        const hint = e.id === "path.ambiguous"
+          ? "rename the end so that it is unique over the type, its supertypes and the types it requires, brings or imprints on, or move the guard to a create or update hook of the type (phase before or commit)"
+          : "name a reference end of the type, of a supertype or of a type it requires";
+        errors.push(new CatError(e.id, e.message, { ...e.params, module: m.name, op: h.op }, hint));
+      }
+    }
+    for (const a of m.aspects ?? [])
+      for (const [t, n] of Object.entries(a.nodes ?? {})) {
+        if (!known.has(t)) continue;
+        for (const x of n.subNodes ?? []) {
+          if (!x.dropType) continue;
+          let ok = known.has(x.dropType) && x.folder;
+          if (ok) try { resolveEnd(catalog, t, x.path); } catch (e) { if (!(e instanceof CatError)) throw e; ok = false; }
+          if (!ok) errors.push(new CatError("aspect.bad_drop", "dropType needs a folder over one reference end and a known type", { aspect: a.name, folder: x.label }));
+        }
+      }
+  }
+  return errors;
 }
 
 // The ends and attributes an object of type `t` has (its own and those of its ancestors).
@@ -1445,7 +1508,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     const issues = [];
     let cat = null;
     try { cat = buildCatalog(dir, { modules, issues }); issues.push(...checkUi(cat), ...checkUiCode(cat), ...checkSelfService(cat), ...checkPlacementWarnings(cat), ...checkGrantsWithoutHuman(cat)); if (!issues.some((i) => i.severity === "error")) issues.push(...serverCheck(cat, server)); } catch (e) {
-      if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params });
+      if (e instanceof CatError) issues.push({ severity: "error", source: "typecat", error_id: e.id, description: e.message, params: e.params, ...(e.hint ? { hint: e.hint } : {}) });
       else issues.push({ severity: "error", source: "typecat", error_id: "typecat.internal", description: String(e?.message ?? e), params: {} });
     }
     const failed = issues.some((i) => i.severity === "error");
@@ -1461,7 +1524,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     if (uiOut) console.error(`typecat: ui templates ${copyUi(cat, uiOut).join(", ") || "(none)"} -> ${uiOut}`);
   } catch (e) {
     if (e instanceof CatError) {
-      console.error(JSON.stringify({ error_id: e.id, description: e.message, params: e.params }, null, 2));
+      console.error(JSON.stringify({ error_id: e.id, description: e.message, params: e.params, ...(e.hint ? { hint: e.hint } : {}) }, null, 2));
       process.exit(2);
     }
     throw e;

@@ -4,6 +4,18 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.8 (unreleased)
+
+- **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)
+  now refuses a link or unlink hook whose `end` names several reference ends of the hooked type,
+  for example a facet with `@requires(Host)` where facet and host both declare `room`, with the
+  kernel's error id `path.ambiguous` and a hint (rename the end, or move the guard to a create or
+  update hook); an end that names none is `path.unknown_step`. Ends are counted as in the kernel's
+  catalog check: over supertypes, subtypes and types that are required, brought or imprinted on.
+  typecat also refuses a hook on an unknown type (`hook.unknown_type`) and an aspect folder with a
+  `dropType` whose path is not one reference end (`aspect.bad_drop`), as the kernel does. The
+  kernel adds the same hint to `path.ambiguous` of a hook end.
+
 ## 0.12.7 (2026-12-17)
 
 - **Uploads: a part is kept once:** a part of an upload session sent again with other bytes is now
