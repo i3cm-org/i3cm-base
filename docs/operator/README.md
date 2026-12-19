@@ -551,7 +551,12 @@ Checks that became stricter (a module that passed before may be refused on insta
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
 `GET /v1/modules` with `"loaded": false` and `loadError` (`error_id`, `hint`); the other modules load
-and work. The module's activations and data stay; they are in force again once it loads.
+and work. The module's activations and data stay; they are in force again once it loads. This
+includes a module part that fails the kernel's catalog check together with the base and the other
+modules (for example `path.ambiguous` for the end of a link hook): its `loadError` carries the
+check's error id, and its hint the details. Such a package is refused when installed; this covers
+parts already in the modules directory. A mandatory module of the image, or the base, failing the
+catalog check still stops the start.
 
 **Module packages are kept and checked at every start.** The installer keeps the package and its
 signature beside the module (`<modules dir>/.packages/<module>.tar.gz` and `.sig`). At every start the
