@@ -1360,8 +1360,8 @@ modules from two places ([deploy/modules/README.md](../../deploy/modules/README.
   module of the entry and names that version in `module.json` (`pack` writes the package's
   version there when `module.ts` declares none), and unpacks catalog part, `module.wasm`, UI templates, browser code and sources
   into the bundle. A mismatch stops the build. The same lock gives the same bundled packages.
-* Modules kept in `deploy/modules` until they have a published package (today `tasks` and
-  `office`), written there with
+* Modules kept in `deploy/modules` until they have a published package (today `office`),
+  written there with
   `tools/bundle-modules.sh` (sources and refs in `deploy/modules/SOURCES`): catalog part, UI
   templates, sources and, for modules with code, `<module>.wasm`, taken from the module's release
   package when a fourth column names it (checked against its `SHA256SUMS`), else built from `ops/`

@@ -34,7 +34,7 @@ They come from two places, both read by the image build (`deploy/Dockerfile`, st
   - The mandatory modules `text` and the colour schemes (`colors`) get their entries here in a
     later release, once their signed packages are published; the transport modules of mail
     (`mail-smtp`, `mail-imap`, …) are not bundled.
-- **Modules kept in this directory** until they have a published package: `tasks` and `office`.
+- **Modules kept in this directory** until they have a published package: `office`.
   `SOURCES` names where each comes from; `tools/bundle-modules.sh` exports them from
   their repositories and writes the files here (`<name>.json`, `<name>.wasm`, `ui/`, `src/`). Once
   a module has a published package, its files here are removed and it gets an entry in the lock
