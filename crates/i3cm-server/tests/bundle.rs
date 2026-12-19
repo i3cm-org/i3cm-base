@@ -69,7 +69,8 @@ fn kernel() -> PathBuf {
 }
 
 /// The modules of the image before the packages: the modules kept in `deploy/modules` and the
-/// copy of dms it carried then (`tests/fixtures/dms-copy`, no version, no code).
+/// copies of dms and tasks it carried then (`tests/fixtures/dms-copy`, `tests/fixtures/tasks-copy`,
+/// no version, no code).
 fn earlier_image() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("i3cm-bundle-earlier-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -80,7 +81,9 @@ fn earlier_image() -> PathBuf {
             std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
         }
     }
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dms-copy/dms.json"), dir.join("dms.json")).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("dms-copy/dms.json"), dir.join("dms.json")).unwrap();
+    std::fs::copy(fixtures.join("tasks-copy/tasks.json"), dir.join("tasks.json")).unwrap();
     dir
 }
 
@@ -89,10 +92,11 @@ fn rt() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
 
-/// dms and mail (which requires dms) are mandatory and their code loads; both are active in a
-/// new tenant from its creation. A tenant of the earlier image, with the copied dms active and a
-/// document in it, gets mail at the module sync of the first start, and dms moves to the
-/// package's version with its document kept. Over the API both show as mandatory and active.
+/// dms, mail (which requires dms) and tasks are mandatory and their code loads; all three are
+/// active in a new tenant from its creation. A tenant of the earlier image, with the copied dms
+/// and tasks active and a document in it, gets mail at the module sync of the first start, and
+/// dms and tasks move to the packages' versions with the document kept. Over the API all three
+/// show as mandatory and active, and an operation of the tasks package runs.
 #[test]
 #[ignore]
 fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image() {
@@ -128,7 +132,7 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
 
         // the image with the packages
         let model = i3cm_server::install::load_model(&kernel, Some(&bundle)).unwrap();
-        for (m, requires) in [("dms", vec!["base"]), ("mail", vec!["base", "dms"])] {
+        for (m, requires) in [("dms", vec!["base"]), ("mail", vec!["base", "dms"]), ("tasks", vec!["base"])] {
             let def = model.catalog.modules.iter().find(|x| x.name == m).unwrap_or_else(|| panic!("{m} is bundled"));
             assert_eq!(def.mandatory, i3cm_core::catalog::Mandatory::Yes, "{m}");
             assert_eq!(def.requires, requires, "{m}");
@@ -152,16 +156,15 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
             }
         };
         let package = |m: &str| store.model.catalog.modules.iter().find(|x| x.name == m).and_then(|x| x.version.clone());
-        assert!(package("dms").is_some() && package("mail").is_some(), "the packages name their versions");
+        assert!(["dms", "mail", "tasks"].iter().all(|m| package(m).is_some()), "the packages name their versions");
         assert_eq!(version(old.tenant, "mail").await, None, "mail was never set up in the tenant of the earlier image");
         assert_ne!(version(old.tenant, "dms").await, package("dms"));
+        assert_ne!(version(old.tenant, "tasks").await, package("tasks"));
         let s = store.sync_modules(old.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
         for m in ["tasks", "dms", "mail"] {
             assert!(store.module_active(old.tenant, m).await.unwrap(), "{m} after the sync: {s:?}");
-            if m != "tasks" {
-                assert_eq!(version(old.tenant, m).await, package(m), "{m}: {s:?}");
-            }
+            assert_eq!(version(old.tenant, m).await, package(m), "{m}: {s:?}");
         }
         let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
         let docs: Value = http
@@ -177,13 +180,74 @@ fn published_packages_are_mandatory_and_synced_into_tenants_of_the_earlier_image
         for token in [new.token.to_string(), old.token.to_string()] {
             order(addr, token.clone(), "Minutes").await;
             let mods: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
-            for m in ["dms", "mail"] {
+            for m in ["dms", "mail", "tasks"] {
                 let e = mods.as_array().unwrap().iter().find(|x| x["name"] == m).unwrap();
                 assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{e}");
             }
+            // the code of the tasks package runs: a task is created and completed
+            let r = http
+                .post(format!("http://{addr}/v1/orders"))
+                .bearer_auth(&token)
+                .json(&json!({"ops": [{"op": "create", "ref": "t", "types": {"tasks:Task": {"subject": "first", "status": "open"}}}]}))
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(code, 200, "{v}");
+            let task = v["created"]["t"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+            let r = http
+                .post(format!("http://{addr}/v1/modules/tasks/ops/complete"))
+                .bearer_auth(&token)
+                .json(&json!({"id": task}))
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let v: Value = r.json().await.unwrap();
+            assert_eq!((code, &v["changed"]), (200, &json!(true)), "{v}");
         }
         // a second sync has nothing left to do
         let s = store.sync_modules(old.tenant).await.unwrap();
         assert!(s.failed.is_empty(), "{s:?}");
+    });
+}
+
+/// The start of a serving instance with the image's bundle: the bundled modules are copied into
+/// an empty modules directory (`sync_bundled`) and loaded as the server loads them
+/// (`serving_model`, the parts checked one by one, signed packages required): every module of
+/// the bundle loads, none is left out, each counts as bundled, and the start migration runs.
+#[test]
+#[ignore]
+fn the_server_start_loads_every_bundled_module() {
+    let bundle = bundle();
+    rt().block_on(async {
+        let kernel = kernel();
+        let url = db_url();
+        let dir = std::env::temp_dir().join(format!("i3cm-bundle-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        i3cm_server::install::sync_bundled(&bundle, &dir).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&bundle)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.extension().is_some_and(|x| x == "json").then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+            })
+            .collect();
+        names.sort();
+        for m in ["dms", "mail", "office", "tasks"] {
+            assert!(names.iter().any(|n| n == m), "{m} in the bundle: {names:?}");
+        }
+        let trust = i3cm_server::install::Trust { keys: i3cm_server::install::Trust::builtin(), bound: vec![], allow_unsigned: false };
+        let model = i3cm_server::serving_model(&url, &kernel, &dir, Some(&bundle), &trust).await.expect("the start loads the bundle");
+        let left: Vec<String> = model.not_loaded.iter().map(|n| format!("{}: {} ({})", n.name, n.error_id, n.hint)).collect();
+        assert!(left.is_empty(), "modules left out at start: {left:?}");
+        for m in &names {
+            assert!(model.catalog.modules.iter().any(|x| &x.name == m), "{m} loads");
+            assert!(model.bundled.contains(m), "{m} counts as bundled");
+        }
+        let store = i3cm_server::connect_model(&url, model, 2).await.expect("the start migration runs");
+        i3cm_server::runtime(&store, &dir).expect("the code of the bundled modules loads");
     });
 }

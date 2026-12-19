@@ -1167,8 +1167,8 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("--report {}: {e}", p.display());
                 std::process::exit(exit::RESTORE_REPORT);
             }
-            // 1: a tenant failed; 7: contents were lost (not in the directory); 8: the report
-            // file could not be written
+            // 1: a tenant failed; 8: contents were lost (not in the directory); 9: the report
+            // file could not be written (exits above)
             if r["failed"].as_u64().unwrap_or(0) > 0 {
                 std::process::exit(exit::OTHER);
             }
