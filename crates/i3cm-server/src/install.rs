@@ -259,13 +259,18 @@ pub struct Merged {
     pub not_loaded: Vec<NotLoaded>,
     pub untrusted: Vec<(String, String)>,
     pub code: BTreeMap<String, ModuleCode>,
+    /// The catalog's model, when the catalog check ran on it here.
+    model: Option<Model>,
 }
 
 /// Merge the base catalog with the module parts in `dir`, checking each part on its own before
 /// it joins. A part is `<name>.json` holding exactly the module `<name>`, never `base` (which comes
 /// only with the kernel) (`module.bad_part`); none of its profiles may be or include a guardian
 /// profile, and none of its carriers may hold one (`profile.guardian_not_allowed`); its pages must
-/// pass the page check (`page.*`); then `check` decides. Every part that requires a module left out stays out as well. The server then starts
+/// pass the page check (`page.*`); then `check` decides. Every part that requires a module left out
+/// stays out as well. Last, the parts kept must pass the kernel's catalog check together with the
+/// base ([`Model::new`]); a part with which it fails stays out with the check's error id (see
+/// [`check_combined`]). The server then starts
 /// with the other modules; the parts left out are returned (and logged) instead of failing the
 /// whole catalog.
 pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Merged> {
@@ -274,6 +279,7 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
     let mut out: Vec<NotLoaded> = vec![];
     let mut untrusted: Vec<(String, String)> = vec![];
     let mut code: BTreeMap<String, ModuleCode> = BTreeMap::new();
+    let mut model = None;
     if let Some(dir) = dir {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
@@ -390,10 +396,8 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                 break;
             }
         }
-        for ((_, _, part), k) in parts.into_iter().zip(keep) {
-            if k {
-                add_part(&mut cat, part);
-            }
+        if !parts.is_empty() {
+            model = check_combined(&mut cat, &parts, &mut keep, &mut out, &stem)?;
         }
     }
     for n in &out {
@@ -404,7 +408,126 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
     }
     untrusted.retain(|(n, _)| !out.iter().any(|o| &o.name == n));
     code.retain(|n, _| !out.iter().any(|o| &o.name == n));
-    Ok(Merged { catalog: cat, not_loaded: out, untrusted, code })
+    Ok(Merged { catalog: cat, not_loaded: out, untrusted, code, model })
+}
+
+/// `error_id: description params` of a failed catalog check.
+fn catalog_failure(e: &i3cm_core::BaseError) -> String {
+    format!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone()))
+}
+
+/// Add the kept `parts` to `cat` and run the kernel's catalog check ([`Model::new`]) on the
+/// whole. When it fails, the parts are added one by one instead, each after the kept parts it
+/// requires, and a part with which the check fails is left out (with the check's error id) together
+/// with the modules that require it; the others load (a part left out gets another chance once
+/// the rest is in, for a part it uses without requiring it). When the base alone fails the check, the
+/// whole catalog is returned unchecked, so that the caller reports the failure as before. A
+/// mandatory module left out this way stops the start. Returns the checked model, if any.
+fn check_combined(
+    cat: &mut Catalog,
+    parts: &[(PathBuf, Vec<u8>, Catalog)],
+    keep: &mut [bool],
+    out: &mut Vec<NotLoaded>,
+    stem: &dyn Fn(&Path) -> String,
+) -> Result<Option<Model>> {
+    let mut full = cat.clone();
+    for ((_, _, part), k) in parts.iter().zip(keep.iter()) {
+        if *k {
+            add_part(&mut full, part.clone());
+        }
+    }
+    if let Ok(m) = Model::new(full.clone()) {
+        *cat = full;
+        return Ok(Some(m));
+    }
+    let Ok(mut model) = Model::new(cat.clone()) else {
+        *cat = full;
+        return Ok(None);
+    };
+    let first_out = out.len();
+    let mut done = vec![false; parts.len()];
+    let mut aside: Vec<usize> = vec![];
+    let requires = |i: usize| parts[i].2.modules.iter().flat_map(|m| m.requires.iter()).cloned().collect::<Vec<String>>();
+    loop {
+        // the next kept part whose required parts were all taken in (in a cycle: the first one left)
+        let waiting = |r: &String| parts.iter().enumerate().any(|(j, p)| keep[j] && !done[j] && &stem(&p.0) == r);
+        let open: Vec<usize> = (0..parts.len()).filter(|&i| keep[i] && !done[i]).collect();
+        let Some(&i) = open.iter().find(|&&i| !requires(i).iter().any(&waiting)).or(open.first()) else {
+            break;
+        };
+        done[i] = true;
+        let name = stem(&parts[i].0);
+        let gone: BTreeSet<String> = out.iter().map(|n| n.name.clone()).filter(|n| !cat.modules.iter().any(|m| &m.name == n)).collect();
+        if let Some(r) = requires(i).into_iter().find(|r| gone.contains(r)) {
+            keep[i] = false;
+            aside.push(i);
+            let cause = out.iter().find(|n| n.name == r).map(|n| n.error_id.clone()).unwrap_or_default();
+            out.push(NotLoaded { name, error_id: cause, hint: format!("requires the module {r}, which was not loaded"), fetch: false });
+            continue;
+        }
+        let mut next = cat.clone();
+        add_part(&mut next, parts[i].2.clone());
+        match Model::new(next.clone()) {
+            Ok(m) => {
+                *cat = next;
+                model = m;
+            }
+            Err(e) => {
+                keep[i] = false;
+                aside.push(i);
+                let hint = e
+                    .hint
+                    .clone()
+                    .or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string))
+                    .map(|h| format!("{h}; "))
+                    .unwrap_or_default();
+                out.push(NotLoaded {
+                    name,
+                    error_id: e.error_id.clone(),
+                    hint: format!(
+                        "the module's catalog part fails the catalog check together with the base and the other modules ({}); {hint}install a version of the module that passes it",
+                        catalog_failure(&e)
+                    ),
+                    fetch: false,
+                });
+            }
+        }
+    }
+    // a part judged before a part it uses without requiring it gets another chance against all
+    // that was taken in, and so do the parts that require it
+    let mut again = true;
+    while again {
+        again = false;
+        for &i in &aside {
+            if keep[i] {
+                continue;
+            }
+            let name = stem(&parts[i].0);
+            let gone: BTreeSet<String> =
+                out.iter().map(|n| n.name.clone()).filter(|n| n != &name && !cat.modules.iter().any(|m| &m.name == n)).collect();
+            if requires(i).iter().any(|r| gone.contains(r)) {
+                continue;
+            }
+            let mut next = cat.clone();
+            add_part(&mut next, parts[i].2.clone());
+            if let Ok(m) = Model::new(next.clone()) {
+                *cat = next;
+                model = m;
+                keep[i] = true;
+                out.retain(|n| n.name != name);
+                again = true;
+            }
+        }
+    }
+    // a mandatory module must load: the start stops as it did before
+    for n in &out[first_out..] {
+        let mandatory =
+            parts.iter().flat_map(|p| p.2.modules.iter()).any(|m| m.name == n.name && m.mandatory != i3cm_core::catalog::Mandatory::No);
+        if mandatory {
+            bail!("the mandatory module {} cannot be loaded: {}: {}", n.name, n.error_id, n.hint);
+        }
+    }
+    Ok(Some(model))
 }
 
 /// Why the pages of a module part are refused, checked against the part and every other catalog
@@ -526,8 +649,10 @@ fn conditional_profile(part: &Catalog) -> Option<String> {
 /// parts left out are in [`Model::not_loaded`], the checked code in [`Model::code`].
 pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Model> {
     let merged = merged_catalog_checked(base, dir, check)?;
-    let mut m = Model::new(merged.catalog)
-        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    let mut m = match merged.model {
+        Some(m) => m,
+        None => Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}", catalog_failure(&e)))?,
+    };
     m.not_loaded = merged.not_loaded;
     m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
     m.code = merged.code;
@@ -811,6 +936,25 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
             &mut warnings,
         )?;
     }
+    let files = unpack(pkg)?;
+    if let Some(k) = &key
+        && !trust.keys.contains(k)
+    {
+        let name = package_name(&files).unwrap_or_default();
+        if !trust.keys_for(&name).contains(k) {
+            let prefixes: Vec<&str> = trust.bound.iter().filter(|(b, _)| b == k).map(|(_, p)| p.as_str()).collect();
+            untrusted(
+                &format!("package {name:?} is signed by a key trusted only for names beginning with {}", prefixes.join(" or ")),
+                &mut warnings,
+            )?;
+        }
+    }
+    Ok((files, warnings))
+}
+
+/// Unpack a package without looking at its signature: regular files only, within
+/// [`MAX_UNPACKED_BYTES`], every file listed in SHA256SUMS with its checksum.
+fn unpack(pkg: &[u8]) -> Result<Files> {
     let mut files = BTreeMap::new();
     // unpacked, a package may not grow beyond this (a small archive can unpack to anything)
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(pkg).take(MAX_UNPACKED_BYTES + 1));
@@ -848,19 +992,7 @@ pub fn verify_with(pkg: &[u8], sig_hex: Option<&str>, trust: &Trust) -> Result<(
     if listed + 1 != files.len() {
         bail!("package contains files not listed in SHA256SUMS");
     }
-    if let Some(k) = &key
-        && !trust.keys.contains(k)
-    {
-        let name = package_name(&files).unwrap_or_default();
-        if !trust.keys_for(&name).contains(k) {
-            let prefixes: Vec<&str> = trust.bound.iter().filter(|(b, _)| b == k).map(|(_, p)| p.as_str()).collect();
-            untrusted(
-                &format!("package {name:?} is signed by a key trusted only for names beginning with {}", prefixes.join(" or ")),
-                &mut warnings,
-            )?;
-        }
-    }
-    Ok((files, warnings))
+    Ok(files)
 }
 
 /// The name of a module package (`module.json`) or worker package (`worker.json`); none for a
@@ -1054,6 +1186,40 @@ pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path
     }
 }
 
+/// The checks of a module package that need neither the database nor the other modules, made
+/// by an installation before anything is written and by [`check_modules`]: its part
+/// (`module.json`) holds exactly one module, never base; its drone forms fit; it needs no later
+/// kernel; its browser files lie only in the module's own places. Returns the module's name and
+/// part.
+pub fn package_part(files: &Files) -> Result<(String, Catalog)> {
+    let part: Catalog = serde_json::from_slice(files.get("module.json").context("package without module.json")?)?;
+    let module = part.modules.first().context("module.json without module")?.name.clone();
+    // guardian profiles come only from base: refused before anything is written
+    if module == "base" || part.modules.len() != 1 {
+        bail!("module.bad_part: a package holds exactly one module, and never the module base (it comes only with the kernel)");
+    }
+    // the drone forms the package brings, checked before anything is written
+    check_package_drones(&part, files)?;
+    // a package for a later kernel is refused before anything is written
+    if let Some((min, why)) = kernel_refused(&part) {
+        if why == KERNEL_TOO_OLD {
+            bail!(
+                "{KERNEL_TOO_OLD}: the module {module} needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel first"
+            );
+        }
+        bail!("module.bad_part: the module {module} names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH");
+    }
+    // browser code only in the module's own places: a package must not replace another module's
+    // template or code (served publicly under /v1/ui/modules/)
+    for name in files.keys().filter(|n| n.starts_with("ui/")) {
+        let own = *name == format!("ui/{module}.html") || name.starts_with(&format!("ui/{module}/"));
+        if !own || name.split('/').any(|c| c.is_empty() || c == "." || c == ".." || c.starts_with('.')) {
+            bail!("ui file {name} is outside the module's own places (ui/{module}.html, ui/{module}/...)");
+        }
+    }
+    Ok((module, part))
+}
+
 async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<Installed> {
     let pkg = std::fs::read(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
     let sig_path = PathBuf::from(format!("{}.sig", pkg_path.display()));
@@ -1065,23 +1231,7 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     // the modules directory is written by one install or bundle copy at a time
     let _lock = lock_modules_dir(dir)?;
-    let part: Catalog = serde_json::from_slice(files.get("module.json").context("package without module.json")?)?;
-    let module = part.modules.first().context("module.json without module")?.name.clone();
-    // guardian profiles come only from base: refused before anything is written
-    if module == "base" || part.modules.len() != 1 {
-        bail!("module.bad_part: a package holds exactly one module, and never the module base (it comes only with the kernel)");
-    }
-    // the drone forms the package brings, checked before anything is written
-    check_package_drones(&part, &files)?;
-    // a package for a later kernel is refused before anything is written
-    if let Some((min, why)) = kernel_refused(&part) {
-        if why == KERNEL_TOO_OLD {
-            bail!(
-                "{KERNEL_TOO_OLD}: the module {module} needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel first"
-            );
-        }
-        bail!("module.bad_part: the module {module} names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH");
-    }
+    let (module, part) = package_part(&files)?;
     let mut cat = merged_catalog(base, Some(dir))?;
     if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(&part, &[&cat]) {
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
@@ -1199,14 +1349,6 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         staged.push((tmp, dir.join(&name), name));
         Ok(())
     };
-    // browser code only in the module's own places: a package must not replace another module's
-    // template or code (served publicly under /v1/ui/modules/)
-    for name in files.keys().filter(|n| n.starts_with("ui/")) {
-        let own = *name == format!("ui/{module}.html") || name.starts_with(&format!("ui/{module}/"));
-        if !own || name.split('/').any(|c| c.is_empty() || c == "." || c == ".." || c.starts_with('.')) {
-            bail!("ui file {name} is outside the module's own places (ui/{module}.html, ui/{module}/...)");
-        }
-    }
     let staged_ok = (|| -> Result<()> {
         stage(format!("{module}.json"), &serde_json::to_vec_pretty(&part)?)?;
         // the package and its signature stay beside the module: checked again at every start
@@ -1731,6 +1873,246 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One module of a model `module check` loaded, and where its part came from: `kernel` (the base
+/// catalog), `bundled` (the image's bundled modules) or the file named on the command line.
+#[derive(Debug, serde::Serialize)]
+pub struct CheckedModule {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub from: String,
+    /// `checked` (compiled and linked), `none` (no operations, so no code to load) or `not checked`
+    /// (only its catalog part was given).
+    pub code: &'static str,
+}
+
+/// An error `module check` found, as the kernel would report it at its start.
+#[derive(Debug, serde::Serialize)]
+pub struct CheckIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    pub error_id: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CheckIssue {
+    fn from_base(module: Option<String>, e: i3cm_core::BaseError) -> CheckIssue {
+        let module = module.or_else(|| e.params.get("module").and_then(|v| v.as_str()).map(str::to_string));
+        let description = match e.hint.as_deref().or_else(|| i3cm_core::hints::hint_for(&e.error_id)) {
+            Some(h) => format!("{}; {h}", e.description),
+            None => e.description,
+        };
+        CheckIssue { module, error_id: e.error_id, description, params: e.params }
+    }
+
+    /// A refusal of the file `file` written as `<error id>: <text>` (as installations report them).
+    fn from_text(file: &str, module: Option<String>, fallback_id: &str, text: String) -> CheckIssue {
+        let id = text
+            .split_once(": ")
+            .map(|(id, _)| id)
+            .filter(|id| id.contains('.') && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'));
+        let (error_id, description) = match id {
+            Some(id) => (id.to_string(), text[id.len() + 2..].to_string()),
+            None => (fallback_id.to_string(), text),
+        };
+        let mut params = serde_json::Map::new();
+        if !file.is_empty() {
+            params.insert("file".into(), file.into());
+        }
+        CheckIssue { module, error_id, description, params }
+    }
+}
+
+/// What `module check` found: `ok` when the kernel would load every module with its code.
+#[derive(Debug, serde::Serialize)]
+pub struct CheckReport {
+    pub ok: bool,
+    pub kernel: &'static str,
+    pub modules: Vec<CheckedModule>,
+    pub errors: Vec<CheckIssue>,
+    /// What this check leaves out (it runs without a database).
+    pub not_checked: Vec<&'static str>,
+}
+
+/// What [`check_modules`] cannot check without a database or the instance's settings.
+pub const NOT_CHECKED: [&str; 3] = [
+    "signatures and trust: whether the instance trusts the key a package is signed with, and that it is the package installed (module_install)",
+    "the database: the schema changes of the start and of an installation (an attribute stored with another type, the supertypes of a type with objects)",
+    "the module sync per tenant at the start (activation, the modules' lifecycle hooks)",
+];
+
+/// A temporary modules directory, removed when dropped.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The checks the kernel makes on module packages at its start and at their installation, without
+/// a database: `files` are module packages (`<name>-<version>.tar.gz`, their signature is not
+/// looked at) or module parts (`<name>.json`, the module's part of a catalog as typecat writes it;
+/// its code is not checked). They join the base catalog `base` and the modules bundled in
+/// `bundled` (a package replaces a bundled module of its name) in a modules directory of their
+/// own, as an installation places them. Then, as at the start: each package's own checks
+/// ([`package_part`]), each part's checks and the merge with the base catalog
+/// ([`merged_catalog_checked`]; a module the start would leave out is an error here), the model
+/// ([`Model::new`]), the translations, and the code of every module with operations (compiled and
+/// linked against the kernel's interfaces, [`i3cm_wasm::check_code`]) together with the named
+/// filters hooks are bound to. An error in a file named or a base catalog that cannot be read is
+/// an error of the call; everything the kernel would refuse is in the report.
+pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> Result<CheckReport> {
+    let tmp = TempDir(std::env::temp_dir().join(format!("i3cm-module-check-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())));
+    std::fs::create_dir_all(&tmp.0).with_context(|| format!("cannot create {}", tmp.0.display()))?;
+    let dir = tmp.0.as_path();
+    let mut from: BTreeMap<String, String> = BTreeMap::new();
+    let mut parts_only: BTreeSet<String> = BTreeSet::new();
+    let mut errors: Vec<CheckIssue> = vec![];
+    if let Some(b) = bundled {
+        let entries = std::fs::read_dir(b).with_context(|| format!("cannot read the bundled modules in {}", b.display()))?;
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        for n in names {
+            for f in [format!("{n}.json"), format!("{n}.wasm")] {
+                if b.join(&f).exists() {
+                    std::fs::copy(b.join(&f), dir.join(&f)).with_context(|| format!("cannot copy {}", b.join(&f).display()))?;
+                }
+            }
+            from.insert(n, "bundled".into());
+        }
+    }
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    for f in files {
+        let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
+        let bytes = std::fs::read(f).with_context(|| format!("cannot read {}", f.display()))?;
+        let (name, part_bytes, wasm) = if label.ends_with(".tar.gz") || label.ends_with(".tgz") {
+            let files = match unpack(&bytes) {
+                Ok(x) => x,
+                Err(e) => {
+                    errors.push(CheckIssue::from_text(&label, None, "package.unreadable", format!("{e:#}")));
+                    continue;
+                }
+            };
+            let (name, part) = match package_part(&files) {
+                Ok(x) => x,
+                Err(e) => {
+                    // the module's name, if its part names one
+                    let module = files
+                        .get("module.json")
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                        .and_then(|v| v["modules"][0]["name"].as_str().map(str::to_string));
+                    errors.push(CheckIssue::from_text(&label, module, "package.refused", format!("{e:#}")));
+                    continue;
+                }
+            };
+            // as an installation writes it
+            (name, serde_json::to_vec_pretty(&part)?, files.get("module.wasm").cloned())
+        } else if label.ends_with(".json") {
+            let part: Catalog = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(CheckIssue::from_text(&label, None, "module.bad_part", format!("{} is no module part: {e}", f.display())));
+                    continue;
+                }
+            };
+            let [m] = part.modules.as_slice() else {
+                errors.push(CheckIssue::from_text(
+                    &label,
+                    None,
+                    "module.bad_part",
+                    format!("{} must hold exactly one module, it holds {}", f.display(), part.modules.len()),
+                ));
+                continue;
+            };
+            parts_only.insert(m.name.clone());
+            (m.name.clone(), bytes, None)
+        } else {
+            bail!("{}: expected a module package (.tar.gz) or a module part (.json)", f.display());
+        };
+        if name == "base" || name.is_empty() || name.contains(['/', '\\', '.']) {
+            errors.push(CheckIssue::from_text(&label, None, "module.bad_part", format!("no module may be named {name:?} here")));
+            continue;
+        }
+        if !named.insert(name.clone()) {
+            bail!("the module {name} is named twice");
+        }
+        std::fs::write(dir.join(format!("{name}.json")), &part_bytes)?;
+        let code = dir.join(format!("{name}.wasm"));
+        match wasm {
+            Some(w) => std::fs::write(&code, w)?,
+            None if code.exists() => std::fs::remove_file(&code)?,
+            None => {}
+        }
+        from.insert(name, label);
+    }
+    // as the start loads them (`load_model_checked`), but every module left out is an error
+    let mut model = None;
+    match merged_catalog_checked(base, Some(dir), &|_, _, _| Verdict::Load) {
+        // a base catalog that cannot be read, a damaged part, a mandatory module left out
+        Err(e) => errors.push(CheckIssue::from_text("", None, "catalog.check_failed", format!("{e:#}"))),
+        Ok(merged) => {
+            for n in merged.not_loaded {
+                errors.push(CheckIssue { module: Some(n.name), error_id: n.error_id, description: n.hint, params: Default::default() });
+            }
+            match Model::new(merged.catalog) {
+                Ok(m) => model = Some(m),
+                Err(e) => errors.push(CheckIssue::from_base(None, e)),
+            }
+        }
+    }
+    let mut modules = vec![];
+    if let Some(m) = &model {
+        if let Err(e) = i3cm_core::i18n::I18n::new(m) {
+            errors.push(CheckIssue::from_base(None, e));
+        }
+        for e in i3cm_wasm::check_code(m, dir, &parts_only) {
+            errors.push(CheckIssue::from_base(None, e));
+        }
+        // the start loads such a module, but no tenant can activate it (`module.requires_inactive`)
+        let loaded: BTreeSet<&str> = m.catalog.modules.iter().map(|d| d.name.as_str()).collect();
+        for d in &m.catalog.modules {
+            for r in d.requires.iter().filter(|r| !loaded.contains(r.as_str())) {
+                errors.push(CheckIssue {
+                    module: Some(d.name.clone()),
+                    error_id: "module.requires_missing".into(),
+                    description: format!(
+                        "requires the module {r}, which is not among the modules checked; no tenant could activate {}; give the package of {r} as well",
+                        d.name
+                    ),
+                    params: Default::default(),
+                });
+            }
+        }
+        for d in &m.catalog.modules {
+            modules.push(CheckedModule {
+                name: d.name.clone(),
+                version: d.version.clone(),
+                from: from.get(&d.name).cloned().unwrap_or_else(|| "kernel".into()),
+                code: if d.operations.is_empty() {
+                    "none"
+                } else if parts_only.contains(&d.name) {
+                    "not checked"
+                } else {
+                    "checked"
+                },
+            });
+        }
+    }
+    // the temporary directory is gone once this returns: name the place instead
+    let shown = dir.display().to_string();
+    for e in &mut errors {
+        e.description = e.description.replace(&shown, "<modules dir>");
+    }
+    Ok(CheckReport { ok: errors.is_empty(), kernel: KERNEL_VERSION, modules, errors, not_checked: NOT_CHECKED.to_vec() })
 }
 
 #[cfg(test)]

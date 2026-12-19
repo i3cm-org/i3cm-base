@@ -366,29 +366,91 @@ fn err(e: BaseError) -> String {
     v.to_string()
 }
 
+/// The engine and linker module code runs on: every WIT version the kernel keeps (the current
+/// one and the compatible earlier ones) and WASI.
+fn engine_and_linker() -> IResult<(Engine, Linker<HostState>)> {
+    let mut cfg = Config::new();
+    cfg.epoch_interruption(true);
+    let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
+    let mut linker: Linker<HostState> = Linker::new(&engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
+    Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
+    v11::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.11): {e}")))?;
+    v10::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.10): {e}")))?;
+    v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
+    v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
+    v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
+    v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
+        .map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
+    Ok((engine, linker))
+}
+
+fn code_missing(e: std::io::Error, module: &str, path: &Path) -> BaseError {
+    BaseError::internal(format!("module code missing: {e}")).with("module", module.to_string()).with("path", path.display().to_string())
+}
+
+fn code_invalid(e: impl std::fmt::Display, module: &str) -> BaseError {
+    BaseError::internal(format!("module code invalid: {e}")).with("module", module.to_string())
+}
+
+/// Link a compiled component against the kernel's interfaces: its imports must be ones the
+/// kernel offers and its exports those of a module.
+fn link(linker: &Linker<HostState>, comp: &wasmtime::component::Component, module: &str) -> IResult<ModulePre<HostState>> {
+    linker
+        .instantiate_pre(comp)
+        .and_then(ModulePre::new)
+        .map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", module.to_string()))
+}
+
+/// The checks [`Runtime::new`] makes on module code, without a database: for every module of
+/// `model` that declares operations, `<dir>/<module>.wasm` must exist, compile and link against
+/// the kernel's interfaces; the named filters that hooks are bound to must resolve. Modules in
+/// `skip` are left out of the code check (their code is not at hand, only their catalog part).
+/// Returns every error found, none when all passed.
+pub fn check_code(model: &Model, dir: &Path, skip: &BTreeSet<String>) -> Vec<BaseError> {
+    let (engine, linker) = match engine_and_linker() {
+        Ok(x) => x,
+        Err(e) => return vec![e],
+    };
+    let mut out = vec![];
+    for m in &model.catalog.modules {
+        if m.operations.is_empty() || skip.contains(&m.name) {
+            continue;
+        }
+        let path = dir.join(format!("{}.wasm", m.name));
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                out.push(code_missing(e, &m.name, &path));
+                continue;
+            }
+        };
+        match wasmtime::component::Component::new(&engine, &bytes) {
+            Ok(comp) => {
+                if let Err(e) = link(&linker, &comp, &m.name) {
+                    out.push(e);
+                }
+            }
+            Err(e) => out.push(code_invalid(e, &m.name)),
+        }
+    }
+    if let Err(e) = bound_filters(model) {
+        out.push(e);
+    }
+    out
+}
+
 impl Runtime {
     /// Load `<dir>/<module>.wasm` for every module of the catalog that declares operations, and
     /// the workers in `<dir>/workers`, their signatures checked against `trust`.
     pub fn new(store: Store, dir: &Path, trust: &worker::WorkerTrust) -> IResult<Runtime> {
-        let mut cfg = Config::new();
-        cfg.epoch_interruption(true);
-        let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
-        let mut linker: Linker<HostState> = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
-        Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker: {e}")))?;
-        v11::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.11): {e}")))?;
-        v10::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.10): {e}")))?;
-        v09::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.9): {e}")))?;
-        v08::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.8): {e}")))?;
-        v07::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.7): {e}")))?;
-        v06::Module::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| BaseError::internal(format!("linker (0.6): {e}")))?;
+        let (engine, linker) = engine_and_linker()?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
         // precompiled module code (`<dir>/.cache`), kept under the instance's HMAC key and named
@@ -402,11 +464,7 @@ impl Runtime {
                 continue;
             }
             let path = dir.join(format!("{}.wasm", m.name));
-            let bytes = std::fs::read(&path).map_err(|e| {
-                BaseError::internal(format!("module code missing: {e}"))
-                    .with("module", m.name.clone())
-                    .with("path", path.display().to_string())
-            })?;
+            let bytes = std::fs::read(&path).map_err(|e| code_missing(e, &m.name, &path))?;
             // the code checked at the start (kept package or image bundle): the bytes compiled
             // are those read here, and they must be the checked ones
             let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
@@ -421,16 +479,11 @@ impl Runtime {
             // compiled once per code, wasmtime and kernel version; later starts take the
             // precompiled code (a damaged or foreign file is compiled again, never a start error)
             let started = std::time::Instant::now();
-            let (comp, fresh) = code_cache
-                .component(&got, &bytes)
-                .map_err(|e| BaseError::internal(format!("module code invalid: {e}")).with("module", m.name.clone()))?;
+            let (comp, fresh) = code_cache.component(&got, &bytes).map_err(|e| code_invalid(e, &m.name))?;
             tracing::info!(module = %m.name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "module loaded");
             compiled += u64::from(fresh);
             keep.insert(code_cache.file_name(&got));
-            let pre = linker
-                .instantiate_pre(&comp)
-                .and_then(ModulePre::new)
-                .map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", m.name.clone()))?;
+            let pre = link(&linker, &comp, &m.name)?;
             pres.insert(m.name.clone(), pre);
         }
         code_cache.prune(&keep);

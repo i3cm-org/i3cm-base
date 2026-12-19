@@ -551,7 +551,12 @@ Checks that became stricter (a module that passed before may be refused on insta
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
 `GET /v1/modules` with `"loaded": false` and `loadError` (`error_id`, `hint`); the other modules load
-and work. The module's activations and data stay; they are in force again once it loads.
+and work. The module's activations and data stay; they are in force again once it loads. This
+includes a module part that fails the kernel's catalog check together with the base and the other
+modules (for example `path.ambiguous` for the end of a link hook): its `loadError` carries the
+check's error id, and its hint the details. Such a package is refused when installed; this covers
+parts already in the modules directory. A mandatory module of the image, or the base, failing the
+catalog check still stops the start.
 
 **Module packages are kept and checked at every start.** The installer keeps the package and its
 signature beside the module (`<modules dir>/.packages/<module>.tar.gz` and `.sig`). At every start the
@@ -973,3 +978,10 @@ else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
   the placements written by placement rules and by parts following their wholes since the start
   (`placementMovements`).
 * `i3cm-server catalog check [catalog.json]` — checks a catalog with the server's checker, no database.
+* `i3cm-server module check <package>...` — checks module packages as this kernel loads them at
+  its start: the image's catalog and bundled modules, the packages' parts, the model and the
+  modules' code. Needs no database. Run it with the image of a new release before an upgrade, on
+  the packages of the modules you installed (`.packages/<module>.tar.gz` in the modules directory),
+  leaving out modules the new image bundles:
+  `docker run --rm --network none -v <modules volume>:/m:ro ghcr.io/i3cm-org/i3cm-kernel:v<new> module check /m/.packages/<module>.tar.gz ...`.
+  See [modules.md](../developer/modules.md#checking-a-package-as-the-kernel-loads-it).

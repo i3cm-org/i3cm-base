@@ -2,8 +2,8 @@
 // typecat: reads i3cm type definitions (TypeScript) and writes catalog.json.
 // Usage: typecat <typesDir> [--module <repo>]... [--out catalog.json] [--ui-out <dir>]
 //        typecat check <typesDir> [--module <repo>]... [--server <i3cm-server>]   all issues with positions as JSON (exit 1 on an error);
-//          also runs the server's own catalog check (`i3cm-server catalog check`, binary from --server, I3CM_SERVER or PATH;
-//          `--server none` leaves it out)
+//          also runs the server's own checks (`i3cm-server module check` on the parts of the modules given with --module,
+//          else `i3cm-server catalog check`; binary from --server, I3CM_SERVER or PATH; `--server none` leaves it out)
 //   --module (repeatable) or I3CM_MODULES (colon-separated): module repos outside the kernel, laid out
 //   as <repo>/i3cm/module.ts, i3cm/types/, i3cm/aspects/, i3cm/i18n/, i3cm/ui/. Their sources import
 //   the kernel through "@i3cm/lib" and "@i3cm/base".
@@ -675,6 +675,11 @@ export function buildCatalog(typesDir, opts = {}) {
   const catalog = { format: FORMAT, modules, types, references, textTypes };
   Object.defineProperty(catalog, "uiDirs", { value: uiDirs, enumerable: false });
   Object.defineProperty(catalog, "positions", { value: positions, enumerable: false });
+  // the modules of the run that come from outside the kernel's types (--module): the server's
+  // module check takes them as parts on top of the kernel's catalog
+  const external = extRoots.map((r) => path.join(r, "module.ts")).filter((f) => fs.existsSync(f))
+    .map((f) => /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(f, "utf8"))?.[1]).filter((n) => n && modules.some((m) => m.name === n));
+  Object.defineProperty(catalog, "external", { value: external, enumerable: false });
   return catalog;
 }
 
@@ -1458,26 +1463,77 @@ function valueType(tn, type, attr) {
   throw new CatError("typecat.unknown_value_type", "unknown value type", { type, attribute: attr, text: tn.getText() });
 }
 
-/** Check a catalog with the server's own checker (`i3cm-server catalog check`), so typecat and
- *  the server agree: `server` is the binary (`--server`, `I3CM_SERVER`, else `i3cm-server` on the
- *  PATH). Without a server binary the check is skipped with a warning. */
+/** The catalog split into the kernel's part and one part per module named in `names` (as a
+ *  package's module.json holds it). */
+export function splitCatalog(catalog, names) {
+  const own = (n, x) => x.split(":")[0] === n;
+  const theirs = (x) => names.some((n) => own(n, x));
+  const parts = names.map((n) => ({
+    format: catalog.format,
+    modules: catalog.modules.filter((m) => m.name === n),
+    types: catalog.types.filter((t) => own(n, t.name)),
+    references: catalog.references.filter((r) => own(n, r.name)),
+    textTypes: catalog.textTypes.filter((t) => own(n, t.name)),
+  }));
+  const base = {
+    ...catalog,
+    modules: catalog.modules.filter((m) => !names.includes(m.name)),
+    types: catalog.types.filter((t) => !theirs(t.name)),
+    references: catalog.references.filter((r) => !theirs(r.name)),
+    textTypes: catalog.textTypes.filter((t) => !theirs(t.name)),
+  };
+  return { base, parts };
+}
+
+/** Check a catalog with the server's own checks, so typecat and the server agree: `server` is
+ *  the binary (`--server`, `I3CM_SERVER`, else `i3cm-server` on the PATH). With the modules from
+ *  outside the kernel's types known (`catalog.external`), it runs `i3cm-server module check` on
+ *  their parts: the checks of the start on each part, the merge with the kernel's catalog and the
+ *  model (not the modules' code, which a part does not carry). A server without that command, or
+ *  a catalog without such modules, gets `i3cm-server catalog check` on the whole catalog (the
+ *  model only). Without a server binary the check is skipped with a warning. */
 export function serverCheck(catalog, server) {
   // `none`: the caller checks with the server's checker itself (the server's studio)
   if (server === "none") return [];
   const bin = server ?? "i3cm-server";
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-"));
-  const file = path.join(tmp, "catalog.json");
+  const skipped = () => [{ severity: "warning", source: "typecat", error_id: "typecat.server_check_skipped",
+    description: "the server's catalog check did not run (set --server or I3CM_SERVER to the i3cm-server binary)", params: { server: bin } }];
+  const parse = (out) => {
+    const text = (out ?? "").trim();
+    try { return JSON.parse(text); } catch { /* the last line, after anything else printed */ }
+    try { return JSON.parse(text.split("\n").pop()); } catch { return null; }
+  };
   try {
-    fs.writeFileSync(file, JSON.stringify(catalog));
-    const r = spawnSync(bin, ["catalog", "check", file], { encoding: "utf8", timeout: 60000 });
-    if (r.error) {
-      return [{ severity: "warning", source: "typecat", error_id: "typecat.server_check_skipped",
-        description: "the server's catalog check did not run (set --server or I3CM_SERVER to the i3cm-server binary)", params: { server: bin } }];
+    let r = null, res = null;
+    const names = catalog.external ?? [];
+    if (names.length) {
+      const { base, parts } = splitCatalog(catalog, names);
+      const baseFile = path.join(tmp, "kernel-catalog.json");
+      fs.writeFileSync(baseFile, JSON.stringify(base));
+      const files = parts.map((p) => {
+        const f = path.join(tmp, `${p.modules[0].name}.json`);
+        fs.writeFileSync(f, JSON.stringify(p));
+        return f;
+      });
+      r = spawnSync(bin, ["--catalog", baseFile, "module", "check", "--no-bundled", ...files], { encoding: "utf8", timeout: 120000 });
+      if (r.error) return skipped();
+      res = parse(r.stdout);
+      // a server before `module check` refuses the subcommand; any other failure is reported
+      if (!res && r.status === 2 && /unrecognized subcommand|unexpected argument/.test(r.stderr ?? "")) r = null;
     }
-    let res = null;
-    try { res = JSON.parse((r.stdout ?? "").trim().split("\n").pop()); } catch { res = null; }
+    if (!r) {
+      const file = path.join(tmp, "catalog.json");
+      fs.writeFileSync(file, JSON.stringify(catalog));
+      r = spawnSync(bin, ["catalog", "check", file], { encoding: "utf8", timeout: 60000 });
+      if (r.error) return skipped();
+      res = parse(r.stdout);
+    }
     if (res?.ok) return [];
-    if (res && res.ok === false)
+    if (res && Array.isArray(res.errors) && res.errors.length)
+      return res.errors.map((e) => ({ severity: "error", source: "server", error_id: e.error_id, description: e.description,
+        params: { ...(e.params ?? {}), ...(e.module ? { module: e.module } : {}) } }));
+    if (res && res.ok === false && res.error_id)
       return [{ severity: "error", source: "server", error_id: res.error_id, description: res.description, params: res.params ?? {} }];
     return [{ severity: "error", source: "server", error_id: "typecat.server_check_failed", description: "the server's catalog check gave no result", params: { status: String(r.status), stderr: (r.stderr ?? "").slice(0, 500) } }];
   } finally {
