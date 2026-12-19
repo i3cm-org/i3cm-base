@@ -419,7 +419,8 @@ fn catalog_failure(e: &i3cm_core::BaseError) -> String {
 /// Add the kept `parts` to `cat` and run the kernel's catalog check ([`Model::new`]) on the
 /// whole. When it fails, the parts are added one by one instead, each after the kept parts it
 /// requires, and a part with which the check fails is left out (with the check's error id) together
-/// with the modules that require it; the others load. When the base alone fails the check, the
+/// with the modules that require it; the others load (a part left out gets another chance once
+/// the rest is in, for a part it uses without requiring it). When the base alone fails the check, the
 /// whole catalog is returned unchecked, so that the caller reports the failure as before. A
 /// mandatory module left out this way stops the start. Returns the checked model, if any.
 fn check_combined(
@@ -445,12 +446,13 @@ fn check_combined(
     };
     let first_out = out.len();
     let mut done = vec![false; parts.len()];
+    let mut aside: Vec<usize> = vec![];
     let requires = |i: usize| parts[i].2.modules.iter().flat_map(|m| m.requires.iter()).cloned().collect::<Vec<String>>();
     loop {
         // the next kept part whose required parts were all taken in (in a cycle: the first one left)
         let waiting = |r: &String| parts.iter().enumerate().any(|(j, p)| keep[j] && !done[j] && &stem(&p.0) == r);
         let open: Vec<usize> = (0..parts.len()).filter(|&i| keep[i] && !done[i]).collect();
-        let Some(&i) = open.iter().find(|&&i| !requires(i).iter().any(|r| waiting(r))).or(open.first()) else {
+        let Some(&i) = open.iter().find(|&&i| !requires(i).iter().any(&waiting)).or(open.first()) else {
             break;
         };
         done[i] = true;
@@ -458,6 +460,7 @@ fn check_combined(
         let gone: BTreeSet<String> = out.iter().map(|n| n.name.clone()).filter(|n| !cat.modules.iter().any(|m| &m.name == n)).collect();
         if let Some(r) = requires(i).into_iter().find(|r| gone.contains(r)) {
             keep[i] = false;
+            aside.push(i);
             let cause = out.iter().find(|n| n.name == r).map(|n| n.error_id.clone()).unwrap_or_default();
             out.push(NotLoaded { name, error_id: cause, hint: format!("requires the module {r}, which was not loaded"), fetch: false });
             continue;
@@ -471,16 +474,48 @@ fn check_combined(
             }
             Err(e) => {
                 keep[i] = false;
-                let hint = e.hint.clone().or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string)).unwrap_or_default();
+                aside.push(i);
+                let hint = e
+                    .hint
+                    .clone()
+                    .or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string))
+                    .map(|h| format!("{h}; "))
+                    .unwrap_or_default();
                 out.push(NotLoaded {
                     name,
                     error_id: e.error_id.clone(),
                     hint: format!(
-                        "the module's catalog part fails the catalog check together with the base and the other modules ({}); {hint}; install a version of the module that passes it",
+                        "the module's catalog part fails the catalog check together with the base and the other modules ({}); {hint}install a version of the module that passes it",
                         catalog_failure(&e)
                     ),
                     fetch: false,
                 });
+            }
+        }
+    }
+    // a part judged before a part it uses without requiring it gets another chance against all
+    // that was taken in, and so do the parts that require it
+    let mut again = true;
+    while again {
+        again = false;
+        for &i in &aside {
+            if keep[i] {
+                continue;
+            }
+            let name = stem(&parts[i].0);
+            let gone: BTreeSet<String> =
+                out.iter().map(|n| n.name.clone()).filter(|n| n != &name && !cat.modules.iter().any(|m| &m.name == n)).collect();
+            if requires(i).iter().any(|r| gone.contains(r)) {
+                continue;
+            }
+            let mut next = cat.clone();
+            add_part(&mut next, parts[i].2.clone());
+            if let Ok(m) = Model::new(next.clone()) {
+                *cat = next;
+                model = m;
+                keep[i] = true;
+                out.retain(|n| n.name != name);
+                again = true;
             }
         }
     }

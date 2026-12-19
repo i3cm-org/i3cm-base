@@ -8167,7 +8167,7 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     let mut mandatory = amb.clone();
     mandatory["modules"][0]["mandatory"] = json!(true);
     std::fs::write(dir.join("amb.json"), serde_json::to_vec(&mandatory).unwrap()).unwrap();
-    let e = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load).err().expect("a mandatory module stops the start");
+    let Err(e) = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load) else { panic!("a mandatory module stops the start") };
     assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
     let _ = std::fs::remove_dir_all(&dir);
 }
