@@ -6,6 +6,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## 0.12.8 (unreleased)
 
+- **Modules: a part failing the catalog check no longer stops the start:** a module part in the
+  modules directory that fails the kernel's catalog check together with the base and the other
+  modules (for example `path.ambiguous` for the end of a link hook) is left out, with the modules
+  that require it, and listed in `GET /v1/modules` with `"loaded": false` and `loadError`; the
+  server starts with the rest, and `upgrade-012 --check` reads the same model. A mandatory module
+  or the base failing the check still stops the start.
 - **Bundled tasks 0.6.0 from its signed package.** The image bundles tasks 0.6.0 from its release
   package (`deploy/modules.lock.json`) instead of the copy of tasks 0.2 kept in `deploy/modules`,
   which is removed; its code is built against `i3cm:module@0.7.0`, which the kernel keeps for
