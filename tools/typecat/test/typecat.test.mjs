@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildCatalog, copyUi, checkUi, checkSelfService, serverCheck } from "../typecat.mjs";
+import { buildCatalog, copyUi, checkUi, checkSelfService, serverCheck, splitCatalog } from "../typecat.mjs";
 import { pack, packWit, foreignDependencies } from "../pack.mjs";
 import { spawnSync } from "node:child_process";
 import zlib from "node:zlib";
@@ -157,6 +157,9 @@ test("reads a module repo given from outside, with @i3cm aliases", () => {
   assert.ok(demo.i18n.en.includes("demo-Thing-name"));
   assert.equal(demo.aspects[0].name, "demo:things");
   assert.equal(demo.profiles[0].name, "demo:clerk");
+  // the modules from outside the kernel's types, for the server's module check
+  assert.deepEqual(cat.external, ["demo"]);
+  assert.deepEqual(buildCatalog(typesDir).external, []);
   // the i3cm directory itself works as well
   assert.ok(buildCatalog(typesDir, { modules: [path.join(demoRepo, "i3cm")] }).types.some((t) => t.name === "demo:Thing"));
 });
@@ -421,6 +424,35 @@ test("check mode runs the server's catalog check and reports its errors", () => 
   assert.deepEqual(issues.map((i) => [i.severity, i.source, i.error_id]), [["error", "server", "profile.foreign_room"]]);
   const skipped = serverCheck({ modules: [] }, path.join(dir, "no-such-server"));
   assert.deepEqual(skipped.map((i) => [i.severity, i.error_id]), [["warning", "typecat.server_check_skipped"]]);
+});
+
+test("check mode runs the server's module check on the parts of the modules given", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-srv-"));
+  const script = (body) => {
+    const p = path.join(dir, `srv-${Math.random().toString(36).slice(2)}.sh`);
+    fs.writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return p;
+  };
+  const cat = { format: 1, modules: [{ name: "base" }, { name: "m", requires: [] }], types: [{ name: "base:Room" }, { name: "m:A" }],
+    references: [{ name: "m:r" }], textTypes: [] };
+  Object.defineProperty(cat, "external", { value: ["m"], enumerable: false });
+  // the parts: the kernel's catalog without the module, the module's part on its own
+  const { base, parts } = splitCatalog(cat, ["m"]);
+  assert.deepEqual(base.modules.map((m) => m.name), ["base"]);
+  assert.deepEqual(base.types.map((t) => t.name), ["base:Room"]);
+  assert.deepEqual(parts.map((p) => [p.modules[0].name, p.types.map((t) => t.name), p.references.map((r) => r.name)]), [["m", ["m:A"], ["m:r"]]]);
+  // the call: --catalog <kernel part> module check --no-bundled <m.json>; its errors become issues
+  const args = path.join(dir, "args");
+  const report = JSON.stringify({ ok: false, errors: [{ module: "m", error_id: "module.kernel_too_old", description: "x" }] });
+  const issues = serverCheck(cat, script(`echo "$@" > ${args}\ncat <<'EOF'\n${report}\nEOF\nexit 1`));
+  assert.deepEqual(issues.map((i) => [i.source, i.error_id, i.params.module]), [["server", "module.kernel_too_old", "m"]]);
+  assert.match(fs.readFileSync(args, "utf8"), /^--catalog \S+kernel-catalog\.json module check --no-bundled \S+\/m\.json$/m);
+  // a server without `module check` (exit 2, no report): the whole catalog's check
+  const old = script(`if [ "$3" = module ]; then echo "error: unrecognized subcommand" >&2; exit 2; fi\necho '{"ok": false, "error_id": "aspect.unknown_name", "description": "y"}'\nexit 1`);
+  assert.deepEqual(serverCheck(cat, old).map((i) => i.error_id), ["aspect.unknown_name"]);
+  // any other failure without a report is no reason to fall back to the weaker check
+  const broken = script(`if [ "$3" = module ]; then echo "cannot read x" >&2; exit 2; fi\necho '{"ok": true}'`);
+  assert.deepEqual(serverCheck(cat, broken).map((i) => i.error_id), ["typecat.server_check_failed"]);
 });
 
 // ---- browser code of modules (i3cm/ui/**/*.ts) ----
