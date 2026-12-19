@@ -1082,8 +1082,9 @@ fn task_views_mine_overdue_and_deadlines() {
 #[test]
 fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
     rt().block_on(async {
-        // the kernel catalog plus the modules kept in deploy/modules (tasks, office), as the image
-        // starts (the published packages of deploy/modules.lock.json come with the image build)
+        // the kernel catalog plus the modules kept in deploy/modules (office), as the image starts
+        // (the published packages of deploy/modules.lock.json, the mandatory ones among them, come
+        // with the image build; tests/bundle.rs checks them)
         let kernel = root().join("target/kernel-catalog.json");
         let st = Command::new("node")
             .arg(root().join("tools/typecat/typecat.mjs"))
@@ -1099,8 +1100,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         let store = Store::connect(&db_named("image_test"), model, 8).await.unwrap();
         let init = store.init_tenant(&format!("mand-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
-        // tasks is active without activation; the optional fibu example and the bundled
-        // but optional office module are not
+        // the optional fibu example and the bundled but optional office module are not active
         assert_eq!(ctx.inactive.iter().cloned().collect::<Vec<_>>(), vec!["fibu".to_string(), "office".to_string()]);
         // a development tenant has the same modules active, and those mandatory in development
         // tenants besides (the image brings none yet)
@@ -1119,54 +1119,7 @@ fn mandatory_modules_of_the_image_are_active_in_new_tenants() {
         expected.sort();
         assert_eq!(dctx.inactive.iter().cloned().collect::<Vec<_>>(), expected);
         assert_eq!(expected, vec!["fibu".to_string(), "office".to_string()]);
-        // the code of tasks comes with the image (deploy/modules/tasks.wasm)
-        let rt = i3cm_server::runtime(&store, &root().join("deploy/modules")).unwrap();
-        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let http = reqwest::Client::new();
-        let r = http
-            .post(format!("http://{addr}/v1/orders"))
-            .bearer_auth(&init.token)
-            .json(&json!({"ops": [
-                {"op": "create", "types": {"tasks:Task": {"subject": "first", "status": "open"}}}
-            ]}))
-            .send()
-            .await
-            .unwrap();
-        let code = r.status().as_u16();
-        let created: Value = r.json().await.unwrap();
-        assert_eq!(code, 200, "{created}");
-        // the operation of the bundled code runs in the new tenant
-        let task = created["created"].as_object().and_then(|m| m.values().next()).and_then(|v| v.as_str()).map(String::from);
-        let task = match task {
-            Some(t) => t,
-            None => {
-                let v: Value = http
-                    .get(format!("http://{addr}/v1/types/tasks:Task/objects"))
-                    .bearer_auth(&init.token)
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                v[0]["id"].as_str().unwrap().to_string()
-            }
-        };
-        let r = http
-            .post(format!("http://{addr}/v1/modules/tasks/ops/complete"))
-            .bearer_auth(&init.token)
-            .json(&json!({"id": task}))
-            .send()
-            .await
-            .unwrap();
-        let code = r.status().as_u16();
-        let v: Value = r.json().await.unwrap();
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(v["changed"], true, "{v}");
-        let mods: Value =
-            http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
-        let e = mods.as_array().unwrap().iter().find(|x| x["name"] == "tasks").unwrap();
-        assert_eq!((e["mandatory"].as_bool(), e["active"].as_bool()), (Some(true), Some(true)), "{e}");
+        assert!(store.model.catalog.modules.iter().all(|m| m.name != "tasks"), "tasks comes as a published package");
     });
 }
 
