@@ -34,6 +34,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Bundled dms 0.5.4.** The image bundles dms 0.5.4 instead of 0.5.3: `addParts` and
   `finishUnpack` at an archive without content answer `done: "no_content"` and end its unpacking
   work instead of failing again and again. No stock step is needed.
+- **UI image passes uploads to the kernel.** The nginx of the UI image now forwards `/upload/` (upload
+  sessions and their parts, streamed, up to 64 MiB a part) to the kernel. Before, agents and drones
+  that uploaded through the UI's address got 404 or 405 from nginx.
 
 ## 0.12.7 (2026-12-17)
 
