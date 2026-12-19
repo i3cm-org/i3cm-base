@@ -400,6 +400,65 @@ test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () =>
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", end: "up", op: "h" }]`)), (e) => e.id === "typecat.bad_hook", "end only on link hooks");
 });
 
+// The kernel resolves the end of a link hook by its bare name over the type and every type it can
+// share an object with (paths::step); typecat refuses what the kernel would refuse on load.
+test("the end of a link hook names one reference end over the type and the types it requires", () => {
+  const dir = (hooks) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "guard" }];\nexport const hooks = ${hooks};\n`,
+    "modules/m/t.ts": `import { ns, Ref, requires, imprintsOn } from "../../lib";
+@ns("m") export class Space { title!: string; }
+@ns("m") export class Host { title!: string; room?: Ref<Space, "hosts">; }
+@ns("m") @requires(Host) export class Facet { room?: Ref<Space, "facets">; desk?: Ref<Space, "desks">; }
+@ns("m") @imprintsOn(Host) export class Stamp { room?: Ref<Space, "stamps">; }
+@ns("m") export class Other { title!: string; room?: Ref<Space, "others">; }
+`,
+  });
+  const hook = (type, end, on = "link") => `[{ type: "${type}", on: "${on}", end: "${end}", phase: "before", op: "guard" }]`;
+  // facet and host both declare room: the kernel refuses the module on load
+  for (const [type, on] of [["m:Facet", "link"], ["m:Facet", "unlink"], ["m:Host", "link"], ["m:Stamp", "link"]])
+    assert.throws(() => buildCatalog(dir(hook(type, "room", on))), (e) => e.id === "path.ambiguous" && e.params.type === type && e.params.name === "room"
+      && e.params.module === "m" && e.params.op === "guard" && /rename the end/.test(e.hint) && /opposite end/.test(e.hint), `${type} ${on}`);
+  // unique ends: the facet's own, an unrelated type's, the opposite end at the target
+  for (const [type, end] of [["m:Facet", "desk"], ["m:Other", "room"], ["m:Space", "facets"]])
+    assert.ok(buildCatalog(dir(hook(type, end))), `${type}.${end}`);
+  assert.throws(() => buildCatalog(dir(hook("m:Facet", "nope"))), (e) => e.id === "path.unknown_step");
+  assert.throws(() => buildCatalog(dir(hook("m:Nope", "room"))), (e) => e.id === "hook.unknown_type");
+  assert.throws(() => buildCatalog(dir(`[{ type: "m:Nope", on: "update", op: "guard" }]`)), (e) => e.id === "hook.unknown_type");
+  // typecat check --server none (module CI) fails with the kernel's error id, at module.ts
+  const d = dir(hook("m:Facet", "room"));
+  const r = spawnSync(process.execPath, [path.join(here, "../typecat.mjs"), "check", d, "--server", "none"], { encoding: "utf8" });
+  assert.equal(r.status, 1, r.stderr);
+  const out = JSON.parse(r.stdout);
+  const issue = out.issues.find((i) => i.error_id === "path.ambiguous");
+  assert.ok(issue, JSON.stringify(out.issues));
+  assert.equal(issue.file, path.join(d, "modules/m/module.ts"));
+  assert.match(issue.hint, /rename the end/);
+  assert.equal(out.catalog, null);
+});
+
+test("resolveEnd counts the ends of supertypes, required, brought and imprinted types as the kernel does", async () => {
+  const { resolveEnd, checkSteps } = await import("../typecat.mjs");
+  const type = (name, more = {}) => ({ name, extends: null, attributes: [], requires: { mode: "any", types: [] }, imprintsOn: [], brings: [], ...more });
+  const ref = (name, holder, end, target, back) => ({ name, holder: { type: holder, end, min: 0, max: 1 }, target: { type: target, end: back, min: 0, max: null } });
+  const cat = {
+    modules: [],
+    types: [type("a:R"), type("a:Base"), type("b:Sub", { extends: "a:Base" }), type("a:Host"), type("a:Bag", { brings: ["a:Host"] }), type("a:Free")],
+    references: [ref("a:Base.owner", "a:Base", "owner", "a:R", "bases"), ref("b:Sub.owner", "b:Sub", "owner", "a:R", "subs"),
+      ref("a:Host.tag", "a:Host", "tag", "a:R", "hosts"), ref("a:Bag.tag", "a:Bag", "tag", "a:R", "bags"), ref("a:Free.tag", "a:Free", "tag", "a:R", "frees")],
+  };
+  assert.throws(() => resolveEnd(cat, "b:Sub", "owner"), (e) => e.id === "path.ambiguous");
+  assert.throws(() => resolveEnd(cat, "a:Base", "owner"), (e) => e.id === "path.ambiguous", "a subtype's end counts at the supertype too");
+  assert.throws(() => resolveEnd(cat, "a:Host", "tag"), (e) => e.id === "path.ambiguous", "brings");
+  assert.deepEqual(resolveEnd(cat, "a:Free", "tag"), { reference: "a:Free.tag", fromHolder: true, to: "a:R" });
+  assert.deepEqual(resolveEnd(cat, "a:R", "frees"), { reference: "a:Free.tag", fromHolder: false, to: "a:Free" });
+  assert.throws(() => resolveEnd(cat, "a:Free", "nope"), (e) => e.id === "path.unknown_step");
+  // a folder with a dropType steps over one reference end, as the kernel checks it
+  const folder = (path, dropType = "a:R") => ({ ...cat, modules: [{ name: "a", hooks: [], aspects: [{ name: "a:v", nodes: { "a:Free": { subNodes: [{ label: "f", path, folder: true, dropType }] } } }] }] });
+  assert.deepEqual(checkSteps(folder("tag")), []);
+  assert.deepEqual(checkSteps(folder("nope")).map((e) => e.id), ["aspect.bad_drop"]);
+  assert.deepEqual(checkSteps(folder("tag", "a:Nope")).map((e) => e.id), ["aspect.bad_drop"]);
+});
+
 test("@uniqueIn(\"room\", attr) on a class: unique among the carriers of the type", () => {
   const types = (deco) => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
