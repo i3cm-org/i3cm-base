@@ -4,6 +4,15 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.8 (unreleased)
+
+- **Modules: a part failing the catalog check no longer stops the start:** a module part in the
+  modules directory that fails the kernel's catalog check together with the base and the other
+  modules (for example `path.ambiguous` for the end of a link hook) is left out, with the modules
+  that require it, and listed in `GET /v1/modules` with `"loaded": false` and `loadError`; the
+  server starts with the rest, and `upgrade-012 --check` reads the same model. A mandatory module
+  or the base failing the check still stops the start.
+
 ## 0.12.7 (2026-12-17)
 
 - **Uploads: a part is kept once:** a part of an upload session sent again with other bytes is now

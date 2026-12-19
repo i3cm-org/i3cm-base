@@ -259,13 +259,18 @@ pub struct Merged {
     pub not_loaded: Vec<NotLoaded>,
     pub untrusted: Vec<(String, String)>,
     pub code: BTreeMap<String, ModuleCode>,
+    /// The catalog's model, when the catalog check ran on it here.
+    model: Option<Model>,
 }
 
 /// Merge the base catalog with the module parts in `dir`, checking each part on its own before
 /// it joins. A part is `<name>.json` holding exactly the module `<name>`, never `base` (which comes
 /// only with the kernel) (`module.bad_part`); none of its profiles may be or include a guardian
 /// profile, and none of its carriers may hold one (`profile.guardian_not_allowed`); its pages must
-/// pass the page check (`page.*`); then `check` decides. Every part that requires a module left out stays out as well. The server then starts
+/// pass the page check (`page.*`); then `check` decides. Every part that requires a module left out
+/// stays out as well. Last, the parts kept must pass the kernel's catalog check together with the
+/// base ([`Model::new`]); a part with which it fails stays out with the check's error id (see
+/// [`check_combined`]). The server then starts
 /// with the other modules; the parts left out are returned (and logged) instead of failing the
 /// whole catalog.
 pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Merged> {
@@ -274,6 +279,7 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
     let mut out: Vec<NotLoaded> = vec![];
     let mut untrusted: Vec<(String, String)> = vec![];
     let mut code: BTreeMap<String, ModuleCode> = BTreeMap::new();
+    let mut model = None;
     if let Some(dir) = dir {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
@@ -390,10 +396,8 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                 break;
             }
         }
-        for ((_, _, part), k) in parts.into_iter().zip(keep) {
-            if k {
-                add_part(&mut cat, part);
-            }
+        if !parts.is_empty() {
+            model = check_combined(&mut cat, &parts, &mut keep, &mut out, &stem)?;
         }
     }
     for n in &out {
@@ -404,7 +408,91 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
     }
     untrusted.retain(|(n, _)| !out.iter().any(|o| &o.name == n));
     code.retain(|n, _| !out.iter().any(|o| &o.name == n));
-    Ok(Merged { catalog: cat, not_loaded: out, untrusted, code })
+    Ok(Merged { catalog: cat, not_loaded: out, untrusted, code, model })
+}
+
+/// `error_id: description params` of a failed catalog check.
+fn catalog_failure(e: &i3cm_core::BaseError) -> String {
+    format!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params.clone()))
+}
+
+/// Add the kept `parts` to `cat` and run the kernel's catalog check ([`Model::new`]) on the
+/// whole. When it fails, the parts are added one by one instead, each after the kept parts it
+/// requires, and a part with which the check fails is left out (with the check's error id) together
+/// with the modules that require it; the others load. When the base alone fails the check, the
+/// whole catalog is returned unchecked, so that the caller reports the failure as before. A
+/// mandatory module left out this way stops the start. Returns the checked model, if any.
+fn check_combined(
+    cat: &mut Catalog,
+    parts: &[(PathBuf, Vec<u8>, Catalog)],
+    keep: &mut [bool],
+    out: &mut Vec<NotLoaded>,
+    stem: &dyn Fn(&Path) -> String,
+) -> Result<Option<Model>> {
+    let mut full = cat.clone();
+    for ((_, _, part), k) in parts.iter().zip(keep.iter()) {
+        if *k {
+            add_part(&mut full, part.clone());
+        }
+    }
+    if let Ok(m) = Model::new(full.clone()) {
+        *cat = full;
+        return Ok(Some(m));
+    }
+    let Ok(mut model) = Model::new(cat.clone()) else {
+        *cat = full;
+        return Ok(None);
+    };
+    let first_out = out.len();
+    let mut done = vec![false; parts.len()];
+    let requires = |i: usize| parts[i].2.modules.iter().flat_map(|m| m.requires.iter()).cloned().collect::<Vec<String>>();
+    loop {
+        // the next kept part whose required parts were all taken in (in a cycle: the first one left)
+        let waiting = |r: &String| parts.iter().enumerate().any(|(j, p)| keep[j] && !done[j] && &stem(&p.0) == r);
+        let open: Vec<usize> = (0..parts.len()).filter(|&i| keep[i] && !done[i]).collect();
+        let Some(&i) = open.iter().find(|&&i| !requires(i).iter().any(|r| waiting(r))).or(open.first()) else {
+            break;
+        };
+        done[i] = true;
+        let name = stem(&parts[i].0);
+        let gone: BTreeSet<String> = out.iter().map(|n| n.name.clone()).filter(|n| !cat.modules.iter().any(|m| &m.name == n)).collect();
+        if let Some(r) = requires(i).into_iter().find(|r| gone.contains(r)) {
+            keep[i] = false;
+            let cause = out.iter().find(|n| n.name == r).map(|n| n.error_id.clone()).unwrap_or_default();
+            out.push(NotLoaded { name, error_id: cause, hint: format!("requires the module {r}, which was not loaded"), fetch: false });
+            continue;
+        }
+        let mut next = cat.clone();
+        add_part(&mut next, parts[i].2.clone());
+        match Model::new(next.clone()) {
+            Ok(m) => {
+                *cat = next;
+                model = m;
+            }
+            Err(e) => {
+                keep[i] = false;
+                let hint = e.hint.clone().or_else(|| i3cm_core::hints::hint_for(&e.error_id).map(str::to_string)).unwrap_or_default();
+                out.push(NotLoaded {
+                    name,
+                    error_id: e.error_id.clone(),
+                    hint: format!(
+                        "the module's catalog part fails the catalog check together with the base and the other modules ({}); {hint}; install a version of the module that passes it",
+                        catalog_failure(&e)
+                    ),
+                    fetch: false,
+                });
+            }
+        }
+    }
+    // a mandatory module must load: the start stops as it did before
+    for n in &out[first_out..] {
+        let mandatory =
+            parts.iter().flat_map(|p| p.2.modules.iter()).any(|m| m.name == n.name && m.mandatory != i3cm_core::catalog::Mandatory::No);
+        if mandatory {
+            bail!("the mandatory module {} cannot be loaded: {}: {}", n.name, n.error_id, n.hint);
+        }
+    }
+    Ok(Some(model))
 }
 
 /// Why the pages of a module part are refused, checked against the part and every other catalog
@@ -526,8 +614,10 @@ fn conditional_profile(part: &Catalog) -> Option<String> {
 /// parts left out are in [`Model::not_loaded`], the checked code in [`Model::code`].
 pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) -> Result<Model> {
     let merged = merged_catalog_checked(base, dir, check)?;
-    let mut m = Model::new(merged.catalog)
-        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    let mut m = match merged.model {
+        Some(m) => m,
+        None => Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}", catalog_failure(&e)))?,
+    };
     m.not_loaded = merged.not_loaded;
     m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
     m.code = merged.code;

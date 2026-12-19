@@ -8081,3 +8081,93 @@ fn operator_route_and_module_install_follow_both_switches() {
         assert!(r.warnings.iter().any(|w| w.contains("does not match any trusted key")), "{:?}", r.warnings);
     });
 }
+
+/// A module part already in the modules directory that fails the kernel's catalog check together
+/// with the others (here a link hook on an end the facet and its host both declare,
+/// `path.ambiguous`) does not stop the start: it is left out, with the modules that require it,
+/// and listed with its `loadError`; the other modules load and work. A mandatory module failing
+/// the check still stops the start.
+#[test]
+fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
+    use i3cm_server::install::{Trust, Verdict, load_model_checked};
+    let dir = std::env::temp_dir().join(format!("i3cm-catfail-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conditions-module/cond.json");
+    let cond: Value = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    let ty = |name: &str, requires: Option<&str>| {
+        let mut t = cond["types"][0].clone();
+        t["name"] = json!(format!("amb:{name}"));
+        t["ns"] = json!("amb");
+        t["local"] = json!(name);
+        if let Some(r) = requires {
+            t["requires"] = json!({"mode": "any", "types": [r]});
+        }
+        t
+    };
+    let end = |t: &str, e: &str| json!({"type": t, "end": e, "min": 0, "max": null});
+    let mut module = cond["modules"][0].clone();
+    module["name"] = json!("amb");
+    module["profiles"] = json!([]);
+    module["i18n"] = json!({});
+    module["operations"] = json!([{"name": "onLink", "impersonates": []}]);
+    module["hooks"] = json!([{"type": "amb:Facet", "on": "link", "end": "x", "phase": "after", "op": "onLink"}]);
+    let amb = json!({
+        "format": cond["format"],
+        "modules": [module],
+        "types": [ty("Host", None), ty("Facet", Some("amb:Host")), ty("Note", None)],
+        "references": [
+            {"name": "amb:Host.x", "holder": end("amb:Host", "x"), "target": end("amb:Note", "hosts"), "partOf": false, "ordered": false},
+            {"name": "amb:Facet.x", "holder": end("amb:Facet", "x"), "target": end("amb:Note", "facets"), "partOf": false, "ordered": false}
+        ],
+        "textTypes": []
+    });
+    std::fs::write(dir.join("amb.json"), serde_json::to_vec(&amb).unwrap()).unwrap();
+    // a module that requires it stays out as well
+    let mut dep = cond["modules"][0].clone();
+    dep["name"] = json!("ambdep");
+    dep["requires"] = json!(["base", "amb"]);
+    dep["profiles"] = json!([]);
+    dep["i18n"] = json!({});
+    std::fs::write(
+        dir.join("ambdep.json"),
+        serde_json::to_vec(&json!({"format": cond["format"], "modules": [dep], "types": [], "references": [], "textTypes": []})).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(root().join("deploy/modules/office.json"), dir.join("office.json")).unwrap();
+    let base = i3cm_server::default_catalog();
+    let model = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load).expect("the start goes on");
+    let left: Vec<(&str, &str)> = model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+    assert_eq!(left, vec![("amb", "path.ambiguous"), ("ambdep", "path.ambiguous")], "{:?}", model.not_loaded);
+    assert!(model.not_loaded[1].hint.contains("requires the module amb"), "{:?}", model.not_loaded);
+    assert!(model.catalog.modules.iter().any(|m| m.name == "office"), "the other module loads");
+    assert!(!model.catalog.modules.iter().any(|m| m.name == "amb" || m.name == "ambdep"));
+    assert!(model.type_def("amb:Host").is_none());
+    rt().block_on(async {
+        // the server starts and lists the module with its load error
+        let db = db_named("catfail_test");
+        let trust = Trust { allow_unsigned: true, ..Default::default() };
+        let store = i3cm_server::connect_serving(&db, &base, &dir, None, &trust, 4).await.expect("the server starts");
+        let init = store.init_tenant(&format!("cf-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), None, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let http = reqwest::Client::new();
+        let list: Value =
+            http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let find =
+            |n: &str| list.as_array().unwrap().iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} listed: {list}"));
+        let a = find("amb");
+        assert_eq!((a["loaded"].as_bool(), a["active"].as_bool()), (Some(false), Some(false)), "{a}");
+        assert_eq!(a["loadError"]["error_id"], "path.ambiguous", "{a}");
+        assert!(a["loadError"]["hint"].as_str().is_some_and(|h| h.contains("path.ambiguous")), "{a}");
+        assert_eq!(find("ambdep")["loaded"], json!(false));
+        assert!(find("office")["loadError"].is_null(), "the other module loads");
+        let me = http.get(format!("http://{addr}/v1/me")).bearer_auth(&init.token).send().await.unwrap();
+        assert_eq!(me.status(), 200, "the server answers");
+    });
+    // a mandatory module failing the check still stops the start
+    let mut mandatory = amb.clone();
+    mandatory["modules"][0]["mandatory"] = json!(true);
+    std::fs::write(dir.join("amb.json"), serde_json::to_vec(&mandatory).unwrap()).unwrap();
+    let e = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load).err().expect("a mandatory module stops the start");
+    assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
