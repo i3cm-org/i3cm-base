@@ -180,7 +180,8 @@ A module may bring its own web components and further code for the browser:
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
   (`TypeError`). Planned from 0.13: "Open object" leads to the frame's object page (`#o=<id>`,
-  see [Object page](#object-page)).
+  see [Object page](#object-page)), and the stable address keeps working: the frame will redirect
+  it there (see [Start and the Inbox](#start-and-the-inbox)).
 * **Pinned entries:** below a frozen object the tree shows the objects at its datum ends as nodes
   `p:<F>:<X>` (see [api.md](api.md#earlier-versions)). The frame treats them as any node the
   server sends: a leaf without children, files, tabs or functions, with the display name and
@@ -1210,6 +1211,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
 | `#p=<module>/<name>~<instance>` | planned, from 0.13: a page for one instance (see [Instances](#instances)) |
 | `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
+| `#a=<aspect>&n=<node>` (no `#p=`) | the node in the tree of all aspects; planned, from 0.13: redirected to the object page (see [Start and the Inbox](#start-and-the-inbox)) |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
@@ -1615,7 +1617,7 @@ From 0.13.
 
 The frame starts with the first of these that applies:
 
-1. the link it was opened with (`#p=`, `#o=`, `#s=`);
+1. the link it was opened with (`#p=`, `#o=`, `#s=`, or an old node address, see below);
 2. the work or administration view last used, if it is still listed;
 3. the Inbox;
 4. the first work view;
@@ -1625,6 +1627,16 @@ The frame starts with the first of these that applies:
 page address `#p=…` is kept, never the address of a node or an object. Signing out does not
 remove it. At the start the frame checks it against the list of pages; a view that is no longer
 listed is skipped.
+
+**Old node addresses:** an address `#a=<aspect>&n=<node>` without `#p=` is redirected to the
+object page `#o=<id>` of the node's object when the node is an object node (`o:<id>`); the aspect
+part is dropped. That includes the stable object address `#a=_id&n=o:<id>`. If the node is not an
+object node (a node `o:<id>` whose id is not a valid object id counts as none), or the object
+cannot be read, the node selection is dropped and the frame starts with item 2 of the list. In
+both cases the frame replaces the history entry with the address of what it shows, so the old
+address does not stay in the address bar and Back does not return to it. With `#p=` the address
+is unchanged: a page opened for a node (see [Building blocks](#building-blocks)). Until 0.13
+the frame keeps showing the node in the tree of all aspects.
 
 **The Inbox** is the page that `@displayKind({ page })` names on the type `tasks:Task` (see
 [Display kinds](#display-kinds)). The frame finds it by that declaration, not by a name.
@@ -1708,6 +1720,8 @@ detail of the selected node beside it or on the object page.
   is one node per address. If the address names an aspect the building block does not show, the
   building block selects nothing; the node context of the page holds all the same. The address
   `#a=<aspect>&n=<node>` without `#p=` is the node in the tree of all aspects of today's frame.
+  Planned from 0.13 the frame redirects it to the object page of the node's object, or starts as
+  usual (see [Start and the Inbox](#start-and-the-inbox)).
 * **Detail in the pane:** with `detail="pane"` the module's node templates render the detail, as
   today: a `<template>` chosen by `data-aspect` and `data-type` (see
   [Frame and modules](#frame-and-modules)). The tree and the navigation stay the frame's.
@@ -1982,7 +1996,7 @@ first, each from the first entry of its `defaultViews` ([api.md](api.md#default-
 without a default view the hit's own `displayName` and first type stand in. Below, the `snippet`
 with the matches the server put between `**` marked (`<mark>`, text only). Search hits do not name
 the room of an object; a hit that carries `roomName` shows it. A click on the name opens the
-object at its stable address `#a=_id&n=o:<id>`.
+object at its stable address `#a=_id&n=o:<id>` (planned from 0.13: the object page `#o=<id>`).
 
 Above the list the number of matches (`total`, or "More than n" with `totalAtLeast`), or "No
 results" for none. The frame does not send `all=true`: like the endpoint by default, it searches
