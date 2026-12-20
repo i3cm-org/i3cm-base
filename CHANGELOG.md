@@ -4,6 +4,15 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased (bundle update)
+
+- **Bundled mail 0.14.2 instead of 0.14.1** (`deploy/modules.lock.json`, sha256
+  `90881552…b0277`), no kernel change. mail 0.14.2 lets a sending drone, reply, forward,
+  compose and draft read the mailbox as the module (without it no drone could send), and freezes
+  a mail after its last cut. Run it together with i3cm-drones 0.3.2 or later: with 0.3.1 a
+  sending account that cannot read its mailbox gets `mail.no_sender` and the mail ends as failed.
+  Mails whose last cut ran under mail 0.14.1 stay unfrozen until `freezeStock` runs.
+
 ## 0.12.8 (2026-12-19)
 
 - **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)
