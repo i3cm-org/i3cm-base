@@ -37,7 +37,7 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
    | App | `apps[]` in `module.ts`; target a page of the level `app`, or a `url` | app launcher; opens in a window of its own |
    | Work view | page of the level `work`, with `icon` | one row of the sidebar |
    | Administration view | page of the level `useradmin`, `moduleadmin` or `tenantadmin` | the central tree under Administration |
-   | Settings tab | page of the level `self`; or `settingsType`, for which the kernel lists the frame page `person-settings` | a tab of "My settings" |
+   | Settings tab | page of the level `self`; or `settingsType`, for which the server lists the frame page `person-settings` | a tab of "My settings" |
    | Object tab | `tabs[]` in `module.ts`; target a page of the level `tab` | a tab of the object page |
 
    Pages of the level `operator` never reach a tenant's frame. The frame itself registers nothing;
@@ -71,7 +71,7 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
    Inbox, else the first work view, else "My settings", tab Modules.
 7. **The Inbox** is the page that `@displayKind({ page })` names on the type `tasks:Task`. The
    server lists it only for callers who may read `tasks:Task`. It has no counter before 0.13.
-8. **Building blocks.** The frame brings two building blocks a module puts into its pages:
+8. **Building blocks.** The frame brings building blocks a module puts into its pages:
    `<base-aspect-tree>` (the tree of one or more aspects, with the detail beside it or on the
    object page) and `<base-kind-list>` (the list of a display kind). A page may use the short form
    `view: { tree: … }` or `view: { list: … }` instead of a template. The object page and the
@@ -95,9 +95,10 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
     what the caller may read. Modules add tabs with `tabs[]`, only on types of their own or of the
     modules they require; the server lists them per caller (`GET objects/{id}/tabs`). The one
     exception is `for: "*"`, allowed to a module whose tab shows its own objects that point to the
-    object through a reference to `AnyObject`; today `tasks` and `dms` use it. Order: Overview, the
-    modules' tabs in catalog order, History, Links. An unknown tab in the address shows Overview.
-    Counts cover only what the caller may read and stop at 100 ("99+").
+    object through a reference to `AnyObject`; the modules `tasks` (tab "Tasks") and `dms` (tab "Documents") are the first to
+    use it. Order: Overview, the modules' tabs in catalog order, History, Links. An unknown tab in
+    the address shows Overview. Counts cover only what the caller may read and stop at 100
+    ("99+").
 11. **Two pages "Modules".** The module console stays the administration view (it activates, there
     is no deactivation) and also shows version, state and links. Every person gets a settings tab
     "Modules" (`my-modules`) with the active modules that have an entry for them. Both read
@@ -110,13 +111,20 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
     `in: "_/<frame page>"`. It is then a section inside that tab of "My settings" instead of a tab
     of its own: titled by the page, filled from its template, listed and checked like any page.
     The frame shows sections after its own content, in catalog order of the modules (ties by
-    module name), and keeps the
-    list of frame pages that accept them; for now only Agents (`_/agents`).
-14. **Two steps.** Parts that already work in today's frame come additively in 0.12.x: apps and the
-    app launcher without instances, `icon` on work pages, `module.links`, the filtered module list,
-    `@displayKind` and `@displays`, `in` on `self` pages (shown from 0.13). The frame switches with 0.13: sidebar, administration tree,
-    "My settings", object page, building blocks, instances, object tabs, and the end of the tree
-    of all aspects.
+    module name), and keeps the list of frame pages that accept them; for now only Agents
+    (`_/agents`).
+14. **Signals.** Equal states look the same in every module. A type maps the values of an enum or
+    boolean attribute to one of the 16 signal classes of the colour scheme with `@signals`, once,
+    and the catalog carries the mapping. The frame's building block `<base-signal>` shows the
+    class with the scheme's icon, colour and name; node templates name it with `data-signal` or
+    `data-signal-attr`. Modules choose a class, never a colour. It is built with the colour
+    contract of icons, at the latest with the building blocks in 0.13.
+15. **Two steps.** Parts that already work in today's frame come additively in 0.12.x: apps and
+    the app launcher without instances, `icon` on work pages, `module.links`, the filtered module
+    list, `@displayKind` and `@displays`, `in` on `self` pages (shown from 0.13). The frame
+    switches with 0.13: sidebar, administration tree, "My settings", object page, building blocks
+    and the short form `view`, instances, object tabs, the `count` of a page, and the end of the
+    tree of all aspects.
 
 The details are in [ui.md](../developer/ui.md#the-frame-from-registrations).
 
@@ -161,7 +169,7 @@ sections is a promise of the frame: the list starts with one and grows only by d
 that does not know `in` ignores it and the page stays a tab of its own, so a module needs no
 `minKernel` for it.
 
-The frame grows: sidebar, administration tree, object page, two building blocks and the instance
+The frame grows: sidebar, administration tree, object page, the building blocks and the instance
 list are its code, and modules get less freedom in how lists and objects look. In return equal
 things look and behave the same in every module, and what a caller may see is decided in one place,
 the server.
