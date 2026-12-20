@@ -1460,6 +1460,7 @@ No kind is mandatory; a module may register nothing.
 | Work view | page of the level `work`, with `icon` | one row of the sidebar | `#p=<module>/<page>[~<instance>]` | 0.13 (today: a button in the header) |
 | Administration view | page of the level `useradmin`, `moduleadmin` or `tenantadmin` | the tree under **Administration** | `#p=<module>/<page>[~<instance>]` | 0.13 (today: the node Administration) |
 | Settings tab | page of the level `self`; or `settingsType`, for which the server lists the frame page `person-settings` | a tab of **My settings** | `#p=<module>/<page>[~<instance>]` | 0.13 (today: the person menu) |
+| Section in a frame tab | page of the level `self` with `in: "_/<frame page>"` | a section inside that tab of **My settings**, not a tab of its own | the address of the frame page | declaration 0.12.x, shown 0.13 |
 | Object tab | `tabs[]` in `module.ts`; its target is a page of the level `tab` | a tab of the object page | `#o=<id>&t=<module>/<page>` | 0.13 |
 
 * **A work view is an activity, not a folder.** A row of the sidebar is something a person does:
@@ -1600,6 +1601,32 @@ From 0.13.
   replaces.
 * **My settings** shows the pages of the level `self` as tabs: the frame's own (Devices, Agents,
   Modules) and one per page of a module. It replaces the links of the person menu.
+* **Agents:** the settings tab Agents (`_/agents`) takes the place of today's page "Invite an
+  agent". It shows the person's own agent accounts, each with its expiry, together with inviting
+  one.
+* **Sections in a frame tab:** a page of the level `self` may carry `in: "_/<frame page>"`
+  (declaration from 0.12.x, shown with My settings from 0.13). It is then not a tab of its own
+  but a section inside that frame page: the section's title is the page's title, its content the
+  page's template, in which building blocks are allowed. Listing, rights, `requires` and
+  instances are as for any page; `GET /v1/ui/pages` lists the page with `in`. The frame shows the
+  sections after its own content, in the catalog order of the modules. Example: two modules that
+  manage agents each add a section to Agents instead of a tab of their own.
+
+  Frame pages that accept sections:
+
+  | Frame page | Tab |
+  |---|---|
+  | `_/agents` | Agents |
+
+  `typecat` checks `page.in_unknown` (the target is not on this list) and `page.in_level` (`in`
+  on a page of another level than `self`).
+
+  ```ts
+  // i3cm/module.ts (planned)
+  export const pages: PageDef[] = [
+    { name: "my-agents", level: "self", title: "Coding agents", in: "_/agents" },
+  ];
+  ```
 * **Settings of a module, one way:** the module declares `settingsType` in `module.ts`. The
   server lists the frame page `person-settings` for it, and the frame shows it as a tab with a
   form built from the fields of that type. Every person reads and writes **their own** settings
@@ -1836,8 +1863,8 @@ The server applies these rules; the frame shows what it gets.
 
 | Part | From 0.12.x (additive) | From 0.13 (the switch) |
 |---|---|---|
-| Kernel | `apps`, the level `app` and `GET ui/apps`, without instances; `icon` on `work` pages (a warning of `typecat`); `module.links`; `GET /v1/modules?for=me`; `@displayKind` and `@displays` with their checks; the Inbox page listed | instances and `url.instanceAttr`; the generic pages `profiles`, `module` and `person-settings`; the level `tab`, `tabs` and `GET objects/{id}/tabs`; `GET /v1/types/{type}/objects` extended for display kinds; `GET /v1/modules` filtered by default; the short form `view`; `count` of a page |
-| Frame | the pages Modules (the console extended, `my-modules`); the app launcher with apps without instances | sidebar with the Inbox pinned; administration tree; My settings with `person-settings`; object page; `<base-aspect-tree>` and `<base-kind-list>`; instance groups and the instance list; the end of the tree of all aspects |
+| Kernel | `apps`, the level `app` and `GET ui/apps`, without instances; `icon` on `work` pages (a warning of `typecat`); `module.links`; `in` on `self` pages (declared, checked and listed); `GET /v1/modules?for=me`; `@displayKind` and `@displays` with their checks; the Inbox page listed | instances and `url.instanceAttr`; the generic pages `profiles`, `module` and `person-settings`; the level `tab`, `tabs` and `GET objects/{id}/tabs`; `GET /v1/types/{type}/objects` extended for display kinds; `GET /v1/modules` filtered by default; the short form `view`; `count` of a page |
+| Frame | the pages Modules (the console extended, `my-modules`); the app launcher with apps without instances | sidebar with the Inbox pinned; administration tree; My settings with `person-settings`, the tab Agents and sections in frame tabs; object page; `<base-aspect-tree>` and `<base-kind-list>`; instance groups and the instance list; the end of the tree of all aspects |
 
 The switch of the frame is one cut with 0.13. Before it only additive parts come, which today's
 frame can already use.
