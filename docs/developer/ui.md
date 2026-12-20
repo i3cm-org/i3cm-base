@@ -180,7 +180,8 @@ A module may bring its own web components and further code for the browser:
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
   (`TypeError`). Planned from 0.13: "Open object" leads to the frame's object page (`#o=<id>`,
-  see [Object page](#object-page)).
+  see [Object page](#object-page)), and the stable address keeps working: the frame will redirect
+  it there (see [Start and the Inbox](#start-and-the-inbox)).
 * **Pinned entries:** below a frozen object the tree shows the objects at its datum ends as nodes
   `p:<F>:<X>` (see [api.md](api.md#earlier-versions)). The frame treats them as any node the
   server sends: a leaf without children, files, tabs or functions, with the display name and
@@ -1210,6 +1211,8 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
 | `#p=<module>/<name>~<instance>` | planned, from 0.13: a page for one instance (see [Instances](#instances)) |
 | `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
+| `#p=<module>/<name>&object=<id>` | planned, from 0.13: a page opened for an object as the action of a row (see [Display kinds](#display-kinds)) |
+| `#a=<aspect>&n=<node>` (no `#p=`) | the node in the tree of all aspects; planned, from 0.13: redirected to the object page (see [Start and the Inbox](#start-and-the-inbox)) |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
@@ -1374,10 +1377,12 @@ what is still planned or proposed. The reasons are recorded in
 * **Generic pages per module (from 0.13):** the frame brings, and the server will list (not yet) for every active module,
   a user administration page ("Profiles of <module>": who holds the module's profiles, assign
   and remove within the rooms where the caller may grant them; the last tenant administrator
-  cannot be removed) and a read-only tenant administration page ("<module> in this tenant":
-  activation state, required modules, rooms, installation). No module has to build these. Until
-  they are built the frame shows the note described under "Listed frame page the frame does not
-  have" in [Pages](#pages). The user administration page waits for the kernel's answer formats.
+  cannot be removed; profiles whose `assign` is `"data"`, see [types.md](types.md#profiles), are
+  not offered for assignment by hand) and a read-only tenant administration page ("<module> in
+  this tenant": activation state, required modules, rooms, installation). No module has to build
+  these. Until they are built the frame shows the note described under "Listed frame page the
+  frame does not have" in [Pages](#pages). The user administration page waits for the kernel's
+  answer formats.
 * **Settings per person and module:** one settings object per person and module, in the person's
   personal room, created at the first write. The kernel's part is there: the types
   `base:PersonSettings` and `base:ModuleConfig`, `GET`/`PUT /v1/settings/{module}` and
@@ -1615,7 +1620,7 @@ From 0.13.
 
 The frame starts with the first of these that applies:
 
-1. the link it was opened with (`#p=`, `#o=`, `#s=`);
+1. the link it was opened with (`#p=`, `#o=`, `#s=`, or an old node address, see below);
 2. the work or administration view last used, if it is still listed;
 3. the Inbox;
 4. the first work view;
@@ -1625,6 +1630,16 @@ The frame starts with the first of these that applies:
 page address `#p=…` is kept, never the address of a node or an object. Signing out does not
 remove it. At the start the frame checks it against the list of pages; a view that is no longer
 listed is skipped.
+
+**Old node addresses:** an address `#a=<aspect>&n=<node>` without `#p=` is redirected to the
+object page `#o=<id>` of the node's object when the node is an object node (`o:<id>`); the aspect
+part is dropped. That includes the stable object address `#a=_id&n=o:<id>`. If the node is not an
+object node (a node `o:<id>` whose id is not a valid object id counts as none), or the object
+cannot be read, the node selection is dropped and the frame starts with item 2 of the list. In
+both cases the frame replaces the history entry with the address of what it shows, so the old
+address does not stay in the address bar and Back does not return to it. With `#p=` the address
+is unchanged: a page opened for a node (see [Building blocks](#building-blocks)). Until 0.13
+the frame keeps showing the node in the tree of all aspects.
 
 **The Inbox** is the page that `@displayKind({ page })` names on the type `tasks:Task` (see
 [Display kinds](#display-kinds)). The frame finds it by that declaration, not by a name.
@@ -1708,6 +1723,8 @@ detail of the selected node beside it or on the object page.
   is one node per address. If the address names an aspect the building block does not show, the
   building block selects nothing; the node context of the page holds all the same. The address
   `#a=<aspect>&n=<node>` without `#p=` is the node in the tree of all aspects of today's frame.
+  Planned from 0.13 the frame redirects it to the object page of the node's object, or starts as
+  usual (see [Start and the Inbox](#start-and-the-inbox)).
 * **Detail in the pane:** with `detail="pane"` the module's node templates render the detail, as
   today: a `<template>` chosen by `data-aspect` and `data-type` (see
   [Frame and modules](#frame-and-modules)). The tree and the navigation stay the frame's.
@@ -1764,9 +1781,15 @@ contract of icons, at the latest with the other building blocks in 0.13.
 
 ```ts
 // types of a module (planned)
-@signals({ open: "waiting", done: "done", cancelled: "neutral" })
-status!: "open" | "done" | "cancelled";
+@signals({ in_progress: "progress", waiting: "waiting", done: "done", cancelled: "neutral" })
+status!: "open" | "in_progress" | "waiting" | "done" | "cancelled";
 ```
+
+A value without an entry shows no signal; the calm normal state (`open` here) gets none. Which
+signal fits follows the guideline of the colour module
+([signal classes](https://github.com/i3cm-org/i3cm-farben/blob/main/docs/developer/signal-classes.md)):
+`done` is work finished, `ok` checked and passed, `approved` released by a person, `warning` needs
+action, `waiting` someone else is on it; `overdue` takes precedence over a status signal.
 
 ```html
 <base-signal attr="status"></base-signal>
@@ -1806,8 +1829,9 @@ export class Task { /* … */ }
 export class Mailing { /* … */ }
 ```
 
-* **First only `tasks:Task`.** A further type follows when its module builds its list; no type is
-  marked ahead of a list.
+* **First `tasks:Task` and `dms:Document`.** The base modules give the display kinds task and
+  document. A further type follows when its module builds its list; no type is marked ahead of a
+  list.
 * **Carried types:** `@displays(X)` also holds for a type whose objects carry `X` only for a
   time (an attached part type, a facet). `typecat` checks only that the type **can** carry `X`
   (`displays.cannot_carry`). The rows of a list are the objects that carry `X` now.
@@ -1827,7 +1851,12 @@ export class Mailing { /* … */ }
   module's type, no link "Object", no `by`, no action.
 * **Action:** at most one per row. `action.requires` has the form of a page's `requires`; the
   server sends `action` only when it holds. Without `requires` there is no check ahead: the
-  server checks the call, and the frame shows the error.
+  server checks the call, and the frame shows the error. `action.page` may be any page of the
+  module's own, of any level, also `moduleadmin`. Two checks, one on each side: the server sends
+  `action` only when `action.requires` holds, and the frame shows it only when the target page is
+  in the caller's list of pages, which the frame has. The page gets the object as
+  `context.object`, and the object is part of the page's address,
+  `#p=<module>/<page>&object=<id>`, so Back and links work.
 * **Completing:** a row with an action is completed only in that action and shows no checkbox. A
   row without one is ticked off in the list. The server marks such a row `complete: true`, only
   when the caller may write the part of the display kind **and** no type on the object declares
@@ -1839,7 +1868,8 @@ export class Mailing { /* … */ }
   without `assignees` is refused (`tasks.no_responsible`). An object created together with
   `tasks:Task`, such as a step of a project, needs neither.
 * **Central list:** the list of a display kind is a work view of its base module with
-  `<base-kind-list>`. For `tasks:Task` that is the Inbox.
+  `<base-kind-list>`. For `tasks:Task` that is the Inbox. A module's own work view may show its
+  tree with a `<base-kind-list>` beside it.
 
 <a id="named-filters"></a>
 
@@ -1872,7 +1902,8 @@ leads here from the search, from lists, from links and from trees with `detail="
 * **Tabs of modules:** `tabs: [{ name, for, page, title | titleKey, requires?, count? }]` in
   `module.ts`. `for` names a type or a display kind, `page` a page of the level `tab`,
   `count: { type, ref }` the objects of `type` whose reference `ref` points to the object. The
-  tab's components get the object as `context.object`.
+  tab's components get the object as `context.object`, as do those of a page opened as the
+  action of a row (see [Contract of a page](#contract-of-a-page)).
 * **Whose types:** a module adds tabs only to types of its own or of modules it lists in
   `requires`; `typecat` checks it (`tab.not_required`).
 * **Tabs for all types:** `for: "*"` is the **only exception**. It is allowed to a module whose
@@ -1925,7 +1956,8 @@ Planned from 0.12.x (additive; the frame is today's).
 From 0.13 for `object` and `instance`; the rest holds today.
 
 * **`context`** depends on where the page is opened:
-  * `object`: a tab of the object page;
+  * `object`: a tab of the object page, or a page opened as the action of a row
+    (`#p=<module>/<page>&object=<id>`, see [Display kinds](#display-kinds));
   * `instance`: an entry per instance;
   * `node`: a page opened for a node (`&a=<aspect>&n=<node>`, today, see
     [Addresses](#addresses)).
@@ -1938,7 +1970,8 @@ From 0.13 for `object` and `instance`; the rest holds today.
 
 ### Rights
 
-The server applies these rules; the frame shows what it gets.
+The server applies these rules; the frame shows what it gets. The one exception is marked in the
+row `action`.
 
 | Where | Rule |
 |---|---|
@@ -1948,7 +1981,7 @@ The server applies these rules; the frame shows what it gets.
 | `by` in rows | only types of active modules that the caller may read |
 | row without the right to read the module's type | only the fields of the display kind; no `view`, no `by`, no `action`, no link "Object" |
 | counts (tabs, Inbox) | cover only what is readable; no count without the right to read the counted type; at most 100 |
-| `action` | sent only when `action.requires` holds; without `requires` the server checks at the call |
+| `action` | sent only when `action.requires` holds; without `requires` the server checks at the call. The frame shows it only when the target page is in the caller's list of pages |
 | `complete` | only when the caller may write the part of the display kind and no type on the object, readable or not, declares an action |
 | tabs of an object | 404 when the caller may not read the object |
 | History, Links | only parts and targets the caller may read |
@@ -1982,7 +2015,7 @@ first, each from the first entry of its `defaultViews` ([api.md](api.md#default-
 without a default view the hit's own `displayName` and first type stand in. Below, the `snippet`
 with the matches the server put between `**` marked (`<mark>`, text only). Search hits do not name
 the room of an object; a hit that carries `roomName` shows it. A click on the name opens the
-object at its stable address `#a=_id&n=o:<id>`.
+object at its stable address `#a=_id&n=o:<id>` (planned from 0.13: the object page `#o=<id>`).
 
 Above the list the number of matches (`total`, or "More than n" with `totalAtLeast`), or "No
 results" for none. The frame does not send `all=true`: like the endpoint by default, it searches
