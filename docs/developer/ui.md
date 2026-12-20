@@ -1860,10 +1860,13 @@ export class Mailing { /* … */ }
 * **Completing:** a row with an action is completed only in that action and shows no checkbox. A
   row without one is ticked off in the list. The server marks such a row `complete: true`, only
   when the caller may write the part of the display kind **and** no type on the object declares
-  an action, not even one the caller cannot read.
+  an action, not even one the caller cannot read, **and** the task carries no `role`. A task with
+  `role` (the usual case for a task a module attaches) cannot be ticked off by anyone; without an
+  action its row shows only the link "Object".
 * **Attached part type:** when a module attaches `tasks:Task` to an existing object, the task ends
   **only** by detaching the type. It has no state "done" or "cancelled" of its own; the history
-  of the object keeps what happened.
+  of the object keeps what happened. The server refuses setting "done" or "cancelled" on a task
+  with `role` (`tasks.status_reserved`), for every caller.
 * **Who is responsible:** attaching `tasks:Task` to an **existing** object without `role` and
   without `assignees` is refused (`tasks.no_responsible`). An object created together with
   `tasks:Task`, such as a step of a project, needs neither.
@@ -1982,7 +1985,7 @@ row `action`.
 | row without the right to read the module's type | only the fields of the display kind; no `view`, no `by`, no `action`, no link "Object" |
 | counts (tabs, Inbox) | cover only what is readable; no count without the right to read the counted type; at most 100 |
 | `action` | sent only when `action.requires` holds; without `requires` the server checks at the call. The frame shows it only when the target page is in the caller's list of pages |
-| `complete` | only when the caller may write the part of the display kind and no type on the object, readable or not, declares an action |
+| `complete` | only when the caller may write the part of the display kind, no type on the object (readable or not) declares an action, and the task carries no `role` |
 | tabs of an object | 404 when the caller may not read the object |
 | History, Links | only parts and targets the caller may read |
 | settings of a person | each person reads and writes only their own settings object |
