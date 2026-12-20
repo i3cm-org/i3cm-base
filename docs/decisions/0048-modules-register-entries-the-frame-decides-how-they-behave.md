@@ -123,10 +123,10 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
     with the other building blocks in 0.13.
 15. **Two steps.** Parts that already work in today's frame come additively in 0.12.x: apps and
     the app launcher without instances, `icon` on work pages, `module.links`, the filtered module
-    list, `@displayKind`, `@displays` and `@signals`, `in` on `self` pages (shown from 0.13). The frame
-    switches with 0.13: sidebar, administration tree, "My settings", object page, building blocks
-    and the short form `view`, instances, object tabs, the `count` of a page, and the end of the
-    tree of all aspects.
+    list, `@displayKind`, `@displays` and `@signals`, `in` on `self` pages (shown from 0.13). The
+    frame switches with 0.13: sidebar, administration tree, "My settings", object page, building
+    blocks and the short form `view`, instances, object tabs, the `count` of a page, and the end
+    of the tree of all aspects.
 
 The details are in [ui.md](../developer/ui.md#the-frame-from-registrations).
 
@@ -157,9 +157,9 @@ The details are in [ui.md](../developer/ui.md#the-frame-from-registrations).
 
 Modules that are reached only through the tree of all aspects need a work view before 0.13; the
 short form with `<base-aspect-tree>` is enough. Modules that use `instances`, `tabs`, `@signals` or
-the levels `app` and `tab` set `minKernel`, because older servers refuse unknown levels. `typecat` warns about
-a work page without `icon` from 0.12.x and refuses it from 0.13; the server never refuses a module
-for it.
+the levels `app` and `tab` set `minKernel`; older servers refuse unknown levels. `typecat` warns
+about a work page without `icon` from 0.12.x and refuses it from 0.13; the server never refuses a
+module for it.
 
 Lists of pages and apps depend on data once they carry instances, so their `ETag` changes with
 objects, not only with the catalog. `GET /v1/modules` answers less to callers who are no tenant
