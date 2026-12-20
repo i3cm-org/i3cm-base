@@ -1747,7 +1747,7 @@ contract of icons, at the latest with the other building blocks in 0.13.
   texts of the colour scheme.
 * **The signal keys** are these 16: `approved`, `critical`, `done`, `draft`, `error`, `hint`,
   `info`, `locked`, `neutral`, `new`, `ok`, `overdue`, `progress`, `rejected`, `waiting`,
-  `warning`.
+  `warning`. They come from the same source as the colour scheme; there is no second list.
 * **Unknown key:** shown as `neutral`. **A value without a mapping:** no signal.
 * **Never on the header of a module.**
 * **Until it is built,** text inside the element is the fallback:
@@ -1755,7 +1755,10 @@ contract of icons, at the latest with the other building blocks in 0.13.
 * **The mapping is declared once, on the type:** the annotation
   `@signals({ <value>: "<signal>", … })` on an enum or boolean attribute. `typecat` checks that
   the values belong to the enum (or are `true` and `false`) and that the classes are among the
-  16 signal keys. The catalog carries the mapping with the attribute.
+  16 signal keys. The catalog carries the mapping with the attribute. A subtype inherits the
+  mapping; a `@signals` of its own on the attribute replaces it. The declaration is planned from
+  0.12.x, together with the markers of display kinds and the colour contract of icons; a module
+  that uses `@signals` sets `minKernel`.
 * **In trees:** a node template carries `data-signal="<key>"` or
   `data-signal-attr="<attribute>"`; `<base-aspect-tree>` evaluates it.
 
@@ -1957,8 +1960,8 @@ The server applies these rules; the frame shows what it gets.
 
 | Part | From 0.12.x (additive) | From 0.13 (the switch) |
 |---|---|---|
-| Kernel | `apps`, the level `app` and `GET ui/apps`, without instances; `icon` on `work` pages (a warning of `typecat`); `module.links`; `in` on `self` pages (declared, checked and listed); `GET /v1/modules?for=me`; `@displayKind` and `@displays` with their checks; the Inbox page listed | instances and `url.instanceAttr`; the generic pages `profiles`, `module` and `person-settings`; the level `tab`, `tabs` and `GET objects/{id}/tabs`; `GET /v1/types/{type}/objects` extended for display kinds; `GET /v1/modules` filtered by default; the short form `view`; `count` of a page |
-| Frame | the pages Modules (the console extended, `my-modules`); the app launcher with apps without instances | sidebar with the Inbox pinned; administration tree; My settings with `person-settings`, the tab Agents and sections in frame tabs; object page; `<base-aspect-tree>` and `<base-kind-list>`; `<base-signal>`, `@signals` and `data-signal` (at the latest; with the colour contract of icons if that comes earlier); instance groups and the instance list; the end of the tree of all aspects |
+| Kernel | `apps`, the level `app` and `GET ui/apps`, without instances; `icon` on `work` pages (a warning of `typecat`); `module.links`; `in` on `self` pages (declared, checked and listed); `GET /v1/modules?for=me`; `@displayKind` and `@displays` with their checks; `@signals` with its check and the mapping in the catalog; the Inbox page listed | instances and `url.instanceAttr`; the generic pages `profiles`, `module` and `person-settings`; the level `tab`, `tabs` and `GET objects/{id}/tabs`; `GET /v1/types/{type}/objects` extended for display kinds; `GET /v1/modules` filtered by default; the short form `view`; `count` of a page |
+| Frame | the pages Modules (the console extended, `my-modules`); the app launcher with apps without instances | sidebar with the Inbox pinned; administration tree; My settings with `person-settings`, the tab Agents and sections in frame tabs; object page; `<base-aspect-tree>` and `<base-kind-list>`; `<base-signal>` and `data-signal` (at the latest; with the colour contract of icons if that comes earlier); instance groups and the instance list; the end of the tree of all aspects |
 
 The switch of the frame is one cut with 0.13. Before it only additive parts come, which today's
 frame can already use.

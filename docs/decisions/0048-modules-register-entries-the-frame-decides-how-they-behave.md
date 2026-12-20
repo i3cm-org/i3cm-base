@@ -95,10 +95,10 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
     what the caller may read. Modules add tabs with `tabs[]`, only on types of their own or of the
     modules they require; the server lists them per caller (`GET objects/{id}/tabs`). The one
     exception is `for: "*"`, allowed to a module whose tab shows its own objects that point to the
-    object through a reference to `AnyObject`; the modules `tasks` (tab "Tasks") and `dms` (tab "Documents") are the first to
-    use it. Order: Overview, the modules' tabs in catalog order, History, Links. An unknown tab in
-    the address shows Overview. Counts cover only what the caller may read and stop at 100
-    ("99+").
+    object through a reference to `AnyObject`; the modules `tasks` (tab "Tasks") and `dms` (tab
+    "Documents") are the first to use it. Order: Overview, the modules' tabs in catalog order,
+    History, Links. An unknown tab in the address shows Overview. Counts cover only what the
+    caller may read and stop at 100 ("99+").
 11. **Two pages "Modules".** The module console stays the administration view (it activates, there
     is no deactivation) and also shows version, state and links. Every person gets a settings tab
     "Modules" (`my-modules`) with the active modules that have an entry for them. Both read
@@ -117,11 +117,13 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
     boolean attribute to one of the 16 signal classes of the colour scheme with `@signals`, once,
     and the catalog carries the mapping. The frame's building block `<base-signal>` shows the
     class with the scheme's icon, colour and name; node templates name it with `data-signal` or
-    `data-signal-attr`. Modules choose a class, never a colour. It is built with the colour
-    contract of icons, at the latest with the building blocks in 0.13.
+    `data-signal-attr`. Modules choose a class, never a colour. The keys come from the same source
+    as the colour scheme. A subtype inherits the mapping and may replace it. The declaration comes
+    from 0.12.x; the building block is built with the colour contract of icons, at the latest
+    with the other building blocks in 0.13.
 15. **Two steps.** Parts that already work in today's frame come additively in 0.12.x: apps and
     the app launcher without instances, `icon` on work pages, `module.links`, the filtered module
-    list, `@displayKind` and `@displays`, `in` on `self` pages (shown from 0.13). The frame
+    list, `@displayKind`, `@displays` and `@signals`, `in` on `self` pages (shown from 0.13). The frame
     switches with 0.13: sidebar, administration tree, "My settings", object page, building blocks
     and the short form `view`, instances, object tabs, the `count` of a page, and the end of the
     tree of all aspects.
@@ -154,8 +156,8 @@ The details are in [ui.md](../developer/ui.md#the-frame-from-registrations).
 ## Consequences
 
 Modules that are reached only through the tree of all aspects need a work view before 0.13; the
-short form with `<base-aspect-tree>` is enough. Modules that use `instances`, `tabs` or the levels
-`app` and `tab` set `minKernel`, because older servers refuse unknown levels. `typecat` warns about
+short form with `<base-aspect-tree>` is enough. Modules that use `instances`, `tabs`, `@signals` or
+the levels `app` and `tab` set `minKernel`, because older servers refuse unknown levels. `typecat` warns about
 a work page without `icon` from 0.12.x and refuses it from 0.13; the server never refuses a module
 for it.
 
