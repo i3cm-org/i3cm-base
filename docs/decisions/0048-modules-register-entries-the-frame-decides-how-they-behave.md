@@ -109,7 +109,8 @@ Routes that do not exist yet are written relative to `/v1` in this record (`GET 
 13. **Sections in a frame tab.** A page of the level `self` may name a frame page with
     `in: "_/<frame page>"`. It is then a section inside that tab of "My settings" instead of a tab
     of its own: titled by the page, filled from its template, listed and checked like any page.
-    The frame shows sections after its own content, in catalog order of the modules, and keeps the
+    The frame shows sections after its own content, in catalog order of the modules (ties by
+    module name), and keeps the
     list of frame pages that accept them; for now only Agents (`_/agents`).
 14. **Two steps.** Parts that already work in today's frame come additively in 0.12.x: apps and the
     app launcher without instances, `icon` on work pages, `module.links`, the filtered module list,
@@ -156,7 +157,9 @@ administrators from 0.13; tools run as administrators and see no change.
 
 Two modules that manage agents each add a section to the tab Agents instead of a tab of their own,
 so "My settings" does not grow a tab per module for the same subject. Every frame page that accepts
-sections is a promise of the frame: the list starts with one and grows only by decision.
+sections is a promise of the frame: the list starts with one and grows only by decision. A server
+that does not know `in` ignores it and the page stays a tab of its own, so a module needs no
+`minKernel` for it.
 
 The frame grows: sidebar, administration tree, object page, two building blocks and the instance
 list are its code, and modules get less freedom in how lists and objects look. In return equal

@@ -1608,8 +1608,11 @@ From 0.13.
   (declaration from 0.12.x, shown with My settings from 0.13). It is then not a tab of its own
   but a section inside that frame page: the section's title is the page's title, its content the
   page's template, in which building blocks are allowed. Listing, rights, `requires` and
-  instances are as for any page; `GET /v1/ui/pages` lists the page with `in`. The frame shows the
-  sections after its own content, in the catalog order of the modules. Example: two modules that
+  instances are as for any page: sections are filtered like any page, and `GET /v1/ui/pages`
+  lists the page with `in`. The frame shows the sections after its own content, in the catalog
+  order of the modules, ties by module name. The declaration is additive: a server that does not
+  know `in` ignores the field, and the page is then a tab of its own in My settings. A module
+  needs no `minKernel` for it. Example: two modules that
   manage agents each add a section to Agents instead of a tab of their own.
 
   Frame pages that accept sections:
