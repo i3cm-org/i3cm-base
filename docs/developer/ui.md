@@ -1863,10 +1863,13 @@ export class Mailing { /* … */ }
   an action, not even one the caller cannot read, **and** the task carries no `role`. A task with
   `role` (the usual case for a task a module attaches) cannot be ticked off by anyone; without an
   action its row shows only the link "Object".
-* **Attached part type:** when a module attaches `tasks:Task` to an existing object, the task ends
-  **only** by detaching the type. It has no state "done" or "cancelled" of its own; the history
-  of the object keeps what happened. The server refuses setting "done" or "cancelled" on a task
-  with `role` (`tasks.status_reserved`), for every caller.
+* **Attached part type:** a task a module attaches to an existing object with `role` ends
+  **only** when the module detaches the type. The server refuses setting "done" or "cancelled" on
+  it (`tasks.status_reserved`), for every caller; the history of the object keeps what happened.
+  A task attached with `assignees` only is closed like any task (ticked off, `doneAt` set) and
+  stays on the object, closed. Attaching or detaching `tasks:Task` on an object whose type belongs
+  to another module is reserved to the modules involved (`tasks.part_reserved`, from tasks
+  0.7.0).
 * **Who is responsible:** attaching `tasks:Task` to an **existing** object without `role` and
   without `assignees` is refused (`tasks.no_responsible`). An object created together with
   `tasks:Task`, such as a step of a project, needs neither.
