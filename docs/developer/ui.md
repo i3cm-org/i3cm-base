@@ -47,7 +47,18 @@ is no build step and no server-side rendering. Deploying is copying the director
   brought to the installed version; retrying…". A call made with `{ retry: false }` in its
   options is sent exactly once (`api()` is `ui/lib/api-call.js`).
 
+**Built today and planned.** This document describes the frame as it is built: one tree with the
+aspects of all modules, page buttons in the header, the person menu and a node Administration.
+That frame stays until kernel 0.13. From 0.13 modules register apps, work views, administration
+views, settings tabs and object tabs, and the frame shows them in a sidebar, an administration
+tree, "My settings" and an object page. That model, with what comes additively from 0.12.x, is
+described in [The frame from registrations](#the-frame-from-registrations); everything there is
+marked as planned. Sections that describe what the switch replaces say so at their start.
+
 ## Frame and modules
+
+*Built today. The tree of all aspects ends with 0.13; module templates for nodes live on in the
+building block `<base-aspect-tree>` (see [Building blocks](#building-blocks)).*
 
 `index.html` is the **frame** of the base: sign-in, theme, tree, detail pane and the web components
 modules rely on. The frame speaks the browser's language where it has texts (German, otherwise
@@ -83,6 +94,10 @@ the `params` of a `<base-action>` is filled with the raw value. `modules/base.ht
 templates of the module `base` (mailbox, recipients).
 
 ### Header and the frame's own pages
+
+*Built today, until 0.13. Then the sidebar takes the work pages, "My settings" the person's pages
+and the administration tree the pages of the administration (see
+[The frame from registrations](#the-frame-from-registrations)).*
 
 The header shows the application name, one button per `work` page (see [Pages](#pages)),
 the search field (see [Search](#search)), **New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
@@ -150,7 +165,8 @@ A module may bring its own web components and further code for the browser:
 * **What a component gets:** every custom element of a snippet or page (except `fluent-*` and `base-*`)
   gets, once it is in the document and defined, the properties `api` (the frame's authenticated fetch;
   errors are `ApiError` with `status`, `error_id`, `description`, `hint`, `params`), `context`
-  (`{id, aspect, type, node, attrs}` of the object; `null` on pages), `lang` (the browser's language),
+  (`{id, aspect, type, node, attrs}` of the object; `null` on pages; planned from 0.13: `object`
+  and `instance` on pages, see [Contract of a page](#contract-of-a-page)), `lang` (the browser's language),
   `theme` (`"light"`/`"dark"`, set again on every switch; the document also gets the event
   `i3cm-theme`), `t(key, args)` (texts from the module's `.ftl` files, language with fallback to
   `en`; the module is the longest active namespace the tag starts with) and `catalog()` (the
@@ -163,7 +179,8 @@ A module may bring its own web components and further code for the browser:
 * **Opening an object:** `open(id)` from `@i3cm/ui` shows an object in the `_id` view (a calendar
   entry, a row of a page). Its address `#a=_id&n=o:<id>` (`objectHref(id)`, for links) is stable:
   it keeps working across kernel versions. Anything that is not an object id is refused
-  (`TypeError`).
+  (`TypeError`). Planned from 0.13: "Open object" leads to the frame's object page (`#o=<id>`,
+  see [Object page](#object-page)).
 * **Pinned entries:** below a frozen object the tree shows the objects at its datum ends as nodes
   `p:<F>:<X>` (see [api.md](api.md#earlier-versions)). The frame treats them as any node the
   server sends: a leaf without children, files, tabs or functions, with the display name and
@@ -298,6 +315,11 @@ activates them. The frame opens it as its page **Modules** (`#p=_/modules`, unde
 **Administration**; see [Pages](#pages)), in the place of the detail pane. Installing further
 modules from the registry is not in the frame: the console links to the operator page (below),
 where the same component runs with `mode="operator"`.
+
+Planned from 0.12.x: the console also shows links to a module's administration views,
+documentation and changelog, and every person gets a page of their own with the modules they see
+(see [The two pages Modules](#the-two-pages-modules)). From 0.13 the console stands in the
+administration tree. It keeps activating modules; there is no deactivation.
 
 * **Who sees the page:** tenant administrators: the server lists it for them
   (`GET /v1/ui/pages`), and the frame offers what is listed. This only decides whether the page
@@ -937,23 +959,31 @@ of the frame about pages (the start, what an address shows, the re-checks of the
 switch) are made in `ui/lib/pagenav.js`, without DOM and unit-tested with a fake `fetch`, clock and
 history (`ui/test/pagenav.test.mjs`); `ui/frame.js` renders them.
 
+This section describes what is built. The declaration, the list and the addresses stay with 0.13;
+the places change (sidebar, administration tree, "My settings"), and the levels `app` and `tab`,
+entries per instance and the object page are added: see
+[The frame from registrations](#the-frame-from-registrations).
+
 ### Levels
 
-| Level | Key | For whom | Place in the frame |
-|---|---|---|---|
-| Work | `work` | the module's users | a button in the header |
-| Own settings | `self` | every person, for themselves | the person menu |
-| User administration | `useradmin` | who assigns its profiles | **Administration** in the tree |
-| Module administration | `moduleadmin` | who sets up the module | **Administration** in the tree |
-| Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree |
-| Operation | `operator` | the operator of the instance | not in the tenant frame |
+| Level | Key | For whom | Place in the frame today | Place from 0.13 (planned) |
+|---|---|---|---|---|
+| Work | `work` | the module's users | a button in the header | a row of the sidebar |
+| Own settings | `self` | every person, for themselves | the person menu | a tab of "My settings" |
+| User administration | `useradmin` | who assigns its profiles | **Administration** in the tree | the administration tree |
+| Module administration | `moduleadmin` | who sets up the module | **Administration** in the tree | the administration tree |
+| Tenant administration | `tenantadmin` | tenant administrators | **Administration** in the tree | the administration tree |
+| Operation | `operator` | the operator of the instance | not in the tenant frame | not in the tenant frame |
+| App (planned, from 0.12.x) | `app` | the module's users | — | a window of its own, opened from the app launcher |
+| Object tab (planned, from 0.13) | `tab` | who reads the object | — | a tab of the object page |
 
 A module needs none of the levels; most have a `work` page at most. A level is a place and an
 audience, **not a right**: what a page may do is still decided by the server for every order, and
 who sees a page is decided by its `requires` ([modules.md](modules.md#pages)), not by its level.
 
 Generic pages for the user administration and the tenant administration of every module, which no
-module has to build itself, are planned.
+module has to build itself, are planned from 0.13, and so is a generic settings tab for every module
+with a `settingsType` (see [What a module registers](#what-a-module-registers)).
 
 ### Declaring pages (from 0.12.1)
 
@@ -1102,6 +1132,10 @@ nothing, and a start overtaken by a newer one renders nothing.
 
 ### Where the frame shows pages
 
+*Built today, until 0.13. From 0.13 the places are the sidebar, the administration tree and "My
+settings" (see [The frame from registrations](#the-frame-from-registrations)). Showing a page,
+`data-module` and the notices for pages that drop out stay.*
+
 `placePages` in `ui/lib/pages.js` sorts the list into its three places; `renderPages` in
 `ui/frame.js` fills them.
 
@@ -1170,10 +1204,12 @@ A page has an address in the fragment, so it can be linked and Back works:
 | Address | Page |
 |---|---|
 | `#p=<module>/<name>` | the page `<name>` of a module |
-| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin` |
+| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin`; planned: `_/my-modules` (from 0.12.x) and `_/agents` (from 0.13) |
 | `#p=_/<name>/<module>` | a page of the frame about one module (the planned generic pages) |
 | `#p=<ns>` | the address of 0.11; it means `#p=<ns>/main` and stays valid |
 | `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
+| `#p=<module>/<name>~<instance>` | planned, from 0.13: a page for one instance (see [Instances](#instances)) |
+| `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
@@ -1272,6 +1308,10 @@ no dependencies).
 
 ## Layout
 
+*Built today, until 0.13. Then the tree of all aspects ends: a tree is shown where a module's page
+places `<base-aspect-tree>`, and an object opens on the object page (see
+[Building blocks](#building-blocks) and [Object page](#object-page)).*
+
 Left, a tree: the built-in views and every aspect at the top, children loaded when a node is
 expanded, 50 at a time with "Load more", and Administration at the end (see [Pages](#pages)).
 Right, the selected entry, the module template if there is one, and tabs; or a page, which takes
@@ -1327,9 +1367,11 @@ node Administration, the page beside the tree, addresses, the re-checks of the l
 frame's own pages. The server also lists the operator pages (`GET /v1/operator/ui/pages`); the
 operator page does not read that list yet. That section is what holds; this one keeps only
 what is still planned or proposed. The reasons are recorded in
-[decision 0022](../decisions/0022-pages-by-level.md).
+[decision 0022](../decisions/0022-pages-by-level.md). Where the places of pages change with 0.13,
+[The frame from registrations](#the-frame-from-registrations) holds
+([decision 0048](../decisions/0048-modules-register-entries-the-frame-decides-how-they-behave.md)).
 
-* **Generic pages per module:** the frame brings, and the server will list (not yet) for every active module,
+* **Generic pages per module (from 0.13):** the frame brings, and the server will list (not yet) for every active module,
   a user administration page ("Profiles of <module>": who holds the module's profiles, assign
   and remove within the rooms where the caller may grant them; the last tenant administrator
   cannot be removed) and a read-only tenant administration page ("<module> in this tenant":
@@ -1340,12 +1382,14 @@ what is still planned or proposed. The reasons are recorded in
   personal room, created at the first write. The kernel's part is there: the types
   `base:PersonSettings` and `base:ModuleConfig`, `GET`/`PUT /v1/settings/{module}` and
   `GET /v1/modules/{module}/config` ([API](api.md#settings-of-a-person)); `GET /v1/modules` names
-  each module's `settingsType`, `configType` and `color.start`. Planned, not built: a form
-  `<base-settings-form module="<ns>">` built from the module's settings type for a module's
-  `self` page, and a similar `<base-config-form>` for the configuration on a `moduleadmin` page.
-  Until they exist, a module's page uses its own component on these routes. Secrets do not belong
-  in settings.
-* **Module console:** the Modules page shows, in three parts that load and fail on their own, the
+  each module's `settingsType`, `configType` and `color.start`. Planned from 0.13, not built: for
+  a module with a `settingsType` the server lists the frame page `person-settings`, and the frame
+  shows it as a tab of "My settings" with a form built from the fields of that type; the
+  configuration is shown on the generic tenant administration page. Modules do not place a
+  settings form themselves (see [Administration and My settings](#administration-and-my-settings)).
+  Until then, and for anything beyond the form, a module's page uses its own component on these
+  routes. Secrets do not belong in settings.
+* **Module console** (see also [The two pages Modules](#the-two-pages-modules)): the Modules page shows, in three parts that load and fail on their own, the
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a
   restart, syncing, active, failed), and the catalog of what the operator offers, also as
@@ -1355,7 +1399,9 @@ what is still planned or proposed. The reasons are recorded in
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
 * **Invite an agent:** a dialog that issues an invitation for an agent, with the person's own
-  rights or read only, and shows the invitation once. Built as a simple page, "Invite an agent"
+  rights or read only, and shows the invitation once. From 0.13 the settings tab "Agents"
+  replaces the page (see [Administration and My settings](#administration-and-my-settings)).
+  Built as a simple page, "Invite an agent"
   in the person menu (the server lists it as `invite-agent` for people holding
   `base:agentInviter`): the person's agents with renew and revoke, and a form for a new one that
   shows the secret and the instance address once. The secret works once, within its lifetime (at
@@ -1379,11 +1425,546 @@ what is still planned or proposed. The reasons are recorded in
 * **Not decided yet:** the answer formats of the user administration, the installations and the
   catalog are assumptions until the kernel fixes them; the operator page's session and pages
   wait for the kernel.
-* **Proposed, not decided:** the components `<base-settings-form>` and `<base-config-form>`, and
-  whether a one-line module template is enough for a settings or configuration page; the
+* **Proposed, not decided:** the
   read-only page "<module> in this tenant"; tenant administrators installing from the Modules
   page; for "Invite an agent", the validity period of an invitation, a list of the person's
   agents and invitations with "Extend" and "Revoke", and a page around the dialog.
+
+## The frame from registrations
+
+**Status: planned.** Nothing in this section is built yet, in the frame or in the kernel, unless a
+line says so. It describes the frame as it is decided
+([decision 0048](../decisions/0048-modules-register-entries-the-frame-decides-how-they-behave.md)).
+Two steps lead there:
+
+* **from 0.12.x:** additive parts that already work in today's frame;
+* **from 0.13:** the switch of the frame. Until then the frame stays as the other sections
+  describe it: the tree of all aspects, page buttons in the header, the person menu and the node
+  Administration.
+
+[Versions](#versions) lists what comes when. Routes that do not exist yet are written relative to
+`/v1` in this section (`GET ui/apps`); a route written with its full path exists today.
+
+Two rules stand above the rest:
+
+* **The server decides, the frame shows.** Every list is filtered per caller. What a caller may
+  not read is absent, and no count reveals it.
+* **A module is not a view.** A module registers entries. The frame decides where they appear and
+  how they behave.
+
+### What a module registers
+
+No kind is mandatory; a module may register nothing.
+
+| Kind | Declaration | Place in the frame | Address | From |
+|---|---|---|---|---|
+| App | `apps[]` in `module.ts`; its target is a page of the level `app`, or a `url` | app launcher; opens in a new window | page app: `ui/app.html#p=<module>/<page>[~<instance>]` | 0.12.x (instances 0.13) |
+| Work view | page of the level `work`, with `icon` | one row of the sidebar | `#p=<module>/<page>[~<instance>]` | 0.13 (today: a button in the header) |
+| Administration view | page of the level `useradmin`, `moduleadmin` or `tenantadmin` | the tree under **Administration** | `#p=<module>/<page>[~<instance>]` | 0.13 (today: the node Administration) |
+| Settings tab | page of the level `self`; or `settingsType`, for which the server lists the frame page `person-settings` | a tab of **My settings** | `#p=<module>/<page>[~<instance>]` | 0.13 (today: the person menu) |
+| Section in a frame tab | page of the level `self` with `in: "_/<frame page>"` | a section inside that tab of **My settings**, not a tab of its own | the address of the frame page | declaration 0.12.x, shown 0.13 |
+| Object tab | `tabs[]` in `module.ts`; its target is a page of the level `tab` | a tab of the object page | `#o=<id>&t=<module>/<page>` | 0.13 |
+
+* **A work view is an activity, not a folder.** A row of the sidebar is something a person does:
+  handle mail, file documents, do tasks. Folders, mailboxes and rooms are content of a work view,
+  not rows of their own: one row "Mail" with the folder tree inside, not "Mail – Inbox" and
+  "Mail – Sent". Instances with work of their own are the exception, such as one row per scanner
+  station (see [Instances](#instances)).
+* **App or work view:** an app is a surface of its own in a new window; a work view is work inside
+  the frame. A module may offer both, with two pages.
+* **Levels `app` and `tab`** are new. Pages of these levels are never listed in the sidebar; they
+  are in `GET /v1/ui/pages` with their level, so that the frame can check and load them. Servers
+  before these levels refuse a module with an unknown level: a module that uses them sets
+  `minKernel`. Pages of the level `operator` never come to a tenant's frame, as today.
+* **One address form:** `#p=` for every page. Where a page appears follows from its level. Stored
+  links stay valid.
+* **The frame registers nothing.** It shows fixed entries: the Inbox when it is listed,
+  Administration, the settings tabs Devices, Agents and Modules, and the administration view
+  Modules.
+* **Generic pages (from 0.13):** for every active module the server lists the frame pages
+  `{"frame": true, "module": "<ns>", "name": "profiles"}` (`useradmin`) and `"name": "module"`
+  (`tenantadmin`), and for every module with a `settingsType` that the person sees
+  `{"frame": true, "module": "<ns>", "name": "person-settings", "level": "self"}`.
+  A module may bring pages of its own as well.
+* **Reserved page names:** `person-settings` and `my-modules` join the names kept for the frame's
+  own pages ([modules.md](modules.md#pages)).
+
+```ts
+// i3cm/module.ts (planned)
+export const apps: AppDef[] = [
+  { name: "station", title: "Scanner station", titleKey: "scan-app-station", icon: "scanner.svg",
+    page: "station", instances: { type: "scan:Station" }, requires: { profiles: ["operator"] } },
+  { name: "office", title: "Office", icon: "office.svg", url: { config: "officeUrl" } },
+];
+export const pages: PageDef[] = [
+  { name: "main", level: "work", title: "Scan", icon: "scan.svg" },
+  { name: "station", level: "app", title: "Station" },
+  { name: "documents", level: "tab", title: "Scans" },
+];
+export const tabs: TabDef[] = [
+  { name: "scans", for: "dms:Document", page: "documents", title: "Scans",
+    count: { type: "scan:Scan", ref: "scan:Scan.document" } },
+];
+```
+
+**Fields (planned).** The shapes follow the kernel's planned work; [modules.md](modules.md#pages)
+will be authoritative once they are built.
+
+`AppDef`, an entry of `apps` (from 0.12.x; `instances` and `url.instanceAttr` from 0.13):
+
+| Field | | Meaning |
+|---|---|---|
+| `name` | required | The name of the app, unique among the module's apps; same form as a page name. |
+| `title` | required | The title shown in the app launcher. |
+| `titleKey` | optional | A text of the module's `.ftl` files that gives the title in the caller's language. |
+| `icon` | optional | The icon in the app launcher; without one the frame takes the module's icon. |
+| `page` | one of `page`, `url` | A page of the module with the level `app`; it opens in a window of its own. |
+| `url` | one of `page`, `url` | `{ config: "<attribute>" }` or `{ instanceAttr: "<attribute>" }`: where the address is read from. `config` names an attribute of format URL of the module's configuration type (`configType`), `instanceAttr` one of the instance type. |
+| `instances` | optional | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
+| `requires` | optional | Who sees the app, in the form of a page's `requires`. |
+
+`TabDef`, an entry of `tabs` (from 0.13):
+
+| Field | | Meaning |
+|---|---|---|
+| `name` | required | The name of the tab, unique among the module's tabs. |
+| `for` | required | The type or display kind whose objects get the tab; `"*"` only under the exception described under [Object page](#object-page). |
+| `page` | required | A page of the module with the level `tab`; it is the tab's content. |
+| `title` | required | The title of the tab. |
+| `titleKey` | optional | A text of the module's `.ftl` files that gives the title in the caller's language. |
+| `requires` | optional | Who sees the tab, in the form of a page's `requires`. |
+| `count` | optional | `{ type, ref }`: the tab shows the number of objects of `type` whose reference `ref` points to the object. |
+
+New fields of a page (`PageDef`):
+
+| Field | | Meaning |
+|---|---|---|
+| `icon` | optional (from 0.12.x) | The icon of a `work` page in the sidebar. `typecat` warns when a `work` page has none and refuses it from 0.13. |
+| `instances` | optional (from 0.13) | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
+| `view` | optional (from 0.13) | `{ tree }` or `{ list }` instead of a template (see [Building blocks](#building-blocks)). |
+| `in` | optional (from 0.12.x) | On a `self` page: the frame page whose section the page becomes (see [Administration and My settings](#administration-and-my-settings)). |
+
+An `icon` is a file of the module's package. It is resolved like the icons of `@defaultView`
+([types.md](types.md)): a checked SVG file.
+
+### Apps and the app launcher
+
+Planned from 0.12.x, without instances (additive; the frame is today's).
+
+* The server lists the apps of a caller with `GET ui/apps`, by the rules of the list of pages:
+  only apps whose `requires` holds, with titles in the caller's language and an `ETag`.
+* **Programs outside the instance** (satellites) always come with a module of their own, which
+  registers their app. The frame offers no apps from the configuration of drones.
+* **Page app:** the frame opens the page in `ui/app.html`: a header with the name and the person
+  menu, no sidebar, no app launcher.
+* **`url` app:** the address comes from the module's configuration (`url.config`) or, per instance,
+  from a URL attribute of the instance object (`url.instanceAttr`, from 0.13), never from the
+  package. The frame opens only `https:` and `http:` addresses, and the server lists no other. The
+  link opens with `rel="noopener noreferrer"`. A `url` app **never** gets a token.
+
+### Instances
+
+From 0.13. A module with `instances` sets `minKernel`.
+
+A page or an app may carry `instances: { type: "<ns>:<Type>", where?: "<named filter>" }`. The
+caller gets one entry per object of that type it may **read**. Instances are objects, so rights
+hold per instance: who cannot read a station sees neither its app nor its view nor its tab.
+
+* **No instance:** the entry is absent. No empty row, no placeholder.
+* **Many instances:** the server lists at most 50 per entry, sorted by display name (default
+  view), and then sets `truncated: true`. Only readable instances count.
+* **Groups:** from 6 instances of one page the frame shows a group: one row with the page title
+  that expands to the instances. With `truncated` the group ends with "All …", which opens the
+  frame's list of the instances (display name and icon per instance, a search). A click there
+  opens the instance in the same place: work view, app, administration view or settings tab.
+* **Everywhere the same:** the group rule holds in the sidebar, the app launcher, the
+  administration tree and My settings.
+* **Address:** `~` separates page and instance (`#p=scan/station~<id>`). Object ids contain no
+  `~`; the frame encodes the id with `encodeURIComponent` all the same.
+* **Context:** the page's components get `context.instance`, the id of the object.
+* **`where`** names a [named filter](#named-filters), not a free expression.
+* **Re-check:** with instances the `ETag` of the lists of pages and apps depends on data. The
+  frame asks again as today: when the tab becomes visible after more than 60 seconds, and after
+  its own changes. A 304 saves the transfer.
+
+### Sidebar
+
+From 0.13. The sidebar (navigation rail) is on every screen, also on administration, settings, the
+object page and the search hits. Only app windows have none.
+
+* **Order:** at the top the Inbox; then the work views, in the catalog order of the modules and
+  per module in the order it declares them; at the bottom **Administration**, only when an
+  administration view is listed. When the height is short the middle scrolls; Inbox and
+  Administration stay.
+* **One title rule:**
+  * the page title (the text of `titleKey`, else `title`);
+  * per instance "page title – instance title"; inside a group the instance title alone;
+  * two rows with the same title get the module's title in brackets after it.
+
+  The addition "<title> · <moduleTitle>" of today's header ends with the switch.
+* **Icon:** the `icon` of the `work` page. Without one the frame takes the module's icon.
+  `typecat` warns about a `work` page without `icon` from 0.12.x (`page.no_icon`) and refuses it
+  from 0.13; the server never refuses a module for it.
+* **Collapsed:** only the icons, each with its title as tooltip and `aria-label`.
+* **What is shown:** the sidebar marks the work view shown. An object page marks the work view it
+  was opened from, a direct link none.
+
+### Start and the Inbox
+
+From 0.13.
+
+The frame starts with the first of these that applies:
+
+1. the link it was opened with (`#p=`, `#o=`, `#s=`);
+2. the work or administration view last used, if it is still listed;
+3. the Inbox;
+4. the first work view;
+5. **My settings**, tab Modules.
+
+**The view last used** is kept in the browser (`localStorage`), per account and tenant. Only a
+page address `#p=…` is kept, never the address of a node or an object. Signing out does not
+remove it. At the start the frame checks it against the list of pages; a view that is no longer
+listed is skipped.
+
+**The Inbox** is the page that `@displayKind({ page })` names on the type `tasks:Task` (see
+[Display kinds](#display-kinds)). The frame finds it by that declaration, not by a name.
+
+* The server lists the page only for callers who may read `tasks:Task`. Without that right, or
+  when the module is not loaded, there is no Inbox and the sidebar starts with the first work
+  view.
+* **From 0.12.x** the server lists the page already; today's frame shows it like every `work`
+  page, as a button in the header. Pinned to the top it comes with the sidebar in 0.13.
+* **Counter:** none before 0.13. With 0.13 it comes as `count` of the page and counts only what
+  the caller may read.
+
+### Administration and My settings
+
+From 0.13.
+
+* **Administration** opens one central tree of the administration views: "This tenant" with the
+  frame's own views (Modules, Drones), then one group per module, as in today's node
+  Administration (see [Where the frame shows pages](#where-the-frame-shows-pages)), which it
+  replaces.
+* **My settings** shows the pages of the level `self` as tabs: the frame's own (Devices, Agents,
+  Modules) and one per page of a module. It replaces the links of the person menu.
+* **Agents:** the settings tab Agents (`_/agents`) replaces today's page "Invite an agent".
+* **Sections in a frame tab:** a page of the level `self` may carry `in: "_/<frame page>"`
+  (declaration from 0.12.x, shown with My settings from 0.13). It is then not a tab of its own
+  but a section inside that frame page: the section's title is the page's title, its content the
+  page's template, in which building blocks are allowed. Listing, rights, `requires` and
+  instances are as for any page: sections are filtered like any page, and `GET /v1/ui/pages`
+  lists the page with `in`. The frame shows the sections after its own content, in the catalog
+  order of the modules, ties by module name. The declaration is additive: a server that does not
+  know `in` ignores the field, and the page is then a tab of its own in My settings. A module
+  needs no `minKernel` for it. Example: two modules that
+  manage agents each add a section to Agents instead of a tab of their own.
+
+  Frame pages that accept sections:
+
+  | Frame page | Tab |
+  |---|---|
+  | `_/agents` | Agents |
+
+  `typecat` checks `page.in_unknown` (the target is not on this list) and `page.in_level` (`in`
+  on a page of another level than `self`).
+
+  ```ts
+  // i3cm/module.ts (planned)
+  export const pages: PageDef[] = [
+    { name: "my-agents", level: "self", title: "Coding agents", in: "_/agents" },
+  ];
+  ```
+* **Settings of a module, one way:** the module declares `settingsType` in `module.ts`. The
+  server lists the frame page `person-settings` for it, and the frame shows it as a tab with a
+  form built from the fields of that type. Every person reads and writes **their own** settings
+  object of the type (one per person and module); nobody but guardians reads another person's.
+  There is no settings form for modules to place themselves. A module that needs more registers
+  a `self` page of its own.
+* **Settings of a module for the tenant** stay its configuration (`configType`), shown on the
+  generic administration view `module`.
+
+### Building blocks
+
+From 0.13. A module puts building blocks into the template of a page as custom elements.
+Attributes are text; an object comes from `context`. All building blocks use the default views,
+the rights and the error display of the frame.
+
+**`<base-aspect-tree>`** shows the tree of an aspect, as today's frame shows one branch, with the
+detail of the selected node beside it or on the object page.
+
+| Attribute | Syntax | Meaning |
+|---|---|---|
+| `aspect` (required) | `<ns>:<aspect>`, several separated by spaces, or `*` | the aspects whose trees are shown; `*` is every aspect the person may read |
+| `room` | `<room id>` | only this room instead of every readable one |
+| `detail` | `pane` (default) or `page` | the detail beside the tree, or the object page (`#o=<id>`) |
+
+* **Several aspects:** with more than one aspect the building block shows a selector above the
+  tree.
+* **Address:** the chosen aspect and the selected node are part of the page's address:
+  `#p=<module>/<page>&a=<aspect>&n=<node>`, so Back, Forward and links work. This is the address
+  of a page opened for a node, which exists today (see [Addresses](#addresses)), and it keeps its
+  one meaning: the node the page is about. The frame reads the node once, gives it to the page's
+  components as `context`, and the building block selects it in its tree. Nothing collides: there
+  is one node per address. If the address names an aspect the building block does not show, the
+  building block selects nothing; the node context of the page holds all the same. The address
+  `#a=<aspect>&n=<node>` without `#p=` is the node in the tree of all aspects of today's frame.
+* **Detail in the pane:** with `detail="pane"` the module's node templates render the detail, as
+  today: a `<template>` chosen by `data-aspect` and `data-type` (see
+  [Frame and modules](#frame-and-modules)). The tree and the navigation stay the frame's.
+
+**`<base-kind-list>`** shows the list of a [display kind](#display-kinds): filter chips, a search,
+grouping, and rows from the default view plus up to two fields, with the links "Object" and the
+row's action.
+
+| Attribute | Syntax | Meaning |
+|---|---|---|
+| `kind` (required) | `<ns>:<Type>` | a type with `@displayKind` |
+| `filters` | `<ns>:<name> …`, separated by spaces | these chips are set when the list opens; default none |
+| `origin` | `<ns>:<Type>,…` or `-` | only rows that carry one of these module types; `-` only rows without one |
+| `where` | an expression in the kernel's filter language | a further condition the person cannot switch off |
+| `object` | `<id>` | only rows about this object: it carries the kind itself, or the row's `concerns` holds it |
+
+```html
+<template data-page="tasks" data-name="inbox">
+  <base-kind-list kind="tasks:Task" filters="tasks:mine tasks:open"></base-kind-list>
+</template>
+```
+
+**`<base-signal>`** marks a state with a signal class of the colour scheme, so that "overdue" or
+"approved" looks the same in every module. Planned: the frame builds it together with the colour
+contract of icons, at the latest with the other building blocks in 0.13.
+
+| Attribute | Syntax | Meaning |
+|---|---|---|
+| `key` | `<signal>` | a fixed signal class |
+| `attr` | `<attribute>` | the class follows the value of this attribute of the object, by the mapping of its type (below) |
+| `surface` | no value | puts the signal's surface colour behind the element |
+| `label` | text | replaces the display name of the class |
+
+* **One of `key` and `attr`** names the class.
+* **What it shows:** the icon of the class in the colour `--i3cm-signal-<key>` and its display
+  name in `--i3cm-signal-<key>-text`. The name and its meaning (shown as `title`) come from the
+  texts of the colour scheme.
+* **The signal keys** are these 16: `approved`, `critical`, `done`, `draft`, `error`, `hint`,
+  `info`, `locked`, `neutral`, `new`, `ok`, `overdue`, `progress`, `rejected`, `waiting`,
+  `warning`. They come from the same source as the colour scheme; there is no second list.
+* **Unknown key:** shown as `neutral`. **A value without a mapping:** no signal.
+* **Never on the header of a module.**
+* **Until it is built,** text inside the element is the fallback:
+  `<base-signal key="overdue">Overdue</base-signal>`.
+* **The mapping is declared once, on the type:** the annotation
+  `@signals({ <value>: "<signal>", … })` on an enum or boolean attribute. `typecat` checks that
+  the values belong to the enum (or are `true` and `false`) and that the classes are among the
+  16 signal keys. The catalog carries the mapping with the attribute. A subtype inherits the
+  mapping; a `@signals` of its own on the attribute replaces it. The declaration is planned from
+  0.12.x, together with the markers of display kinds and the colour contract of icons; a module
+  that uses `@signals` sets `minKernel`.
+* **In trees:** a node template carries `data-signal="<key>"` or
+  `data-signal-attr="<attribute>"`; `<base-aspect-tree>` evaluates it.
+
+```ts
+// types of a module (planned)
+@signals({ open: "waiting", done: "done", cancelled: "neutral" })
+status!: "open" | "done" | "cancelled";
+```
+
+```html
+<base-signal attr="status"></base-signal>
+<base-signal key="overdue" surface></base-signal>
+```
+
+* **Short form without a template:** a page may carry `view` instead of a template:
+  `view: { tree: "<ns>:<aspect>" }` or `view: { list: "<display kind>" }`. The frame then shows
+  only the building block, so a module with one tree needs no template for it. `tree` names an
+  aspect, `list` a type with `@displayKind`.
+* **Not building blocks:** the object page and the settings form are pages of the frame. There is
+  no `<base-object-view>` and no `<base-settings-form>` for modules.
+* **Transition:** until the switch the tree of all aspects stays. With 0.13 it ends. A module
+  without a `work` page is then reached only through the views of other modules, the object page
+  and the search. A module that is reached only through the tree today needs a work view by then;
+  the short form is enough.
+
+### Display kinds
+
+Declarations and checks from 0.12.x, the list from 0.13.
+
+A **display kind** is a type of a base module marked `@displayKind`. Modules **carry** it on their
+objects and declare `@displays(X, { action?, fields? })` on the carrying type. There is no mapping
+onto a display kind without carrying it. For objects of one kind all modules so use the same list
+and the same rows.
+
+```ts
+// the base module (planned)
+@displayKind({ page: "inbox", filters: ["mine", "open"] })
+export class Task { /* … */ }
+
+// a module that carries it (planned): a mailing waits for approval while `tasks:Task` is attached
+@displays(Task, {
+  action: { page: "approve", requires: { profiles: ["approver"] } },
+  fields: ["recipientCount"],
+})
+export class Mailing { /* … */ }
+```
+
+* **First only `tasks:Task`.** A further type follows when its module builds its list; no type is
+  marked ahead of a list.
+* **Carried types:** `@displays(X)` also holds for a type whose objects carry `X` only for a
+  time (an attached part type, a facet). `typecat` checks only that the type **can** carry `X`
+  (`displays.cannot_carry`). The rows of a list are the objects that carry `X` now.
+* **Several kinds:** a type may declare several `@displays`, one per display kind.
+* **Inheritance:** `@displays` holds for subtypes (`extends`), which carry the kind as well. A
+  subtype may override `action` and `fields` with a `@displays` of its own.
+* **`by`:** in an answer each row names the carrying types as a list,
+  `by: [{type, label, fields}]`. It is sorted by the catalog order of the modules, within a
+  module by the order of the types in the catalog, ties by module name. The first entry carries
+  the action. `by` names only types of active modules that the caller may read.
+* **Row:** the default view of the module's type (name, icon) and below it the message of the
+  kind (`subject` of a task), plus at most two fields of `@displays`. Modules bring no row
+  component. The link "Object" opens the [object page](#object-page).
+* **Row on an object the caller cannot read:** when the caller may not read the part of the
+  module's type, the row shows only the fields of the display kind (for a task the subject, the
+  due date and who is responsible) with the icon of the display kind: no default view of the
+  module's type, no link "Object", no `by`, no action.
+* **Action:** at most one per row. `action.requires` has the form of a page's `requires`; the
+  server sends `action` only when it holds. Without `requires` there is no check ahead: the
+  server checks the call, and the frame shows the error.
+* **Completing:** a row with an action is completed only in that action and shows no checkbox. A
+  row without one is ticked off in the list. The server marks such a row `complete: true`, only
+  when the caller may write the part of the display kind **and** no type on the object declares
+  an action, not even one the caller cannot read.
+* **Attached part type:** when a module attaches `tasks:Task` to an existing object, the task ends
+  **only** by detaching the type. It has no state "done" or "cancelled" of its own; the history
+  of the object keeps what happened.
+* **Who is responsible:** attaching `tasks:Task` to an **existing** object without `role` and
+  without `assignees` is refused (`tasks.no_responsible`). An object created together with
+  `tasks:Task`, such as a step of a project, needs neither.
+* **Central list:** the list of a display kind is a work view of its base module with
+  `<base-kind-list>`. For `tasks:Task` that is the Inbox.
+
+<a id="named-filters"></a>
+
+**Named filters.** They exist today: `export const filters` in `module.ts`, each
+`{ type, where }` ([modules.md](modules.md)). A module names its own as `@name`, others as
+`@ns:name`. They hold for the type and its subtypes and are part of the catalog
+(`GET /v1/catalog`), not of a tenant. `instances.where`, the chips of a list
+(`@displayKind({ filters })`) and the attribute `filters` take only such names, never free
+expressions: only a named filter may follow references. The frame reads these chips from the
+catalog; they reveal nothing about objects. The chips for kind and origin are built only from the
+filtered list of modules and the `by` values of the answer.
+
+**Query.** There is no second object route and no directory of kinds (no `GET kinds`): the
+catalog already carries `displayKind` and `displays`.
+
+* **0.12.x:** `GET /v1/types/{type}/objects` with `where`, as today, and the search.
+* **From 0.13:** when `{type}` carries `@displayKind`, the same route also takes `sort`, `by` and
+  `q` and answers the blocks `by`, `view` and `action` per row.
+
+### Object page
+
+From 0.13. The object page belongs to the frame. Its address is
+`#o=<id>[&t=<module>/<page>]`. It is shown in the content area; the sidebar stays. "Open object"
+leads here from the search, from lists, from links and from trees with `detail="page"`.
+
+* **Fixed tabs:** Overview (default view, fields), History and Links.
+  * **History** shows only entries about parts the caller may read, and field values only with
+    the right to read the part; otherwise only "changed" with time and person.
+  * **Links** shows only targets the caller may read. Others are absent and not counted.
+* **Tabs of modules:** `tabs: [{ name, for, page, title | titleKey, requires?, count? }]` in
+  `module.ts`. `for` names a type or a display kind, `page` a page of the level `tab`,
+  `count: { type, ref }` the objects of `type` whose reference `ref` points to the object. The
+  tab's components get the object as `context.object`.
+* **Whose types:** a module adds tabs only to types of its own or of modules it lists in
+  `requires`; `typecat` checks it (`tab.not_required`).
+* **Tabs for all types:** `for: "*"` is the **only exception**. It is allowed to a module whose
+  tab shows its **own** objects that point to the object through a reference to `AnyObject`;
+  `count.ref` must be such a reference, and `typecat` checks it (`tab.any_needs_anyref`). The
+  modules `tasks` (tab "Tasks") and `dms` (tab "Documents") are the first to use it. The tab "Tasks" is
+  `<base-kind-list kind="tasks:Task" object="<id>">`.
+* **Route:** `GET objects/{id}/tabs` answers per caller the tabs whose module is active and whose
+  `requires` holds. A caller who may not read the object gets 404.
+* **Counts:** a count covers only what the caller may read and appears only when the caller may
+  read the counted type. The server counts up to 100; the frame then shows "99+".
+* **Order:** Overview first, then the modules' tabs in the catalog order of the modules and per
+  module in the order declared, then History and Links.
+* **Unknown tab:** a tab in the address (`&t=`) that is not listed shows Overview, and the frame
+  replaces the address without a new history entry.
+* **No sections in pages of other modules.** A module adds to another module's objects through
+  object tabs and through rows in lists of display kinds, nothing else.
+
+### The two pages Modules
+
+Planned from 0.12.x (additive; the frame is today's).
+
+* **Administration view Modules** (`#p=_/modules`): the [module console](#module-console) stays
+  and activates modules as today; there is no deactivation. It also shows the version, the state
+  (`active`, `inactive`, `not_loaded` with the load error and its hint, `code_changed`, `stale`)
+  and links to the module's administration views, documentation and changelog. A module that is
+  not loaded shows name, version and error, no links. From 0.13 it stands under "This tenant" in
+  the administration tree.
+* **Settings tab Modules** (`#p=_/my-modules`, every person): the active modules the person sees,
+  each with its version and links to its work views, its settings tabs and its documentation. No
+  inactive modules.
+* **Modules a person sees** are the modules with at least one entry listed for that person: a
+  page, an app or a tab. Base modules without such an entry are not named.
+* **One route:** `GET /v1/modules`, filtered per caller.
+  * **From 0.12.x:** `GET /v1/modules?for=me` answers the filtered form: for a signed-in person
+    the active modules the person sees, with `version`, `title`, `links` and `entries`; tenant
+    administrators get everything as today. `entries` points to entries of the lists of pages
+    and apps. Without `for=me` the answer stays as it is.
+  * **From 0.13:** the filtered form is the default. `?all` answers **404** to a caller who is no
+    tenant administrator, so the route reveals nothing. Tools run as administrators and see no
+    change. Without sign-in there is no list of modules.
+  * The filtered list does not name `requires`. The server still serves the files of every
+    module under `/v1/ui/modules/{path}` without listing them; a module's script loads what it
+    depends on by that path.
+* **`module.links`:** a module may name `links: { docs, changelog }` in `module.ts`. The frame
+  shows the changelog only as that address.
+
+### Contract of a page
+
+From 0.13 for `object` and `instance`; the rest holds today.
+
+* **`context`** depends on where the page is opened:
+  * `object`: a tab of the object page;
+  * `instance`: an entry per instance;
+  * `node`: a page opened for a node (`&a=<aspect>&n=<node>`, today, see
+    [Addresses](#addresses)).
+* **Navigation only by addresses:** `#o=<id>` opens the object page, `#p=…` a page. A page does
+  not reach into the frame.
+* **After its own writes** a page dispatches `i3cm-changed` on `document`; building blocks and
+  the frame then read again.
+* **States:** building blocks show their own empty, loading and error states, in the frame's
+  form. A page without building blocks uses the frame's notice bar.
+
+### Rights
+
+The server applies these rules; the frame shows what it gets.
+
+| Where | Rule |
+|---|---|
+| lists of pages, apps and tabs | only entries whose `requires` holds, of active modules; per instance only readable objects |
+| `truncated`, "All …" | count only readable instances |
+| list of modules | filtered as described under [The two pages Modules](#the-two-pages-modules); `?all` is 404 for callers who are no tenant administrators (from 0.13) |
+| `by` in rows | only types of active modules that the caller may read |
+| row without the right to read the module's type | only the fields of the display kind; no `view`, no `by`, no `action`, no link "Object" |
+| counts (tabs, Inbox) | cover only what is readable; no count without the right to read the counted type; at most 100 |
+| `action` | sent only when `action.requires` holds; without `requires` the server checks at the call |
+| `complete` | only when the caller may write the part of the display kind and no type on the object, readable or not, declares an action |
+| tabs of an object | 404 when the caller may not read the object |
+| History, Links | only parts and targets the caller may read |
+| settings of a person | each person reads and writes only their own settings object |
+| `url` apps | only `http:` and `https:`; never a token |
+| view last used | kept in the browser per account and tenant, checked against the list at the start |
+
+### Versions
+
+| Part | From 0.12.x (additive) | From 0.13 (the switch) |
+|---|---|---|
+| Kernel | `apps`, the level `app` and `GET ui/apps`, without instances; `icon` on `work` pages (a warning of `typecat`); `module.links`; `in` on `self` pages (declared, checked and listed); `GET /v1/modules?for=me`; `@displayKind` and `@displays` with their checks; `@signals` with its check and the mapping in the catalog; the Inbox page listed | instances and `url.instanceAttr`; the generic pages `profiles`, `module` and `person-settings`; the level `tab`, `tabs` and `GET objects/{id}/tabs`; `GET /v1/types/{type}/objects` extended for display kinds; `GET /v1/modules` filtered by default; the short form `view`; `count` of a page |
+| Frame | the pages Modules (the console extended, `my-modules`); the app launcher with apps without instances | sidebar with the Inbox pinned; administration tree; My settings with `person-settings`, the tab Agents and sections in frame tabs; object page; `<base-aspect-tree>` and `<base-kind-list>`; `<base-signal>` and `data-signal` (at the latest; with the colour contract of icons if that comes earlier); instance groups and the instance list; the end of the tree of all aspects |
+
+The switch of the frame is one cut with 0.13. Before it only additive parts come, which today's
+frame can already use.
 
 ## Search
 
