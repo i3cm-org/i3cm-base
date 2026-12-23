@@ -1807,6 +1807,15 @@ action, `waiting` someone else is on it; `overdue` takes precedence over a statu
   and the search. A module that is reached only through the tree today needs a work view by then;
   the short form is enough.
 
+**Planned: editing in the attribute view.** At first the attribute view only shows values;
+"Edit" opens the form of the object. A later version will let a person change a value in place
+where the value is a plain attribute of the node's own object (`self.<attribute>`) and the
+person may write that object. Saving writes that one object against the version that was read.
+If the object changed in the meantime, or a check of the kernel or of a module rejects the
+change, the view says so and keeps the input. Values that come from other objects, providers,
+expressions or queries stay read-only, as do values that a module maintains itself and groups
+added by other modules. Frozen objects stay read-only.
+
 ### Display kinds
 
 Declarations and checks from 0.12.x, the list from 0.13.
