@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.13.0-alpha.2 (unreleased)
+
+- **`i3cm studio load` uploads the contents** of new and changed files (`/upload/{tenant}`) and
+  attaches them with pickup tickets in its one order, instead of sending them inside the order. The
+  limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. A reverse proxy in
+  front of the server must pass `/upload/` on beside `/v1/`, as the UI image does. `load` and
+  `save` send their order with an `Idempotency-Key` and repeat it once when no answer comes.
+
 ## 0.13.0-alpha.1 (2026-12-24)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest

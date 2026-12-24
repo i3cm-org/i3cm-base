@@ -4,6 +4,7 @@ use crate::config::Config;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::Read;
 
 pub struct Api {
     http: reqwest::blocking::Client,
@@ -31,6 +32,23 @@ pub struct Child {
     pub ino: Option<u64>,
 }
 
+/// A token for uploads and the last part of its `url` (`/upload/{tenant}`).
+pub struct UploadToken {
+    token: String,
+    tenant: String,
+}
+
+/// Why an order failed.
+#[derive(Debug)]
+pub struct OrderError {
+    pub message: String,
+    /// The server gave no answer: the order may have been written.
+    pub uncertain: bool,
+}
+
+/// How a message begins when no answer came from the server.
+const UNREACHABLE: &str = "server not reachable";
+
 /// How long one call keeps repeating while the server answers 503 with `Retry-After`.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -55,7 +73,7 @@ impl Api {
         let mut rb = rb;
         let r = loop {
             let again = rb.try_clone();
-            let r = rb.send().map_err(|e| format!("server not reachable: {e}"))?;
+            let r = rb.send().map_err(|e| format!("{UNREACHABLE}: {e}"))?;
             let wait = (r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
                 .then(|| {
                     r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
@@ -111,6 +129,60 @@ impl Api {
 
     pub fn get_bytes(&self, path: &str, q: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         Ok(Self::send(self.req(reqwest::Method::GET, path).query(q))?.bytes().map_err(|e| e.to_string())?.to_vec())
+    }
+
+    /// Upload the bytes of a file in one request (at most 64 MiB) with an upload token
+    /// ([`Api::upload_token`]); the answer is the pickup ticket for a `content` operation. The
+    /// server checks the bytes against `sha256` (lowercase hex).
+    pub fn upload(&self, token: &UploadToken, data: Vec<u8>, media_type: &str, sha256: &str) -> Result<String, String> {
+        // the server of the configuration, not the one in the token's `url`: this program may reach
+        // it under another address than the public one
+        let rb = self
+            .http
+            .post(format!("{}/upload/{}", self.base, token.tenant))
+            .query(&[("single", "1"), ("mediaType", media_type), ("sha256", sha256)])
+            .header(reqwest::header::AUTHORIZATION, format!("Upload {}", token.token))
+            .header(reqwest::header::ACCEPT_LANGUAGE, &self.lang)
+            .body(data);
+        let v: Value = Self::send(rb)?.json().map_err(|e| e.to_string())?;
+        v["ticket"].as_str().map(String::from).ok_or_else(|| "the server answered an upload without a ticket".into())
+    }
+
+    /// One order (`POST /v1/orders`) with a fresh `Idempotency-Key`. If the connection fails, it is sent
+    /// once more with the same key, so it never runs twice.
+    pub fn order(&self, ops: &[Value]) -> Result<Value, OrderError> {
+        let mut b = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut b))
+            .map_err(|e| OrderError { message: format!("random source unavailable: {e}"), uncertain: false })?;
+        let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let send = || {
+            Self::send(self.req(reqwest::Method::POST, "/orders").header("Idempotency-Key", &key).json(&json!({ "ops": ops })))
+                .and_then(|r| r.json().map_err(|e| format!("{UNREACHABLE}: {e}")))
+        };
+        let first: Result<Value, String> = send();
+        let lost = matches!(&first, Err(e) if e.starts_with(UNREACHABLE));
+        let last = if lost { send() } else { first };
+        last.map_err(|e| {
+            // unanswered twice, or the first request still runs
+            let uncertain = lost && (e.starts_with(UNREACHABLE) || e.contains("idempotency.in_progress"));
+            OrderError { message: if uncertain { format!("{e} (the order may have gone through all the same)") } else { e }, uncertain }
+        })
+    }
+
+    /// A token for uploads (`POST /v1/upload-tokens`), good for an hour and any number of files.
+    pub fn upload_token(&self) -> Result<UploadToken, String> {
+        let v = self.post_json("/upload-tokens", &json!({}))?;
+        let tenant = v["url"].as_str().and_then(|u| u.trim_end_matches('/').rsplit('/').next()).filter(|t| !t.is_empty());
+        match (v["token"].as_str(), tenant) {
+            (Some(token), Some(tenant)) => Ok(UploadToken { token: token.into(), tenant: tenant.into() }),
+            _ => Err("the server answered no upload token".into()),
+        }
+    }
+
+    /// Give up a ticket no order attached. A ticket an order did attach is not touched by this.
+    pub fn release_ticket(&self, ticket: &str) -> Result<(), String> {
+        self.post_json("/tickets/release", &json!({ "ticket": ticket })).map(|_| ())
     }
 
     pub fn me(&self) -> Result<Value, String> {

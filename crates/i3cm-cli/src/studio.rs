@@ -7,7 +7,6 @@
 //! side since the last load or save; git does versions, branches and merges.
 
 use crate::api::Api;
-use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +19,8 @@ pub const FILE_REFERENCE: &str = "studio:SourceFile.module";
 pub const ROOM: &str = "studio";
 /// Directory of the declarative part inside a module repository.
 pub const SOURCE_DIR: &str = "i3cm";
+/// Media type of the source files in the tenant.
+const MEDIA_TYPE: &str = "text/plain";
 
 /// Hex SHA-256 of some bytes.
 pub fn hash(bytes: &[u8]) -> String {
@@ -403,13 +404,16 @@ pub fn status(api: &Api, start: &Path) -> Result<i32, String> {
 /// The operations of `load`: the container if missing, new files with their link, contents of new
 /// and changed files, deleted files, the hashes of the disk state, time and revision. One order,
 /// all or nothing. `room` is the room of the module: a missing container and every new file are
-/// created in it (without one, the server files them in the root room).
+/// created in it (without one, the server files them in the root room). `tickets` holds the pickup
+/// ticket of each new and changed file, by path ([`upload`]).
+#[allow(clippy::too_many_arguments)]
 pub fn load_ops(
     name: &str,
     room: Option<&str>,
     remote: &Remote,
     disk: &BTreeMap<String, Vec<u8>>,
     plan: &LoadPlan,
+    tickets: &BTreeMap<String, String>,
     now: &str,
     revision: Option<&str>,
 ) -> Vec<Value> {
@@ -438,8 +442,7 @@ pub fn load_ops(
     }
     for p in plan.create.iter().chain(plan.update.iter()) {
         let file_name = p.rsplit('/').next().unwrap_or(p);
-        ops.push(json!({"op": "content", "id": ids[p.as_str()], "mediaType": "text/plain", "filename": file_name,
-            "base64": base64::engine::general_purpose::STANDARD.encode(&disk[p])}));
+        ops.push(json!({"op": "content", "id": ids[p.as_str()], "mediaType": MEDIA_TYPE, "filename": file_name, "ticket": tickets[p]}));
     }
     for p in &plan.delete {
         ops.push(json!({"op": "delete", "id": ids[p.as_str()]}));
@@ -455,7 +458,40 @@ pub fn load_ops(
     ops
 }
 
-/// Make the tenant equal to the disk, in one order.
+/// Give up the tickets of an order that did not go through, so that they stop counting against the
+/// account's limits. Ends at the first failure (a server that does not answer would hold up the
+/// message once per file); what is left expires after a day.
+fn release(api: &Api, tickets: &BTreeMap<String, String>) {
+    for t in tickets.values() {
+        if api.release_ticket(t).is_err() {
+            return;
+        }
+    }
+}
+
+/// Upload the files `paths` of `disk`, one request each; answers their pickup tickets by path. If one
+/// fails, the tickets of the others are given up.
+fn upload(api: &Api, disk: &BTreeMap<String, Vec<u8>>, paths: &[&String]) -> Result<BTreeMap<String, String>, String> {
+    let mut tickets = BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(tickets);
+    }
+    let token = api.upload_token()?;
+    for p in paths {
+        let data = &disk[*p];
+        match api.upload(&token, data.clone(), MEDIA_TYPE, &hash(data)) {
+            Ok(t) => tickets.insert(p.to_string(), t),
+            Err(e) => {
+                release(api, &tickets);
+                return Err(format!("{SOURCE_DIR}/{p}: {e}"));
+            }
+        };
+    }
+    Ok(tickets)
+}
+
+/// Make the tenant equal to the disk: the contents of new and changed files are uploaded first, then
+/// one order writes everything.
 pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let (repo, name, disk) = local(start)?;
     for p in disk.keys() {
@@ -477,8 +513,15 @@ pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
         None if remote.container.is_none() || !plan.create.is_empty() => api.get_json("/rooms", &[])?[ROOM].as_str().map(String::from),
         None => None,
     };
-    let ops = load_ops(&name, room.as_deref(), &remote, &disk, &plan, &now(), revision(&repo).as_deref());
-    api.post_json("/orders", &json!({"ops": ops}))?;
+    let tickets = upload(api, &disk, &plan.create.iter().chain(&plan.update).collect::<Vec<_>>())?;
+    let ops = load_ops(&name, room.as_deref(), &remote, &disk, &plan, &tickets, &now(), revision(&repo).as_deref());
+    if let Err(e) = api.order(&ops) {
+        if e.uncertain {
+            return Err(format!("{}; i3cm studio status shows it", e.message));
+        }
+        release(api, &tickets);
+        return Err(e.message);
+    }
     println!("i3cm studio load: module {name}: {} new, {} changed, {} deleted", plan.create.len(), plan.update.len(), plan.delete.len());
     Ok(0)
 }
@@ -543,7 +586,7 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let mut ops: Vec<Value> =
         remote.files.iter().map(|f| json!({"op": "update", "id": f.id, "types": {FILE_TYPE: {"diskHash": hash(&f.content)}}})).collect();
     ops.push(json!({"op": "update", "id": container, "types": {CONTAINER_TYPE: {"savedAt": now()}}}));
-    api.post_json("/orders", &json!({"ops": ops}))?;
+    api.order(&ops).map_err(|e| e.message)?;
     println!("i3cm studio save: module {name}: {} written, {} deleted", plan.write.len(), plan.delete.len());
     Ok(0)
 }
@@ -630,12 +673,144 @@ mod tests {
         );
     }
 
+    fn tickets(plan: &LoadPlan) -> BTreeMap<String, String> {
+        plan.create.iter().chain(&plan.update).map(|p| (p.clone(), format!("tk_{p}"))).collect()
+    }
+
+    /// A server for one test: answers each request from `answer(request line, body)` and hands back
+    /// what it was asked, as (request line, value of `Authorization`, body).
+    type Request = (String, String, String);
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
+    fn stub(answer: impl Fn(&str, &str) -> (u16, String) + Send + 'static) -> (Api, Asked) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", l.local_addr().unwrap());
+        let asked = Asked::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut auth, mut len) = (String::new(), String::new(), 0);
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    let Some((k, v)) = h.trim_end().split_once(": ") else { break };
+                    match k.to_ascii_lowercase().as_str() {
+                        "authorization" => auth = v.into(),
+                        "content-length" => len = v.parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let (first, body) = (first.trim_end_matches(" HTTP/1.1\r\n").to_string(), String::from_utf8(body).unwrap());
+                let (code, out) = answer(&first, &body);
+                log.lock().unwrap().push((first, auth, body));
+                if code == 0 {
+                    continue; // the connection breaks without an answer
+                }
+                write!(
+                    s,
+                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+                    out.len()
+                )
+                .unwrap();
+            }
+        });
+        let c = crate::config::Config { server, token: "secret".into(), lang: "en".into(), ..Default::default() };
+        (Api::new(&c), asked)
+    }
+
+    const TOKEN: &str = r#"{"token": "ut", "url": "https://public.example.org/upload/t1", "expires": "x"}"#;
+
+    #[test]
+    fn contents_are_uploaded_one_by_one_and_answered_with_tickets() {
+        let (api, asked) = stub(|line, body| match line {
+            "POST /v1/upload-tokens" => (200, TOKEN.into()),
+            _ => (200, json!({ "ticket": format!("tk_{body}") }).to_string()),
+        });
+        let d = disk(&[("a.ts", "A"), ("b.ts", "B"), ("same.ts", "S")]);
+        let t = upload(&api, &d, &[&"a.ts".to_string(), &"b.ts".to_string()]).unwrap();
+        assert_eq!(t, BTreeMap::from([("a.ts".into(), "tk_A".into()), ("b.ts".into(), "tk_B".into())]));
+        let asked = asked.lock().unwrap();
+        // one token for all files; the uploads go to the configured server, not to the public address
+        let line = |c: &str| format!("POST /upload/t1?single=1&mediaType=text%2Fplain&sha256={}", hash(c.as_bytes()));
+        let lines: Vec<&str> = asked.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(lines, ["POST /v1/upload-tokens", &line("A"), &line("B")]);
+        assert_eq!((asked[0].1.as_str(), asked[1].1.as_str()), ("Bearer secret", "Upload ut"));
+        drop(asked);
+        // nothing to upload: no request at all
+        let (api, asked) = stub(|_, _| (500, "{}".into()));
+        assert!(upload(&api, &d, &[]).unwrap().is_empty());
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_upload_gives_up_the_tickets_of_the_others() {
+        let (api, asked) = stub(|line, body| match (line, body) {
+            ("POST /v1/upload-tokens", _) => (200, TOKEN.into()),
+            ("POST /v1/tickets/release", _) => (200, r#"{"released": true}"#.into()),
+            (_, "B") => (409, r#"{"error_id": "upload.staging_full", "description": "full"}"#.into()),
+            _ => (200, json!({ "ticket": format!("tk_{body}") }).to_string()),
+        });
+        let e = upload(&api, &disk(&[("a.ts", "A"), ("b.ts", "B")]), &[&"a.ts".to_string(), &"b.ts".to_string()]).unwrap_err();
+        assert_eq!(e, "i3cm/b.ts: full (409 upload.staging_full)");
+        let asked = asked.lock().unwrap();
+        let last = asked.last().unwrap();
+        assert_eq!((last.0.as_str(), last.2.as_str()), ("POST /v1/tickets/release", r#"{"ticket":"tk_A"}"#));
+    }
+
+    /// `load` of a new module with one file, against a server that answers its orders in turn.
+    fn load_with_orders(dir: &str, orders: Vec<(u16, &'static str)>) -> (Result<i32, String>, Vec<Request>) {
+        let base = std::env::temp_dir().join(format!("i3cm-studio-{dir}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("i3cm")).unwrap();
+        std::fs::write(base.join("i3cm/module.ts"), "export const module = { name: \"demo\" };").unwrap();
+        let orders = std::sync::Mutex::new(orders.into_iter());
+        let (api, asked) = stub(move |line, _| match line {
+            "POST /v1/upload-tokens" => (200, TOKEN.into()),
+            "POST /v1/tickets/release" => (200, r#"{"released": true}"#.into()),
+            "POST /v1/orders" => orders.lock().unwrap().next().map(|(c, b)| (c, b.to_string())).unwrap(),
+            l if l.starts_with("POST /upload/") => (200, r#"{"ticket": "tk_1"}"#.into()),
+            "GET /v1/rooms" => (200, r#"{"studio": "r1"}"#.into()),
+            _ => (200, "[]".into()), // no such module in the tenant yet
+        });
+        let r = load(&api, &base, false);
+        std::fs::remove_dir_all(&base).unwrap();
+        let asked = asked.lock().unwrap().clone();
+        (r, asked)
+    }
+
+    #[test]
+    fn a_refused_order_gives_up_its_tickets() {
+        let (r, asked) = load_with_orders("refused", vec![(409, r#"{"error_id": "lock.held", "description": "locked"}"#)]);
+        assert_eq!(r.unwrap_err(), "locked (409 lock.held)");
+        let order = asked.iter().find(|a| a.0 == "POST /v1/orders").unwrap();
+        assert!(order.2.contains(r#""ticket":"tk_1""#) && !order.2.contains("base64"), "{}", order.2);
+        assert_eq!(asked.last().unwrap().0, "POST /v1/tickets/release");
+    }
+
+    #[test]
+    fn an_order_without_an_answer_is_sent_once_more_and_never_called_failed() {
+        let orders = |asked: &[Request]| asked.iter().filter(|a| a.0 == "POST /v1/orders").count();
+        // the repeat is answered (by the server from the stored answer)
+        let (r, asked) = load_with_orders("again", vec![(0, ""), (200, "{}")]);
+        assert_eq!((r, orders(&asked)), (Ok(0), 2));
+        // no answer twice: said so, and the tickets stay (the order may have used them)
+        let (r, asked) = load_with_orders("lost", vec![(0, ""), (0, "")]);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("server not reachable") && e.contains("may have gone through"), "{e}");
+        assert_eq!((orders(&asked), asked.last().unwrap().0.as_str()), (2, "POST /v1/orders"));
+    }
+
     #[test]
     fn load_is_one_order_with_contents() {
         let remote = Remote { container: None, room: None, files: vec![tf("old.ts", "o", Some("o")), tf("changed.ts", "x", Some("x"))] };
         let d = disk(&[("changed.ts", "y"), ("module.ts", "export const module = { name: \"demo\" };")]);
         let plan = plan_load(&compare(&remote.files, &d));
-        let ops = load_ops("demo", Some("room-1"), &remote, &d, &plan, "2026-11-27T00:00:00Z", Some("v1-2-gabc"));
+        let ops = load_ops("demo", Some("room-1"), &remote, &d, &plan, &tickets(&plan), "2026-11-27T00:00:00Z", Some("v1-2-gabc"));
         let kinds: Vec<String> =
             ops.iter().map(|o| format!("{}:{}", o["op"].as_str().unwrap(), o["id"].as_str().or(o["ref"].as_str()).unwrap_or(""))).collect();
         assert_eq!(
@@ -657,7 +832,8 @@ mod tests {
         assert_eq!(ops[1]["room"], "room-1");
         assert_eq!(ops[2]["to"], "m");
         assert_eq!(ops[3]["filename"], "module.ts");
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(ops[4]["base64"].as_str().unwrap()).unwrap(), b"y");
+        assert_eq!((&ops[3]["ticket"], &ops[4]["ticket"]), (&json!("tk_module.ts"), &json!("tk_changed.ts")));
+        assert!(ops.iter().all(|o| o.get("base64").is_none()), "no content inside the order");
         assert_eq!(ops[6]["types"][FILE_TYPE]["diskHash"], hash(b"y"));
         assert_eq!(ops[8]["types"][CONTAINER_TYPE]["revision"], "v1-2-gabc");
     }
@@ -667,7 +843,7 @@ mod tests {
         let remote = Remote { container: Some("c1".into()), room: Some("room-2".into()), files: vec![tf("changed.ts", "x", Some("x"))] };
         let d = disk(&[("changed.ts", "y"), ("new.ts", "n")]);
         let plan = plan_load(&compare(&remote.files, &d));
-        let ops = load_ops("demo", remote.room.as_deref(), &remote, &d, &plan, "2026-11-27T00:00:00Z", None);
+        let ops = load_ops("demo", remote.room.as_deref(), &remote, &d, &plan, &tickets(&plan), "2026-11-27T00:00:00Z", None);
         let creates: Vec<&Value> = ops.iter().filter(|o| o["op"] == "create").collect();
         assert_eq!(creates.len(), 1);
         assert_eq!(creates[0]["types"][FILE_TYPE]["path"], "new.ts");
