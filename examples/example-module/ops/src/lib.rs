@@ -396,6 +396,19 @@ impl Guest for Example {
             }
             // runs "order" as the module's carrier
             "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
+            // hook after a detach of `agents:Archived`: the carrier deletes the object the
+            // document's title names after `lift:` (an assignment, say)
+            "liftBlock" => {
+                if args["op"]["op"] != "detach" {
+                    return Ok("{}".into());
+                }
+                let v: Value = serde_json::from_str(&conn.get(args["id"].as_str().unwrap_or_default())?).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "agents:Doc")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if let Some(target) = title.strip_prefix("lift:") {
+                    conn.impersonate("system")?.order(&json!([{ "op": "delete", "id": target }]).to_string())?;
+                }
+                Ok("{}".into())
+            }
             // the ids of the notes the carrier finds (one page)
             "queryAsSystem" => {
                 let sys = conn.impersonate("system")?;
