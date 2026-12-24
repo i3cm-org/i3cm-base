@@ -454,7 +454,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders): it is locked until the order ends without getting a version |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `call-data(op, params)` | a data source (0.7.0): an operation marked `dataSource: true`, same order, same identity, read only; any other operation is refused with `module.not_data_source` before it runs. Use it to read `ns:…Data` operations of other modules: a wrong name can never reach a writing operation |
 | `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
@@ -592,7 +592,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "content", op: "onContent" },       // new content (phase after by default)
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
-  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { type: "example:Note", phase: "transaction", on: ["update", "part"], op: "checkNotes" }, // once per order, all changed notes
+  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // deprecated: per object, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
   { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase, after by default
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
@@ -608,6 +609,38 @@ export const filters: Record<string, FilterDef> = {
 * A named filter is a condition in the filter language ([api](api.md#filters))
   on a type and its subtypes; aspects (`where: "@open"`), queries and hooks refer to it, so they
   use the same rule. Named filters are part of the catalog, not objects of a tenant.
+* A named filter may admit only the first `n` objects per group: `first: { n, per, order }`, for
+  example a send window of at most 20 jobs per mailbox, urgent ones first:
+
+  ```typescript
+  export const filters: Record<string, FilterDef> = {
+    pending: { type: "mail:SendRecord", where: "not paused" },
+    readyToSend: { type: "mail:SendRecord", where: "@pending", first: { n: 20, per: ["mailbox"], order: ["now desc", "_createdAt"] } },
+  };
+  ```
+
+  Here `now` is a boolean attribute of the example type `mail:SendRecord` (send at once), not the
+  function `now()`.
+
+  `n` is 1 to 1000. `per` and `order` take a name or a list of up to 3 names each: an attribute of
+  the type (also of a host or an attached type; no list) or `_createdAt`; `per` also a reference
+  end that reaches at most one object (`Ref` or `Ref?`; the objects at the other end form the
+  groups) and `_room` (the room the object was placed in itself first). A reference end or `_room`
+  orders by an id, which means nothing, and is refused in `order` (`filter.bad_first`). An order key may end in ` asc` (default) or
+  ` desc`; absent values come last. Without `per` all objects form one group; without `order` they
+  rank by creation; ties go by id. Objects without a value for a `per` key form a group of their
+  own. Every object that matches `where` counts, also one locked by a drone or waiting to retry, so
+  a job that stays in the condition until it is done makes `n` the number of jobs at work at once per
+  group, as long as the order keys of the jobs stay as they are: a job created later or changed to
+  rank higher overtakes one a drone already holds, and both are then at work. Order by keys that do
+  not change once a job waits (`_createdAt`, a priority set at creation) where the bound must hold.
+  The window is ranked over every object of the type that matches `where`, so keep `where`
+  selective (pending jobs, not all jobs ever). Membership changes when other objects change (the next one moves up when one leaves), so
+  the filter carries no events and no hooks: `typecat` refuses an `enter`/`leave` hook on it
+  (`filter.not_bindable`). A drone follows the events of the condition without `first` (here
+  `@pending`) and then locks by the window (`POST /v1/locks {"filter": "@mail:readyToSend"}`).
+  "At most `n` per hour" is no window: that needs a count over time, which belongs to a mark on the
+  job or to the drone.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the
@@ -690,6 +723,12 @@ export const filters: Record<string, FilterDef> = {
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
+  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
+  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
+  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
+  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
+  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
+  write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
@@ -708,6 +747,16 @@ export const filters: Record<string, FilterDef> = {
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
+* Hooks on `attach` and `detach` (`type` only, no `end` or `textType`, any phase, default `after`)
+  run when a type is attached to or detached from an object, for every type of the object: the
+  types it carries before the operation and the type named. A module thus sees a type of another
+  module attached to its objects and may refuse it in phase `before`: a hook on
+  `massmail:Recipient` runs when `mail:SendOrder` is attached to a mail that carries the
+  recipient. Parameters `{"phase", "on", "type", "id", "typeName", "op"}`: `type` the hooked type,
+  `typeName` the type attached or detached. The `create` and `delete` hooks of the attached or
+  detached type itself run as before (below). In phase `transaction` the kinds `attach` and
+  `detach` likewise count for every type of the object, and the entry lists the types in
+  `attached` and `detached`.
 * Hooks on `hide` and `unhide` (`type` only, no `end` or `textType`) run in any phase (default
   `after`) for the object the operation names, not for its parts hidden with it, also when the
   object was hidden already (or visible already, for `unhide`). They get `{"phase", "on", "type",
@@ -721,8 +770,8 @@ export const filters: Record<string, FilterDef> = {
   of it `leave`, also for parts deleted with their whole; out and back within one order nothing).
   A filter of another module must be one of a module in `requires` (`filter.not_required`). Parameters `{"phase", "on", "filter",
   "type", "id"}`. Only the written objects are tested: a change of another object that a filter
-  reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()` or
-  paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
+  reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()`,
+  paths over references or `first` (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
   A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
   order's identity could read it before the delete, with its `references` as `get` shows them.
@@ -740,7 +789,8 @@ export const filters: Record<string, FilterDef> = {
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
-* Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
+* Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
+  references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
@@ -749,6 +799,46 @@ export const filters: Record<string, FilterDef> = {
   triggers). The same event stands there twice when it happened twice: two updates of one object
   give two `update` triggers. When several hooks with the same `op` and the same `type` match one
   event, it counts once.
+* Phase `transaction` (`type`, no `end`, `filter` or `textType`) runs once at the end of every
+  order that changed objects of the type (or of a subtype), with the list of those objects:
+  `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted", "by"}], "page", "pages"}`.
+  `by` is the account that wrote the change: the identity of the code that ran the operation (a
+  module's carrier acting through `impersonate`, not the person who called the operation; a
+  client's own order: its account), one id, or a list of ids when several accounts changed the
+  object in the order.
+  `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
+  `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
+  and `detached`, sets without an order), `link`, `unlink` (a link at one of its
+  ends made or ended), `content`, `text`, `freeze` (frozen by the order, also an `@autoFreeze`
+  type created; only the object frozen is listed, not the parts frozen with it, and freezing
+  is no change of a whole above it) and `part`: a part of the object (`@partOf`, at any level
+  below it) was created, changed, deleted, linked to it or moved to another whole (the old and
+  the new whole get `part`). An object created and deleted in the same order is listed with
+  `["create", "delete"]` and `"deleted": true`. What is deleted along with an object (its parts,
+  see [Deleting](api.md#references-rights-and-deletion)) runs no hooks of its own: `delete` stands
+  only at the object the order deletes, and its wholes get `part`. `on` narrows the hook to some kinds, one or a list
+  (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
+  objects fit together: it reads the end state of the whole order, including what the order
+  freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
+  reads as the module's first carrier, not as the caller, with the carrier's rights. The list
+  `changed` itself is not filtered by rights: it names every changed object of the type, also one
+  the carrier cannot read (`get` then fails); a message of the hook should name only what the
+  caller may read;
+  a module with a transaction hook declares a carrier (`hook.no_carrier` when the catalog is loaded,
+  `typecat.transaction_hook_carrier` in typecat). An object deleted in the order has `"deleted":
+  true` and cannot be read any more. The hooks run after the filter hooks, the placement rules and
+  the `commit` hooks, in the order of the module requirements (a required module first), within a
+  module by type name; more than 100 objects come in pages of 100, one call each (`page` from 0,
+  `pages` in all), within the order's time limit. Nothing is recorded for transaction hooks while
+  no active module declares one. A hook that wants to answer the end state with a change does it in
+  a filter hook of the same order or later, in an order of its own (a schedule or a drone).
+* A change of a part is a change of its whole, over all levels: creating, changing, deleting a
+  part or moving it to another whole gives every whole above it a new `_version` (once per order,
+  however many of its parts the order changes) and reaches the wholes' transaction hooks as
+  `part`. Phases `before`, `after` and `commit` of the whole do not run for it. Freezing is no
+  change of a whole: freezing a part (or a whole with its parts) versions nothing above it.
+  Neither is a derived text (`@derivedTexts`, written with `derive` or `write`, such as OCR or a
+  rendering): it versions the part only, and its wholes get no `part`.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook

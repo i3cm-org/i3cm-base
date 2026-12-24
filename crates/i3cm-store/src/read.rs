@@ -1106,7 +1106,11 @@ impl Store {
             i3cm_core::Model::module_of(t),
             &ctx.inactive,
         )?;
-        let conds = format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?);
+        let mut conds = format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?);
+        // as a lock by filter: objects whose work failed or waits for its next attempt are left out
+        if let Some(fc) = self.failure_condition(t, &mut params) {
+            conds.push_str(&format!(" AND {fc}"));
+        }
         let from = format!(
             "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
             type_table(def)
@@ -1682,6 +1686,14 @@ impl Store {
         // the rest count as not readable (the change shows as `hidden`)
         let mut other_readable: BTreeMap<Uuid, bool> = BTreeMap::new();
         let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = window.iter().map(|t| (*t, BTreeSet::new())).collect();
+        // a version with nothing of the object's own but its history line: a part of it changed
+        // (a change of a part versions its wholes)
+        let own: BTreeSet<i64> = rows.iter().filter(|(_, k, _)| !k.is_empty()).map(|(t, _, _)| *t).collect();
+        for t in &window {
+            if !own.contains(t) {
+                by_txn.entry(*t).or_default().insert("part");
+            }
+        }
         for (t, kind, detail) in rows {
             if !in_window.contains(&t) {
                 continue;

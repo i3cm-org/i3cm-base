@@ -445,6 +445,11 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("generators and their templates are made and changed through /v1/generators, and by module code through the host function generator");
     }
+    if t == i3cm_core::catalog::FAILURE_LOG {
+        return BaseError::conflict("base.managed", "only the kernel writes this type")
+            .with("type", t.to_string())
+            .hint("failure logs are written by the kernel when work fails; read them through GET /v1/failures");
+    }
     if t == crate::tenant_settings::SETTINGS {
         return BaseError::conflict("base.managed", "only the kernel writes this type")
             .with("type", t.to_string())
@@ -564,6 +569,38 @@ pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
     BaseError::conflict("partOf.too_deep", "parts of the same type nest at most four levels below the topmost whole")
         .with("reference", def.name.clone())
         .with("max", i3cm_core::catalog::INHERIT_DEPTH)
+}
+
+/// `object.no_freeze`: object `x` (a part of `whole`, when it is not the object frozen) carries
+/// type `t`, marked `@noFreeze` itself or through a supertype. A facet or part type so marked is
+/// work still to do: the message names it and where it hangs. A part the caller cannot read is
+/// not named: then only `whole` and a general description.
+fn no_freeze_error(m: &Model, x: Uuid, whole: Option<Uuid>, t: &str, set: &BTreeMap<String, bool>, readable: bool) -> BaseError {
+    if let (Some(w), false) = (whole, readable) {
+        return BaseError::conflict(
+            "object.no_freeze",
+            format!("a part of object {w} carries a type marked @noFreeze: the object is not frozen while it hangs there"),
+        )
+        .with("whole", w.to_string());
+    }
+    // the type the object carries that is (or derives from) the marked one
+    let carried = set.keys().find(|c| m.ancestors(c).iter().any(|d| d.name == t)).map_or(t, String::as_str);
+    let facet = m.type_def(carried).is_some_and(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty());
+    let t = carried;
+    let at = match whole {
+        Some(w) => format!("part {x} of object {w}"),
+        None => format!("object {x}"),
+    };
+    let description = if facet {
+        format!("{t} is attached to {at} and is marked @noFreeze: the object is not frozen while it hangs there")
+    } else {
+        format!("{at} has type {t}, marked @noFreeze: an object with this type cannot be frozen")
+    };
+    let mut e = BaseError::conflict("object.no_freeze", description).with("id", x.to_string()).with("type", t);
+    if let Some(w) = whole {
+        e = e.with("whole", w.to_string());
+    }
+    e
 }
 
 fn denied(art: Art, t: &str) -> BaseError {
@@ -966,7 +1003,59 @@ impl Exec<'_> {
         self.lock_as(ids, false).await
     }
 
+    /// Like `lock`, without versioning the wholes above them: freezing, and writing a derived
+    /// text, are no change of a whole.
+    pub(crate) async fn lock_freezing(&mut self, ids: &[Uuid]) -> Result<()> {
+        Box::pin(self.lock_now(ids, true, &BTreeSet::new(), None)).await.map(|_| ())
+    }
+
     async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
+        // a part versions its wholes, over all levels, once per order each: the wholes of what
+        // gets a new version now are found first and locked in the same sorted batch (no order
+        // locks a part and then waits for a whole that another order holds while it waits for
+        // the part)
+        let fresh: Vec<Uuid> = if bump && self.m.catalog.references.iter().any(|r| r.part_of) {
+            ids.iter().copied().filter(|i| !self.bumped.contains(i) && !self.new_objects.contains(i)).collect()
+        } else {
+            vec![]
+        };
+        if fresh.is_empty() {
+            // boxed: the future of `lock` is part of every operation's (debug builds run tight
+            // on stack)
+            return Box::pin(self.lock_now(ids, bump, &BTreeSet::new(), None)).await.map(|_| ());
+        }
+        let mut done: BTreeSet<Uuid> = BTreeSet::new();
+        let mut parts: Vec<Uuid> = ids.to_vec();
+        loop {
+            let wholes = self.wholes_above(&fresh).await?;
+            let todo: BTreeSet<Uuid> =
+                wholes.difference(&done).copied().filter(|w| !self.bumped.contains(w) && !self.new_objects.contains(w)).collect();
+            if todo.is_empty() && parts.is_empty() {
+                return Ok(());
+            }
+            let mut all = parts.clone();
+            all.extend(todo.iter().copied());
+            let only: BTreeSet<Uuid> = todo.iter().copied().filter(|w| !ids.contains(w)).collect();
+            Box::pin(self.lock_now(&all, true, &only, fresh.first().copied())).await?;
+            done.extend(todo);
+            // the parts are locked; a whole linked meanwhile is locked in the next round
+            parts.clear();
+        }
+    }
+
+    /// The live, not frozen wholes of `ids` over all levels (`partOf.too_many_wholes` beyond
+    /// 10 000).
+    async fn wholes_above(&self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>> {
+        Ok(self.store.wholes_deep(self.tx, self.tenant(), ids).await?.into_iter().collect())
+    }
+
+    /// Lock `ids` (see `lock`); with `bump` they get a new version. Answers the objects that got
+    /// their new version in this call. `wholes`: objects locked only because a part of them
+    /// changes (`part` names one such part): a newer version of theirs never makes the order
+    /// repeat (they take this order's version), and the park rights are not checked on them; a
+    /// lock of someone else on one still refuses the order.
+    async fn lock_now(&mut self, ids: &[Uuid], bump: bool, wholes: &BTreeSet<Uuid>, part: Option<Uuid>) -> Result<Vec<Uuid>> {
+        let mut versioned = vec![];
         // locked earlier without a new version: the version follows now
         if bump {
             let late: Vec<Uuid> = ids
@@ -978,13 +1067,14 @@ impl Exec<'_> {
                 .collect();
             if !late.is_empty() {
                 self.bump(&late).await?;
+                versioned.extend(late);
             }
         }
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
         if want.is_empty() {
-            return Ok(());
+            return Ok(versioned);
         }
         let tenant = self.tenant();
         let rows = self
@@ -1014,7 +1104,7 @@ impl Exec<'_> {
         let mut changed = vec![];
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
-            if version > self.txn {
+            if version > self.txn && !wholes.contains(&id) {
                 return Err(BaseError::conflict("order.retry", "a later order changed this object first")
                     .with("id", id.to_string())
                     .hint("repeat the order (with the same Idempotency-Key)"));
@@ -1043,7 +1133,8 @@ impl Exec<'_> {
                 .with("objects", Value::Array(objects)));
         }
         if !self.ctx.subject.kernel() {
-            let parks = self.parks_of_objects(&want).await?;
+            let own: Vec<Uuid> = want.iter().copied().filter(|i| !wholes.contains(i)).collect();
+            let parks = self.parks_of_objects(&own).await?;
             self.check_park_write(&parks).await?;
         }
         if let Some(r) = self
@@ -1057,6 +1148,19 @@ impl Exec<'_> {
             .map_err(db)?
         {
             let (oid, holder, until, mode): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
+            // a whole of a changed part: named, with its lock, only to who may read it
+            if wholes.contains(&oid) {
+                let mut e = BaseError::conflict("lock.held", "a whole of this part is locked by someone else");
+                if let Some(p) = part
+                    && self.store.readable_on(self.tx, self.ctx, p).await?
+                {
+                    e = e.with("part", p.to_string());
+                }
+                if self.store.readable_on(self.tx, self.ctx, oid).await? {
+                    e = e.with("id", oid.to_string()).with("holder", holder.to_string()).with("expires", until).with("mode", mode);
+                }
+                return Err(e.hint("writing a part changes its whole: wait until the lock on the whole expires or is released, or ask its holder"));
+            }
             // only a caller who may read the object learns who holds it
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
                 return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
@@ -1082,9 +1186,10 @@ impl Exec<'_> {
         }
         if bump {
             self.bump(&want).await?;
+            versioned.extend(want.iter().copied());
         }
         self.locked.extend(want);
-        Ok(())
+        Ok(versioned)
     }
 
     /// A new version of locked objects: `_version` and the object's history.
@@ -1147,6 +1252,11 @@ impl Exec<'_> {
     /// Lock objects with their parts (and, if asked, everything their references end at), until
     /// nothing new turns up: an order that committed while this one waited may have added parts.
     async fn lock_parts(&mut self, ids: &[Uuid], neighbours: bool) -> Result<()> {
+        self.lock_parts_as(ids, neighbours, false).await
+    }
+
+    /// `lock_parts`; `freezing`: without versioning the wholes above (freezing changes none).
+    async fn lock_parts_as(&mut self, ids: &[Uuid], neighbours: bool, freezing: bool) -> Result<()> {
         loop {
             let mut all = vec![];
             for id in ids {
@@ -1165,7 +1275,11 @@ impl Exec<'_> {
                 self.hold(&lookups, true).await?;
                 return Ok(());
             }
-            self.lock(&all).await?;
+            if freezing {
+                self.lock_freezing(&all).await?;
+            } else {
+                self.lock(&all).await?;
+            }
         }
     }
 
@@ -1504,6 +1618,21 @@ impl Exec<'_> {
         }
     }
 
+    /// Failure types (`base:Failure` and the types generated for processing types) are attached,
+    /// changed and detached by the kernel alone: anyone else gets `failure.kernel_only`, so no
+    /// account can keep objects from being frozen or hide a failure by hand.
+    fn check_failure_types<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        match types.into_iter().find(|t| t.as_str() == i3cm_core::catalog::FAILURE || self.m.is_failure_type(t)) {
+            Some(t) => Err(BaseError::conflict("failure.kernel_only", "only the kernel attaches, changes and detaches a failure type")
+                .with("type", t.clone())
+                .hint("resolve the failure through POST /v1/failures/{id}/{type}/retry or /discard")),
+            None => Ok(()),
+        }
+    }
+
     /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
     /// it registered): placing, removing or moving it is the module sync's too. To a caller who
     /// cannot read the object it does not exist.
@@ -1620,32 +1749,31 @@ impl Exec<'_> {
         if self.to_freeze.marked.is_empty() {
             return Ok(());
         }
-        // (object, frozen through an explicit `freeze`)
-        let mut all: Vec<(Uuid, bool)> = vec![];
+        // (object, frozen through an explicit `freeze`, the object marked it is frozen with)
+        let mut all: Vec<(Uuid, bool, Uuid)> = vec![];
         for id in self.to_freeze.marked.clone() {
             if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
                 continue;
             }
             let explicit = self.to_freeze.explicit.contains(&id);
             for x in self.with_parts(id).await? {
-                match all.iter_mut().find(|(o, _)| *o == x) {
+                match all.iter_mut().find(|(o, ..)| *o == x) {
                     Some(e) => e.1 |= explicit,
-                    None => all.push((x, explicit)),
+                    None => all.push((x, explicit, id)),
                 }
             }
         }
-        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
-        for (x, explicit) in all {
+        self.lock_freezing(&all.iter().map(|(x, ..)| *x).collect::<Vec<_>>()).await?;
+        for (x, explicit, marked) in all {
             if self.is_frozen(x).await? {
                 continue;
             }
             // checked again on the end state: types attached, parts linked or created after the
-            // `freeze` (or before it, in any order) count as well
-            let set = types_of(self.tx, self.tenant(), x, None).await?;
+            // `freeze` (or before it, in any order) count as well; a resolved failure does not
+            let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
-                return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
-                    .with("id", x.to_string())
-                    .with("type", t));
+                let readable = x == marked || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                return Err(no_freeze_error(self.m, x, (x != marked).then_some(marked), &t, &set, readable));
             }
             if explicit {
                 let (_, p) = self.live(x).await?;
@@ -1861,6 +1989,10 @@ impl Exec<'_> {
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
         let fz = if freeze { "true" } else { "frozen" };
+        // a deleted object's work is not tried again: its attempts go
+        if delete {
+            self.tx.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&t, &id]).await.map_err(db)?;
+        }
         if cur == self.txn {
             self.tx
                 .execute(
@@ -2374,6 +2506,7 @@ impl Exec<'_> {
         let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
+        self.check_failure_types(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
             return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
@@ -2504,6 +2637,7 @@ impl Exec<'_> {
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
                 self.check_managed(types.keys())?;
+                self.check_failure_types(types.keys())?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
@@ -2542,6 +2676,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed([type_name])?;
+                self.check_failure_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 if !self.ctx.subject.kernel() {
@@ -2570,6 +2705,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
+                self.check_failure_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -2630,6 +2766,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed([type_name])?;
+                self.check_failure_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -2656,6 +2793,7 @@ impl Exec<'_> {
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
+                self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
@@ -2673,6 +2811,15 @@ impl Exec<'_> {
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
+                // the attempts of work that is no longer attached go with it
+                let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
+                self.tx
+                    .execute(
+                        "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
+                        &[&tenant, &id, &dropped],
+                    )
+                    .await
+                    .map_err(db)?;
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
@@ -2855,7 +3002,7 @@ impl Exec<'_> {
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(not_found(id));
                 }
-                self.lock_parts(&[id], false).await?;
+                self.lock_parts_as(&[id], false, true).await?;
                 let (_, path) = self.live(id).await?;
                 // freeze on all types, or on each type the object carries (explicit ones); the
                 // right on the whole covers its parts; a block on a part stops it
@@ -2870,11 +3017,10 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
                         return Err(denied(Art::Freeze, &t));
                     }
-                    let set = types_of(self.tx, tenant, x, None).await?;
+                    let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
-                        return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
-                            .with("id", x.to_string())
-                            .with("type", t));
+                        let readable = x == id || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                        return Err(no_freeze_error(self.m, x, (x != id).then_some(id), &t, &set, readable));
                     }
                 }
                 self.to_freeze.marked.insert(id);
@@ -2891,12 +3037,28 @@ impl Exec<'_> {
             }
             Op::Hold { id } => {
                 let id = self.resolve(id)?;
-                // an object the caller cannot read does not exist for it; one created in this
-                // order is held already
-                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                // one created in this order is held already
+                if self.new_objects.contains(&id) {
+                    return Ok(());
+                }
+                // an object the caller cannot read does not exist for it
+                if !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(not_found(id));
                 }
                 self.lock_placing(&[id]).await?;
+                // holding stops writers: only who may write one of the object's types holds it
+                let (_, path) = self.live(id).await?;
+                let types = types_of(self.tx, tenant, id, None).await?;
+                let mut may = false;
+                for t in self.m.table_types(&types.keys().cloned().collect()) {
+                    if self.check_on(Art::Write, &t, &path, id).await.is_ok() {
+                        may = true;
+                        break;
+                    }
+                }
+                if !may {
+                    return Err(denied(Art::Write, ANY));
+                }
             }
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
@@ -3010,12 +3172,17 @@ impl Exec<'_> {
                     _ => unreachable!(),
                 };
                 let id = self.resolve(id)?;
-                self.lock(&[id]).await?;
                 let def = self
                     .m
                     .text_type(text_type)
                     .ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type.clone()))?
                     .clone();
+                // a derived text (a rendering, OCR) is no change of the wholes above the object
+                if def.derived {
+                    self.lock_freezing(&[id]).await?;
+                } else {
+                    self.lock(&[id]).await?;
+                }
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
                 if !self.m.table_types(&set.keys().cloned().collect()).contains(&def.owner) {

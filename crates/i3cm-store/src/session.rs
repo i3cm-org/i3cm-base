@@ -72,6 +72,8 @@ enum ExecTask<'a> {
     Batch(&'a str, &'a [Uuid], crate::order::RulesMode),
     /// The assurances of a module for objects.
     Assure(&'a str, &'a [Uuid]),
+    /// Freeze what the order marked (before its transaction hooks).
+    Freeze,
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -662,6 +664,16 @@ impl Session {
         Ok(())
     }
 
+    /// Freeze what the order marked for freezing now, before its transaction hooks read the end
+    /// state (the end-state check finds it frozen and does nothing more). Placement rules that
+    /// were settled stay settled.
+    pub async fn freeze_marked(&mut self, store: &Store, ctx: &mut Ctx) -> Result<()> {
+        let dirty = self.state.rules_dirty;
+        let res = self.run_exec(store, ctx, ExecTask::Freeze).await;
+        self.state.rules_dirty = dirty;
+        res
+    }
+
     /// Run `f` on an executor of this session's state (outside a single operation).
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
@@ -697,6 +709,7 @@ impl Session {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
+            ExecTask::Freeze => ex.freeze_marked().await,
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);

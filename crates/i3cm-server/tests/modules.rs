@@ -1879,6 +1879,52 @@ fn drone_accounts_hold_locks_but_never_grant() {
     });
 }
 
+/// A paused drone (`paused` in `base:DroneConfig`) fetches no new work: a lock by filter answers
+/// empty, the locks it holds stay; unpaused it fetches again.
+#[test]
+fn paused_drone_fetches_no_new_work() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        for i in 0..2 {
+            let (code, v) = e
+                .post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": format!("p{i}"), "status": "open"}}}]}))
+                .await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, d) = e.post("/v1/drones", json!({"name": "pause-1", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (did, dtoken) = (d["id"].as_str().unwrap().to_string(), d["token"]["token"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open"], "worker": "mdplain"}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!(me["config"]["paused"], json!(false), "not paused by default: {me}");
+        let fetch = |limit: u64| {
+            e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:open", "limit": limit, "ttl": 60})).send()
+        };
+        let first: Value = fetch(1).await.unwrap().json().await.unwrap();
+        assert_eq!(first["objects"].as_array().map(|a| a.len()), Some(1), "{first}");
+        let pause = |on: bool| e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "types": {"base:DroneConfig": {"paused": on}}}]}));
+        let (code, v) = pause(true).await;
+        assert_eq!(code, 200, "{v}");
+        let r = fetch(5).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let none: Value = r.json().await.unwrap();
+        assert_eq!(none, json!({"lock": null, "mode": "write", "objects": [], "expires": null}), "paused: no new work");
+        let held: Value =
+            e.http.get(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).send().await.unwrap().json().await.unwrap();
+        assert_eq!(held["locks"][0]["lock"], first["lock"], "the lock it holds stays: {held}");
+        let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!((me["config"]["paused"].as_bool(), me["openLocks"].as_i64()), (Some(true), Some(1)), "{me}");
+        let (code, v) = pause(false).await;
+        assert_eq!(code, 200, "{v}");
+        let again: Value = fetch(5).await.unwrap().json().await.unwrap();
+        assert!(again["lock"].is_string() && !again["objects"].as_array().unwrap().is_empty(), "fetches again: {again}");
+    });
+}
+
 /// Control panel: configuration with named filters and no credentials, queue counted per filter
 /// as the drone sees it, state, switching off ends event streams, rotating the token revokes the
 /// old one at once, worker view; nothing of it for others than tenant administrators.
@@ -8198,5 +8244,141 @@ fn local_names_belong_to_one_frame() {
         assert_eq!(code, 200, "{v}");
         let notes = e.notes().await;
         assert!(notes.contains(&"outer doc 2".to_string()) && notes.contains(&"inner doc".to_string()), "{notes:?}");
+    });
+}
+
+/// Module code holds an object through order(): no version, and the operation goes on.
+#[test]
+fn module_code_holds_an_object() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "channel"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (_, before) = e.get(&format!("/v1/objects/{n}")).await;
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": [{"op": "hold", "id": n}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, after) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(after["_version"], before["_version"], "held without a version");
+    });
+}
+
+/// Transaction hooks (phase `transaction`): once at the end of the order, per type, with the list
+/// of the changed objects of the type and their kinds of change; a change of a part reaches the
+/// whole's hook as `part`; they read as the module's carrier, only read, see the end state with
+/// what the order froze, come in pages of 100, and may refuse the order. `on` narrows the kinds
+/// (`freeze` for documents here).
+#[test]
+fn transaction_hooks_get_the_changed_objects_per_type() {
+    rt().block_on(async {
+        let cat = catalog_variant("txhooks", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+            hooks.push(json!({"type": "example:Doc", "phase": "transaction", "on": ["freeze"], "op": "txCheck"}));
+            // a hook on attach runs for every type of the object, not only the attached one
+            hooks.push(json!({"type": "example:Label", "on": "attach", "phase": "before", "op": "refuse"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let carrier = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap();
+        let (_, me) = e.get("/v1/me").await;
+        let admin = me["account"].as_str().or(me["id"].as_str()).unwrap().to_string();
+        let order = |ops: Value| {
+            let e = &e;
+            async move { e.post("/v1/orders", json!({ "ops": ops })).await }
+        };
+        // a note and a document that is part of it
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole"}}},
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "part"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (w, d) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+
+        // changing the part alone: the note's hook gets the note with `part`, as the carrier
+        let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part txreport"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let p = &v["params"];
+        assert_eq!(p["changed"], json!([{"id": w, "kinds": ["part"], "deleted": false, "by": admin}]), "{v}");
+        assert_eq!((p["type"].as_str(), p["pages"].as_u64(), p["me"].as_str()), (Some("example:Note"), Some(1), Some(carrier.to_string().as_str())), "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{d}")).await;
+        let name = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Doc").map(|p| p["attributes"]["name"].clone());
+        assert_eq!(name, Some(json!("part")), "the refused order left the part as it was: {o}");
+
+        // linking a document as a part: the whole itself gets `part` (and `link`)
+        let (code, v) = order(json!([{"op": "create", "ref": "d3", "types": {"example:Doc": {"name": "txreport linked"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let d3 = v["created"]["d3"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "link", "reference": "example:Doc.note", "from": d3, "to": w}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["link", "part"], "deleted": false, "by": admin}]), "{v}");
+
+        // `by`: the account that wrote, here the module's carrier acting for the caller
+        let (code, v) = e.op("orderAsSystem", json!({"order": [{"op": "create", "types": {"example:Note": {"title": "by txreport"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let changed = v["params"]["changed"].as_array().unwrap();
+        assert_eq!(changed.len(), 1, "{v}");
+        assert_eq!(changed[0]["by"], json!(carrier.to_string()), "the carrier wrote, not the caller: {v}");
+
+        // the kinds of change of one object, each once; a refusal names them
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "new"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"title": "new txrefuse"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_refused")), "{v}");
+        assert_eq!(v["params"]["kinds"], json!(["create", "update"]), "{v}");
+
+        // read-only
+        let (code, v) = order(json!([{"op": "update", "id": w, "types": {"example:Note": {"title": "txwrite"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "{v}");
+
+        // a long list comes in pages of 100
+        let mut ops: Vec<Value> = (0..150).map(|i| json!({"op": "create", "types": {"example:Note": {"title": format!("bulk {i}")}}})).collect();
+        ops.push(json!({"op": "create", "types": {"example:Note": {"title": "bulk txreport"}}}));
+        let (code, v) = order(Value::Array(ops)).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let len = v["params"]["changed"].as_array().unwrap().len();
+        assert_eq!(v["params"]["pages"].as_u64(), Some(2), "{v}");
+        assert!((1..=100).contains(&len), "a page holds at most 100 objects: {len}");
+
+        // freezing (`on: freeze`): the document hook runs only for the freeze, on the frozen end state
+        let (code, v) = order(json!([{"op": "create", "ref": "f", "types": {"example:Doc": {"name": "txreport frozen"}}}])).await;
+        assert_eq!(code, 200, "the document hook asks only for freeze: {v}");
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "freeze", "id": f}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": f, "kinds": ["freeze"], "deleted": false, "by": admin}]), "{v}");
+        assert_eq!(v["params"]["frozen"], json!(true), "the hook sees what the order froze: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{f}")).await;
+        assert_eq!(o["frozen"], json!(false), "refused: not frozen: {o}");
+
+        // deleting the part: `part` at the whole, which is still there
+        let (code, v) = order(json!([
+            {"op": "update", "id": w, "types": {"example:Note": {"title": "whole txreport"}}},
+            {"op": "delete", "id": d}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["part", "update"], "deleted": false, "by": admin}]), "{v}");
+
+        // attaching another type to an object that carries example:Label runs the label's attach
+        // hook, which may refuse; an object without the label is not concerned
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "l", "types": {"example:Label": {"code": "attach-me"}}},
+            {"op": "attach", "id": "l", "type": "example:Note", "values": {"title": "on a label"}}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.refused")), "{v}");
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "x", "types": {"example:Doc": {"name": "plain doc"}}},
+            {"op": "attach", "id": "x", "type": "example:Note", "values": {"title": "on a doc"}}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
     });
 }

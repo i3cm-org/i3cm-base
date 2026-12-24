@@ -62,6 +62,14 @@ export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
 export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
+/** A processing type: work a drone or a schedule does on objects of this type (an order subtype,
+ *  or the result type of work on frozen objects). The kernel counts failed attempts (`fail`, and an
+ *  expired lock taken by a filter on this type) and after `n` of them (default 3, at most 20)
+ *  attaches the failure type `<Type>Failure` (generated, a `base:Failure`). */
+export function retries(_n?: number): ClassDeco { return noopC; }
+/** The failure context of a processing type: groups its failures in the failure list and its
+ *  rights. Without it the context is the processing type itself. Only with `@retries`. */
+export function failureContext(_name: string): ClassDeco { return noopC; }
 /** A facet that moves with its host: on an object carrying a host (`@requires`, `@requiresAll`,
  *  `@imprintsOn`), placing and removing need `place` and `remove` on the object's other explicit
  *  types, not on this one, as for an implied type. Blocks on this type still stop it. Only on such facets. */
@@ -167,7 +175,8 @@ export interface PaneDef { type: string; show: string; keys: string }
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which
  *  a written object entered (`enter`) or left (`leave`) the named `filter`; such a filter may not
  *  use `%me`, `now()`, `today()` or paths over references. Phase `commit` runs once per hook and
- *  object at the end of the order, read-only on the end state, and may still refuse it. */
+ *  object at the end of the order, read-only on the end state, and may still refuse it; it is
+ *  deprecated in favour of phase `transaction`. */
 export type HookDef =
   | { type: string; on: "create" | "update" | "delete" | "content"; phase?: "before" | "after" | "commit"; op: string }
   | { type: string; on: "text"; textType?: string; phase?: "before" | "after" | "commit"; op: string }
@@ -177,6 +186,10 @@ export type HookDef =
   /** Freezing an object of `type`: `before` at the operation (the hook may still write the object
    *  and its parts), `commit` on the frozen end state. Also for `@autoFreeze` types at creation. */
   | { type: string; on: "freeze"; phase: "before" | "commit"; op: string }
+  /** A type attached to or detached from an object that carries `type` (or the type itself):
+   *  runs for every type of the object, so a module sees another module's type attached to its
+   *  objects. `before` reads only and may refuse, `after` may write. Params carry `typeName`. */
+  | { type: string; on: "attach" | "detach"; phase?: "before" | "after" | "commit"; op: string }
   /** Hiding an object of `type` or showing it again (`before` reads only and may refuse). */
   | { type: string; on: "hide" | "unhide"; phase?: "before" | "after" | "commit"; op: string }
   /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the
@@ -184,7 +197,23 @@ export type HookDef =
    *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
    *  the sync of the module as a whole. Write it idempotent: it may run again (a module active
    *  before versions were recorded runs `activate` once at the next sync). */
-  | { on: "activate" | "upgrade"; phase?: "after"; op: string };
+  | { on: "activate" | "upgrade"; phase?: "after"; op: string }
+  /** Transaction hook: once at the end of every transaction that changed objects of `type` (or a
+   *  subtype), with the list of those objects and their kinds of change (`on`: one kind, a list,
+   *  or none for all; `part`: a part of the object was created, changed, deleted or moved to
+   *  another whole). It reads as the module's (first) carrier, only reads, and may refuse the
+   *  transaction. The module needs a carrier. */
+  | { type: string; phase: "transaction"; on?: TransactionKind | TransactionKind[]; op: string };
+/** One entry of `changed` in the parameters of a transaction hook: the object, its kinds of
+ *  change, whether it was deleted, the types attached and detached (sets), and `by`: the account
+ *  that wrote the change (the identity of the code that ran it, a carrier rather than the outer
+ *  caller), a list when several accounts changed the object in the order. */
+export interface Changed { id: string; kinds: TransactionKind[]; deleted: boolean; attached?: string[]; detached?: string[]; by: string | string[] }
+/** The parameters of a transaction hook. */
+export interface TransactionHookParams { phase: "transaction"; type: string; changed: Changed[]; page: number; pages: number }
+/** The kinds of change a transaction hook asks for. */
+export type TransactionKind =
+  | "create" | "update" | "delete" | "attach" | "detach" | "link" | "unlink" | "content" | "text" | "freeze" | "part";
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }
 /** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */
@@ -205,7 +234,13 @@ export interface PageRequires { profiles?: string[]; may?: { art: Art; type: str
 export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; icon?: string; requires?: PageRequires }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
  *  `@ns:name` in `when` and `where`. */
-export interface FilterDef { type: string; where: string }
+export interface FilterDef { type: string; where: string; first?: FirstDef }
+/** Only the first `n` (1 to 1000) objects per group of a named filter: groups by the keys `per`
+ *  (none: one group), ranked by the keys `order` (none: creation time), ties by id. A key is an
+ *  attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end
+ *  reaching at most one object or `_room`; an order key may end in ` asc` or ` desc`. At most 3 keys each.
+ *  Such a filter carries no events and no `enter`/`leave` hooks. */
+export interface FirstDef { n: number; per?: string | string[]; order?: string | string[] }
 
 /* ---------- aspects (views) ---------- */
 /** Paths are FHIRPath expressions relative to the node object. */

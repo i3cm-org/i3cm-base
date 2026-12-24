@@ -92,6 +92,7 @@ pub const MANAGED: &[&str] = &[
     "base:TemplateContent",
     "base:TenantSettings",
     "base:BackupScope",
+    "base:FailureLog",
 ];
 
 /// Where an object lies: per placement, the room and its ancestors (the room included), in any
