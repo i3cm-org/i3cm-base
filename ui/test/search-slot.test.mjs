@@ -44,6 +44,9 @@ test("the hit count: one, many, more than n, none with the text", () => {
   assert.equal(hitCount({ n: 7 }), "7 hits");
   assert.equal(hitCount({ n: 20, more: true }), "More than 20 hits");
   assert.equal(hitCount({ n: 0, q: " zuc " }), "No hits for “zuc”");
+  assert.equal(hitCount({ n: 37, shown: 8 }), "8 of 37 hits", "fewer offered than found");
+  assert.equal(hitCount({ n: 10000, more: true, shown: 8 }), "8 of more than 10000 hits");
+  assert.equal(hitCount({ n: 8, shown: 8 }), "8 hits", "all offered");
   const de = { "{n} hits": "{n} Treffer", "1 hit": "1 Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“" };
   const T = (s) => de[s] ?? s;
   assert.equal(hitCount({ n: 3 }, T), "3 Treffer");
@@ -134,6 +137,32 @@ test("a text too short or empty cancels and clears; cancel drops what is running
   c.cancel();
 });
 
+test("an abort of the request still current is no error, nor a result", async () => {
+  const timer = handTimer(), errors = [], got = [];
+  const c = searchAsYouType({ timer, fetch: async () => { throw Object.assign(new Error("aborted"), { name: "AbortError" }); },
+    onresult: (r) => got.push(r), onerror: (e) => errors.push(e) });
+  c.input("ab"); timer.run();
+  await settle();
+  assert.deepEqual([errors, got], [[], []]);
+  assert.equal(c.busy, false);
+  c.input("ab");
+  assert.deepEqual(timer.waiting, [150], "the text can be asked again");
+});
+
+test("a callback that throws is reported, the promise does not reject", async () => {
+  const timer = handTimer(), reported = [];
+  const before = globalThis.reportError;
+  globalThis.reportError = (e) => reported.push(e.message);
+  try {
+    const c = searchAsYouType({ timer, fetch: async () => ({}), onresult: () => { throw new Error("boom"); } });
+    c.input("ab"); timer.run();
+    await settle();
+    assert.deepEqual(reported, ["boom"]);
+    await c.run("cd");
+    assert.deepEqual(reported, ["boom", "boom"]);
+  } finally { if (before) globalThis.reportError = before; else delete globalThis.reportError; }
+});
+
 // ---- <base-search-slot> ----
 installDom();
 await import("../components/search-slot.js");
@@ -208,6 +237,83 @@ test("the slot without a search reports the text only; setting value asks it", a
   await wait();
   assert.deepEqual(asked, ["garden"]);
   assert.equal(s.count.textContent, "", "no count without a search");
+});
+
+test("the slot: Enter asks at once and submits no form; Escape clears without closing a dialog", async () => {
+  const asked = [];
+  const s = slot(async (text) => { asked.push(text); return { items: [text] }; });
+  s.delay = 60000;
+  type(s, "ab");
+  let prevented = false;
+  s.input.dispatchEvent({ type: "keydown", key: "Enter", preventDefault: () => (prevented = true) });
+  await settle();
+  assert.ok(prevented, "no form is submitted");
+  assert.deepEqual(asked, ["ab"], "without waiting for the delay");
+  type(s, "a");
+  s.input.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  await settle();
+  assert.deepEqual(asked, ["ab"], "a text too short is not asked");
+  type(s, "abc");
+  s.input.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true, preventDefault() {} });
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", keyCode: 229, preventDefault() {} });
+  await settle();
+  assert.deepEqual(asked, ["ab"], "keys of an input method are its own");
+  assert.equal(s.value, "abc");
+  let stopped = 0;
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {}, stopPropagation: () => stopped++ });
+  assert.equal(stopped, 1, "the first Escape goes no further");
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {}, stopPropagation: () => stopped++ });
+  assert.equal(stopped, 1, "the second one may close the dialog");
+});
+
+test("the slot: an error event, report() for a holder that loads itself, min, removal aborts", async () => {
+  const failing = slot(async () => { throw { status: 401 }; });
+  const errs = [];
+  failing.addEventListener("error", (ev) => errs.push([ev.detail.text, ev.detail.error.status]));
+  type(failing, "ab");
+  await wait();
+  assert.deepEqual(errs, [["ab", 401]]);
+  const own = slot();
+  own.value = "zucchini";
+  own.report({ n: 20, more: true });
+  assert.equal(own.count.textContent, "More than 20 hits");
+  own.report({ n: 0 });
+  assert.equal(own.count.textContent, "No hits for “zucchini”");
+  const asked = [];
+  const three = slot(async (t) => { asked.push(t); return { items: [] }; });
+  three.min = 3;
+  assert.equal(three.min, 3);
+  type(three, "ab");
+  await wait();
+  assert.deepEqual(asked, []);
+  type(three, "abc");
+  await wait();
+  assert.deepEqual(asked, ["abc"]);
+  let signal = null;
+  const slow = slot((t, sg) => { signal = sg; return new Promise(() => {}); });
+  type(slow, "ab");
+  await wait();
+  slow.disconnectedCallback();
+  assert.equal(signal.aborted, true);
+});
+
+test("the slot: value= asks at once; the live line and the id stay across a new t and new attributes", async () => {
+  const asked = [];
+  const s = slot(async (t) => { asked.push(t); return { items: [1] }; });
+  s.delay = 60000;
+  s.value = "garden";
+  await settle();
+  assert.deepEqual(asked, ["garden"], "without the delay");
+  const line = s.count, id = s.input.getAttribute("id");
+  assert.equal(line.textContent, "1 hit");
+  s.t = (x) => ({ "Search…": "Suchen…" })[x] ?? x;
+  assert.equal(s.count, line, "the same live region");
+  assert.equal(s.input.getAttribute("id"), id);
+  assert.equal(s.value, "garden");
+  s.setAttribute("placeholder", "Find a device…");
+  s.attributeChangedCallback("placeholder");
+  assert.equal(s.input.getAttribute("placeholder"), "Find a device…");
+  assert.equal(s.count, line);
 });
 
 test("every text of the slot has a German entry in the frame", () => {

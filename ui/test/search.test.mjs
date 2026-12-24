@@ -22,6 +22,8 @@ test("the request: query trimmed, page size, the marker of the next page", () =>
   assert.equal(searchPath({ q: "a&b", after: "xyz", limit: 5 }), "/v1/search?q=a%26b&limit=5&after=xyz");
   assert.equal(searchPath({ q: "a", all: true }), "/v1/search?q=a&limit=20&all=true", "all only when asked for");
   assert.equal(searchPath({ q: "gar", limit: 8, prefix: true }), "/v1/search?q=gar&limit=8&prefix=true", "prefix only when asked for");
+  assert.equal(searchPath({ q: "gar", limit: 8, prefix: true, views: "declared" }), "/v1/search?q=gar&limit=8&prefix=true&views=declared");
+  assert.equal(searchPath({ q: "gar", views: "other" }), "/v1/search?q=gar&limit=20", "only declared is passed on");
   assert.equal(nextMarker(new Map([["i3cm-next", "m2"]])), "m2");
   assert.equal(nextMarker(new Map()), null);
 });
@@ -365,38 +367,59 @@ const field = (api) => {
   return f;
 };
 const typeIn = (f, v) => { f.input.value = v; f.input.dispatchEvent({ type: "input" }); };
-const press = (f, key) => { let prevented = false; f.input.dispatchEvent({ type: "keydown", key, preventDefault: () => (prevented = true) }); return prevented; };
+const press = (f, key, more = {}) => { let prevented = false; f.input.dispatchEvent({ type: "keydown", key, preventDefault: () => (prevented = true), ...more }); return prevented; };
 const pause = async () => { await new Promise((r) => setTimeout(r, 5)); await settle(); };
-const SUGGEST = "GET /v1/search?q=gar&limit=8&prefix=true";
+const SUGGEST = "GET /v1/search?q=gar&limit=8&prefix=true&views=declared";
+const TWO = { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Garage", defaultViews: [] }], total: 2 };
+const listId = (f) => f.list.getAttribute("id");
 
-test("suggestions: from 3 characters, a prefix search of 8, as an ARIA combobox", async () => {
+test("suggestions: from 3 characters, a prefix search of 8 with declared views, as an ARIA combobox", async () => {
   const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Garage", roomName: "Finance", defaultViews: [] }, { id: "broken", displayName: "No id" }], total: 3 } } });
   const f = field(api);
   const input = f.input;
+  assert.equal(input.getAttribute("type"), "text", "a combobox is no search input");
+  assert.equal(input.getAttribute("enterkeyhint"), "search");
   assert.equal(input.getAttribute("role"), "combobox");
   assert.equal(input.getAttribute("aria-expanded"), "false");
-  assert.equal(input.getAttribute("aria-controls"), "search-suggest");
-  assert.equal(f.list.getAttribute("id"), "search-suggest");
+  assert.match(listId(f), /^search-suggest-\d+$/);
+  assert.equal(input.getAttribute("aria-controls"), listId(f));
   assert.equal(f.list.getAttribute("role"), "listbox");
+  assert.notEqual(listId(field(api)), listId(f), "each field has its own ids");
   typeIn(f, "ga");
   await pause();
   assert.equal(api.calls.length, 0, "two characters are not enough in the header");
   typeIn(f, "gar");
   await pause();
-  assert.deepEqual(api.calls.map((c) => c.path), ["/v1/search?q=gar&limit=8&prefix=true"]);
+  assert.deepEqual(api.calls.map((c) => c.path), ["/v1/search?q=gar&limit=8&prefix=true&views=declared"]);
   assert.equal(f.pop.hidden, false);
   assert.equal(input.getAttribute("aria-expanded"), "true");
   const opts = f.list.children;
   assert.equal(opts.length, 2, "a hit that cannot be opened is no suggestion");
-  assert.deepEqual(opts.map((o) => [o.getAttribute("role"), o.getAttribute("id")]), [["option", "search-suggest-0"], ["option", "search-suggest-1"]]);
+  assert.deepEqual(opts.map((o) => [o.getAttribute("role"), o.getAttribute("id")]), [["option", `${listId(f)}-0`], ["option", `${listId(f)}-1`]]);
   assert.equal(text(one(opts[0], "sb-title")), "Garden (wiki)");
   assert.equal(text(one(opts[0], "sb-type")), "wiki:Page");
   assert.equal(text(one(opts[1], "sb-room")), "Finance");
-  assert.equal(f.status.textContent, "3 hits");
+  assert.equal(opts[0].getAttribute("aria-label"), "Garden (wiki), wiki:Page");
+  assert.equal(opts[1].getAttribute("aria-label"), "Garage, dms:Doc, Finance");
+  assert.equal(f.status.textContent, "2 of 3 hits", "fewer offered than found");
+});
+
+test("suggestions: no api, no combobox; the request is not repeated after a 503", async () => {
+  const plain = field();
+  assert.equal(plain.input.getAttribute("role"), null);
+  assert.equal(plain.input.getAttribute("aria-expanded"), null);
+  const inits = [];
+  const api = async (path, init) => { inits.push(init); return { json: async () => ({ hits: [], total: 0 }) }; };
+  plain.api = api;
+  assert.equal(plain.input.getAttribute("role"), "combobox", "setting the api makes it one");
+  typeIn(plain, "gar");
+  await pause();
+  assert.equal(inits[0].retry, false);
+  assert.ok(inits[0].signal);
 });
 
 test("suggestions: arrow keys move, Enter opens the highlighted one, Enter without one searches", async () => {
-  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Garage", defaultViews: [] }], total: 2 } } });
+  const api = fakeApi({ [SUGGEST]: { body: TWO } });
   const f = field(api);
   const opened = [], asked = [];
   f.addEventListener("open", (ev) => opened.push(ev.detail));
@@ -404,20 +427,23 @@ test("suggestions: arrow keys move, Enter opens the highlighted one, Enter witho
   typeIn(f, "gar");
   await pause();
   assert.equal(press(f, "ArrowDown"), true);
-  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-0");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), `${listId(f)}-0`);
   assert.equal(f.list.children[0].getAttribute("aria-selected"), "true");
   press(f, "ArrowDown");
-  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-1");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), `${listId(f)}-1`);
   assert.equal(f.list.children[0].getAttribute("aria-selected"), "false");
   press(f, "ArrowDown");
-  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-0", "the list wraps");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), `${listId(f)}-0`, "the list wraps");
   press(f, "ArrowUp");
-  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-1");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), `${listId(f)}-1`);
+  assert.equal(press(f, "Enter", { isComposing: true }), false, "Enter of an input method is its own");
+  assert.deepEqual(opened, []);
   assert.equal(press(f, "Enter"), true, "Enter on a suggestion does not submit the form");
   assert.deepEqual(opened, [{ id: ID2, href: `#a=_id&n=o:${ID2}` }]);
   assert.equal(f.pop.hidden, true);
   assert.equal(f.input.getAttribute("aria-expanded"), "false");
   assert.equal(f.input.getAttribute("aria-activedescendant"), null);
+  assert.equal(press(f, "ArrowDown"), false, "the suggestions chosen from are gone");
   // again, without highlighting: Enter submits the form as before
   typeIn(f, "garden");
   typeIn(f, "gar");
@@ -426,26 +452,51 @@ test("suggestions: arrow keys move, Enter opens the highlighted one, Enter witho
   f.form.dispatchEvent({ type: "submit", preventDefault() {} });
   assert.deepEqual(asked, ["gar"]);
   assert.equal(f.pop.hidden, true, "searching closes the suggestions");
-  // a click on a suggestion opens it too
+  assert.equal(press(f, "ArrowDown"), false, "and forgets them");
+  // a click on a suggestion opens it too; a mousedown anywhere in the list keeps the focus
   typeIn(f, "garden"); typeIn(f, "gar");
   await pause();
   let kept = false;
-  f.list.children[0].dispatchEvent({ type: "mousedown", preventDefault: () => (kept = true) });
+  f.pop.dispatchEvent({ type: "mousedown", preventDefault: () => (kept = true) });
   f.list.children[0].dispatchEvent({ type: "click" });
   assert.ok(kept, "the field keeps the focus");
   assert.deepEqual(opened.at(-1), { id: ID, href: `#a=_id&n=o:${ID}` });
 });
 
+test("suggestions: typing resets the highlight; value= forgets them", async () => {
+  const api = fakeApi({ [SUGGEST]: { body: TWO }, "GET /v1/search?q=garx&limit=8&prefix=true&views=declared": { body: TWO } });
+  const f = field(api);
+  typeIn(f, "gar");
+  await pause();
+  press(f, "ArrowDown");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), `${listId(f)}-0`);
+  typeIn(f, "garx");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), null, "a new key press drops the highlight");
+  assert.equal(f.list.children[0].getAttribute("aria-selected"), "false");
+  let opened = 0;
+  f.addEventListener("open", () => opened++);
+  assert.equal(press(f, "Enter"), false, "Enter after typing searches, it opens nothing");
+  assert.equal(opened, 0);
+  await pause();
+  f.value = "garden";
+  assert.equal(f.pop.hidden, true);
+  assert.equal(press(f, "ArrowDown"), false, "the suggestions of another text are gone");
+  assert.equal(f.status.textContent, "", "the live line is cleared");
+});
+
 test("suggestions: Escape closes them and clears, a second Escape leaves; no hits say so", async () => {
-  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT], total: 1 } }, "GET /v1/search?q=xyz&limit=8&prefix=true": { body: { hits: [], total: 0 } } });
+  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT], total: 1 } }, "GET /v1/search?q=xyz&limit=8&prefix=true&views=declared": { body: { hits: [], total: 0 } } });
   const f = field(api);
   let blurred = 0;
   f.input.blur = () => blurred++;
   typeIn(f, "gar");
   await pause();
   assert.equal(f.pop.hidden, false);
+  assert.equal(press(f, "Escape", { keyCode: 229 }), false, "Escape of an input method is its own");
+  assert.equal(f.pop.hidden, false);
   press(f, "Escape");
   assert.deepEqual([f.pop.hidden, f.value, blurred], [true, "", 0]);
+  assert.equal(press(f, "ArrowDown"), false, "Escape forgets the suggestions");
   press(f, "Escape");
   assert.equal(blurred, 1);
   typeIn(f, "xyz");
@@ -453,11 +504,62 @@ test("suggestions: Escape closes them and clears, a second Escape leaves; no hit
   assert.equal(f.pop.hidden, false);
   assert.equal(f.input.getAttribute("aria-expanded"), "false", "an empty listbox is not expanded");
   assert.equal(f.note.textContent, "No hits for “xyz”");
-  f.input.dispatchEvent({ type: "blur" });
-  assert.equal(f.pop.hidden, true, "leaving the field closes the suggestions");
 });
 
-test("suggestions: a late answer is dropped, Enter cancels a pending one, no api means none", async () => {
+test("suggestions: leaving the field closes them and cancels the request; they stay for a return", async () => {
+  const { api, held } = heldApi();
+  const f = field(api);
+  typeIn(f, "gar");
+  await pause();
+  f.input.dispatchEvent({ type: "blur" });
+  assert.equal(held.get("gar").signal?.aborted, true, "the request is aborted");
+  held.get("gar").answer({ hits: [HIT], total: 1 });
+  await settle();
+  assert.equal(f.pop.hidden, true, "a late answer opens nothing");
+  // an answer that arrives while the focus is elsewhere opens nothing either
+  const other = {};
+  globalThis.document.activeElement = other;
+  try {
+    typeIn(f, "garden");
+    await pause();
+    held.get("garden").answer({ hits: [HIT], total: 1 });
+    await settle();
+    assert.equal(f.pop.hidden, true);
+    globalThis.document.activeElement = f.input;
+    typeIn(f, "gard");
+    await pause();
+    held.get("gard").answer({ hits: [HIT], total: 1 });
+    await settle();
+    assert.equal(f.pop.hidden, false);
+    f.input.dispatchEvent({ type: "blur" });
+    assert.equal(f.pop.hidden, true);
+    assert.equal(press(f, "ArrowDown"), true, "back in the field, the arrow keys show them again");
+    assert.equal(f.pop.hidden, false);
+  } finally { delete globalThis.document.activeElement; }
+});
+
+test("suggestions: an error is quiet, many hits read as more than n, removing the field aborts", async () => {
+  const api = fakeApi({
+    [SUGGEST]: { status: 503, body: { error_id: "search.unavailable" } },
+    "GET /v1/search?q=gard&limit=8&prefix=true&views=declared": { body: { hits: [HIT], totalAtLeast: 10000 } },
+  });
+  const f = field(api);
+  typeIn(f, "gar");
+  await pause();
+  assert.equal(f.pop.hidden, true);
+  assert.equal(all(f, "error").length, 0, "no error shown while typing");
+  typeIn(f, "gard");
+  await pause();
+  assert.equal(f.status.textContent, "1 of more than 10000 hits");
+  const { api: slow, held } = heldApi();
+  const g = field(slow);
+  typeIn(g, "gar");
+  await pause();
+  g.disconnectedCallback();
+  assert.equal(held.get("gar").signal?.aborted, true);
+});
+
+test("suggestions: a late answer is dropped, Enter during the delay asks nothing, no api means none", async () => {
   const { api, held } = heldApi();
   const f = field(api);
   typeIn(f, "gar");
@@ -477,6 +579,17 @@ test("suggestions: a late answer is dropped, Enter cancels a pending one, no api
   held.get("garde").answer({ hits: [HIT], total: 1 });
   await settle();
   assert.equal(f.pop.hidden, true);
+  // Enter before the delay is over: the search runs, the suggestion is never asked
+  const wait = fakeApi({});
+  const w = field(wait);
+  w.delay = 60000;
+  const asked = [];
+  w.addEventListener("query", (ev) => asked.push(ev.detail));
+  typeIn(w, "garden");
+  w.form.dispatchEvent({ type: "submit", preventDefault() {} });
+  await pause();
+  assert.deepEqual(asked, ["garden"]);
+  assert.equal(wait.calls.length, 0);
   // the frame's value setter (the address of the hits) asks nothing
   const quiet = fakeApi({});
   const g = field(quiet);

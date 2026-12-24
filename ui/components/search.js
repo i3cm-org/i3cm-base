@@ -9,27 +9,31 @@ const fill = (s, args = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (args[k] != nul
 
 /** Suggestions the header search shows while the person types. */
 export const SUGGEST_LIMIT = 8;
+let fields = 0;
 
 /**
  * <base-search>: the search field of the header, a form with `role="search"` and a label. Enter
- * fires `query` (detail: the trimmed query; nothing for an empty one; not `search`, which Chromium
- * fires itself on a search input), Escape clears the field (and leaves it when it is empty
- * already). With `api` set, typing shows suggestions below the field from 3 characters on
- * (`GET /v1/search?prefix=true&limit=8`, about 150 ms after the last key press, a new text
- * cancels the request still running): an ARIA combobox with a listbox; arrow keys move, Enter or
- * a click on a suggestion fires `open` (detail: { id, href }), Enter without one fires `query` as
- * before. Escape closes the suggestions together with clearing the text. Typing changes no address.
+ * fires `query` (detail: the trimmed query; nothing for an empty one), Escape clears the field
+ * (and leaves it when it is empty already). With `api` set, typing shows suggestions below the
+ * field from 3 characters on (`GET /v1/search?prefix=true&limit=8&views=declared`, about 150 ms
+ * after the last key press, a new text cancels the request still running, a late answer is
+ * dropped): an ARIA combobox with a listbox; arrow keys move, Enter or a click on a suggestion
+ * fires `open` (detail: { id, href }), Enter without one fires `query` as before. Escape closes
+ * the suggestions together with clearing the text; leaving the field closes them and cancels the
+ * request. A failed suggestion is quiet. Typing changes no address.
  * Properties: `t` (the frame's texts), `api`, `value`, `delay`.
  */
 export class BaseSearch extends HTMLElement {
   #t = T0;
-  api = null;
+  #api = null;
   #hits = [];
   #active = -1;
+  #n = ++fields;
   #suggest = searchAsYouType({
     min: HEADER_MIN, delay: SLOT_DELAY,
     fetch: async (q, signal) => {
-      const r = await this.api(searchPath({ q, limit: SUGGEST_LIMIT, prefix: true }), signal ? { signal } : {});
+      // no repetition after a 503 while typing: the next key press asks again
+      const r = await this.#api(searchPath({ q, limit: SUGGEST_LIMIT, prefix: true, views: "declared" }), { signal, retry: false });
       const body = await r.json();
       const hits = (Array.isArray(body?.hits) ? body.hits : []).map(hitView).filter((v) => v.href);
       return { hits, n: body?.totalAtLeast ?? body?.total ?? hits.length, more: body?.totalAtLeast != null };
@@ -41,31 +45,49 @@ export class BaseSearch extends HTMLElement {
   });
   set t(fn) { this.#t = fn ?? T0; this.render(); }
   get t() { return this.#t; }
+  /** The frame's api; without it the field makes no suggestions and is no combobox. */
+  set api(fn) { this.#api = typeof fn === "function" ? fn : null; this.combo(); }
+  get api() { return this.#api; }
   /** Milliseconds after the last key press before the suggestions are asked. */
   get delay() { return this.#suggest.delay; }
   set delay(ms) { this.#suggest.delay = Math.max(0, Number(ms) || 0); }
+  get #inputId() { return this.#n === 1 ? "search-q" : `search-q-${this.#n}`; }
+  get #listId() { return `search-suggest-${this.#n}`; }
   connectedCallback() { if (!this.input) this.render(); }
-  disconnectedCallback() { this.#suggest.cancel(); }
+  disconnectedCallback() { this.#suggest.cancel(); this.close(); }
   render() {
     const value = this.input?.value ?? "";
+    // a text input, not type="search": a combobox may not be a search input
     this.input = el("input", {
-      type: "search", id: "search-q", name: "q", class: "sb-input", autocomplete: "off", spellcheck: "false",
+      type: "text", enterkeyhint: "search", id: this.#inputId, name: "q", class: "sb-input", autocomplete: "off", spellcheck: "false",
       maxlength: "1024", placeholder: this.#t("Search…"), "aria-keyshortcuts": "/",
-      role: "combobox", "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": "search-suggest",
       onkeydown: (ev) => this.key(ev),
-      oninput: () => { if (typeof this.api === "function") this.#suggest.input(this.input.value); },
-      onblur: () => this.close(),
+      oninput: () => { if (!this.#api) return; this.highlight(-1); this.#suggest.input(this.input.value); },
+      // leaving the field keeps the suggestions for a return with the arrow keys, but asks nothing more
+      onblur: () => { this.#suggest.cancel(); this.close(false); },
     });
     this.input.value = value;
-    this.list = el("ul", { id: "search-suggest", role: "listbox", class: "sb-list", "aria-label": this.#t("Suggestions") });
+    this.list = el("ul", { id: this.#listId, role: "listbox", class: "sb-list", "aria-label": this.#t("Suggestions") });
     this.note = el("p", { class: "sb-note" });
-    this.pop = el("div", { class: "sb-pop" }, this.list, this.note);
+    // the field keeps the focus on a click into the suggestions, so that the click still finds them
+    this.pop = el("div", { class: "sb-pop", onmousedown: (ev) => ev.preventDefault?.() }, this.list, this.note);
     this.pop.hidden = true;
     this.status = el("span", { class: "sr-only", role: "status", "aria-live": "polite" });
     this.form = el("form", { role: "search", class: "sb", "aria-label": this.#t("Search objects"), onsubmit: (ev) => this.submit(ev) },
-      el("label", { for: "search-q", class: "sr-only" }, this.#t("Search objects")), this.input, this.pop, this.status);
+      el("label", { for: this.#inputId, class: "sr-only" }, this.#t("Search objects")), this.input, this.pop, this.status);
     this.replaceChildren(this.form);
     this.#hits = []; this.#active = -1;
+    this.combo();
+  }
+  /** The combobox attributes, only while there are suggestions to make. */
+  combo() {
+    if (!this.input) return;
+    if (this.#api) {
+      for (const [k, v] of [["role", "combobox"], ["aria-autocomplete", "list"], ["aria-controls", this.#listId]]) this.input.setAttribute(k, v);
+      this.input.setAttribute("aria-expanded", this.pop.hidden || !this.#hits.length ? "false" : "true");
+    } else {
+      for (const k of ["role", "aria-autocomplete", "aria-controls", "aria-expanded", "aria-activedescendant"]) this.input.removeAttribute(k);
+    }
   }
   get value() { return this.input?.value ?? ""; }
   set value(v) { if (!this.input) this.render(); this.input.value = v ?? ""; this.#suggest.cancel(); this.close(); }
@@ -76,10 +98,12 @@ export class BaseSearch extends HTMLElement {
     if (q) this.dispatchEvent(new CustomEvent("query", { detail: q }));
   }
   key(ev) {
+    // keys of an input method that is still composing belong to it
+    if (ev.isComposing || ev.keyCode === 229) return;
     const open = !this.pop.hidden && this.#hits.length > 0;
     if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && this.#hits.length) {
       ev.preventDefault?.();
-      if (this.pop.hidden) this.pop.hidden = false;
+      this.pop.hidden = false;
       const n = this.#hits.length, i = this.#active;
       this.highlight(ev.key === "ArrowDown" ? (i + 1) % n : i <= 0 ? n - 1 : i - 1);
       this.input.setAttribute("aria-expanded", "true");
@@ -97,14 +121,15 @@ export class BaseSearch extends HTMLElement {
     else this.input.blur?.();
   }
 
-  /** The suggestions of an answer below the field; none closes the list and says so. */
+  /** The suggestions of an answer below the field; none closes the list and says so. Nothing
+   *  opens once the field has lost the focus. */
   show({ hits, n, more }, q) {
     const T = this.#t;
+    if (typeof document !== "undefined" && "activeElement" in document && document.activeElement !== this.input) { this.close(); return; }
     this.#hits = hits; this.#active = -1;
     this.list.replaceChildren(...hits.map((v, i) => el("li", {
-      id: `search-suggest-${i}`, role: "option", class: "sb-option", "aria-selected": "false",
-      // the field keeps the focus, so that the click still finds the list
-      onmousedown: (ev) => ev.preventDefault?.(),
+      id: `${this.#listId}-${i}`, role: "option", class: "sb-option", "aria-selected": "false",
+      "aria-label": [v.title, v.type, v.room].filter(Boolean).join(", "),
       onclick: () => this.choose(v),
     }, el("span", { class: "sb-title" }, v.title), v.type ? el("span", { class: "sb-type" }, v.type) : null,
       v.room ? el("span", { class: "sb-room" }, v.room) : null)));
@@ -113,20 +138,23 @@ export class BaseSearch extends HTMLElement {
     this.pop.hidden = false;
     this.input.setAttribute("aria-expanded", hits.length ? "true" : "false");
     this.input.removeAttribute("aria-activedescendant");
-    this.status.replaceChildren(hitCount({ n: hits.length ? n : 0, more, q }, T));
+    this.status.replaceChildren(hitCount({ n: hits.length ? n : 0, more, q, shown: hits.length }, T));
   }
   highlight(i) {
     this.#active = i;
     [...this.list.children].forEach((li, k) => li.setAttribute?.("aria-selected", k === i ? "true" : "false"));
-    if (i >= 0) this.input.setAttribute("aria-activedescendant", `search-suggest-${i}`);
+    if (i >= 0) this.input.setAttribute("aria-activedescendant", `${this.#listId}-${i}`);
     else this.input.removeAttribute("aria-activedescendant");
     this.list.children[i]?.scrollIntoView?.({ block: "nearest" });
   }
-  close() {
+  /** Close the suggestions; `drop` (all but leaving the field) forgets them, too. */
+  close(drop = true) {
     if (!this.pop) return;
     this.pop.hidden = true;
     this.#active = -1;
-    this.input.setAttribute("aria-expanded", "false");
+    if (drop) { this.#hits = []; this.list.replaceChildren(); this.note.replaceChildren(); }
+    this.status.replaceChildren();
+    if (this.#api) this.input.setAttribute("aria-expanded", "false");
     this.input.removeAttribute("aria-activedescendant");
   }
   /** Open the object of a suggestion (the frame sets the address). */

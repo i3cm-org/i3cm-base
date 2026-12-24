@@ -1,25 +1,29 @@
 import { el } from "../lib/dom.js";
 import { searchMessage } from "../lib/search.js";
-import { searchAsYouType, hitCount, escapeAction, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
+import { searchAsYouType, queryable, hitCount, escapeAction, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
 const T0 = (s) => s;
 let slots = 0;
 
 /**
  * <base-search-slot>: the search field above a list, a tree or a picker. It searches while the
- * person types: from `min` characters (default 2), about 150 ms after the last key press; a new
- * text cancels the request still running and a late answer is dropped. It renders no hits itself:
- * the list that holds it shows them. The line below the field (one polite live region) says how
- * many there are ("{n} hits", "More than {n} hits", "No hits for …") or why the search failed.
- * Escape clears a text (`clear`), on an empty field it fires `leave` (a picker closes).
+ * person types: from `min` characters (default 2), about 150 ms after the last key press; Enter
+ * and setting `value` search at once. A new text cancels the request still running and a late
+ * answer is dropped. It renders no hits itself: the list that holds it shows them. The line below
+ * the field (one polite live region) says how many there are ("{n} hits", "More than {n} hits",
+ * "No hits for …") or why the search failed; a holder that loads by itself sets it with
+ * `report({ n, more })`. Escape clears a text (`clear`, the key goes no further, so a surrounding
+ * dialog stays open); on an empty field it fires `leave` (a picker closes).
  * Properties: `t` (the frame's texts), `search` ((text, signal) => Promise<{ items, more }>, the
  * list's own route; without it the slot only reports the text), `min`, `delay`, `value`.
  * Attributes: `label` (the accessible name, default "Search"), `placeholder` (default "Search…"),
  * both through `t`.
  * Events: `query` (detail: the trimmed text, when it is asked), `results` (detail: { text, items,
- * more }), `clear` (the text was cleared or is too short again: show everything), `leave`.
+ * more }), `error` (detail: { text, error }), `clear` (the text was cleared or is too short again:
+ * show everything), `leave`.
  */
 export class BaseSearchSlot extends HTMLElement {
+  static observedAttributes = ["label", "placeholder"];
   #t = T0;
   search = null;
   #ctl = searchAsYouType({
@@ -32,7 +36,7 @@ export class BaseSearchSlot extends HTMLElement {
       this.say(hitCount({ n: items.length, more: !!r.more, q: text }, this.#t));
       this.fire("results", { text, items, more: !!r.more });
     },
-    onerror: (e) => { this.say(searchMessage(e, this.#t)[0], true); },
+    onerror: (error, text) => { this.say(searchMessage(error, this.#t)[0], true); this.fire("error", { text, error }); },
     onclear: () => { this.say(""); this.fire("clear"); },
   });
   set t(fn) { this.#t = fn ?? T0; this.render(); }
@@ -43,6 +47,7 @@ export class BaseSearchSlot extends HTMLElement {
   set delay(ms) { this.#ctl.delay = Math.max(0, Number(ms) || 0); }
   connectedCallback() { if (!this.input) this.render(); }
   disconnectedCallback() { this.#ctl.cancel(); }
+  attributeChangedCallback() { if (this.input) this.render(); }
   render() {
     const T = this.#t, value = this.input?.value ?? "";
     const id = this.input?.id ?? `search-slot-${++slots}`;
@@ -52,8 +57,10 @@ export class BaseSearchSlot extends HTMLElement {
       oninput: () => this.#ctl.input(this.input.value),
       onkeydown: (ev) => this.key(ev),
     });
+    this.input.id ??= id;
     this.input.value = value;
-    this.count = el("p", { class: "ss-count", role: "status", "aria-live": "polite" });
+    // the live region stays for the element's life, so that a screen reader announces its changes
+    this.count ??= el("p", { class: "ss-count", role: "status", "aria-live": "polite" });
     this.replaceChildren(el("label", { for: id, class: "sr-only" }, T(this.getAttribute?.("label") || "Search")), this.input, this.count);
   }
   get value() { return this.input?.value ?? ""; }
@@ -62,12 +69,23 @@ export class BaseSearchSlot extends HTMLElement {
     if (!this.input) this.render();
     this.input.value = v ?? "";
     this.#ctl.cancel();
-    this.#ctl.input(this.input.value);
+    if (queryable(this.input.value, this.#ctl.min)) this.#ctl.run(this.input.value);
+    else this.#ctl.input(this.input.value);
   }
+  /** The count line for a holder that loads the hits itself (n hits, `more`: a further page). */
+  report({ n = 0, more = false } = {}) { this.say(hitCount({ n, more, q: this.value }, this.#t)); }
   key(ev) {
+    // keys of an input method that is still composing belong to it
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Enter") {
+      ev.preventDefault?.();
+      if (queryable(this.input.value, this.#ctl.min)) this.#ctl.run(this.input.value);
+      return;
+    }
     if (ev.key !== "Escape") return;
     ev.preventDefault?.();
     if (escapeAction(this.input.value) === "clear") {
+      ev.stopPropagation?.();
       this.input.value = "";
       this.#ctl.input("");
     } else {

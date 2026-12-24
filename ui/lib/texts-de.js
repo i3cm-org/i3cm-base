@@ -38,4 +38,5 @@ export const CONSOLE_DE = {
 export const SEARCH_DE = {
   "Search": "Suchen", "Search…": "Suchen…", "Suggestions": "Vorschläge",
   "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",
+  "{shown} of {n} hits": "{shown} von {n} Treffern", "{shown} of more than {n} hits": "{shown} von mehr als {n} Treffern",
 };

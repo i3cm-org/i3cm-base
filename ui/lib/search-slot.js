@@ -2,7 +2,7 @@
 // not need a DOM (pure, testable with node --test).
 //   queryable(text, min)              whether a text is long enough to ask the server
 //   searchAsYouType({ fetch, … })     debounce, cancel and drop late answers while the person types
-//   hitCount({ n, more, q }, T)       the line above the hits: "{n} hits", "More than {n} hits", none
+//   hitCount({ n, more, q, shown }, T) the line above the hits: "{n} hits", "More than {n} hits", none
 //   escapeAction(text)                what Escape does: "clear" a text, else "leave"
 
 /** Characters a slot needs before it asks (a list, a tree, a picker). */
@@ -22,10 +22,13 @@ const fill = (s, args = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (args[k] != nul
 
 /**
  * The line above the hits, with the frame's texts `T`: "1 hit", "{n} hits", "More than {n} hits"
- * when the server said there is a further page (`more`), "No hits for “{q}”" for none.
+ * when the server said there is a further page (`more`), "No hits for “{q}”" for none. With
+ * `shown` fewer than `n` (a short list of suggestions): "{shown} of {n} hits", "{shown} of more
+ * than {n} hits".
  */
-export function hitCount({ n = 0, more = false, q = "" } = {}, T = (s) => s) {
+export function hitCount({ n = 0, more = false, q = "", shown = null } = {}, T = (s) => s) {
   if (!n) return fill(T("No hits for “{q}”"), { q: String(q ?? "").trim() });
+  if (shown != null && shown < n) return fill(T(more ? "{shown} of more than {n} hits" : "{shown} of {n} hits"), { shown, n });
   if (more) return fill(T("More than {n} hits"), { n });
   return n === 1 ? T("1 hit") : fill(T("{n} hits"), { n });
 }
@@ -44,7 +47,7 @@ const DEFAULT_TIMER = { set: (f, ms) => setTimeout(f, ms), clear: (h) => clearTi
  * shorter text cancels what is running and reports `onclear()`. A new request aborts the previous
  * one (AbortController) and an answer that arrives after a newer request started is dropped
  * (sequence number), also from a `fetch` that ignores the signal. The same text as the request
- * running or answered last is not asked again. Callbacks: `onstart(text)`, `onresult(result, text)`,
+ * running or answered last is not asked again (`run` asks it all the same). Callbacks: `onstart(text)`, `onresult(result, text)`,
  * `onerror(error, text)` (never for an abort), `onclear()`. `timer` ({ set, clear }) can be replaced
  * in tests; `delay` and `min` can be changed later.
  */
@@ -65,7 +68,7 @@ export function searchAsYouType({ fetch, onstart, onresult, onerror, onclear, mi
       if (q === last) return;
       pending = timer.set(() => { pending = null; c.run(q); }, c.delay);
     },
-    /** Ask now, without the delay (Enter); returns the promise of this request. */
+    /** Ask now, without the delay (Enter); returns the promise of this request (it does not reject). */
     run(text) {
       if (pending != null) { timer.clear(pending); pending = null; }
       const q = String(text ?? "").trim();
@@ -76,12 +79,17 @@ export function searchAsYouType({ fetch, onstart, onresult, onerror, onclear, mi
       onstart?.(q);
       return Promise.resolve()
         .then(() => fetch(q, own?.signal))
-        .then((result) => { if (mine !== seq) return; ctl = null; onresult?.(result, q); },
-          (e) => {
-            if (mine !== seq) return;
-            ctl = null; last = null;
-            if (e?.name !== "AbortError") onerror?.(e, q);
-          });
+        .then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }))
+        .then(({ ok, result, error }) => {
+          if (mine !== seq) return;
+          ctl = null;
+          // an exception of a callback is reported, never left as an unhandled rejection
+          try {
+            if (ok) { onresult?.(result, q); return; }
+            last = null;
+            if (error?.name !== "AbortError") onerror?.(error, q);
+          } catch (e) { globalThis.reportError?.(e); }
+        });
     },
     /** Stop: no request waits or runs any more, a late answer is dropped. */
     cancel() {
