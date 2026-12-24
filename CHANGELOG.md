@@ -17,10 +17,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `lock.held`. The end checks the link targets once more (`integrity.violated` with
   `reference.target_deleted` or `reference.type_lost`). `GET /v1/locks` lists a transaction's
   lock once, with its strongest mode.
-- **Delete locks also cover what ends with an object.** A delete lock on a group, membership or
-  assignment that a delete of a room, group or account would end, or on what lies in the personal
-  room of a deleted account, now refuses that delete with 409 `lock.held`; before, the cascade
-  went past it.
+- **Behaviour change: delete locks also cover what ends with an object.** Deleting a room, group
+  or account is now refused with 409 `lock.held` while someone else holds a delete lock on a
+  group, membership or assignment that would end with it, or on an object in the personal room of
+  the account. Example: a delete lock on an assignment now stops deleting its account. Before, the
+  cascade went past the lock. Release or break the lock (`grant`) first.
 - **Settings lie only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
