@@ -228,6 +228,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - The FUSE mount of the command-line client does not start on a kernel without atomic `O_TRUNC`.
 - `close` on a file in the FUSE mount no longer reports a refused send; scripts that need to know
   call `fsync` on the writing descriptor or read `/.i3cm-errors`.
+- During a rolling upgrade an instance of the previous version still uses up a ticket a
+  transaction holds when an order hands it in there. This is harmless: the transaction commits
+  normally.
 
 ## 0.12.10 (2026-12-24)
 
@@ -291,9 +294,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
     AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
                     WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
   ```
-- During a rolling upgrade an instance of the previous version still uses up a ticket a
-  transaction holds when an order hands it in there. This is harmless: the transaction commits
-  normally.
 
 ## 0.13.0-alpha.1 (2026-12-24)
 
