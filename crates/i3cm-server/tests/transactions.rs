@@ -537,3 +537,60 @@ async fn dry_runs_change_nothing() {
     assert_eq!(title(&e.admin, x).await.as_deref(), Some("x1"));
     assert!(title(&e.admin, n.parse().unwrap()).await.is_some());
 }
+
+/// Review fixes: an object the transaction created is unknown to everyone else (as an id that
+/// does not exist); two transactions that take one unique value at the same time get it once;
+/// a read lock of the transaction becomes a write lock when asked for; its lock is not presented
+/// outside of it; the first expected version of an object counts; an error before the request
+/// entered the transaction as its owner leaves it alone; at-version reads see the end only.
+#[tokio::test]
+async fn review_round_one() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let (_, w) = e.user().await;
+    let x = e.item("x").await;
+    let vx = e.admin.get_object(x, None).await.unwrap().version;
+    let t = begin(&u, json!({"expect": {x.to_string(): vx}})).await;
+    let r = order(&u, Some(t), vec![create("n", json!({"title": "n"}))]).await.unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    let unknown = err_id(w.get_object(Uuid::new_v4(), None).await.unwrap_err());
+    assert_eq!(err_id(w.get_object(n, None).await.unwrap_err()), unknown);
+    assert_eq!(err_id(e.admin.get_object(n, None).await.unwrap_err()), unknown);
+    // read lock, then write lock
+    let g = u.post_value(&format!("/transactions/{t}/locks"), &json!({"objects": [x], "mode": "read"})).await.unwrap();
+    assert_eq!((g["mode"].as_str(), g["lock"].as_str()), (Some("read"), Some(format!("tx_{}", t.simple()).as_str())), "{g}");
+    let g = u.post_value(&format!("/transactions/{t}/locks"), &json!({"objects": [x], "mode": "write"})).await.unwrap();
+    assert_eq!(g["mode"], "write", "{g}");
+    // the lock is not presented outside the transaction
+    let body = json!({"ops": [update(x, json!({"title": "o"}))], "locks": [format!("tx_{}", t.simple())]});
+    assert_eq!(err_id(u.post_value("/orders", &body).await.unwrap_err()), "tx.lock_needs_transaction");
+    // an error before the request entered the transaction: it stays open
+    let bad = json!({"ops": [update(x, json!({"title": "o"}))], "transaction": t.to_string(), "expectVersions": {"nope": 1}});
+    assert_eq!(err_id(u.post_value("/orders", &bad).await.unwrap_err()), "order.bad_expect");
+    let other = json!({"ops": [{"op": "update", "id": Uuid::new_v4().to_string(), "types": {}}], "transaction": t.to_string()});
+    assert!(w.post_value("/orders", &other).await.is_err());
+    assert_eq!(state(&u, t).await["state"], "open");
+    // a later expected version does not replace the first one
+    let later = json!({"ops": [update(x, json!({"title": "x1"}))], "transaction": t.to_string(), "expectVersions": {x.to_string(): vx + 1000}});
+    u.post_value("/orders", &later).await.unwrap();
+    let objs = u.get_q_value(&format!("/transactions/{t}/objects"), &[]).await.unwrap();
+    assert!(objs["items"].as_array().unwrap().iter().all(|i| i["readable"] == true), "{objs}");
+    let end = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    let c = end["txn"].as_i64().unwrap();
+    // at-version reads: before the end the old state, at the end the new one
+    let at = |v: i64| {
+        let a = e.admin.clone();
+        async move { serde_json::to_value(a.get_object(x, Some(v)).await.unwrap()).unwrap()["types"].to_string() }
+    };
+    assert!(at(c - 1).await.contains("\"x\""), "{}", at(c - 1).await);
+    assert!(at(c).await.contains("x1"), "{}", at(c).await);
+    // two transactions take one unique value at the same time: one gets it
+    let key = format!("k-{}", Uuid::new_v4().simple());
+    let (t1, t2) = (begin(&u, json!({})).await, begin(&w, json!({})).await);
+    let (a, b) = tokio::join!(
+        order(&u, Some(t1), vec![create("a", json!({"key": key}))]),
+        order(&w, Some(t2), vec![create("b", json!({"key": key}))])
+    );
+    let errs: Vec<String> = [a, b].into_iter().filter_map(|r| r.err()).map(err_id).collect();
+    assert_eq!(errs, vec!["value.reserved".to_string()]);
+}

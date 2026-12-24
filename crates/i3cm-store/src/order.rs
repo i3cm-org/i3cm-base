@@ -585,6 +585,7 @@ impl Store {
         // a request of an explicit transaction: an error that is not a temporary conflict aborts it
         if let Some(t) = &order.transaction {
             ctx.order.transaction = Some(crate::transactions::parse_id(t)?);
+            ctx.order.tx_entered = Default::default();
         }
         let res = match self.order_runner() {
             Some(r) => r.run(self, ctx, order).await,
@@ -1057,7 +1058,7 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') AND id <> $5 LIMIT 1",
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND id NOT LIKE 'tx\\_%' AND holder = $4 AND mode = 'write') AND id <> $5 LIMIT 1",
                 &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease()],
             )
             .await

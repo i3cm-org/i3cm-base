@@ -32,6 +32,10 @@ pub const MAX_TTL_SECS: i64 = 24 * 3600;
 pub const MAX_OBJECTS: i64 = 100_000;
 /// Open transactions per account (`tenant.tx_open_max`).
 pub const MAX_OPEN: i64 = 16;
+/// The most a tenant's `tx_objects_max` counts for.
+pub const MAX_OBJECTS_CAP: i64 = 1_000_000;
+/// The most a tenant's `tx_open_max` counts for.
+pub const MAX_OPEN_CAP: i64 = 256;
 /// Days an ended transaction stays readable (`GET /v1/transactions/{id}`).
 pub const KEEP_DAYS: i64 = 7;
 /// Objects per page of `GET /v1/transactions/{id}/objects`.
@@ -106,6 +110,19 @@ pub struct EndRequest {
 /// Errors that refuse only the one request: the transaction stays open.
 pub fn is_transient(e: &BaseError) -> bool {
     matches!(e.error_id.as_str(), "lock.held" | "value.reserved" | "order.retry" | "tenant.busy")
+}
+
+/// A fault of the database or the connection (lost connection, serialization failure, shutdown,
+/// out of resources): the request may be repeated, the transaction stays open.
+fn db_fault(e: &BaseError) -> bool {
+    if e.error_id != "internal" {
+        return false;
+    }
+    match e.params.get("sqlstate").and_then(Value::as_str) {
+        Some(s) => s.starts_with("08") || s.starts_with("40") || s.starts_with("53") || s.starts_with("57") || s.starts_with("58"),
+        // no SQLSTATE: the connection itself failed
+        None => e.description.starts_with("database:") || e.description.contains("pool"),
+    }
 }
 
 /// Errors about the transaction itself (not of the work in it): nothing to abort.
@@ -188,7 +205,11 @@ async fn limits<C: GenericClient>(c: &C, tenant: Uuid) -> Result<(i64, i64, i64)
         Some(r) => (r.get::<_, Option<i32>>(0).map(i64::from), r.get::<_, Option<i64>>(1), r.get::<_, Option<i32>>(2).map(i64::from)),
         None => (None, None, None),
     };
-    Ok((ttl.unwrap_or(DEFAULT_MAX_TTL_SECS).clamp(1, MAX_TTL_SECS), objects.unwrap_or(MAX_OBJECTS), open.unwrap_or(MAX_OPEN)))
+    Ok((
+        ttl.unwrap_or(DEFAULT_MAX_TTL_SECS).clamp(1, MAX_TTL_SECS),
+        objects.unwrap_or(MAX_OBJECTS).clamp(1, MAX_OBJECTS_CAP),
+        open.unwrap_or(MAX_OPEN).clamp(1, MAX_OPEN_CAP),
+    ))
 }
 
 /// Whether `ctx` is the one who opened the transaction: the same account (for module code its
@@ -210,6 +231,7 @@ pub(crate) async fn enter(_store: &Store, c: &tokio_postgres::Client, ctx: &Ctx,
     if !owns(ctx, owner, module.as_deref()) {
         return Err(not_found());
     }
+    ctx.order.tx_entered.store(true, std::sync::atomic::Ordering::SeqCst);
     // the end marks the transaction `ending` before it begins; its dry run leaves it open
     let want = if ctx.order.tx_end && !ctx.order.tx_dry { "ending" } else { "open" };
     if state != want {
@@ -220,7 +242,7 @@ pub(crate) async fn enter(_store: &Store, c: &tokio_postgres::Client, ctx: &Ctx,
     }
     if !ctx.order.expect.is_empty() {
         c.execute(
-            "UPDATE tx SET expect = expect || $3::jsonb WHERE tenant_id=$1 AND id=$2",
+            "UPDATE tx SET expect = $3::jsonb || expect WHERE tenant_id=$1 AND id=$2",
             &[&ctx.tenant, &t, &expect_json(&ctx.order.expect)],
         )
         .await
@@ -413,10 +435,17 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
 /// versions, objects it created and its locks go. Returns whether it was thrown away (false: it
 /// had ended already).
 pub(crate) async fn discard(store: &Store, tenant: Uuid, t: Uuid, state: &str, cause: Option<&str>, error: Option<Value>) -> Result<bool> {
+    discard_in(store, tenant, t, state, cause, error, false).await
+}
+
+/// [`discard`]; with `skip` a transaction whose row another request holds (a long end) is left
+/// for a later round instead of waited for.
+async fn discard_in(store: &Store, tenant: Uuid, t: Uuid, state: &str, cause: Option<&str>, error: Option<Value>, skip: bool) -> Result<bool> {
     let c = store.client().await?;
     c.batch_execute("BEGIN").await.map_err(db)?;
     let res = async {
-        let Some(r) = c.query_opt("SELECT state FROM tx WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &t]).await.map_err(db)? else {
+        let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
+        let Some(r) = c.query_opt(&format!("SELECT state FROM tx WHERE tenant_id=$1 AND id=$2 {lock}"), &[&tenant, &t]).await.map_err(db)? else {
             return Ok(false);
         };
         let now: String = r.get(0);
@@ -425,12 +454,17 @@ pub(crate) async fn discard(store: &Store, tenant: Uuid, t: Uuid, state: &str, c
         }
         let call = TxCall { id: t, tenant, end: false };
         shift(store, &**c, &call, "discard", 0).await?;
-        c.execute(
-            "DELETE FROM object o USING tx_object b WHERE b.tenant_id=$1 AND b.tx=$2 AND b.flags & $3 <> 0 AND o.tenant_id=b.tenant_id AND o.id=b.object_id",
-            &[&tenant, &t, &CREATED],
-        )
-        .await
-        .map_err(db)?;
+        // the objects it created go with everything keyed on them (as a purge does)
+        let created: Vec<Uuid> = c
+            .query("SELECT object_id FROM tx_object WHERE tenant_id=$1 AND tx=$2 AND flags & $3 <> 0", &[&tenant, &t, &CREATED])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if !created.is_empty() {
+            crate::purge::purge_rows(&**c, tenant, &created).await?;
+        }
         c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t)]).await.map_err(db)?;
         c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t]).await.map_err(db)?;
         c.execute("UPDATE tx SET state=$3, cause=$4, error=$5, ended_at=now() WHERE tenant_id=$1 AND id=$2", &[&tenant, &t, &state, &cause, &error])
@@ -516,24 +550,41 @@ impl Store {
             return Err(BaseError::invalid("tx.bad_ttl", "the deadline is out of range").with("min", 1).with("max", max_ttl));
         }
         let owner = ctx.me();
-        let open: i64 = c
-            .query_one(
-                "SELECT count(*) FROM tx WHERE tenant_id=$1 AND owner=$2 AND state IN ('open', 'ending') AND deadline > now()",
-                &[&ctx.tenant, &owner],
+        let id = Uuid::new_v4();
+        // count and insert under one lock per account: parallel begins do not both pass the limit
+        c.batch_execute("BEGIN").await.map_err(db)?;
+        let res = async {
+            c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm.tx.open:' || $1::uuid::text || ':' || $2::uuid::text, 0))", &[&ctx.tenant, &owner])
+                .await
+                .map_err(db)?;
+            let open: i64 = c
+                .query_one(
+                    "SELECT count(*) FROM tx WHERE tenant_id=$1 AND owner=$2 AND state IN ('open', 'ending') AND deadline > now()",
+                    &[&ctx.tenant, &owner],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            if open >= max_open {
+                return Err(BaseError::conflict("tx.too_many", "this account has too many open transactions").with("max", max_open));
+            }
+            c.execute(
+                "INSERT INTO tx (tenant_id, id, owner, module, state, deadline, expect, lease) VALUES ($1, $2, $3, $4, 'open', now() + make_interval(secs => $5), $6, $7)",
+                &[&ctx.tenant, &id, &owner, &ctx.order.module, &(ttl as f64), &expect_json(&expect), &lease_id(id)],
             )
             .await
-            .map_err(db)?
-            .get(0);
-        if open >= max_open {
-            return Err(BaseError::conflict("tx.too_many", "this account has too many open transactions").with("max", max_open));
+            .map_err(db)?;
+            Ok(())
         }
-        let id = Uuid::new_v4();
-        c.execute(
-            "INSERT INTO tx (tenant_id, id, owner, module, state, deadline, expect, lease) VALUES ($1, $2, $3, $4, 'open', now() + make_interval(secs => $5), $6, $7)",
-            &[&ctx.tenant, &id, &owner, &ctx.order.module, &(ttl as f64), &expect_json(&expect), &lease_id(id)],
-        )
-        .await
-        .map_err(db)?;
+        .await;
+        match res {
+            Ok(()) => c.batch_execute("COMMIT").await.map_err(db)?,
+            Err(e) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                return Err(e);
+            }
+        }
+        drop(c);
         self.transaction_info(ctx, id).await
     }
 
@@ -640,20 +691,31 @@ impl Store {
             c.execute(
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \
                  SELECT l.tenant_id, x.lease, l.object_id, l.mode, x.owner, x.deadline, l.part FROM lease l JOIN tx x ON x.tenant_id=l.tenant_id AND x.id=$3 \
-                 WHERE l.tenant_id=$1 AND l.id=$2 ON CONFLICT DO NOTHING",
+                 WHERE l.tenant_id=$1 AND l.id=$2 \
+                 ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = CASE WHEN lease.mode = 'write' OR EXCLUDED.mode = 'write' THEN 'write' ELSE EXCLUDED.mode END",
                 &[&ctx.tenant, &lk, &id],
             )
             .await
             .map_err(db)?;
+            // what the transaction holds now on these objects (a read lock it had becomes a
+            // write lock when asked for; a write lock stays one)
+            let modes: Vec<String> = c
+                .query("SELECT DISTINCT b.mode FROM lease b JOIN lease l ON l.tenant_id=b.tenant_id AND l.object_id=b.object_id AND l.id=$2 WHERE b.tenant_id=$1 AND b.id=$3", &[&ctx.tenant, &lk, &lease_id(id)])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
             c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lk]).await.map_err(db)?;
             let until: String =
                 c.query_one(&format!("SELECT {} FROM tx WHERE tenant_id=$1 AND id=$2", utc("deadline")), &[&ctx.tenant, &id]).await.map_err(db)?.get(0);
-            Ok::<_, BaseError>(until)
+            Ok::<_, BaseError>((until, modes))
         }
         .await;
         match res {
-            Ok(until) => {
+            Ok((until, modes)) => {
                 c.batch_execute("COMMIT").await.map_err(db)?;
+                g.mode = if !modes.is_empty() && modes.iter().all(|m| m == "write") { "write".into() } else { "read".into() };
                 g.lock = Some(lease_id(id));
                 g.expires = Some(until);
                 Ok(g)
@@ -672,6 +734,7 @@ impl Store {
         let mut c = ctx.clone();
         c.order.transaction = Some(id);
         c.order.tx_end = false;
+        c.order.tx_entered = Default::default();
         let sess = self.begin(&c, &crate::session::Audit { function: Some("transactionObjects".into()), ..Default::default() }).await?;
         let res = async {
             let rows = sess
@@ -685,11 +748,29 @@ impl Store {
             let mut items = vec![];
             for r in rows.iter().take(OBJECTS_PAGE as usize) {
                 let (oid, created): (Uuid, bool) = (r.get(0), r.get(1));
-                let object = match self.view_in(sess.client(), &c, oid, lang).await {
-                    Ok(v) => serde_json::to_value(v).unwrap_or(Value::Null),
-                    Err(_) => Value::Null,
-                };
-                items.push(json!({"id": oid, "created": created, "object": object}));
+                // `null`: deleted in the transaction; `readable: false`: the caller may not read
+                // it (any other failure answers as such)
+                match self.view_in(sess.client(), &c, oid, lang).await {
+                    Ok(v) => items.push(json!({"id": oid, "created": created, "readable": true, "object": v})),
+                    Err(e) if e.error_id == "object.not_found" || e.error_id == "rights.denied" => {
+                        // the view answers alike for both: the pending state tells them apart
+                        let live = sess
+                            .client()
+                            .query_opt(
+                                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
+                                &[&c.tenant, &oid],
+                            )
+                            .await
+                            .map_err(db)?
+                            .is_some();
+                        if live {
+                            items.push(json!({"id": oid, "created": created, "readable": false}));
+                        } else {
+                            items.push(json!({"id": oid, "created": created, "readable": true, "object": null}));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             let next = (rows.len() as i64 > OBJECTS_PAGE).then(|| rows[OBJECTS_PAGE as usize - 1].get::<_, Uuid>(0));
             Ok::<_, BaseError>(json!({"items": items, "next": next}))
@@ -765,7 +846,8 @@ impl Store {
     /// After a request of transaction `t` failed with `e`: a temporary conflict leaves it open,
     /// a request after the deadline aborts it as expired, any other error as rejected.
     pub async fn after_tx_error(&self, ctx: &Ctx, t: Uuid, e: &BaseError) {
-        if is_transient(e) || about_tx(e) {
+        // an error before the request entered the transaction as its owner never touches it
+        if !ctx.order.tx_entered.load(std::sync::atomic::Ordering::SeqCst) || is_transient(e) || about_tx(e) || db_fault(e) {
             return;
         }
         let (cause, error) = if e.error_id == "tx.expired" {
@@ -789,8 +871,11 @@ impl Store {
         drop(c);
         let mut n = 0;
         for r in due {
-            if discard(self, r.get(0), r.get(1), "aborted", Some("expired"), None).await? {
-                n += 1;
+            let (tenant, id): (Uuid, Uuid) = (r.get(0), r.get(1));
+            match discard_in(self, tenant, id, "aborted", Some("expired"), None, true).await {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, tx = %id, "aborting an expired transaction failed; the next round retries"),
             }
         }
         let c = self.client().await?;

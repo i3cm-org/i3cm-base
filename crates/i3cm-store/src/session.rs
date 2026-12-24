@@ -283,6 +283,12 @@ impl Store {
         .await
         .map_err(db)?;
         s.txn = txn;
+        // the lock of a transaction is only usable through the transaction
+        if let Some(l) = ctx.order.locks.iter().find(|l| crate::transactions::of_lease(l).is_some() && **l != ctx.order.tx_lease()) {
+            return Err(i3cm_core::BaseError::invalid("tx.lock_needs_transaction", "the lock of a transaction is used by joining the transaction")
+                .with("lock", l.clone())
+                .hint("send the order with \"transaction\": \"<id>\" instead of presenting its lock"));
+        }
         // a request of an explicit transaction: its pending work becomes visible to it (the end
         // applies it later, after it has read the state before the transaction)
         if let Some(t) = ctx.order.transaction {

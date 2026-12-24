@@ -417,7 +417,8 @@ BEGIN
 END $$;
 -- explicit transactions (way B): one row each; volatile, not an object (see docs/developer/transactions.md)
 CREATE TABLE IF NOT EXISTS tx (tenant_id uuid NOT NULL, id uuid NOT NULL, owner uuid NOT NULL, module text, state text NOT NULL, deadline timestamptz NOT NULL, objects bigint NOT NULL DEFAULT 0, expect jsonb NOT NULL DEFAULT '{}'::jsonb, lease text NOT NULL, cause text, error jsonb, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, txn bigint, PRIMARY KEY (tenant_id, id));
-CREATE INDEX IF NOT EXISTS tx_open ON tx (deadline) WHERE state = 'open';
+DROP INDEX IF EXISTS tx_open;
+CREATE INDEX IF NOT EXISTS tx_live ON tx (deadline) WHERE state IN ('open', 'ending');
 CREATE INDEX IF NOT EXISTS tx_owner ON tx (tenant_id, owner, state);
 -- the objects an open transaction wrote: flags for its end, change kinds, the version before it
 CREATE TABLE IF NOT EXISTS tx_object (tenant_id uuid NOT NULL, tx uuid NOT NULL, object_id uuid NOT NULL, flags int NOT NULL DEFAULT 0, kinds smallint[] NOT NULL DEFAULT '{}', before bigint, before_set boolean NOT NULL DEFAULT false, PRIMARY KEY (tenant_id, tx, object_id));
@@ -488,7 +489,8 @@ BEGIN
   FOREACH tb IN ARRAY tables LOOP
     IF step = 'apply' THEN
       EXECUTE format('UPDATE %I SET valid_to = $3 WHERE tenant_id = $1 AND closing_tx = $2', tb) USING t, x, n;
-      EXECUTE format('UPDATE %I SET valid_to = NULL WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x;
+      -- pending versions start at this request's number: no version overlaps the one it ends
+      EXECUTE format('UPDATE %I SET valid_to = NULL, valid_from = $3 WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x, n;
     ELSIF step = 'park' THEN
       EXECUTE format('DELETE FROM %I WHERE tenant_id = $1 AND pending_tx = $2 AND valid_to IS NOT NULL', tb) USING t, x;
       EXECUTE format('UPDATE %I SET valid_to = valid_from WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x;
@@ -642,12 +644,15 @@ fn tx_ddl(tb: &str) -> Vec<String> {
 fn reserve_ddl(tb: &str, attr: &str) -> Vec<String> {
     let key = format!("{tb}.{attr}");
     let (f, ix, c) = (hashed_name("i3cm_rsv_", &key), hashed_name("rsv_", &key), col(attr));
+    let kq = key.replace('\'', "");
     vec![
         format!("CREATE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id, {c}) WHERE pending_tx IS NOT NULL"),
         format!(
             "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE o uuid; d timestamptz;
 BEGIN
+  -- inserts of one value run one after the other: the later one sees the earlier one's pending row
+  PERFORM pg_advisory_xact_lock(hashtextextended('i3cm.rsv:{kq}:' || NEW.tenant_id::text || ':' || NEW.{c}::text, 0));
   SELECT x.pending_tx INTO o FROM {tb} x WHERE x.tenant_id = NEW.tenant_id AND x.{c} = NEW.{c} AND x.pending_tx IS NOT NULL
     AND x.pending_tx IS DISTINCT FROM nullif(current_setting('i3cm.tx', true), '')::uuid AND x.object_id <> NEW.object_id AND x.deleted_at IS NULL LIMIT 1;
   IF o IS NOT NULL THEN

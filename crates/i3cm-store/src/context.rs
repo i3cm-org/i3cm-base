@@ -136,6 +136,9 @@ pub struct OrderCtx {
     /// The end is a dry run: everything runs and is checked, then rolled back; the transaction
     /// stays open.
     pub tx_dry: bool,
+    /// Set once the request entered [`Self::transaction`] as its owner (the transaction row was
+    /// found, locked and its owner checked): only then may an error abort the transaction.
+    pub tx_entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OrderCtx {

@@ -848,6 +848,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tx.not_open", "open a new transaction (POST /v1/transactions) and repeat the work in it"),
     ("tx.expired", "open a new transaction with a longer ttl, or split the work into shorter transactions"),
     ("tx.unsupported", "do this step in an order without a transaction, before or after the transaction"),
+    ("tx.lock_needs_transaction", "send the order with \"transaction\": \"<id>\" instead of presenting the lock of the transaction"),
     ("tx.too_large", "split the work into several transactions"),
     ("tx.too_many", "end or roll back transactions you no longer need (GET /v1/transactions)"),
     ("tx.bad_ttl", "give ttl in seconds within the tenant's limit"),

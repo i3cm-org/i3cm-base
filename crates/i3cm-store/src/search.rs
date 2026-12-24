@@ -728,7 +728,15 @@ impl Store {
         let from = cursor.unwrap_or(Uuid::nil());
         if cursor.is_none() && total == 0 {
             let n: i64 = match types {
-                None => tx.query_one("SELECT count(*) FROM object WHERE tenant_id=$1", &[&tenant]).await,
+                // objects an open transaction created are not there yet
+                None => {
+                    tx.query_one(
+                        "SELECT count(*) FROM object o WHERE o.tenant_id=$1 \
+                         AND NOT EXISTS (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.id AND b.flags & 1 <> 0)",
+                        &[&tenant],
+                    )
+                    .await
+                }
                 Some(t) => {
                     tx.query_one(
                         "SELECT count(DISTINCT object_id) FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL",

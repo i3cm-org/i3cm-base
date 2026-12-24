@@ -914,6 +914,7 @@ async fn exec_retry(
             Some(t) => Some(i3cm_store::transactions::parse_id(t)?),
             None => None,
         };
+        c.order.tx_entered = Default::default();
         c.order.expect.clear();
         for (k, v) in &order.expect {
             let id = Uuid::parse_str(k)

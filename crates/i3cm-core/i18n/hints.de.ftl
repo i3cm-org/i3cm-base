@@ -434,6 +434,7 @@ tx-not_found = deine Transaktionen listet GET /v1/transactions; eine beendete bl
 tx-not_open = öffne eine neue Transaktion (POST /v1/transactions) und wiederhole die Arbeit darin
 tx-expired = öffne eine neue Transaktion mit längerer ttl, oder teile die Arbeit in kürzere Transaktionen
 tx-unsupported = tu diesen Schritt in einem Auftrag ohne Transaktion, vor oder nach der Transaktion
+tx-lock_needs_transaction = sende den Auftrag mit "transaction": "<id>", statt die Sperre der Transaktion vorzulegen
 tx-too_large = teile die Arbeit in mehrere Transaktionen
 tx-too_many = beende Transaktionen, die du nicht mehr brauchst, oder rolle sie zurück (GET /v1/transactions)
 tx-bad_ttl = gib ttl in Sekunden innerhalb der Grenze des Mandanten

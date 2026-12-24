@@ -331,10 +331,41 @@ impl Store {
         if !gens.is_empty() {
             counts.insert("generator".to_string(), gens.len() as u64);
         }
+        counts.extend(purge_rows(&*tx, tenant, &ids).await?);
+        let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
+        // a transaction of its own, numbered in the tenant (the clock last, after the objects):
+        // the backup reads the purge as an event of the tenant
+        let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
+        tx.execute("INSERT INTO txn (tenant_id, id, seq, function, tool) VALUES ($1,$2,$3,'purge',$4)", &[&tenant, &txn, &seq, &who])
+            .await
+            .map_err(db)?;
+        tx.execute(
+            "INSERT INTO purge_log (tenant_id, kind, target, who, summary, txn) VALUES ($1,'object',$2,$3,$4,$5)",
+            &[&tenant, &id.to_string(), &who, &summary, &txn],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        if let Some(fs) = self.files_opt() {
+            for u in &uploads {
+                fs.remove_staging(u);
+            }
+        }
+        // blobs nobody names any more go with the next run of the collector (after its grace period)
+        Ok(json!({"purged": summary}))
+    }
+}
+
+/// Remove every row of `ids` and every row keyed on them (placements, versions of all tables
+/// with an object id, references, rights derived from them, what they held as accounts) and the
+/// objects themselves. Returns the rows removed per table. Also used to throw away the objects an
+/// explicit transaction created.
+pub(crate) async fn purge_rows<C: tokio_postgres::GenericClient>(tx: &C, tenant: Uuid, ids: &[Uuid]) -> Result<BTreeMap<String, u64>> {
+    let mut counts = BTreeMap::new();
         // the room tree and placements in purged rooms (of objects deleted earlier) go with them
         tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
         tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
-        for t in tables_with(&*tx, &["tenant_id", "object_id"]).await? {
+        for t in tables_with(tx, &["tenant_id", "object_id"]).await? {
             let n = tx
                 .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids])
                 .await
@@ -343,7 +374,7 @@ impl Store {
                 counts.insert(t, n);
             }
         }
-        for t in tables_with(&*tx, &["tenant_id", "a_id", "b_id"]).await? {
+        for t in tables_with(tx, &["tenant_id", "a_id", "b_id"]).await? {
             let n = tx
                 .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND (a_id = ANY($2) OR b_id = ANY($2))", quote(&t)), &[&tenant, &ids])
                 .await
@@ -391,26 +422,5 @@ impl Store {
             }
         }
         tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
-        let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
-        // a transaction of its own, numbered in the tenant (the clock last, after the objects):
-        // the backup reads the purge as an event of the tenant
-        let (txn, seq) = crate::session::clock(&*tx, tenant).await?;
-        tx.execute("INSERT INTO txn (tenant_id, id, seq, function, tool) VALUES ($1,$2,$3,'purge',$4)", &[&tenant, &txn, &seq, &who])
-            .await
-            .map_err(db)?;
-        tx.execute(
-            "INSERT INTO purge_log (tenant_id, kind, target, who, summary, txn) VALUES ($1,'object',$2,$3,$4,$5)",
-            &[&tenant, &id.to_string(), &who, &summary, &txn],
-        )
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        if let Some(fs) = self.files_opt() {
-            for u in &uploads {
-                fs.remove_staging(u);
-            }
-        }
-        // blobs nobody names any more go with the next run of the collector (after its grace period)
-        Ok(json!({"purged": summary}))
-    }
+    Ok(counts)
 }
