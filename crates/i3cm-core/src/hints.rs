@@ -199,6 +199,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("failure.not_found", "list the open failures with GET /v1/failures"),
     ("failure.not_processing", "report the failure with a type that declares @retries"),
     ("failure.open", "wait until an administrator retries or discards the failure"),
+    ("failure.written_in_order", "report the failure before the operation writes the object, or in a later call"),
     (
         "filter.bad_first",
         "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes or _createdAt, in per also _room or a reference end reaching one object; no %me or _hidden in where",
@@ -330,6 +331,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.no_runtime", "the server runs without module code; the operator enables it"),
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
+    (
+        "module.bad_may_options",
+        "send the options of may-with as a JSON object with fallback (a room) and exceptOwn (true or false), or an empty string",
+    ),
     ("module.read_only", "write in an operation or an after hook, not in a before hook or an operation marked as a data source"),
     ("module.stale", "nothing to do while the rollout runs; once the containers run the same module state the tenant is synced to it"),
     ("tools.too_large", "narrow the call: -maxdepth N, a deeper working directory or path, or a more specific aspect"),
@@ -875,6 +880,11 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tx.too_many", "end or roll back transactions you no longer need (GET /v1/transactions)"),
     ("tx.bad_ttl", "give ttl in seconds within the tenant's limit"),
     ("tx.bad_id", "name the transaction by the id POST /v1/transactions answered"),
+    ("tx.bad_request", "send the request of the transaction function as a JSON object with the fields of its route, or an empty string"),
+    ("tx.in_use", "end, roll back or lock for the transaction in a later call, outside the operation that runs inside it"),
+    ("tx.written_in_order", "use the object in the transaction in a later call, after the order that wrote it has ended"),
+    ("tx.nested_end", "end the transaction in a later call, after the end that runs this code"),
+    ("server.busy", "repeat the request after a moment"),
     ("value.reserved", "another open transaction holds the value: try again after it ends (params.until), or choose another value"),
 ];
 

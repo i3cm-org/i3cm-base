@@ -57,7 +57,10 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | label of a token (`MAX_LABEL_CHARS`), command line and `POST /v1/tokens` | 200 characters, no control characters | it is copied into every transaction written with the token | `token.bad_label` (400; exit code 2) |
 | host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
-| order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
+| order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s; at the end of an explicit transaction 10 s per hook from its start (applying the transaction does not count) | one module must not block the instance | `module.timeout` |
+| all hooks of the end of an explicit transaction (`END_TIMEOUT`, `END_BUDGET_FACTOR` × `ORDER_TIMEOUT`) | 5 min; an end module code calls not past that code's own deadline; no end from code inside an end | a large end must not run without bound | `module.timeout`, `tx.nested_end` |
+| lock wait of a request of module code beside its open order (`SIDE_LOCK_TIMEOUT_SECS`) | 5 s | the open order waits for the request and would never free its rows | `order.retry` (409) |
+| requests of module code beside their open orders at once (`side_slots`), wait for one (`SIDE_SLOT_WAIT_SECS`) | a quarter of the database pool, at least 1; 2 s | each holds a second connection beside its order's | `server.busy` (409) |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
 | deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour (a tenant's column allows 1 s to 24 hours; not settable through the API yet) | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
 | objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000 = `MAX_OBJECTS_CAP`) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
@@ -173,8 +176,9 @@ of its types (otherwise `rights.denied`): a mere reader cannot hold writers off.
 of someone else like a write does (409 `lock.held`), works on frozen objects (holding changes
 nothing) and does nothing for an object created earlier in the same order. Written or deleted
 later in the same order, the object changes as usual. Holding locks only the object's own row,
-not its parts or its whole. In an [explicit transaction](#explicit-transactions) `hold` holds only
-until that one order ends, not until the transaction ends; to keep an object for the whole
+not its parts or its whole. In an [explicit transaction](#explicit-transactions) `hold` keeps the
+object from changing only until that order ends; until the transaction ends it keeps a delete lock
+on it (see [transactions](transactions.md#locks)). To keep the object unchanged for the whole
 transaction, lock it with `POST /v1/transactions/{id}/locks`. A change of a part versions its wholes and so waits for a held whole
 as well, but placing or hiding a part does not; to keep parts stable, hold each part. Several objects held in
 different orders in different sequences can make one order wait for the other; hold them in a
@@ -242,7 +246,9 @@ names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
-(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts).
+(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
+appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
+object.
 An account holds at most 1000 locked objects (409 `lock.too_many`). The limit counts the objects
 a lock names or a filter picks, not the parts (`@partOf`) locked with them: a document with many
 pages counts once. The parts are locked and guarded all the same. The locks of an online office
@@ -451,8 +457,14 @@ object at the same time, one per processing type.
 * `POST /v1/objects/{id}/fail {"type": "dms:Unpack", "message": "…", "final": false, "tool":
   "unzip", "toolVersion": "6.0", "log": "step 3: exit 2"}` reports a failed attempt, outside the
   order that did the work (after its rollback), with or without a lock. It needs read on the object
-  and `write` on the processing type at it (otherwise 404 `rights.denied`, before anything about
-  the object's state); a valid write lock of someone else refuses it (409 `lock.held`); the object
+  and `write` on the processing type at it, or instead a valid lock by filter the caller holds on
+  the object for that processing type (a drone that found the work through a filter on the type,
+  with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
+  about the object's state. The report claims the work of the caller's lock by filter: a repeat of
+  the report while that lock is valid (an answer that got lost) is the same attempt and answers
+  `"counted": false` with the attempts as they are: one lock by filter covers one counted attempt;
+  to report another attempt, take the lock anew. With an `Idempotency-Key` a repeat gets the
+  first answer itself (module code's `fail` has no key: each call counts as above). A valid write lock of someone else refuses it (409 `lock.held`); the object
   carries the type (409 `failure.not_attached`),
   has no open failure of it (409 `failure.open`); `message` is 1 to 1000 characters without
   content of the object (`failure.bad_message`), `log` at most 64 KiB of technical details
@@ -758,7 +770,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/objects/{id}/fail`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
 it are trimmed; no spaces inside; e.g. a UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -814,7 +826,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -1694,9 +1706,13 @@ text. Read at an earlier version (`?at=`), an object lists its derived texts as 
 `POST /v1/locks {"objects": [...], "mode": "delete"}` keeps others from deleting the objects and
 their parts. Whoever reads an object may take one; several holders may hold one at once, beside
 read and write locks of others, and an object under a delete lock still counts as free for locks
-by filter. A `delete` of the object, or of a whole it is a part of, by someone else is refused with
-409 `lock.held` (`params.holders`); the holder's own delete releases the holder's delete lock.
-Expiry, refresh, release and breaking work as for every lock.
+by filter. A `delete` of the object, of a whole it is a part of, or of a room, group or account
+whose deletion would end it (a locked group, membership or assignment; an object in the personal
+room of a deleted account), by someone else is refused with 409 `lock.held` (`params.holders`);
+the holder's own delete releases the holder's delete lock. Expiry, refresh, release and breaking
+work as for every lock. An open transaction holds what it only links to with a delete lock of its
+own (see [transactions](transactions.md#locks)); that one also stops the owner outside the
+transaction and detaching a type a pending link needs, and it ends only with the transaction.
 
 ## Writing through views
 
@@ -2030,7 +2046,7 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 | `GET /v1/modules` (versions) | Each module also carries `version` and `sha256` of the package this container loaded (version from the installation history); when another package was installed after it (a container with its own modules volume), `latest` holds that one's `version` and `sha256`, otherwise `null`; a module loaded from the image's bundle (also one that replaced a package installed earlier) or without a package carries the version it declares (`module.version`, `null` if it names none; `base` the kernel's) and no `sha256`; `"bundled": true` when it was loaded byte for byte from the image's bundle |
 | `POST /v1/modules/{name}/activate` | Activate a module in the tenant (needs `grant` at the root); `?dry_run=true` runs the same checks and computes the same answer (with `"dry_run": true`), then rolls back: nothing of the module is created, and an activation that would fail fails with the same error. A dry run does not run the module's `activate` hooks (module code may reach beyond the order), so a hook that would refuse is not seen in it |
 | `POST /v1/modules/{name}/schedules/{op}/run` | Run a declared schedule once now, in a development tenant only (`module.development_only` elsewhere), for tenant administrators only (`rights.denied` otherwise). It runs as the scheduler would, as the module's first carrier, with the parameters `scheduled` (now) and `onDemand: true`; a deactivated carrier does not run, and a run of the same schedule in progress answers `module.schedule_running` (409). The audit trail records who asked as an account (action `schedule_run`). Answer: `{"result": ..., "identity": "<carrier>"}` |
-| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here) |
+| `POST /v1/modules/{name}/ops/{op}` | Run an operation of the module as one order; body: JSON params. A `_context` in the params is dropped: the key is the kernel's, set only for a function run at its node ([Functions of a node](#functions-of-a-node)). A module whose last sync failed in the tenant, or whose lifecycle hooks have not run for its installed version there (a failed upgrade, a server without module code), answers `module.upgrade_pending` (409), as do its schedules, orders that would run its hooks and calls to it from other modules, until a sync succeeds. An operation declared `hookOnly` answers `module.hook_only` (400): only the module's hooks run it ([modules](modules.md#module-code-webassembly)). An operation declared `directOnly` runs only here, at a function of a node and at the pane routes, never from module code, a hook, a schedule or a generator (`operation.direct_only`, 409); one declared `humanOnly` also only for a person (`operation.human_only`, 409, for agents, drones and module carriers). The module list does not show these flags. The two operations a module names in its `pane` declaration run only from the [pane routes](#panes-of-agents) (`operation.pane_only`, 409, here). With `?transaction=<id>` the operation runs as a request of that explicit transaction of the caller: what it writes is pending until the caller ends it, and an operation that fails aborts the transaction unless the error is a temporary conflict ([transactions](transactions.md#what-can-join)) |
 | `GET /v1/modules` (settings, colors) | Each module also carries `color`, `settingsType` and `configType`. `color` is `{"start": n}`, the number the module starts at in the color scheme, when it declares `color`, and `null` when it declares none (it then starts at 0; before 0.12.7 such a module showed `{"start": 0}`). `settingsType` and `configType` are its subtypes of `base:PersonSettings` and `base:ModuleConfig`, or null |
 | `GET /v1/modules/{name}/config` | The module's configuration in the tenant ([below](#configuration-of-a-module)) |
 | `GET /v1/modules/{name}/sources` | The module's sources (`{module, files: [{path, text}]}`, paths `i3cm/...`) if its package carries them; for modules active in the tenant, in a development tenant for every installed module |

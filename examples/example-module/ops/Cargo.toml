@@ -19,6 +19,8 @@ v10 = []
 v11 = ["v10"]
 # build against i3cm:module@0.12.0 (wit-0.12): as v11, with `modules` and `tenant-time`
 v12 = ["v11"]
+# build against i3cm:module@0.13.0 (wit-0.13): as v12, with explicit transactions and `fail`
+v13 = ["v12"]
 
 [dependencies]
 wit-bindgen = "0.63"

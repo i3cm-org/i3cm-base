@@ -702,6 +702,25 @@ impl Store {
         only: Option<&str>,
         on: CreateOn,
     ) -> Result<bool> {
+        self.may_on_except(c, ctx, id, art, only, on, None).await
+    }
+
+    /// As [`Self::may_on_with`]; for `write`, `delete` and `freeze` on the whole object,
+    /// `except_own` leaves the explicit types of that module (the module that asks) out of the
+    /// check: a module asks whether the caller may change a foreign object that carries a facet
+    /// of the module the caller holds no right on. Blocks on the other types still count; an
+    /// object with no other explicit type gives false.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn may_on_except<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        art: Art,
+        only: Option<&str>,
+        on: CreateOn,
+        except_own: Option<&str>,
+    ) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
@@ -833,7 +852,15 @@ impl Store {
             }
             return self.may_obj(c, ctx, art, t, &path, id).await;
         }
-        let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let explicit: Vec<&String> = types
+            .iter()
+            .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
+            .map(|(t, _)| t)
+            .collect();
+        // nothing of the object beside the module's own types: nothing to ask the right of
+        if except_own.is_some() && explicit.is_empty() {
+            return Ok(false);
+        }
         match art {
             // read: any type of the object is visible; derive and history alike on any of its types
             Art::Read | Art::Derive | Art::History => {

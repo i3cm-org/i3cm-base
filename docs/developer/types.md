@@ -76,6 +76,9 @@ export class JournalLine {
   `base:Failure` `failure.declared`). `@failureContext("name")` (only with `@retries`, else
   `failure.context_without_retries`) groups the failures of several processing types of the
   module in the failure list; see [Failures of processing work](api.md#failures-of-processing-work).
+  The generated failure type is a type of the module like any other: a profile of the module names
+  it in its rights by its full name (`{ art: ["read", "delete"], types: ["ex:ReviewFailure"], room:
+  "root" }`), which lets its holders see and resolve those failures in the failure list.
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked

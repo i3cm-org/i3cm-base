@@ -68,7 +68,9 @@ impl EmbeddedDb {
             }
             None => s.temporary = true,
         }
-        s.configuration.insert("max_connections".into(), "300".into());
+        // a test binary keeps the idle pools of its many stores open until it ends (the modules
+        // tests reach about 300)
+        s.configuration.insert("max_connections".into(), "400".into());
         s.configuration.insert("fsync".into(), "off".into());
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());

@@ -210,7 +210,7 @@ impl Store {
     pub async fn lock_objects(&self, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
-        tx.batch_execute("BEGIN").await.map_err(db)?;
+        tx.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = self.lock_in(tx, ctx, req).await;
         match &res {
             Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
@@ -456,7 +456,7 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                &format!("SELECT id, mode, array_agg(object_id ORDER BY object_id), min({UTC}), scope FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, mode, scope ORDER BY min(expires_at), id"),
+                &format!("SELECT id, CASE WHEN bool_or(mode = 'write') THEN 'write' WHEN bool_or(mode = 'read') THEN 'read' ELSE min(mode) END, array_agg(object_id ORDER BY object_id), min({UTC}), scope FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, scope ORDER BY min(expires_at), id"),
                 &[&ctx.tenant, &ctx.me()],
             )
             .await
@@ -529,7 +529,7 @@ impl Store {
     pub async fn release_objects(&self, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
-        tx.batch_execute("BEGIN").await.map_err(db)?;
+        tx.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = self.release_in(tx, ctx, lock, force, ids).await;
         match &res {
             Ok(_) => {
