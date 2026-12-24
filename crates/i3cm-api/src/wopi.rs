@@ -765,7 +765,8 @@ pub(crate) async fn open_session(
     // the office page for the file's extension and the mode, chosen before a pass exists: edit
     // falls back to view when the office only views this format; view falls back to the edit
     // page, which a view pass opens read-only (the kernel refuses every write of a view pass)
-    // a frozen object opens for viewing only, whatever was asked for
+    // a frozen object opens for viewing only, whatever was asked for (frozen between this check
+    // and the pass, the edit page opens with a view pass: read-only, the answer says `view`)
     let mode = if b.mode == "edit" && s.wopi_frozen(&r.ctx, id).await? { "view" } else { b.mode.as_str() };
     let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into() }).await?.name;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();

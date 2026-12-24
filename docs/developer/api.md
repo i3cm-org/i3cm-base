@@ -1780,7 +1780,10 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   needs the right to read the content, `edit` the right to write it. A frozen object only ever gets
   a view pass: asked for `edit`, the answer has `"mode": "view"` and the office's view page, and
   CheckFileInfo answers `UserCanWrite: false`, `ReadOnly: true`. The answer always names the
-  `mode` of the pass; a client offers editing only when it is `edit`.
+  `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before
+  the object was frozen can no longer lock or save (`wopi.view_only`). Freezing waits for the
+  office: while an office lock runs or an autosave buffer waits, `freeze` is refused with 409
+  `object.office_session` (take the buffer over or drop it first).
 - `GET /v1/office` answers whether an office is set up, its origin and the extensions it opens per
   action: `{"configured": true, "origin": "https://office.example.com", "extensions": {"docx":
   ["edit", "view"], …}}` (`{"configured": false}` without one).

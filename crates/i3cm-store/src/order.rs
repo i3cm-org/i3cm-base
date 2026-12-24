@@ -2871,6 +2871,23 @@ impl Exec<'_> {
                             .with("id", x.to_string())
                             .with("type", t));
                     }
+                    // work in an online office is not done while its lock runs or its autosave
+                    // buffer waits: frozen now, that text could never be stored
+                    let busy = self
+                        .tx
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND scope='content' AND expires_at > now()) \
+                             OR EXISTS (SELECT 1 FROM wopi_buffer WHERE tenant_id=$1 AND object_id=$2)",
+                            &[&tenant, &x],
+                        )
+                        .await
+                        .map_err(db)?
+                        .get::<_, bool>(0);
+                    if busy {
+                        return Err(BaseError::conflict("object.office_session", "the object is being edited in an online office")
+                            .with("id", x.to_string())
+                            .hint("wait until the office session ends, then take over (POST /v1/objects/{id}/wopi-buffer/adopt) or drop (DELETE /v1/objects/{id}/wopi-buffer) its autosave"));
+                    }
                 }
                 self.to_freeze.marked.insert(id);
                 self.to_freeze.explicit.insert(id);

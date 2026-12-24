@@ -218,11 +218,21 @@ impl Store {
             .map(|r| (r.get(0), r.get(1))))
     }
 
-    /// Calls that change locks or content: an edit pass and the right to write now.
+    /// Calls that change locks or content: an edit pass, an object that is not frozen and the
+    /// right to write now. An edit pass issued before the object was frozen is refused like a
+    /// view pass, so the office never buffers text that can never be stored.
     async fn wopi_may_write<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, pass: &Pass) -> Result<()> {
         if pass.mode != "edit" {
             return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.view_only", "the WOPI session was opened for viewing")
                 .hint("open the document for editing (mode `edit`)"));
+        }
+        if crate::read::frozen_version(c, ctx.tenant, pass.object).await?.is_some() {
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
         }
         if !self.may_content(c, ctx, pass.object, Art::Write).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
