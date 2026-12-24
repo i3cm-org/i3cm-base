@@ -42,6 +42,9 @@ export class JournalLine {
   (attribute `attr`, own or inherited, unique per room among the objects that carry this type:
   `@uniqueIn("room", "contentHash")` on a subtype of a document makes only objects of the subtype
   count, not every document in the room; a second one gives `409 integrity.not_unique`),
+  `@identifying("attr", ...)` (attributes of the class's `@uniqueIn("room", attr)` whose value stays
+  taken while an object holding it is deleted, as `@identifying` on an attribute; another name is
+  `typecat.bad_identifying`, in the catalog `type.bad_identifying`),
   `@derivedTexts("name", ...)` (text types of the class or a supertype that are derived from the
   object, such as a rendering or OCR: written with the right `derive`, also on a frozen object;
   every other text type is content and freezes with the object; a name not declared with `@texts`
@@ -65,7 +68,13 @@ export class JournalLine {
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
-  on the end state of an order), `@searchable` (the value goes into the full-text search with weight
+  on the end state of an order; a deleted object holds neither kind of value: a new object may
+  take it), `@identifying` (with `@unique` or `@uniqueIn("room")` on a single value, else
+  `typecat.bad_identifying`, in the catalog `type.bad_identifying`: a value by which the module
+  recognises what it has seen, such as a message id or a content hash; it stays taken while an
+  object holding it is deleted, until the object is removed for good, so the next fetch does not
+  bring a deleted mail in again; a new object with it gets `409 value.not_unique` with
+  `deleted: true`), `@searchable` (the value goes into the full-text search with weight
   B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
   text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
   `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;

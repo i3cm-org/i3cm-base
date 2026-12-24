@@ -516,6 +516,21 @@ fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
 
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
+    // `@identifying` values (defining type, attribute): deleted objects still hold them, found
+    // through an index of the deleted rows
+    let mut identifying: std::collections::BTreeSet<(String, String)> = m
+        .catalog
+        .types
+        .iter()
+        .flat_map(|t| t.attributes.iter().filter(|a| a.identifying && !a.list).map(move |a| (t.name.clone(), a.name.clone())))
+        .collect();
+    for t in &m.catalog.types {
+        for a in &t.identifying {
+            if let Some(d) = m.defining_type(&t.name, a) {
+                identifying.insert((d.name.clone(), a.clone()));
+            }
+        }
+    }
     for t in &m.catalog.types {
         let tb = type_table(t);
         out.push(format!(
@@ -542,7 +557,15 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     ident(&a.name),
                     col(&a.name)
                 ));
-            } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
+            }
+            if identifying.contains(&(t.name.clone(), a.name.clone())) && Col::of(&a.vt) != Col::Json {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {tb}_{}_d ON {tb} (tenant_id, {}) WHERE valid_to IS NULL AND deleted_at IS NOT NULL",
+                    ident(&a.name),
+                    col(&a.name)
+                ));
+            }
+            if !a.unique && a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
                     ident(&a.name),

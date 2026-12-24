@@ -471,6 +471,19 @@ test("@uniqueIn(\"room\", attr) on a class: unique among the carriers of the typ
   assert.throws(() => buildCatalog(types(`@uniqueIn("tenant" as "room", "h")`)), (e) => e.id === "typecat.bad_unique_in");
 });
 
+test("@identifying: with @unique or @uniqueIn, on an attribute or a class", () => {
+  const types = (cls, attrs) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+    "modules/m/t.ts": `import { ns, unique, uniqueIn, identifying } from "../../lib";\n@ns("m") export class A { ${attrs} h?: string; }\n@ns("m") ${cls} export class B extends A { }\n`,
+  });
+  const cat = buildCatalog(types(`@uniqueIn("room", "h") @identifying("h")`, `@unique @identifying id?: string; @uniqueIn("room") @identifying k?: string; @unique free?: string;`));
+  const a = cat.types.find((t) => t.name === "m:A").attributes;
+  assert.deepEqual(a.map((x) => [x.name, x.identifying]), [["id", true], ["k", true], ["free", undefined], ["h", undefined]]);
+  assert.deepEqual(cat.types.find((t) => t.name === "m:B").identifying, ["h"]);
+  assert.throws(() => buildCatalog(types(``, `@identifying id?: string;`)), (e) => e.id === "typecat.bad_identifying", "without @unique");
+  assert.throws(() => buildCatalog(types(`@identifying("h")`, ``)), (e) => e.id === "typecat.bad_identifying", "the class names no @uniqueIn");
+});
+
 test("check mode runs the server's catalog check and reports its errors", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-srv-"));
   const fake = (out, code) => {

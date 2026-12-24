@@ -161,7 +161,7 @@ fn media_fits(declared: &str, m: &str) -> bool {
 fn structure_error(id: Uuid, t: &str) -> BaseError {
     BaseError::conflict(
         "redact.freeze_structure",
-        "a redaction freezes the object, and this one carries a type that is never frozen otherwise (for example an account, group or room): it stays unchangeable for good. It can no longer be deleted or purged, an account can no longer be deactivated through its attributes, and what it points to through data ends can no longer be deleted",
+        "a redaction freezes the object, and this one carries a type that is never frozen otherwise (for example an account, group or room): it stays unchangeable for good. It can no longer be purged (deleting it as a whole stays possible), an account can no longer be deactivated through its attributes, and what it points to through data ends can no longer be purged",
     )
     .with("id", id.to_string())
     .with("type", t)

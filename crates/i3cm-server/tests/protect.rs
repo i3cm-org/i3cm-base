@@ -478,16 +478,14 @@ async fn limits_of_derive() {
         }))
         .await
         .unwrap();
-    assert_eq!(
-        fails(
-            &env.admin,
-            &one(|o| {
-                o.delete(m);
-            })
-        )
-        .await,
-        "object.frozen"
-    );
+    // the mark is a state, not content: a frozen object as a whole may be deleted
+    env.admin
+        .order(&one(|o| {
+            o.delete(m);
+        }))
+        .await
+        .expect("a frozen object as a whole is deleted");
+    assert_eq!(err_id(env.admin.get_object(m, None).await.unwrap_err()), "object.not_found");
 }
 
 /// Every text type names `derived`, `false` without a declaration.
@@ -502,8 +500,8 @@ async fn text_types_name_derived() {
 }
 
 /// Links whose datum end is at the other object stay free (no version of the frozen mail);
-/// a link the mail holds and an `@mutual` link are refused; what the mail points to cannot be
-/// deleted.
+/// a link the mail holds and an `@mutual` link are refused; what the mail points to may be
+/// deleted all the same.
 #[tokio::test]
 async fn direction_of_links_at_a_frozen_mail() {
     let env = env().await;
@@ -550,19 +548,13 @@ async fn direction_of_links_at_a_frozen_mail() {
         "object.frozen",
         "both ends of @mutual are data"
     );
-    assert_eq!(
-        fails(
-            &env.admin,
-            &one(|o| {
-                o.delete(pointed);
-            })
-        )
-        .await,
-        "object.frozen",
-        "the target of a datum end of the mail stays"
-    );
-    // a delete lock elsewhere does not hide this: the topic itself is not frozen
-    assert!(!env.admin.get_object(pointed, None).await.unwrap().frozen);
+    env.admin
+        .order(&one(|o| {
+            o.delete(pointed);
+        }))
+        .await
+        .expect("a reference from a frozen object does not stop deleting its target");
+    assert!(env.admin.get_object(m, None).await.unwrap().frozen, "the mail stays frozen");
 }
 
 /// Through a part without `@inheritsRights`, whoever may read, write, delete, freeze or
@@ -1287,4 +1279,113 @@ async fn pinned_end_page_of_1000() {
     env.freeze(&env.admin, m).await.unwrap();
     let pinned = time(&r).await;
     println!("page of 1000 at a datum end: as it is now {now:?}, pinned at the freeze {pinned:?}");
+}
+
+/// A frozen object as a whole may be deleted, its parts with it; a part of a frozen whole (at
+/// any level below it) is not deleted on its own (`object.frozen`, naming the whole to a reader).
+#[tokio::test]
+async fn deleting_frozen_wholes_and_their_parts() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let a = env.att(m, "a").await;
+    env.freeze(&env.admin, m).await.unwrap();
+    let e = env
+        .admin
+        .order(&one(|o| {
+            o.delete(a);
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!((e.status(), params(&e)["id"].clone()), (Some(409), json!(m.to_string())), "{e}");
+    assert_eq!(err_id(e), "object.frozen");
+    assert!(env.admin.get_object(a, None).await.is_ok(), "the part stays");
+
+    // a chain of parts: the frozen whole at the top stops a part two levels down
+    let mut o = Order::new();
+    o.create("l0", None, json!({"p:L0": {"title": "0"}}));
+    o.create("l1", None, json!({"p:L1": {"title": "1"}}));
+    o.create("l2", None, json!({"p:L2": {"title": "2"}}));
+    o.link("p:L1.up", "l1", "l0");
+    o.link("p:L2.up", "l2", "l1");
+    let r = env.admin.order(&o).await.unwrap();
+    let (l0, l2) = (r.created["l0"], r.created["l2"]);
+    env.freeze(&env.admin, l0).await.unwrap();
+    assert_eq!(
+        fails(
+            &env.admin,
+            &one(|o| {
+                o.delete(l2);
+            })
+        )
+        .await,
+        "object.frozen"
+    );
+
+    // the whole goes, frozen, with its parts
+    let (_, u) = env.user("p:whole").await;
+    u.order(&one(|o| {
+        o.delete(m);
+    }))
+    .await
+    .expect("delete on the whole's type suffices for a frozen whole");
+    for id in [m, a] {
+        assert_eq!(err_id(env.admin.get_object(id, None).await.unwrap_err()), "object.not_found", "{id}");
+    }
+    env.admin
+        .order(&one(|o| {
+            o.delete(l0);
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_id(env.admin.get_object(l2, None).await.unwrap_err()), "object.not_found");
+}
+
+/// A target deleted after the freeze still shows through the frozen object, in its state when
+/// the object was frozen, to whoever reads the frozen object and would read the target without
+/// its mark (where it lies now); nobody reads it directly any more. Deleting the frozen object
+/// itself ends that too.
+#[tokio::test]
+async fn reading_a_deleted_target_through_a_frozen_object() {
+    let env = env().await;
+    let r1 = env.room("R1").await;
+    let m = env.mail(Some(r1), "m").await;
+    let t = env.make("p:Topic", Some(r1), "before").await;
+    env.link("p:Mail.concerns", m, t).await;
+    env.freeze(&env.admin, m).await.unwrap();
+    let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.update(t, json!({"p:Topic": {"title": "after"}}));
+        }))
+        .await
+        .unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(t);
+        }))
+        .await
+        .expect("the frozen mail's reference does not stop the delete");
+    assert!(env.admin.get_object(m, None).await.unwrap().frozen);
+
+    // a reader in R1 (no `history`): the entry and the state then
+    let (_, r) = env.user_in(&[("p:reader", Some(r1))]).await;
+    assert_eq!(err_id(r.get_object(t, None).await.unwrap_err()), "object.not_found", "deleted now");
+    let e = r.ends(m, "concerns", 10, 0).await.unwrap();
+    assert_eq!(e.iter().map(|s| (s.id, s.at)).collect::<Vec<_>>(), vec![(t, Some(fv))], "{e:?}");
+    let then = r.get_object_via(t, fv, m, "concerns").await.unwrap();
+    assert_eq!(then.attr("title"), Some(&json!("before")), "the state when the mail was frozen");
+    assert_eq!(r.ends_at(m, "concerns", fv).await.unwrap().iter().map(|s| s.id).collect::<Vec<_>>(), vec![t]);
+
+    // a reader of mails only does not read the topic through the mail
+    let (_, mr) = env.user_in(&[("p:mail-reader", Some(r1))]).await;
+    assert_eq!(err_id(mr.get_object_via(t, fv, m, "concerns").await.unwrap_err()), "object.not_found");
+
+    // the frozen mail deleted as well: nothing reads through it any more
+    env.admin
+        .order(&one(|o| {
+            o.delete(m);
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_id(r.get_object_via(t, fv, m, "concerns").await.unwrap_err()), "object.not_found");
 }

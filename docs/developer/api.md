@@ -1248,10 +1248,19 @@ ends are data.
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
+* **Unique values of deleted objects:** a deleted object holds no `@unique` or `@uniqueIn` value:
+  a new object may take it, also in the order that deletes the old one. A value declared
+  `@identifying` (a message id, a content hash: what a module recognises things it has seen by)
+  stays taken while its object is deleted, until the object is removed for good; a live object
+  with it is refused with 409 `value.not_unique` with `deleted: true`, `type`, `attribute` and
+  `id` (the object written), without naming the deleted one; the hint says the value lies in the
+  deleted. See [types](types.md).
 * Group memberships need `grant` on the membership.
 * **Deleting** an object ends all its references at both ends. It is refused only if an object at the
-  other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`).
-  Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices.
+  other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`;
+  not at a datum end of a frozen object, see [Freezing](#freezing)).
+  Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices. The rows
+  of a deleted object's types carry the mark as well, so it holds no unique value any more.
 * A **room** is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer
   count. Objects that also lie elsewhere lose this placement, and so do their parts. The root room
@@ -1274,13 +1283,20 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.
 * A frozen object refuses with 409 `object.frozen` (`params.id`): `update`, `attach`, `detach`,
-  `content`, `delete`; `text` for a text type that is content (`params.textType`); `link` and
+  `content`; `text` for a text type that is content (`params.textType`); `link` and
   `unlink` at a datum end the object holds (so also new and removed parts, and `@mutual` links);
-  `delete` of an object a frozen object points to through a datum end, and of a whole with a
-  frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
-  an object with a frozen part.
+  `delete` of a part of a frozen whole on its own, at any level (`params.id` names the frozen
+  whole to a caller who reads it); `purge-object` of an object a frozen object points to through
+  a datum end, of a frozen object and of an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
   frozen object gets no version), `place`, `remove` and locks.
+* **Deleting** is free as well: the deletion mark is a state, not content, and the frozen version
+  stays the last version of the content. A frozen object is deleted as a whole, with its parts. An
+  object a frozen object points to may be deleted; its link ends as any link of a deleted object
+  does (the frozen object keeps it in its frozen version), and the minimum of that datum end of
+  the frozen object is not held against the delete. Through the frozen object the deleted target
+  stays readable in its state when the object was frozen (see
+  [Earlier versions](#earlier-versions)).
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
   id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
 * Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and
@@ -1342,8 +1358,9 @@ old versions and hide the values instead. Only the operator redacts, with
   operator confirms it (`--freeze-structure`, `"freezeStructure": true`); without it the
   redaction writes nothing and answers 409 `redact.freeze_structure`. The operation `freeze` still
   answers `object.no_freeze` for such an object.
-* **A redacted object can never be deleted or purged** (`object.frozen`), and neither can a whole
-  it is a part of, nor any object it points to through a data end. An account can no longer be
+* **A redacted object can never be purged** (`object.frozen`), and neither can a whole it is a part
+  of, nor any object it points to through a data end. It can be deleted as a whole (the deletion
+  mark is not content); as a part of a whole, only with the whole. An account can no longer be
   deactivated through its attributes. **If the object must go entirely, purge it
   (`purge-object`) instead of redacting it.**
 * Pickup tickets for a replaced content, and the object's office autosaves, are dropped. With
@@ -1394,14 +1411,15 @@ old versions and hide the values instead. Only the operator redacts, with
 * **The version an object was frozen in** is read with `?at=<frozenVersion>` without `history`:
   it is the same as the object's current state apart from `_version`. Rooms and placements are
   shown as they are now (placements stay free on a frozen object; where it lay then is history),
-  derived texts as they are now.
+  derived texts as they are now. Once the object is deleted, that version needs `history` as
+  well.
 * **Ends at a version.** `GET /v1/objects/{F}/ends/{end}?at=<version>` lists a datum end of F as
   it was in that version, each object in its state then; a lookup end answers 400
   `ends.at_unsupported`. At F's `frozenVersion` the caller needs no `history`. At any other
   version they need `history` on the part of F that declares the end (else `rights.denied`), and
   objects at the end on which they lack `history` are left out. A version that is not one of
-  F's answers 400 `version.unknown`. An object deleted since is left out (at a frozen F this
-  cannot happen: what it points to cannot be deleted).
+  F's answers 400 `version.unknown`. An object deleted since is left out, except at F's
+  `frozenVersion`: there it is listed in its state then, like any other object at the end.
 * **A frozen object pins what it points to.** `ends` of a frozen object F lists the objects at
   its datum ends as they were when F was frozen; each entry carries `"at": <frozenVersion>`.
   Lookup ends list their objects as they are now, without `at`.
@@ -1414,6 +1432,9 @@ old versions and hide the values instead. Only the operator redacts, with
   they are now. The state of X is its last version committed no later than `v` (by the tenant's
   commit sequence, so an order that began before the freeze and committed after it is not part
   of it). From X it goes no further back: `via=<X>` needs X frozen or `history` on it.
+  An X deleted since F was frozen reads the same at F's `frozenVersion`: the rights on X are
+  counted as if it were not deleted, where it lies now (a deleted object keeps its placements).
+  Read directly, it is gone (`object.not_found`). A deleted F shows nothing through it any more.
   Errors: an X that did not hang at F, and an F or X the caller cannot read now, answer
   `object.not_found` alike (the answer does not tell whether an object hung there); another
   version of F, or a second step, without `history` `rights.denied` (`params.art: "history"`);
