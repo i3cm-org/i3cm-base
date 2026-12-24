@@ -100,7 +100,9 @@ Module code reads the settings of the person who made the request with `person-s
 read them like any object, and only those of its own module: in an order of the person (an
 operation the person runs, a hook in the person's order) a handle reads the person's settings of
 its module, never those of other modules, and hooks of a module do not run on other modules'
-settings. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+settings. Settings lie only in the person's own room (`settings.not_personal` elsewhere), so no
+ordinary object carries them; were one to, only that facet is left out: the hooks of the modules
+of its other types run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
 (`PUT /v1/settings/{module}` runs the module's hooks).
 
 The configuration lies in a room the module declares under the root (not in its park room, where

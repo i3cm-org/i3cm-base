@@ -688,6 +688,16 @@ export function buildCatalog(typesDir, opts = {}) {
           const own = types.filter((t) => moduleOf.get(t.name) === m.name && below(t, base)).map((t) => t.name);
           if (own.length > 1) throw new CatError(id, `a module declares at most one subtype of ${base} (its ${what})`, { module: m.name, types: own.join(", ") });
         });
+    // settings lie only in a person's own room: no other type brings them along, and they imprint on
+    // no other type (activating a module would put them on ordinary objects)
+    const settings = (n) => n === "base:PersonSettings" || below(byName.get(n) ?? {}, "base:PersonSettings");
+    for (const t of types)
+      guarded(issues, null, () => {
+        const other = settings(t.name) ? (t.imprintsOn ?? []).find((x) => !settings(x)) : (t.brings ?? []).find(settings);
+        if (other)
+          throw new CatError("type.settings_implied", "settings of a person are neither brought by nor imprinted on another type", { type: t.name, other },
+            "drop the @brings or @imprintsOn that joins settings of a person to another type");
+      });
   }
   // guardian profiles stay out of reach of other modules: no profile including one (directly or
   // through other includes), no carrier holding one, no module named base beside the kernel's

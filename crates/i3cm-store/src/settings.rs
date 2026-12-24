@@ -6,7 +6,7 @@
 //! the rights to them come from an assignment at a room like every other right; the guardian
 //! role, rights and blocks at the root and the park routes do not reach that room. An order may
 //! put only settings there, one object per module (`personal.type_not_allowed`,
-//! `settings.exists`); assignments there are the kernel's (`grant.reserved`); nothing crosses
+//! `settings.exists`), and settings nowhere else (`settings.not_personal`); assignments there are the kernel's (`grant.reserved`); nothing crosses
 //! between that room and any other (`room.park_boundary`). The room and what lies there end
 //! with the account.
 //!
