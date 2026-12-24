@@ -1885,8 +1885,10 @@ Errors: `settings.no_type` (404: the module is unknown, not active or declares n
 `settings.not_person` (409: the caller is an agent or a drone; they have no settings),
 `version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
 not fit the type, a hook refusing). In orders of the person: a second object of the same type in
-the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
-assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409),
+settings created or attached anywhere but in the person's own room `settings.not_personal` (409,
+also for the administrator: settings never lie on an ordinary object), an assignment there
+`grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
 room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
 nothing about the room.
 
@@ -1896,7 +1898,9 @@ administrator or the guardian role, not a right at the root, not the look into p
 root take them from the person: unlike park rooms, the personal room is not covered by it. Module
 code sees a person's settings only of its own module: a handle of module code reads the settings
 of the person whose order it runs in for its own module only, and hooks of a module do not run on
-the settings of other modules (neither type hooks nor filter hooks).
+the settings of other modules (neither type hooks nor filter hooks). That leaves out the settings
+only: an object that carried other types as well (it cannot be made through the API) would still
+run the hooks of their modules.
 
 Values follow the limits of any attribute of the type; there is one settings object per person
 and module. The settings end with the account: deleting it (also as a part of another object)

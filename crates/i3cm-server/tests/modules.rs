@@ -4849,6 +4849,21 @@ fn a_container_keeps_an_earlier_installed_package() {
             let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
             trust_check(mods, None, trust, &installed)(&p, &bytes, &part)
         };
+        // the start-up check of a signed package logs nothing about unsigned packages, also where
+        // they are allowed
+        for trust in [prod.clone(), Trust { allow_unsigned: true, ..prod.clone() }] {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let sink = log.clone();
+            let sub = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || LogSink(sink.clone()))
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let v = tracing::subscriber::with_default(sub, || check(&mods_a, &trust));
+            assert!(matches!(v, Verdict::Verified(_)));
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("unsigned") && !text.contains("no signature"), "{text}");
+        }
         assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
         assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
         // the key no longer trusted: dropped all the same
@@ -6897,7 +6912,8 @@ fn writing_settings_is_one_transaction_and_takes_turns() {
 }
 
 /// Catalog with a second module that has settings and no code, hooks of the example module on
-/// settings (a filter on the second module's type, a type hook on every module's settings), an
+/// settings (a filter on the second module's type, a type hook on every module's settings) and on
+/// notes (before an update), an
 /// account that can be a part of a label, and settings and notes that can be parts of each other.
 fn settings_catalog() -> PathBuf {
     catalog_variant("settings", |cat| {
@@ -6916,6 +6932,8 @@ fn settings_catalog() -> PathBuf {
             .as_array_mut()
             .unwrap()
             .push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        // the example module's check of its notes before an update
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "update", "phase": "before", "op": "checkNote"}));
         let refs = cat["references"].as_array_mut().unwrap();
         refs.push(
             json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
@@ -7039,6 +7057,85 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
     });
 }
 
+/// The query in the upgrade notes (CHANGELOG) that lists settings outside a personal room.
+const SETTINGS_OUTSIDE_PERSONAL: &str = "SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s \
+    JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+    JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL \
+    WHERE s.valid_to IS NULL AND s.deleted_at IS NULL \
+    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id \
+    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id)";
+
+/// Settings lie only in a person's own room: attaching them to an ordinary object, or creating one
+/// with them, is refused. And an object that carries the settings of another module anyway
+/// (written past the kernel) keeps the hooks of the module of its other types: before, after,
+/// delete and commit.
+#[test]
+fn settings_on_an_ordinary_object_are_refused_and_never_silence_its_hooks() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&settings_catalog(), &settings_db()).await;
+        e.activate().await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        for t in ["second:Settings", "example:Settings"] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": note, "type": t, "values": {}}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+            let mut both = json!({"example:Note": {"title": "with settings"}});
+            both[t] = json!({});
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": both}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+            let mut only = json!({});
+            only[t] = json!({});
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": only}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+        }
+        // the note carries the second module's settings anyway
+        let c = e.store.client().await.unwrap();
+        let id = uuid::Uuid::parse_str(&note).unwrap();
+        c.execute(
+            "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) \
+             SELECT tenant_id, object_id, 'second:Settings', false, valid_from FROM object_type \
+             WHERE tenant_id=$1 AND object_id=$2 AND type_name='example:Note' AND valid_to IS NULL",
+            &[&e.tenant, &id],
+        )
+        .await
+        .unwrap();
+        for table in ["t_second_settings", "t_base_personsettings"] {
+            c.execute(
+                &format!(
+                    "INSERT INTO {table} (tenant_id, object_id, valid_from) SELECT tenant_id, object_id, valid_from FROM object_type \
+                     WHERE tenant_id=$1 AND object_id=$2 AND type_name='example:Note' AND valid_to IS NULL"
+                ),
+                &[&e.tenant, &id],
+            )
+            .await
+            .unwrap();
+        }
+        // the query of the upgrade notes lists it
+        let listed: Vec<uuid::Uuid> = c
+            .query(SETTINGS_OUTSIDE_PERSONAL, &[])
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.get::<_, uuid::Uuid>(0) == e.tenant)
+            .map(|r| r.get(1))
+            .collect();
+        assert_eq!(listed, vec![id]);
+        let update = |title: &str| json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": title}}}]});
+        let (code, v) = e.post("/v1/orders", update("forbidden now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "the before hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("fail now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.after_failed")), "the after hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("veto now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.veto")), "the commit hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("nodetach")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": note, "type": "example:Note"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.no_detach")), "the delete hook ran: {v}");
+    });
+}
+
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
 /// ends with the scheme object. The module list and the catalog name the start color (null in the
@@ -7132,6 +7229,22 @@ fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
         });
         let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(id), "{base}: {e}");
+    }
+}
+
+/// The server's checker refuses settings brought by another type or imprinted on one: activating
+/// the module would put them on ordinary objects.
+#[test]
+fn settings_brought_or_imprinted_are_refused_at_load() {
+    for (tag, (t, key, other)) in
+        [("brought", ("example:Note", "brings", "example:Settings")), ("imprinted", ("example:Settings", "imprintsOn", "example:Note"))]
+    {
+        let p = catalog_variant(&format!("settings-{tag}"), |cat| {
+            let def = cat["types"].as_array_mut().unwrap().iter_mut().find(|x| x["name"] == t).unwrap();
+            def[key] = json!([other]);
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("type.settings_implied"), "{tag}: {e}");
     }
 }
 
@@ -8123,4 +8236,17 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     let Err(e) = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load) else { panic!("a mandatory module stops the start") };
     assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Collects log output of a test.
+struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

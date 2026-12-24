@@ -307,7 +307,10 @@ export class Config extends ModuleConfig {
 * `base:PersonSettings` has no attributes of its own and the reference `person`
   (`Ref<PersonAccount, "settings">`), which `PUT /v1/settings/{module}` links. Its objects lie in
   the person's personal room; only the person reaches them, and module code only those of its own
-  module ([API](api.md#settings-of-a-person)).
+  module ([API](api.md#settings-of-a-person)). They lie nowhere else: no other type brings a
+  settings type (`@brings`) and a settings type imprints on no other type (`@imprintsOn`);
+  typecat and the server refuse both (`type.settings_implied`), and a placement rule does not
+  carry settings out of the personal room.
 * `base:ModuleConfig` has the reference `colorScheme` (`Ref<AnyObject, "colorSchemeOf">`, at most
   one target): the color scheme chosen for the module. The kernel does not check what it points
   to; a module checks it in a hook ([modules](modules.md#settings-configuration-and-color)). The

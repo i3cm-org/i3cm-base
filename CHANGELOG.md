@@ -4,6 +4,69 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.10 (2026-12-24)
+
+- **FUSE mount: a shell redirection into a new file no longer loses its content.** `echo x > f`
+  closes a duplicate of the descriptor before it writes; the mount sent the file on that first
+  close, stored it empty and dropped the new file, so the write failed with `ENOENT` (a document
+  with 0 bytes remained). The mount now sends a written file at the release of its last write
+  handle (or on `fsync`), never on a `flush`. `O_TRUNC` arrives with the open (atomic `O_TRUNC`;
+  the mount does not start on a kernel without it), so an existing file is no longer stored
+  empty in between; only `truncate` by path with no write handle open is sent at once. A new
+  file's object, once created, is written again by later sends instead of being created twice,
+  and its name keeps reading right after the redirection. A refused send fails `fsync`, is tried once more at the last close
+  and is logged in `/.i3cm-errors`; `close` does not report it (the kernel releases after `close`
+  returns). Unsent buffers are sent when the mount ends.
+- **FUSE mount: writing a new file again right after it was stored** (`echo a > f; echo b > f`,
+  `>>`, or a write after `fsync`) writes the content of the object the first send created,
+  through the object itself; before, the second send went to a name the view need not have and
+  was refused (`aspect.no_file`), and opening the name failed with an I/O error until the
+  listing was read again.
+- **Security: ending the links at an empty end checks rights and changes nothing.** An `unlink`
+  with `id` and `end` at an end without links answered 200 to anyone who knew the id and gave the
+  object a new version, so it could break other writers' `expectVersions` and tell existing ids
+  from missing ones. It now needs the rights of ending a link there (write where the object's end
+  is a datum, read at a lookup end); an object the caller cannot read is `object.not_found`, as a
+  missing one, also for an unknown end name. For a caller with the rights it is a no-op without a
+  new version. Ending the links at an end by `end` now needs read on the object also where the end
+  holds links (before, write without read was enough there).
+- **No false "package has no signature" warning at start.** The start-up check of an installed
+  module re-read its kept package without the signature it had just verified, and logged it as
+  an unsigned package accepted because the instance allows unsigned packages, also where that
+  switch is off. The package is now unpacked without a second trust check; the warning comes only
+  for a package that really is unsigned on an instance that allows it.
+- **The command-line client repeats a conflict the server asks to repeat** (`order.retry`,
+  `tenant.busy`, `server.busy`, `tenant.syncing` with 409) up to five times, waiting 25 ms to
+  800 ms between tries. Many files copied into one folder at once no longer lose one to
+  `order.retry`.
+- **Settings lie only in a person's own room.** Creating an object with a subtype of
+  `base:PersonSettings`, or attaching one, anywhere else is refused with 409
+  `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
+  another module's settings to an ordinary object there, and the hooks of the object's own modules
+  (before, after, commit, delete, content, links) no longer ran on it. Hooks now leave out only the
+  settings facet of another module, never an object's other types; a `leave` decides on the types
+  the object had before the order, and its `old` state leaves out other modules' settings.
+  Placement rules do not carry settings out of the personal room either, and a catalog where a
+  type brings settings or settings imprint on another type is refused (`type.settings_implied`,
+  also in typecat).
+
+### Upgrade notes
+
+- **Settings on ordinary objects (report only).** Objects that already carry settings outside a
+  personal room keep them; the server does not repair them. The operator lists them with this
+  query (tenant and object; a module or the tenant administrator then detaches the settings type
+  or deletes the object):
+
+  ```sql
+  SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s
+  JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id
+    AND st.valid_to IS NULL AND st.deleted_at IS NULL
+  JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL
+  WHERE s.valid_to IS NULL AND s.deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
+                    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
+  ```
+
 ## 0.12.9 (2026-12-24)
 
 - **Online office: a frozen document opens read-only.** Before, a frozen document opened for
