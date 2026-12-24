@@ -742,6 +742,8 @@ impl Lower<'_> {
             _ => return Err(bad("a group key is a name alone")),
         };
         let key = match name {
+            // a room id has no meaningful order
+            ROOM_STEP if ordered => return Err(bad("an order key is an attribute or `_createdAt`, not `_room`")),
             ROOM_STEP => WindowKey::Room,
             "_createdAt" => WindowKey::CreatedAt,
             _ if name.starts_with('_') || name.contains('.') || name.is_empty() => {
@@ -759,7 +761,7 @@ impl Lower<'_> {
                     let s = step(self.m, t, name).map_err(|_| bad("no attribute or reference end with this name"))?;
                     // ids have no meaningful order
                     if ordered {
-                        return Err(bad("an order key is an attribute, `_room` or `_createdAt`, not a reference end"));
+                        return Err(bad("an order key is an attribute or `_createdAt`, not a reference end"));
                     }
                     let def = self.m.ref_def(&s.reference).expect("resolved reference");
                     let end = if s.from_holder { &def.holder } else { &def.target };

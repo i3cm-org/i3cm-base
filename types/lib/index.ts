@@ -206,8 +206,8 @@ export interface PageDef { name: string; level: PageLevel; title: string; titleK
 export interface FilterDef { type: string; where: string; first?: FirstDef }
 /** Only the first `n` (1 to 1000) objects per group of a named filter: groups by the keys `per`
  *  (none: one group), ranked by the keys `order` (none: creation time), ties by id. A key is an
- *  attribute (also of a host or attached type), `_room` or `_createdAt`, in `per` also a reference
- *  end reaching at most one object; an order key may end in ` asc` or ` desc`. At most 3 keys each.
+ *  attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end
+ *  reaching at most one object or `_room`; an order key may end in ` asc` or ` desc`. At most 3 keys each.
  *  Such a filter carries no events and no `enter`/`leave` hooks. */
 export interface FirstDef { n: number; per?: string | string[]; order?: string | string[] }
 

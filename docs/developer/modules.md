@@ -616,10 +616,10 @@ export const filters: Record<string, FilterDef> = {
   function `now()`.
 
   `n` is 1 to 1000. `per` and `order` take a name or a list of up to 3 names each: an attribute of
-  the type (also of a host or an attached type; no list), `_room` (the room the object was placed
-  in itself first) or `_createdAt`; `per` also a reference end that reaches at most one object
-  (`Ref` or `Ref?`; the objects at the other end form the groups). A reference end orders nothing
-  meaningful and is refused in `order` (`filter.bad_first`). An order key may end in ` asc` (default) or
+  the type (also of a host or an attached type; no list) or `_createdAt`; `per` also a reference
+  end that reaches at most one object (`Ref` or `Ref?`; the objects at the other end form the
+  groups) and `_room` (the room the object was placed in itself first). A reference end or `_room`
+  orders by an id, which means nothing, and is refused in `order` (`filter.bad_first`). An order key may end in ` asc` (default) or
   ` desc`; absent values come last. Without `per` all objects form one group; without `order` they
   rank by creation; ties go by id. Objects without a value for a `per` key form a group of their
   own. Every object that matches `where` counts, also one locked by a drone or waiting to retry, so

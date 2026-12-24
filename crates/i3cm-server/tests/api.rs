@@ -5668,6 +5668,7 @@ fn first_is_checked_with_the_catalog() {
         (json!({"n": 1, "per": ["applicant.team"]}), "a path"),
         (json!({"n": 1, "per": ["_id"]}), "a reserved name"),
         (json!({"n": 1, "order": ["applicant"]}), "a reference end has no meaningful order"),
+        (json!({"n": 1, "order": ["_room"]}), "nor has a room"),
     ] {
         assert_eq!(with(first, "days > 0"), Err("filter.bad_first".to_string()), "{why}");
     }
@@ -5685,8 +5686,8 @@ fn first_is_checked_with_the_catalog() {
     assert_eq!(with(json!({"n": 1}), "applicant = %me"), Err("filter.bad_first".to_string()));
     // nor `_hidden`, which depends on the caller's rights (refused in every catalog filter)
     assert!(with(json!({"n": 1}), "_hidden = false").is_err());
-    // a reference end groups, `_room` and `_createdAt` order
-    assert_eq!(with(json!({"n": 1, "per": ["applicant"], "order": ["_room", "_createdAt desc"]}), "days > 0"), Ok(()));
+    // a reference end and `_room` group, `_createdAt` orders
+    assert_eq!(with(json!({"n": 1, "per": ["applicant", "_room"], "order": ["_createdAt desc"]}), "days > 0"), Ok(()));
 }
 
 /// The view names the origin of each readable placement beside `rooms`.

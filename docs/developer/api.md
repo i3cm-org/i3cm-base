@@ -860,7 +860,7 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   search, locks by filter. It carries no events and no `enter`/`leave` hooks (`filter.not_bindable`
   with `reason` `first`), because an object enters it when another one leaves. Its `where` may not
   use `%me` or `_hidden` (the window is the same for every caller); `per` may name a reference end
-  that reaches at most one object, `order` only attributes, `_room` and `_createdAt`;
+  that reaches at most one object and `_room`, `order` only attributes and `_createdAt`;
   `filter.bad_first` names the problem with `n`, a key, `%me` or `_hidden` when the catalog is loaded.
 
 `%me` is the account or any of its groups. Rights carry no conditions: they come from profiles
