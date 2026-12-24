@@ -711,8 +711,11 @@ export const filters: Record<string, FilterDef> = {
   whose real answer is exactly `{"secretResult": true}` replays as `idempotency.secret_result`
   too. The kernel guards only its own stores: module code that copies the secret into an object
   or into another operation's answer keeps it there.
-* Hooks run in the identity of the order and get `{"phase", "on", "type", "id", "op"}` as
-  parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
+* Hooks run in the identity of the frame whose write fired them: a person's own order runs them
+  as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
+  that carrier, and the original caller is not visible to them. A module that needs the person's
+  rights checks them (`may`, `get`) before it impersonates. Hooks get `{"phase", "on", "type",
+  "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
@@ -799,7 +802,9 @@ export const filters: Record<string, FilterDef> = {
   `by` is the account that wrote the change: the identity of the code that ran the operation (a
   module's carrier acting through `impersonate`, not the person who called the operation; a
   client's own order: its account), one id, or a list of ids when several accounts changed the
-  object in the order.
+  object in the order. `by` and `me()` are both account ids (UUIDs); in a transaction hook `me()`
+  is the module's first carrier, so comparing `by` with `me()` finds exactly the writes of that
+  carrier.
   `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
   `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
   and `detached`, sets without an order), `link`, `unlink` (a link at one of its
