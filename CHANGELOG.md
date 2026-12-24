@@ -4,6 +4,16 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **FUSE mount: a shell redirection into a new file no longer loses its content.** `echo x > f`
+  closes a duplicate of the descriptor before it writes; the mount sent the file on that first
+  close, stored it empty and dropped the new file, so the write failed with `ENOENT` (a document
+  with 0 bytes remained). The mount now sends a written file at the release of its last write
+  handle (or on `fsync`), never on a `flush`, and keeps a new file until then. An existing file is
+  no longer stored empty in between either. A refused send fails `fsync` and is logged in
+  `/.i3cm-errors`; `close` does not report it (the kernel releases after `close` returns).
+
 ## 0.12.9 (2026-12-24)
 
 - **Online office: a frozen document opens read-only.** Before, a frozen document opened for

@@ -47,6 +47,26 @@ fn requests(env: &Env) -> u64 {
     rt().block_on(env.admin.metrics()).unwrap()["requests"].as_u64().unwrap()
 }
 
+/// Write a file and wait for its send: the mount sends at the release of the last handle, which
+/// the kernel issues after `close` has returned; `fsync` sends at once.
+fn write_synced(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path).unwrap();
+    f.write_all(bytes).unwrap();
+    f.sync_all().unwrap();
+}
+
+/// Wait up to five seconds for `f` to hold.
+fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..50 {
+        if f() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("{what}");
+}
+
 fn sh(cmd: &str) -> String {
     let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
     assert!(out.status.success(), "{cmd}: {out:?}");
@@ -220,14 +240,14 @@ fn writing_through_the_mount() {
             .unwrap();
         let id = node.iter().find(|n| n.name == name).unwrap().id.unwrap();
         // a text
-        std::fs::write(mail.join("mail.md"), b"# Neu\n").unwrap();
+        write_synced(&mail.join("mail.md"), b"# Neu\n");
         assert_eq!(rt().block_on(env.admin.get_text(id, "sample:mail.md")).unwrap(), "# Neu\n");
         assert_eq!(std::fs::read_to_string(mail.join("mail.md")).unwrap(), "# Neu\n");
         // the front matter of the index
         let idx = day.join(format!("{name}.md"));
         let s = std::fs::read_to_string(&idx).unwrap();
         let line = s.lines().find(|l| l.starts_with("subject: ")).unwrap().to_string();
-        std::fs::write(&idx, s.replace(&line, "subject: \"Geaendert\"")).unwrap();
+        write_synced(&idx, s.replace(&line, "subject: \"Geaendert\"").as_bytes());
         let obj = rt().block_on(env.admin.get_object(id, None)).unwrap();
         assert_eq!(obj.parts.iter().find(|p| p.type_name == "sample:Mail").unwrap().attributes["subject"], serde_json::json!("Geaendert"));
         // a rejected write: I/O error, message in /.i3cm-errors, nothing stored
@@ -238,7 +258,7 @@ fn writing_through_the_mount() {
             .unwrap();
         let s2 = std::fs::read_to_string(&idx2).unwrap();
         let bad = s2.replacen("_id: ", "_id: \"x\"\n_old: ", 1);
-        // the error comes with fsync or close (std::fs::write ignores errors on close)
+        // the error comes with fsync (the send at the last release ends after close has returned)
         let res = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&idx2)?;
@@ -256,8 +276,16 @@ fn writing_through_the_mount() {
             .unwrap();
         let folder = std::fs::read_dir(&mail).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
         std::fs::write(folder.join("neu.pdf"), b"%PDF neu").unwrap();
+        let count = || rt().block_on(env.admin.ends(id, "attachments", 100, 0)).unwrap().len();
+        eventually("neu.pdf arrives", || count() == 3);
+        // a shell redirection closes a duplicate of the descriptor before it writes: the file
+        // still arrives with its bytes
+        let before: Vec<_> = rt().block_on(env.admin.ends(id, "attachments", 100, 0)).unwrap().into_iter().map(|e| e.id).collect();
+        sh(&format!("cd '{}' && echo hallo > sh.txt", folder.display()));
+        eventually("sh.txt arrives", || count() == 4);
         let ends = rt().block_on(env.admin.ends(id, "attachments", 100, 0)).unwrap();
-        assert_eq!(ends.len(), 3);
+        let new = ends.iter().find(|e| !before.contains(&e.id)).unwrap();
+        assert_eq!(rt().block_on(env.admin.get_content(new.id)).unwrap(), b"hallo\n");
         // sed -i on the mount runs on the server as one order
         let path = format!("{}:/usr/bin:/bin", env.home.join("bin").display());
         let out = env.run("sed", &["-i", "s/Neu/Neuer/", mail.join("mail.md").to_str().unwrap()], &[("PATH", &path)], None);

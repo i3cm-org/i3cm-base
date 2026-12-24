@@ -56,12 +56,19 @@ file. Kernel caches hold entries for `--ttl` seconds (default 5).
 
 ## Writing
 
-A file written in the mount is sent when it is closed (or flushed): the content or text behind
-it, or, for an object's index `<name>.md`, the changed values in its front matter. Each send is
-one order on the server, so rights and checks apply as always. A file copied into a folder
-whose view declares `dropType` creates an object. A rejected write fails with an I/O error on
-`fsync` or `close` (many programs ignore errors on close; then only the log shows it),
-the server's message is appended to `/.i3cm-errors` at the root of the mount. Editors that
+A file written in the mount is sent when the last descriptor that opened it for writing is
+closed, or earlier on `fsync`: the content or text behind it, or, for an object's index
+`<name>.md`, the changed values in its front matter. Closing one of several descriptors (a
+duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing. Each send is one
+order on the server, so rights and checks apply as always. A file copied into a folder whose view
+declares `dropType` creates an object; until its last descriptor is closed it shows under its
+name in the folder, afterwards the object takes its place. The kernel sends the last release
+after `close` has returned, so `close` reports no error and the bytes reach the server a moment
+later; through the mount they read back at once. `fsync` sends and waits (`sync <file>` after
+writing; `dd conv=fsync` or `fsync` on the writing descriptor to also see a refusal). A rejected
+send fails `fsync` with an I/O error, and the server's message is appended to `/.i3cm-errors` at the root of the mount, also for a send at
+the last close. Files of objects cannot be removed through the mount (`rm` fails with
+`EPERM`). Editors that
 save by writing a new file and renaming it are not supported; write in place (`>`, `cp`,
 `sed -i`, `tee`).
 

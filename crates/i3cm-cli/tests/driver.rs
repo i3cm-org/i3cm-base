@@ -220,3 +220,119 @@ fn installs_through_the_mount() {
     // a module that is not offered cannot be moved in: there is no such entry
     assert!(fs.lookup_name(reg, "hidden").is_err());
 }
+
+/// The folder of a mail that takes new files (its attachments), and the mail's id.
+fn drop_folder(env: &Env, fs: &Fs, mail_name: &str) -> (u64, uuid::Uuid) {
+    let mb = fs.lookup_name(1, "sample:mailbox").unwrap().ino.0;
+    let day = fs.lookup_name(mb, "2026-11-20").unwrap().ino.0;
+    let mail = fs.lookup_name(day, mail_name).unwrap().ino.0;
+    let folder = fs
+        .entries(mail)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| fs.lookup_name(mail, &n).unwrap())
+        .find(|a| a.kind == fuser::FileType::Directory)
+        .unwrap();
+    (folder.ino.0, uuid_of(env, mail_name))
+}
+
+fn attachment_ids(env: &Env, mail: uuid::Uuid) -> Vec<uuid::Uuid> {
+    rt().block_on(env.admin.ends(mail, "attachments", 100, 0)).unwrap().into_iter().map(|e| e.id).collect()
+}
+
+/// A shell's `echo hallo > f` opens `f`, duplicates the descriptor onto its standard output and
+/// closes the original (a flush) before it writes; the write and the last close follow. Nothing
+/// is sent on a flush: a new file in a folder with `dropType` stays until its last release and
+/// arrives with its bytes, and an existing text is not stored empty in between.
+#[test]
+fn a_written_file_is_sent_at_its_last_release() {
+    let env = env(1, 2);
+    let fs = driver(&env);
+    let mb = fs.lookup_name(1, "sample:mailbox").unwrap().ino.0;
+    let day = fs.lookup_name(mb, "2026-11-20").unwrap().ino.0;
+    let mails: Vec<String> = fs.entries(day).unwrap().into_iter().map(|e| e.0).filter(|n| !n.ends_with(".md")).collect();
+    let (folder, mail) = drop_folder(&env, &fs, &mails[0]);
+    let before = attachment_ids(&env, mail);
+    assert_eq!(before.len(), 2);
+
+    // a new file: open with O_CREAT|O_TRUNC, dup2, close the original, write, close
+    let (a, fh) = fs.create_file(folder, "sh.txt").unwrap();
+    let ino = a.ino.0;
+    fs.flush_file(ino, fh).unwrap();
+    assert_eq!(attachment_ids(&env, mail).len(), 2, "sent on flush");
+    assert_eq!(fs.lookup_name(folder, "sh.txt").unwrap().ino.0, ino, "the new file is still there after a flush");
+    assert_eq!(fs.write_at(ino, 0, b"hallo\n").unwrap(), 6);
+    fs.flush_file(ino, fh).unwrap();
+    assert_eq!(attachment_ids(&env, mail).len(), 2, "sent on flush");
+    assert_eq!(fs.getattr_of(ino).unwrap().size, 6);
+    assert_eq!(*fs.content(ino).unwrap(), b"hallo\n");
+    fs.release_file(ino, fh).unwrap();
+    let after = attachment_ids(&env, mail);
+    assert_eq!(after.len(), 3, "one object per new file");
+    let new = after.iter().find(|i| !before.contains(i)).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_content(*new)).unwrap(), b"hallo\n");
+    // the pending node is gone; the folder lists the object
+    assert!(fs.lookup_name(folder, "sh.txt").map(|a| a.ino.0 != ino).unwrap_or(true));
+    assert!(fs.entries(folder).unwrap().iter().any(|e| e.0.starts_with("sh.txt")), "{:?}", fs.entries(folder));
+
+    // an existing text: O_TRUNC, dup2, close, write, close
+    let m = fs.lookup_name(day, &mails[0]).unwrap().ino.0;
+    let md = fs.lookup_name(m, "mail.md").unwrap().ino.0;
+    let old = rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap();
+    let fh = fs.open_write(md).unwrap();
+    fs.set_size(md, 0).unwrap();
+    fs.flush_file(md, fh).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), old, "stored empty on flush");
+    fs.write_at(md, 0, b"# Neu\n").unwrap();
+    fs.flush_file(md, fh).unwrap();
+    fs.release_file(md, fh).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Neu\n");
+    assert_eq!(*fs.content(md).unwrap(), b"# Neu\n");
+
+    // two handles on one text (a second open for writing): sent once the last one is released
+    let fh1 = fs.open_write(md).unwrap();
+    let fh2 = fs.open_write(md).unwrap();
+    fs.set_size(md, 0).unwrap();
+    fs.write_at(md, 0, b"# Zwei\n").unwrap();
+    fs.release_file(md, fh1).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Neu\n");
+    fs.release_file(md, fh2).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Zwei\n");
+}
+
+/// A refused send: `fsync` and `release` return the error, the server's message is a line in
+/// `/.i3cm-errors`, and the new file's node goes at its last release. A file of an object cannot be
+/// removed through the mount, so `rm` followed by a refused create cannot lose the object.
+#[test]
+fn a_refused_send_is_reported() {
+    let env = env(1, 2);
+    let fs = driver(&env);
+    let mb = fs.lookup_name(1, "sample:mailbox").unwrap().ino.0;
+    let day = fs.lookup_name(mb, "2026-11-20").unwrap().ino.0;
+    let mails: Vec<String> = fs.entries(day).unwrap().into_iter().map(|e| e.0).filter(|n| !n.ends_with(".md")).collect();
+    let (folder, mail) = drop_folder(&env, &fs, &mails[1]);
+
+    // unlink of an object's file is refused; the object stays
+    let (first, _) = fs.entries(folder).unwrap().into_iter().next().unwrap();
+    assert!(fs.unlink_entry(folder, &first).is_err());
+    assert_eq!(attachment_ids(&env, mail).len(), 2);
+
+    let (a, fha) = fs.create_file(folder, "a.txt").unwrap();
+    let (b, fhb) = fs.create_file(folder, "b.txt").unwrap();
+    fs.write_at(a.ino.0, 0, b"eins\n").unwrap();
+    fs.write_at(b.ino.0, 0, b"zwei\n").unwrap();
+    fs.flush_file(a.ino.0, fha).unwrap();
+    // the folder's mail goes before the files are sent: the server refuses them
+    let mut o = i3cm_client::Order::new();
+    o.delete(mail);
+    rt().block_on(env.admin.order(&o)).unwrap();
+    assert!(fs.fsync_file(b.ino.0).is_err());
+    assert!(fs.release_file(a.ino.0, fha).is_err());
+    fs.release_file(b.ino.0, fhb).unwrap();
+    let err = fs.lookup_name(1, ".i3cm-errors").unwrap().ino.0;
+    let text = String::from_utf8(fs.content(err).unwrap().to_vec()).unwrap();
+    assert!(text.contains(" a.txt: ") && text.contains(" b.txt: "), "{text}");
+    for n in ["a.txt", "b.txt"] {
+        assert!(fs.lookup_name(folder, n).is_err(), "{n} still there");
+    }
+}
