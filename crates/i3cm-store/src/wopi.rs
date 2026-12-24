@@ -98,28 +98,40 @@ fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
 }
 
 impl Store {
-    /// Whether the object is frozen: its content never changes again, so an office session on it
-    /// is only ever a view (an edit pass would let the user type text that can never be saved).
-    pub async fn wopi_frozen(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+    /// Whether an office session on the object may edit: it is not frozen (its content never
+    /// changes again, an edit pass would let the user type text that can never be saved) and the
+    /// caller may write its content. False also for an object that is not found or has no
+    /// content (the pass is refused later, as for a view); other errors are passed on.
+    pub async fn wopi_editable(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let c = self.client().await?;
-        Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
+        self.wopi_editable_in(&**c, ctx, id).await
+    }
+
+    async fn wopi_editable_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        if crate::read::frozen_version(c, ctx.tenant, id).await?.is_some() {
+            return Ok(false);
+        }
+        let (t, path) = match self.type_with(c, ctx, id, has_content(self)).await {
+            Ok((t, path, _)) => (t, path),
+            Err(e) if e.error_id == "object.not_found" || e.error_id == "type.no_such_part" => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.may_obj(c, ctx, Art::Write, &t, &path, id).await
     }
 
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
-    /// the right to write it. A frozen object only gets a `view` pass, also when `edit` was asked
-    /// for. Answers the token, its end (milliseconds since 1970, WOPI's `access_token_ttl`) and
-    /// the mode of the pass.
+    /// the right to write it. A frozen object, or a caller who may read the content but not
+    /// write it, only gets a `view` pass, also when `edit` was asked for. Answers the token, its
+    /// end (milliseconds since 1970, WOPI's `access_token_ttl`) and the mode of the pass.
     pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
-        let mode: &'static str =
-            if mode == "edit" && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none() { "edit" } else { "view" };
+        let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
-        let art = if mode == "edit" { Art::Write } else { Art::Read };
-        if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
+        if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let mut raw = [0u8; 32];
