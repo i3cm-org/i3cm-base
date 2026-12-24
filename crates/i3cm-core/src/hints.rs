@@ -693,7 +693,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("search.too_many_terms", "search with at most 32 words; punctuation separates words"),
     ("search.unavailable", "ask the operator to install the PostgreSQL extension btree_gin"),
     ("search.unknown_config", "use one of the tenant's configurations, or leave cfg out"),
-    ("search.where_needs_type", "name exactly one type in types when you filter with where"),
+    ("search.where_needs_type", "name the types the filter is for in types when you filter with where"),
     ("search.where_too_long", "filter with at most 4 KiB in where"),
     ("tab.bad_format", "write the tab in the format it declares"),
     ("ticket.invalid", "upload the file again, or ask for a new ticket for existing content with POST /v1/objects/{id}/content/ticket"),

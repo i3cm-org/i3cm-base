@@ -49,7 +49,8 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `s`: wiki pages (display name from the title, a searchable
 /// status, a code that is not searchable; a text, a derived text and a text left out of the
 /// search), sub-pages extending pages (a searchable attribute of their own), notes as parts of a
-/// page, and memos attached to pages.
+/// page, and memos attached to pages; a view of the pages with a tab of their notes, and one
+/// grouped by status; a named filter of draft pages.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -66,12 +67,10 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": texts}))
         .unwrap()
     };
-    c.types.push(ty(
-        "s:Page",
-        json!([at("title", None), at("status", Some("B")), at("code", None)]),
-        &[],
-        &["s:body", "s:render", "s:secret"],
-    ));
+    // `code` is indexed: the prefix comparison of the filter language has an index for it
+    let mut code = at("code", None);
+    code["indexed"] = json!(true);
+    c.types.push(ty("s:Page", json!([at("title", None), at("status", Some("B")), code]), &[], &["s:body", "s:render", "s:secret"]));
     let mut sub: i3cm_core::catalog::TypeDef = ty("s:SubPage", json!([at("sub", Some("B"))]), &[], &[]);
     sub.extends = Some("s:Page".into());
     c.types.push(sub);
@@ -99,8 +98,13 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "s", "requires": ["base"], "rooms": ["sa", "sb"], "mandatory": true,
             "i18n": {"en": "s-Page-name = { $title }\ns-Note-name = { $title }\n"},
+            "filters": [{"name": "s:drafts", "type": "s:Page", "where": "status = 'draft'"}],
             "aspects": [{"name": "s:pages", "entry": {"type": "s:Page", "groupBy": []},
-                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}], "tabs": [], "functions": [], "filesFirst": true}}}],
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}],
+                    "tabs": [{"label": "notes", "path": "notes", "columns": [{"label": "title", "path": "title"}]}], "functions": [], "filesFirst": true}}},
+                {"name": "s:bystatus", "entry": {"type": "s:Page", "groupBy": ["status"],
+                    "groupTabs": [[{"label": "pages", "columns": [{"label": "status", "path": "status"}, {"label": "code", "path": "code"}]}]]},
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
                 {"name": "s:reader", "rights": [plus(&["read"], &["s:Page", "s:SubPage", "s:Note", "s:Memo"], "root")]},
                 {"name": "s:subpage-reader", "rights": [plus(&["read"], &["s:SubPage"], "root")]},
@@ -638,4 +642,205 @@ async fn an_open_rebuild_of_some_types_is_visible() {
     let page = e.admin.search(&q("bittern")).await.unwrap();
     assert!(page.body.get("rebuilding").is_none(), "{}", page.body);
     assert_eq!(page.body["hits"].as_array().unwrap().len(), 1);
+}
+
+/// The ids of a list of summaries.
+fn sids(v: &[i3cm_client::Summary]) -> Vec<Uuid> {
+    v.iter().map(|s| s.id).collect()
+}
+
+fn sorted(mut v: Vec<Uuid>) -> Vec<Uuid> {
+    v.sort();
+    v
+}
+
+/// The search slot of the lists: `q` (with `prefix`) narrows the list of a type, the objects of
+/// a room and the objects at an end to what the full-text search finds, in the order and paging
+/// of the list, with the rights of the caller; without words a list is as before; the limits of
+/// the search hold.
+#[tokio::test]
+async fn lists_take_a_search_slot() {
+    let e = env().await;
+    let sa = e.rooms["sa"];
+    let apple = e.page(Some(sa), json!({"title": "apple tree", "status": "draft"}), Some("The zucchini grows.")).await;
+    let pear = e.page(Some(sa), json!({"title": "pear tree", "status": "final"}), Some("The zucchini grows too.")).await;
+    let plum = e.page(None, json!({"title": "plum", "status": "draft"}), None).await;
+    let list = |q: Option<&str>, prefix: bool| i3cm_client::ListQuery { q: q.map(str::to_string), prefix, ..Default::default() };
+    // the list of a type
+    let all = sids(&e.admin.list("s:Page", &list(None, false)).await.unwrap());
+    assert_eq!(sorted(all.clone()), sorted(vec![apple, pear, plum]));
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("apple"), false)).await.unwrap()), vec![apple], "the display name");
+    assert_eq!(
+        sids(&e.admin.list("s:Page", &list(Some("draft"), false)).await.unwrap()),
+        sorted(vec![apple, plum]),
+        "a searchable attribute"
+    );
+    let both = sids(&e.admin.list("s:Page", &list(Some("zucchini"), false)).await.unwrap());
+    assert_eq!(both, sorted(vec![apple, pear]), "a text, in the order of the list");
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("zucc"), false)).await.unwrap()), Vec::<Uuid>::new());
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("zucc"), true)).await.unwrap()), both, "prefix: the start of a word");
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("  "), false)).await.unwrap()), all, "blank is absent");
+    // paging as without `q`: by key and by offset
+    let first = sids(&e.admin.list("s:Page", &i3cm_client::ListQuery { limit: Some(1), ..list(Some("zucchini"), false) }).await.unwrap());
+    assert_eq!(first, vec![both[0]]);
+    let next = i3cm_client::ListQuery { limit: Some(1), after: Some(both[0]), ..list(Some("zucchini"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &next).await.unwrap()), vec![both[1]]);
+    let off = i3cm_client::ListQuery { limit: Some(1), offset: Some(1), ..list(Some("zucchini"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &off).await.unwrap()), vec![both[1]]);
+    // with `where`, and with an attribute
+    let w = i3cm_client::ListQuery { where_: Some("status = 'draft'".into()), ..list(Some("tree"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &w).await.unwrap()), vec![apple]);
+    let by_attr = i3cm_client::ListQuery { attr: Some("status".into()), eq: Some("final".into()), ..list(Some("tree"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &by_attr).await.unwrap()), vec![pear]);
+    // the objects of a room
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "pear", false, 100, 0).await.unwrap()), vec![pear]);
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "plum", false, 100, 0).await.unwrap()), Vec::<Uuid>::new(), "another room");
+    let in_room = sids(&e.admin.room_objects_matching(sa, "tre", true, 100, 0).await.unwrap());
+    assert_eq!(sorted(in_room.clone()), sorted(vec![apple, pear]));
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "tre", true, 1, 1).await.unwrap()), vec![in_room[1]], "paged by offset");
+    // the objects at an end
+    let mut o = Order::new();
+    o.create("a", None, json!({"s:Note": {"title": "kiwi note"}}))
+        .link("s:Note.page", "a", apple)
+        .create("b", None, json!({"s:Note": {"title": "mango note"}}))
+        .link("s:Note.page", "b", apple);
+    let created = e.admin.order(&o).await.unwrap().created;
+    let (kiwi, mango) = (created["a"], created["b"]);
+    assert_eq!(sorted(sids(&e.admin.ends(apple, "notes", 100, 0).await.unwrap())), sorted(vec![kiwi, mango]));
+    assert_eq!(sids(&e.admin.ends_matching(apple, "notes", "mango", false, 100, 0).await.unwrap()), vec![mango]);
+    assert_eq!(sids(&e.admin.ends_matching(apple, "notes", "no", true, 100, 0).await.unwrap()).len(), 2, "note, as a word start");
+    assert_eq!(sids(&e.admin.ends_matching(kiwi, "page", "apple", false, 100, 0).await.unwrap()), vec![apple]);
+    // the limits of the search
+    let err = e.admin.list("s:Page", &list(Some(&"a".repeat(2000)), false)).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.query_too_long"));
+    let err = e.admin.room_objects_matching(sa, &vec!["w"; 40].join(" "), false, 100, 0).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.too_many_terms"));
+    let err = e.admin.ends_matching(apple, "notes", &vec!["w"; 40].join("/"), false, 100, 0).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.too_many_terms"));
+}
+
+/// The search slot of a list finds an object only through a type part the caller may read: a
+/// word in a part it cannot read does not let the object through, nor does a room it cannot see.
+#[tokio::test]
+async fn the_search_slot_follows_the_rights() {
+    let e = env().await;
+    let (sa, sb) = (e.rooms["sa"], e.rooms["sb"]);
+    let p = e.page(Some(sa), json!({"title": "harbour"}), None).await;
+    let other = e.page(Some(sb), json!({"title": "harbour two"}), None).await;
+    let mut o = Order::new();
+    o.attach(p, "s:Memo", json!({"memo": "osprey"}));
+    e.admin.order(&o).await.unwrap();
+    let list = |q: &str| i3cm_client::ListQuery { q: Some(q.into()), ..Default::default() };
+    let reader = e.user("s:page-reader", None).await;
+    assert_eq!(sids(&reader.list("s:Page", &list("harbour")).await.unwrap()), sorted(vec![p, other]));
+    assert_eq!(sids(&reader.list("s:Page", &list("osprey")).await.unwrap()), Vec::<Uuid>::new(), "a memo it cannot read");
+    assert_eq!(sids(&reader.room_objects_matching(sa, "osprey", false, 100, 0).await.unwrap()), Vec::<Uuid>::new());
+    let full = e.user("s:reader", None).await;
+    assert_eq!(sids(&full.list("s:Page", &list("osprey")).await.unwrap()), vec![p]);
+    assert_eq!(sids(&full.room_objects_matching(sa, "osprey", false, 100, 0).await.unwrap()), vec![p]);
+    let sa_reader = e.user("s:sa-reader", None).await;
+    assert_eq!(sids(&sa_reader.list("s:Page", &list("harbour")).await.unwrap()), vec![p], "a room it cannot see");
+    assert_eq!(sids(&sa_reader.room_objects_matching(sb, "harbour", false, 100, 0).await.unwrap()), Vec::<Uuid>::new());
+}
+
+/// The columns of a tab that are `@searchable` attributes are found by its search slot (a tab of
+/// an object and a tab of a group); a column that is not searchable is not, and a group whose
+/// rows the slot leaves out answers an empty page.
+#[tokio::test]
+async fn tab_columns_that_are_searchable_are_found() {
+    let e = env().await;
+    let p = e.page(None, json!({"title": "Orchard", "status": "draft", "code": "zx81"}), None).await;
+    let meadow = e.page(None, json!({"title": "Meadow", "status": "draft", "code": "zx82"}), None).await;
+    let mut o = Order::new();
+    o.create("a", None, json!({"s:Note": {"title": "kiwi note"}}))
+        .link("s:Note.page", "a", p)
+        .create("b", None, json!({"s:Note": {"title": "mango note"}}))
+        .link("s:Note.page", "b", p);
+    e.admin.order(&o).await.unwrap();
+    let nodes = e.admin.aspect_children("s:pages", "").await.unwrap();
+    let node = nodes.iter().find(|n| n.display_name == "Orchard").unwrap().node.clone();
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[]).await.unwrap();
+    assert_eq!(tab["total"], 2, "{tab}");
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "kiwi")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(1), json!(["kiwi note"])), "{tab}");
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "man"), ("prefix", "true")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(1), json!(["mango note"])), "{tab}");
+    let tab =
+        e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "note"), ("sort", "0"), ("desc", "true"), ("limit", "1")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(2), json!(["mango note"])), "sorted and paged");
+    // a tab of a group: `status` is searchable, `code` is not
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[]).await.unwrap();
+    assert_eq!(tab["total"], 2, "{tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "meadow")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][1].clone()), (json!(1), json!(["zx82"])), "{tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "draft")]).await.unwrap();
+    assert_eq!(tab["total"], 2, "the searchable column: {tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "zx81")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"].clone()), (json!(0), json!([])), "a column without @searchable: {tab}");
+    let err = e.admin.aspect_tab("s:bystatus", "g:none", "pages", &[("q", "draft")]).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("aspect.no_group"));
+    let _ = meadow;
+}
+
+/// `startsWith` compares the start of a text attribute, ignoring case; `%` and `_` are plain
+/// characters; an indexed text attribute has an index for it.
+#[tokio::test]
+async fn starts_with_compares_the_start_ignoring_case() {
+    let e = env().await;
+    let mut ids_by = std::collections::BTreeMap::new();
+    for code in ["Kx1", "kY2", "a_b", "axb", "zk"] {
+        ids_by.insert(code, e.page(None, json!({"title": format!("p {code}"), "code": code}), None).await);
+    }
+    let w = |f: &str| i3cm_client::ListQuery { where_: Some(f.into()), ..Default::default() };
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('k')")).await.unwrap());
+    assert_eq!(got, sorted(vec![ids_by["Kx1"], ids_by["kY2"]]));
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('KY')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["kY2"]]);
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('a_')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["a_b"]], "`_` is no wildcard");
+    let got = sids(&e.admin.list("s:Page", &w("not(code.startsWith('k')) and code.startsWith('z')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["zk"]]);
+    let err = e.admin.list("s:Page", &w("code.startsWith(1)")).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("path.bad_filter"));
+    // with the search slot and in the search
+    let both = i3cm_client::ListQuery { q: Some("p".into()), ..w("code.startsWith('k')") };
+    assert_eq!(sids(&e.admin.list("s:Page", &both).await.unwrap()), sorted(vec![ids_by["Kx1"], ids_by["kY2"]]));
+    let s = SearchQuery { types: Some("s:Page".into()), where_: Some("code.startsWith('kx')".into()), ..q("p") };
+    assert_eq!(ids(&e.admin, s).await, vec![ids_by["Kx1"]]);
+    let c = sql().await;
+    let n: i64 = c.query_one("SELECT count(*) FROM pg_indexes WHERE indexname = 't_s_page_code_p'", &[]).await.unwrap().get(0);
+    assert_eq!(n, 1, "the index of the indexed attribute");
+}
+
+/// `where` with several types: it holds for the types it fits (a named filter for its type and
+/// subtypes), the others are left out with a warning; fitting none is the error of the filter;
+/// without types it is still refused.
+#[tokio::test]
+async fn where_over_several_types() {
+    let e = env().await;
+    let draft = e.page(None, json!({"title": "heron draft", "status": "draft"}), None).await;
+    let fin = e.page(None, json!({"title": "heron final", "status": "final"}), None).await;
+    let mut o = Order::new();
+    o.create("s", None, json!({"s:SubPage": {"title": "heron sub", "status": "draft", "sub": "heron"}})).create(
+        "n",
+        None,
+        json!({"s:Note": {"title": "heron note"}}),
+    );
+    let created = e.admin.order(&o).await.unwrap().created;
+    let (sub, note) = (created["s"], created["n"]);
+    let by = |types: &str, w: &str| SearchQuery { types: Some(types.into()), where_: Some(w.into()), ..q("heron") };
+    let page = e.admin.search(&by("s:Page,s:Note", "@s:drafts")).await.unwrap();
+    let got: Vec<Uuid> = page.body["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap().parse().unwrap()).collect();
+    assert_eq!(sorted(got), sorted(vec![draft, sub]), "{}", page.body);
+    let w = page.body["warnings"].as_array().unwrap();
+    assert!(w.iter().any(|x| x["id"] == "search.where_skipped" && x["types"] == json!(["s:Note"])), "{}", page.body);
+    // (a hit through the sub-type part: the word is in its own searchable attribute)
+    assert_eq!(ids(&e.admin, by("s:SubPage,s:Note", "@s:drafts")).await, vec![sub], "a subtype of the filter's type");
+    let err = e.admin.search(&by("s:Note", "@s:drafts")).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("filter.wrong_type"));
+    let err = e.admin.search(&SearchQuery { where_: Some("@s:drafts".into()), ..q("heron") }).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.where_needs_type"));
+    // an attribute both types have: each type part by its own value
+    let got = sorted(ids(&e.admin, by("s:Page,s:Note", "title.startsWith('heron n') or title.startsWith('heron f')")).await);
+    assert_eq!(got, sorted(vec![fin, note]));
 }

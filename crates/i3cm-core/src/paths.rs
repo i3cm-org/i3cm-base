@@ -210,6 +210,8 @@ pub enum Filter {
     Cmp(Operand, &'static str, Operand),
     /// Membership in a list of literals; counts as one term.
     In(Operand, Vec<serde_json::Value>),
+    /// A text attribute starts with the text, ignoring case (`name.startsWith('ab')`).
+    Prefix(Operand, String),
     /// The path over reference ends reaches `me` (the account or one of its groups).
     RefMe(Vec<Step>),
     /// The object itself is `me` (`_id = %me`: the caller's account or one of its groups), or
@@ -251,7 +253,7 @@ impl Filter {
             Filter::And(a, b) | Filter::Or(a, b) => a.joins() + b.joins(),
             Filter::Not(a) => a.joins(),
             Filter::Cmp(a, _, b) => op(a) + op(b),
-            Filter::In(a, _) => op(a),
+            Filter::In(a, _) | Filter::Prefix(a, _) => op(a),
             Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.len(),
             Filter::AttrExists(a, _) => a.steps.len(),
             _ => 0,
@@ -266,7 +268,7 @@ impl Filter {
             Filter::And(a, b) | Filter::Or(a, b) => a.steps().into_iter().chain(b.steps()).collect(),
             Filter::Not(a) => a.steps(),
             Filter::Cmp(a, _, b) => op(a).into_iter().chain(op(b)).collect(),
-            Filter::In(a, _) => op(a),
+            Filter::In(a, _) | Filter::Prefix(a, _) => op(a),
             Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.iter().collect(),
             Filter::AttrExists(a, _) => a.steps.iter().collect(),
             _ => vec![],
@@ -639,6 +641,17 @@ impl Lower<'_> {
             Expr::Bin("or", a, b) => Ok(Filter::Or(Box::new(self.lower(t, a)?), Box::new(self.lower(t, b)?))),
             Expr::Call(Some(x), f, a) if f == "not" && a.is_empty() => Ok(Filter::Not(Box::new(self.lower(t, x)?))),
             Expr::Call(None, f, a) if f == "not" && a.len() == 1 => Ok(Filter::Not(Box::new(self.lower(t, &a[0])?))),
+            Expr::Call(Some(x), f, a) if f == "startsWith" => {
+                let [Expr::Lit(serde_json::Value::String(p))] = a.as_slice() else {
+                    return Err(self.bad("path.bad_filter", "startsWith() takes one text literal"));
+                };
+                let o = self.operand(t, x)?;
+                let text = matches!(&o, Operand::Attr(r) if !self.is_list(r) && self.col_of(r) == Some(crate::values::Col::Text));
+                if !text {
+                    return Err(self.bad("path.bad_filter", "startsWith() applies to a text attribute that is not a list"));
+                }
+                Ok(Filter::Prefix(o, p.clone()))
+            }
             Expr::Call(Some(x), f, a) if (f == "exists" || f == "empty") && a.is_empty() => {
                 let yes = f == "exists";
                 let names = chain(x).ok_or_else(|| {
@@ -851,6 +864,20 @@ mod host_type_tests {
         assert_eq!(bad("due = status"), "path.bad_filter", "different kinds");
         assert_eq!(bad("due = 'abc'"), "path.bad_filter", "the literal is no date");
         assert_eq!(bad("due in ('x')"), "path.bad_filter");
+    }
+
+    #[test]
+    fn starts_with_takes_a_text_attribute_and_a_text() {
+        let m = model();
+        let f = super::view_filter(&m, "m:Task", "status.startsWith('op') and due.exists()").unwrap();
+        assert_eq!(f.not_bindable(), None);
+        assert!(matches!(super::view_filter(&m, "m:Task", "status.startsWith('')").unwrap(), super::Filter::Prefix(..)));
+        let bad = |src: &str| super::view_filter(&m, "m:Task", src).unwrap_err().error_id;
+        assert_eq!(bad("due.startsWith('2026')"), "path.bad_filter", "a date is no text");
+        assert_eq!(bad("status.startsWith(1)"), "path.bad_filter", "the prefix is a text");
+        assert_eq!(bad("status.startsWith('a', 'b')"), "path.bad_filter");
+        assert_eq!(bad("status.startsWith(direction)"), "path.bad_filter", "a literal, not an attribute");
+        assert_eq!(bad("nothing.startsWith('a')"), "path.unknown_attribute");
     }
 
     #[test]

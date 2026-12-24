@@ -549,6 +549,15 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     col(&a.name)
                 ));
             }
+            // the prefix comparison of the filter language (`name.startsWith('ab')`, ignoring
+            // case) on an indexed or unique text attribute
+            if (a.indexed || a.unique) && !a.list && Col::of(&a.vt) == Col::Text {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {tb}_{}_p ON {tb} (tenant_id, lower({}) text_pattern_ops) WHERE valid_to IS NULL AND deleted_at IS NULL",
+                    ident(&a.name),
+                    col(&a.name)
+                ));
+            }
         }
     }
     for r in &m.catalog.references {

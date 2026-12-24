@@ -239,6 +239,15 @@ impl SearchQuery {
     }
 }
 
+/// The search slot of a listing: the words of `q` (checked like a search), `prefix`, and the
+/// configurations of the tenant. See [`Store::text_match`].
+#[derive(Debug, Clone)]
+pub struct TextMatch {
+    q: String,
+    prefix: bool,
+    cfgs: Vec<String>,
+}
+
 /// An answer of the search: the JSON body and the marker of the next page.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -905,9 +914,9 @@ impl Store {
         self.search_on(&**c, ctx, q, lang).await
     }
 
-    /// As `search`, on a given connection (module code: the open order's; what the order wrote
-    /// is in the index only after its commit).
-    pub async fn search_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, q: &SearchQuery, lang: &str) -> Result<SearchResult> {
+    /// The search is available, and the query text (trimmed, not empty) keeps the limits of the
+    /// search: its length and its number of terms.
+    fn check_query(&self, text: &str) -> Result<()> {
         if !self.search_ok {
             return Err(BaseError::new(
                 ErrorKind::Unavailable,
@@ -918,7 +927,6 @@ impl Store {
                 "run CREATE EXTENSION btree_gin in the database (it comes with the contrib modules of PostgreSQL) and restart the server",
             ));
         }
-        let text = q.q.trim();
         if text.is_empty() {
             return Err(BaseError::invalid("search.missing_query", "the search needs words in `q`").hint("for example q=invoice"));
         }
@@ -928,17 +936,89 @@ impl Store {
                 .with("limit", MAX_QUERY_BYTES as i64)
                 .hint("search with fewer words"));
         }
-        if q.where_.as_deref().is_some_and(|w| w.len() > MAX_WHERE_BYTES) {
-            return Err(BaseError::invalid("search.where_too_long", "the filter is too long")
-                .with("limit", MAX_WHERE_BYTES as i64)
-                .hint("filter with fewer conditions"));
-        }
         let terms = count_terms(text);
         if terms > MAX_TERMS {
             return Err(BaseError::invalid("search.too_many_terms", "the query has too many terms")
                 .with("terms", terms as i64)
                 .with("limit", MAX_TERMS as i64)
                 .hint("search with fewer words"));
+        }
+        Ok(())
+    }
+
+    /// The search slot of a listing (`q` and `prefix` on a list route): `None` without words
+    /// (absent or blank `q`: the listing is as without it), else the checked query with the
+    /// configurations of the tenant.
+    pub async fn text_match<C: GenericClient>(&self, c: &C, ctx: &Ctx, q: Option<&str>, prefix: bool) -> Result<Option<TextMatch>> {
+        let Some(text) = q.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+        self.check_query(text)?;
+        let list = self.configs_of(c, ctx).await?;
+        let (cfgs, _) = self.effective_configs(&list);
+        Ok(Some(TextMatch { q: text.to_string(), prefix, cfgs }))
+    }
+
+    /// The objects a search slot finds, as a set for `<id> IN …`: an index row of the object
+    /// matches the words, in a type part the caller may read (any type of an active module,
+    /// with or without a default view), the object is not deleted. With `ids` (a parameter
+    /// index of a `uuid[]`), only among those objects. `$1` is the tenant.
+    pub(crate) fn text_match_sql(&self, ctx: &Ctx, m: &TextMatch, ids: Option<usize>, params: &mut Vec<Param>) -> Result<String> {
+        let mut groups: Vec<(crate::rights::Access, Vec<String>)> = vec![];
+        for t in self.model.catalog.types.iter().map(|t| &t.name).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))) {
+            let a = self.access(ctx, Art::Read, t)?;
+            if a.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+                Some((_, ts)) => ts.push(t.clone()),
+                None => groups.push((a, vec![t.clone()])),
+            }
+        }
+        if groups.is_empty() || m.cfgs.is_empty() {
+            return Ok("(SELECT NULL::uuid WHERE false)".to_string());
+        }
+        let only = ids.map(|i| format!(" AND x.object_id = ANY(${i})")).unwrap_or_default();
+        let mut tqs: Vec<(String, String)> = vec![];
+        for cfg in &m.cfgs {
+            params.push(Box::new(cfg.clone()));
+            let cp = params.len();
+            tqs.push((cfg.clone(), self.tsquery_sql(params, cp, cfg, &m.q, m.prefix)));
+        }
+        let mut branches = vec![];
+        for (a, ts) in &groups {
+            params.push(Box::new(ts.clone()));
+            let tp = params.len();
+            let rights = self.rights_clause(a, ctx, params)?;
+            for (cfg, tq) in &tqs {
+                branches.push(format!(
+                    "SELECT x.object_id FROM search_doc x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE x.tenant_id=$1 AND x.cfg='{}' AND x.type = ANY(${tp}) AND x.tsv @@ {tq}{only} AND {rights}",
+                    cfg.replace('\'', "''")
+                ));
+            }
+        }
+        Ok(format!("({})", branches.join(" UNION ")))
+    }
+
+    /// Which of `ids` a search slot finds (see [`Store::text_match_sql`]).
+    pub(crate) async fn text_matching<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: &TextMatch, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(ids.to_vec())];
+        let sub = self.text_match_sql(ctx, m, Some(2), &mut params)?;
+        crate::read::trip();
+        Ok(c.query(&format!("SELECT object_id FROM {sub} u"), &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// As `search`, on a given connection (module code: the open order's; what the order wrote
+    /// is in the index only after its commit).
+    pub async fn search_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, q: &SearchQuery, lang: &str) -> Result<SearchResult> {
+        let text = q.q.trim();
+        self.check_query(text)?;
+        if q.where_.as_deref().is_some_and(|w| w.len() > MAX_WHERE_BYTES) {
+            return Err(BaseError::invalid("search.where_too_long", "the filter is too long")
+                .with("limit", MAX_WHERE_BYTES as i64)
+                .hint("filter with fewer conditions"));
         }
         let limit = q.limit.clamp(1, 100);
         let list = self.configs_of(c, ctx).await?;
@@ -956,14 +1036,58 @@ impl Store {
                 e
             }
         };
+        // `where`: checked against each type named; a type it does not fit is left out (with a
+        // warning), none fitting is the error of the first
+        let where_ = q.where_.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        let mut filtered: Vec<(String, i3cm_core::paths::Filter)> = vec![];
+        if let Some(w) = where_ {
+            if q.types.is_empty() {
+                return Err(BaseError::invalid(
+                    "search.where_needs_type",
+                    "`where` filters the attributes of the types named: name them in `types`",
+                )
+                .hint("for example types=wiki:Page&where=status = 'open'"));
+            }
+            let mut first_err = None;
+            let mut skipped: Vec<String> = vec![];
+            for t in &q.types {
+                self.model.require_type(t)?;
+                match i3cm_core::paths::filter_in(
+                    &self.model,
+                    t,
+                    w,
+                    i3cm_core::paths::Origin::Query,
+                    i3cm_core::Model::module_of(t),
+                    &ctx.inactive,
+                ) {
+                    Ok(f) => filtered.push((t.clone(), f)),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        skipped.push(t.clone());
+                    }
+                }
+            }
+            if let Some(e) = first_err.filter(|_| filtered.is_empty()) {
+                return Err(e);
+            }
+            if !skipped.is_empty() {
+                warnings.push(json!({
+                    "id": "search.where_skipped",
+                    "types": skipped,
+                    "description": "the filter does not fit these types: they are left out of the search",
+                    "hint": "search them without `where`, or with a filter that fits them",
+                }));
+            }
+        }
+        let named: Vec<String> = if where_.is_some() { filtered.iter().map(|(t, _)| t.clone()).collect() } else { q.types.clone() };
         // types: each with its subtypes; without any, all types of active modules
         let mut types: Vec<String> = vec![];
-        if q.types.is_empty() {
+        if named.is_empty() {
             types.extend(
                 self.model.catalog.types.iter().map(|t| t.name.clone()).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))),
             );
         } else {
-            for t in &q.types {
+            for t in &named {
                 self.model.require_type(t)?;
                 for s in self.model.subtypes_closure(t) {
                     if !types.contains(&s) {
@@ -997,34 +1121,26 @@ impl Store {
             }
         }
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
-        // `where`: a filter over the one type named
         let mut extra = String::new();
-        if let Some(w) = q.where_.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-            let [t] = q.types.as_slice() else {
-                return Err(BaseError::invalid(
-                    "search.where_needs_type",
-                    "`where` filters the attributes of one type: name it in `types`",
-                )
-                .hint("for example types=wiki:Page&where=status = 'open'"));
-            };
-            let f = i3cm_core::paths::filter_in(
-                &self.model,
-                t,
-                w,
-                i3cm_core::paths::Origin::Query,
-                i3cm_core::Model::module_of(t),
-                &ctx.inactive,
-            )?;
-            let cond = self.query_filter_sql(&f, t, ctx, &mut params)?;
+        // `where`: a row counts where the object passes the filter of a type named whose type
+        // part (or a subtype's) the row is, read only where the caller may read that part
+        let mut ors: Vec<String> = vec![];
+        for (t, f) in &filtered {
+            let cond = self.query_filter_sql(f, t, ctx, &mut params)?;
             // the filter reads the attributes of type part `t`: only where the caller may read
             // that part of the object (a hit through a readable subtype says nothing about them)
             let ta = self.access(ctx, Art::Read, t)?;
             let readable = if ta.is_empty() { "false".to_string() } else { self.rights_clause(&ta, ctx, &mut params)? };
             let tb = type_table(self.model.require_type(t)?);
-            extra.push_str(&format!(
-                " AND x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {readable} AND {cond})"
+            params.push(Box::new(self.model.subtypes_closure(t)));
+            ors.push(format!(
+                "(x.type = ANY(${}) AND x.object_id IN (SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {readable} AND {cond}))",
+                params.len()
             ));
+        }
+        if !ors.is_empty() {
+            extra.push_str(&format!(" AND ({})", ors.join(" OR ")));
         }
         if let Some(room) = q.room {
             params.push(Box::new(vec![room]));

@@ -1401,12 +1401,35 @@ impl Store {
         page: Page,
         lang: &str,
     ) -> Result<TabPage> {
+        self.aspect_tab_q(ctx, aspect, node, tab, sort, page, None, false, lang).await
+    }
+
+    /// [`Store::aspect_tab`] with the search slot `q` (and `prefix`): only the rows whose
+    /// object the full-text search finds; sorting, paging and `total` as without it, over
+    /// those rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aspect_tab_q(
+        &self,
+        ctx: &Ctx,
+        aspect: &str,
+        node: &str,
+        tab: &str,
+        sort: Option<(usize, bool)>,
+        page: Page,
+        q: Option<&str>,
+        prefix: bool,
+        lang: &str,
+    ) -> Result<TabPage> {
         Self::visible(ctx, aspect)?;
         let a = self.aspect_def(aspect)?;
+        let text = {
+            let c = self.client().await?;
+            self.text_match(&**c, ctx, q, prefix).await?
+        };
         let nav = StoreNav::new(self, ctx);
         let id = match parse_node(node)? {
             NodeRef::Object(id) => id,
-            NodeRef::Group(keys) => return self.group_tab(ctx, &nav, a, &keys, tab, sort, page, lang).await,
+            NodeRef::Group(keys) => return self.group_tab(ctx, &nav, a, &keys, tab, sort, page, text.as_ref(), lang).await,
             _ => return Err(BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab)),
         };
         let (_, nt, n) = self.node_def(&nav, a, id).await?;
@@ -1414,8 +1437,14 @@ impl Store {
             .and_then(|n| n.tabs.iter().find(|t| t.label == tab))
             .ok_or_else(|| BaseError::not_found("aspect.no_tab", "no such tab").with("tab", tab))?
             .clone();
+        let mut objects = self.objects_of(&nav, id, &t.path).await?;
+        if let Some(m) = &text {
+            let c = self.client().await?;
+            let found = self.text_matching(&**c, ctx, m, &objects).await?;
+            objects.retain(|o| found.contains(o));
+        }
         let mut rows = vec![];
-        for row in self.objects_of(&nav, id, &t.path).await? {
+        for row in objects {
             let Some(o) = self.plain_object_out(&nav, row, lang).await? else { continue };
             let mut cells = vec![];
             for c in &t.columns {
@@ -1469,6 +1498,17 @@ impl Store {
     /// The readable entry objects below the group `keys` as SQL (`SELECT x.object_id …`, one
     /// UNION branch per part of the access), with its parameters; `None` without read access.
     fn group_ids_sql(&self, ctx: &Ctx, a: &AspectDef, keys: &[String]) -> Result<Option<(String, Vec<Param>)>> {
+        self.group_ids_sql_text(ctx, a, keys, None)
+    }
+
+    /// [`Store::group_ids_sql`], with `text` only the objects the search slot finds.
+    fn group_ids_sql_text(
+        &self,
+        ctx: &Ctx,
+        a: &AspectDef,
+        keys: &[String],
+        text: Option<&crate::search::TextMatch>,
+    ) -> Result<Option<(String, Vec<Param>)>> {
         let cols = self.group_cols(a)?;
         if keys.is_empty() || keys.len() > cols.len() {
             return Ok(None);
@@ -1479,7 +1519,10 @@ impl Store {
         }
         let def = self.model.require_type(&a.entry.type_name)?;
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
-        let conds = self.group_conds(ctx, a, &cols, keys, &mut params)?;
+        let mut conds = self.group_conds(ctx, a, &cols, keys, &mut params)?;
+        if let Some(m) = text {
+            conds.push_str(&format!(" AND x.object_id IN {}", self.text_match_sql(ctx, m, None, &mut params)?));
+        }
         let from = Self::entry_from(def);
         let branches = self.rights_branches(&access, ctx, &mut params)?;
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL{conds}");
@@ -1510,6 +1553,7 @@ impl Store {
         tab: &str,
         sort: Option<(usize, bool)>,
         page: Page,
+        text: Option<&crate::search::TextMatch>,
         lang: &str,
     ) -> Result<TabPage> {
         use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -1524,11 +1568,21 @@ impl Store {
         {
             return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
         }
-        let Some((ids_sql, params)) = self.group_ids_sql(ctx, a, keys)? else { return Err(Self::no_group(keys)) };
+        let Some((ids_sql, params)) = self.group_ids_sql_text(ctx, a, keys, text)? else { return Err(Self::no_group(keys)) };
         let def = self.model.require_type(&a.entry.type_name)?;
         let c = self.client().await?;
         let total: i64 = c.query_one(&format!("SELECT count(*) FROM ({ids_sql}) u"), &refs(&params)).await.map_err(db)?.get(0);
         if total == 0 {
+            // the search slot found nothing in a group that exists: an empty page
+            if text.is_some() && self.group_readable(ctx, a, keys).await? {
+                return Ok(TabPage {
+                    key: t.label.clone(),
+                    label: self.i18n.label(&a.name, lang, &t.label),
+                    columns: t.columns.iter().map(|c| self.i18n.label(&a.name, lang, &c.label)).collect(),
+                    total: 0,
+                    rows: vec![],
+                });
+            }
             return Err(Self::no_group(keys));
         }
         if total > MAX_GROUP_TAB_ROWS && page.limit.is_none() {
