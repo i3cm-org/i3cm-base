@@ -18,12 +18,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   also in typecat).
 - **`i3cm studio load` uploads the contents** of new and changed files (`/upload/{tenant}`) and
   attaches them with pickup tickets in its one order, instead of sending them inside the order. The
-  limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. A reverse proxy in
-  front of the server must pass `/upload/` on beside `/v1/`, as the UI image does. `load` and
-  `save` send their order with an `Idempotency-Key` and repeat it once when no answer comes.
+  limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. `load` and `save`
+  send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
+  outcome is not known (no answer, a gateway error).
 
 ### Upgrade notes
 
+- **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
+  on; check a proxy of your own.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a
   personal room keep them; the server does not repair them. The operator lists them with this
   query (tenant and object; a module or the tenant administrator then detaches the settings type

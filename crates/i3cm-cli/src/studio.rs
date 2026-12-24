@@ -678,8 +678,8 @@ mod tests {
     }
 
     /// A server for one test: answers each request from `answer(request line, body)` and hands back
-    /// what it was asked, as (request line, value of `Authorization`, body).
-    type Request = (String, String, String);
+    /// what it was asked, as (request line, value of `Authorization`, body, `Idempotency-Key`).
+    type Request = (String, String, String, String);
     type Asked = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
     fn stub(answer: impl Fn(&str, &str) -> (u16, String) + Send + 'static) -> (Api, Asked) {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -691,7 +691,7 @@ mod tests {
             for s in l.incoming() {
                 let mut s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
-                let (mut first, mut auth, mut len) = (String::new(), String::new(), 0);
+                let (mut first, mut auth, mut key, mut len) = (String::new(), String::new(), String::new(), 0);
                 r.read_line(&mut first).unwrap();
                 loop {
                     let mut h = String::new();
@@ -699,6 +699,7 @@ mod tests {
                     let Some((k, v)) = h.trim_end().split_once(": ") else { break };
                     match k.to_ascii_lowercase().as_str() {
                         "authorization" => auth = v.into(),
+                        "idempotency-key" => key = v.into(),
                         "content-length" => len = v.parse().unwrap(),
                         _ => {}
                     }
@@ -706,8 +707,8 @@ mod tests {
                 let mut body = vec![0; len];
                 r.read_exact(&mut body).unwrap();
                 let (first, body) = (first.trim_end_matches(" HTTP/1.1\r\n").to_string(), String::from_utf8(body).unwrap());
+                log.lock().unwrap().push((first.clone(), auth, body.clone(), key));
                 let (code, out) = answer(&first, &body);
-                log.lock().unwrap().push((first, auth, body));
                 if code == 0 {
                     continue; // the connection breaks without an answer
                 }
@@ -762,8 +763,11 @@ mod tests {
         assert_eq!((last.0.as_str(), last.2.as_str()), ("POST /v1/tickets/release", r#"{"ticket":"tk_A"}"#));
     }
 
+    /// Status and body of an answer; status 0 breaks the connection.
+    type Answer = (u16, &'static str);
+
     /// `load` of a new module with one file, against a server that answers its orders in turn.
-    fn load_with_orders(dir: &str, orders: Vec<(u16, &'static str)>) -> (Result<i32, String>, Vec<Request>) {
+    fn load_with_orders(dir: &str, orders: Vec<Answer>) -> (Result<i32, String>, Vec<Request>) {
         let base = std::env::temp_dir().join(format!("i3cm-studio-{dir}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("i3cm")).unwrap();
@@ -772,7 +776,7 @@ mod tests {
         let (api, asked) = stub(move |line, _| match line {
             "POST /v1/upload-tokens" => (200, TOKEN.into()),
             "POST /v1/tickets/release" => (200, r#"{"released": true}"#.into()),
-            "POST /v1/orders" => orders.lock().unwrap().next().map(|(c, b)| (c, b.to_string())).unwrap(),
+            "POST /v1/orders" => orders.lock().unwrap().next().map_or((0, String::new()), |(c, b)| (c, b.to_string())),
             l if l.starts_with("POST /upload/") => (200, r#"{"ticket": "tk_1"}"#.into()),
             "GET /v1/rooms" => (200, r#"{"studio": "r1"}"#.into()),
             _ => (200, "[]".into()), // no such module in the tenant yet
@@ -793,16 +797,52 @@ mod tests {
     }
 
     #[test]
-    fn an_order_without_an_answer_is_sent_once_more_and_never_called_failed() {
-        let orders = |asked: &[Request]| asked.iter().filter(|a| a.0 == "POST /v1/orders").count();
-        // the repeat is answered (by the server from the stored answer)
-        let (r, asked) = load_with_orders("again", vec![(0, ""), (200, "{}")]);
-        assert_eq!((r, orders(&asked)), (Ok(0), 2));
-        // no answer twice: said so, and the tickets stay (the order may have used them)
-        let (r, asked) = load_with_orders("lost", vec![(0, ""), (0, "")]);
-        let e = r.unwrap_err();
-        assert!(e.starts_with("server not reachable") && e.contains("may have gone through"), "{e}");
-        assert_eq!((orders(&asked), asked.last().unwrap().0.as_str()), (2, "POST /v1/orders"));
+    fn an_order_with_an_unknown_outcome_is_repeated_with_its_key_and_not_called_failed() {
+        const RUNNING: &str = r#"{"error_id": "idempotency.in_progress", "description": "still running"}"#;
+        const SYNCING: &str = r#"{"error_id": "tenant.syncing", "description": "syncing"}"#;
+        const DENIED: &str = r#"{"error_id": "auth.invalid", "description": "denied"}"#;
+        const LOCKED: &str = r#"{"error_id": "lock.held", "description": "locked"}"#;
+        // the answers in turn (0: the connection breaks); the result: done, refused or not known
+        let cases: [(&str, Vec<Answer>, &str); 9] = [
+            ("answered-again", vec![(0, ""), (200, "{}")], "done"),
+            ("gateway-timeout", vec![(504, "<html>"), (409, RUNNING), (200, "{}")], "done"),
+            ("no-answer", vec![(0, ""), (0, ""), (0, "")], "not known"),
+            ("gateway-only", vec![(502, ""), (504, ""), (502, "")], "not known"),
+            ("still-running", vec![(504, ""), (409, RUNNING), (409, RUNNING)], "not known"),
+            // these answers come before the server looks at the key
+            ("syncing", vec![(0, ""), (503, SYNCING), (503, SYNCING)], "not known"),
+            ("denied", vec![(0, ""), (401, DENIED), (401, DENIED)], "not known"),
+            // the repeat ran and was refused: nothing was written
+            ("refused-again", vec![(0, ""), (409, LOCKED)], "refused"),
+            ("denied-at-once", vec![(401, DENIED)], "refused"),
+        ];
+        for (name, answers, want) in cases {
+            let n = answers.len();
+            let (r, asked) = load_with_orders(name, answers);
+            let orders: Vec<&Request> = asked.iter().filter(|a| a.0 == "POST /v1/orders").collect();
+            assert_eq!(orders.len(), n, "{name}");
+            assert!(
+                !orders[0].3.is_empty() && orders.iter().all(|o| (&o.2, &o.3) == (&orders[0].2, &orders[0].3)),
+                "{name}: same key and body"
+            );
+            let released = asked.iter().any(|a| a.0 == "POST /v1/tickets/release");
+            let got = match &r {
+                Ok(_) => "done",
+                Err(e) if e.contains("may have gone through") => "not known",
+                Err(_) => "refused",
+            };
+            assert_eq!((got, released), (want, want == "refused"), "{name}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn an_order_that_was_never_sent_failed() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", l.local_addr().unwrap());
+        drop(l); // nobody listens there now
+        let api = Api::new(&crate::config::Config { server, ..Default::default() });
+        let e = api.order(&[]).unwrap_err();
+        assert!(!e.uncertain && e.message.starts_with("server not reachable"), "{e:?}");
     }
 
     #[test]

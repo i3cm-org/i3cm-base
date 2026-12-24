@@ -42,12 +42,51 @@ pub struct UploadToken {
 #[derive(Debug)]
 pub struct OrderError {
     pub message: String,
-    /// The server gave no answer: the order may have been written.
+    /// It is not known whether the order was written.
     pub uncertain: bool,
 }
 
 /// How a message begins when no answer came from the server.
 const UNREACHABLE: &str = "server not reachable";
+
+/// A call without a usable answer.
+struct Failure {
+    message: String,
+    /// Status and `error_id` of the answer; none when no answer came.
+    status: Option<u16>,
+    error_id: Option<String>,
+    /// No connection was made, so nothing was sent.
+    unsent: bool,
+}
+
+impl Failure {
+    fn lost(e: reqwest::Error) -> Failure {
+        Failure { unsent: e.is_connect(), message: format!("{UNREACHABLE}: {e}"), status: None, error_id: None }
+    }
+
+    /// Whether an order answered like this may still have been written, or still be running. After
+    /// an earlier attempt `lost` its answer, only a refusal that comes after the server looked up the
+    /// `Idempotency-Key` says anything about that attempt.
+    fn uncertain(&self, lost: bool) -> bool {
+        let id = self.error_id.as_deref();
+        match self.status {
+            None => lost || !self.unsent,
+            Some(_) if id == Some("idempotency.in_progress") => true,
+            // a gateway in between gave up waiting, or the server was stopped
+            Some(s) if id.is_none() && (s >= 500 || s == 408) => true,
+            Some(s) => lost && (s >= 500 || s == 401 || s == 429 || id.is_none()),
+        }
+    }
+}
+
+/// Pauses before an order whose outcome is not known is sent again, and how long this goes on.
+const ORDER_PAUSES: &[std::time::Duration] = if cfg!(test) {
+    &[std::time::Duration::ZERO; 2]
+} else {
+    use std::time::Duration;
+    &[Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(15)]
+};
+const ORDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long one call keeps repeating while the server answers 503 with `Retry-After`.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
@@ -66,6 +105,10 @@ impl Api {
     }
 
     fn send(rb: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, String> {
+        Self::attempt(rb).map_err(|f| f.message)
+    }
+
+    fn attempt(rb: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::Response, Failure> {
         // a tenant still brought to the installed module versions answers 503 with Retry-After:
         // repeated after that time, for at most a minute per call (the file system waits instead
         // of failing with an I/O error right after a deploy)
@@ -73,7 +116,7 @@ impl Api {
         let mut rb = rb;
         let r = loop {
             let again = rb.try_clone();
-            let r = rb.send().map_err(|e| format!("{UNREACHABLE}: {e}"))?;
+            let r = rb.send().map_err(Failure::lost)?;
             let wait = (r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE)
                 .then(|| {
                     r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
@@ -101,7 +144,7 @@ impl Api {
                 s.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")
             );
         }
-        Err(msg)
+        Err(Failure { message: msg, status: Some(status), error_id: v["error_id"].as_str().map(String::from), unsent: false })
     }
 
     pub fn get_json(&self, path: &str, q: &[(&str, &str)]) -> Result<Value, String> {
@@ -148,26 +191,36 @@ impl Api {
         v["ticket"].as_str().map(String::from).ok_or_else(|| "the server answered an upload without a ticket".into())
     }
 
-    /// One order (`POST /v1/orders`) with a fresh `Idempotency-Key`. If the connection fails, it is sent
-    /// once more with the same key, so it never runs twice.
+    /// One order (`POST /v1/orders`) with a fresh `Idempotency-Key`. While its outcome is not known (no
+    /// answer, a gateway error, the first attempt still running) it is sent again with the same key,
+    /// for about a minute, so it never runs twice.
     pub fn order(&self, ops: &[Value]) -> Result<Value, OrderError> {
         let mut b = [0u8; 16];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut b))
             .map_err(|e| OrderError { message: format!("random source unavailable: {e}"), uncertain: false })?;
         let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let send = || {
-            Self::send(self.req(reqwest::Method::POST, "/orders").header("Idempotency-Key", &key).json(&json!({ "ops": ops })))
-                .and_then(|r| r.json().map_err(|e| format!("{UNREACHABLE}: {e}")))
-        };
-        let first: Result<Value, String> = send();
-        let lost = matches!(&first, Err(e) if e.starts_with(UNREACHABLE));
-        let last = if lost { send() } else { first };
-        last.map_err(|e| {
-            // unanswered twice, or the first request still runs
-            let uncertain = lost && (e.starts_with(UNREACHABLE) || e.contains("idempotency.in_progress"));
-            OrderError { message: if uncertain { format!("{e} (the order may have gone through all the same)") } else { e }, uncertain }
-        })
+        let body = json!({ "ops": ops });
+        let mut pauses = ORDER_PAUSES.iter();
+        let mut lost_at: Option<std::time::Instant> = None;
+        loop {
+            let r = Self::attempt(self.req(reqwest::Method::POST, "/orders").header("Idempotency-Key", &key).json(&body));
+            let f = match r.and_then(|r| r.json().map_err(|e| Failure { unsent: false, ..Failure::lost(e) })) {
+                Ok(v) => return Ok(v),
+                Err(f) => f,
+            };
+            if !f.uncertain(lost_at.is_some()) {
+                return Err(OrderError { message: f.message, uncertain: false });
+            }
+            let since = *lost_at.get_or_insert_with(std::time::Instant::now);
+            match pauses.next() {
+                Some(p) if since.elapsed() + *p <= ORDER_BUDGET => std::thread::sleep(*p),
+                _ => {
+                    let message = format!("{} (the order may have gone through all the same)", f.message);
+                    return Err(OrderError { message, uncertain: true });
+                }
+            }
+        }
     }
 
     /// A token for uploads (`POST /v1/upload-tokens`), good for an hour and any number of files.
