@@ -59,9 +59,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
-| deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour, a tenant may set up to 24 hours | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
-| objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
-| open explicit transactions per account (`MAX_OPEN`; per tenant `tx_open_max`) | 16 | | 409 `tx.too_many` |
+| deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour (a tenant's column allows 1 s to 24 hours; not settable through the API yet) | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
+| objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
+| open explicit transactions per account (`MAX_OPEN`; per tenant `tx_open_max`, 1 to 256) | 16 | | 409 `tx.too_many` |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device, invitation, generator or tenant-settings write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | wait of a change to a generator for a run of it in progress (`RUNNING_WAIT_SECS`) | 5 s | a run holds its generator until it commits | 409 `generator.running` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |
@@ -181,10 +181,12 @@ object may go from 81858 to 81861).
 ### Explicit transactions
 
 An order with `"transaction": "<id>"` belongs to an explicit transaction opened with
-`POST /v1/transactions` (way B): what it writes is pending, seen only by the transaction, until
+`POST /v1/transactions`: what it writes is pending, seen only by the transaction, until
 `POST /v1/transactions/{id}/end` makes all of it valid at once (one version per object, under the
-end's `txn`) or `rollback` throws it away. `lock.held`, `value.reserved`, `order.retry` and
-`tenant.busy` refuse only the request; any other error aborts the transaction. Inside a
+end's `txn`) or `rollback` throws it away. Only such orders join a transaction; the single-object
+shortcuts, uploads and FUSE do not. `lock.held`, `value.reserved`, `order.retry` and `tenant.busy`
+refuse only the one order; at `end` they abort the transaction like any other error, and any other
+error of an order aborts it as well. Transaction hooks run once, at the end. Inside a
 transaction `expectVersions` are checked against the valid versions at the end, also for objects
 it does not write. Several orders of one transaction on the same object leave one version (the last
 state). The order in which transactions became valid is their `seq` (given at the end, in commit
@@ -234,7 +236,8 @@ lock id, or an own read lock, does not open an object. A caller who may not read
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded as a transaction of its own with `function`
 `break` and a line in the audit trail naming the lock and its holder). There are no transactions across orders: what
-belongs together goes into one order.
+belongs together goes into one order, or into an [explicit transaction](#explicit-transactions)
+(`"transaction": "<id>"` beside `ops`).
 
 ```json
 {"ops": [
@@ -691,6 +694,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
+| `POST`/`GET /v1/transactions`, `GET`/`DELETE /v1/transactions/{id}`, `POST …/{id}/resume`, `POST …/{id}/locks`, `GET …/{id}/objects`, `POST …/{id}/end`, `POST …/{id}/rollback` | explicit transactions: open, list (`?state=`, `?all=true`), read, abort (administrators), check, lock, the objects written, end (`dry_run`), roll back; see [Explicit transactions](transactions.md) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |

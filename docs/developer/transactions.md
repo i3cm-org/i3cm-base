@@ -1,4 +1,4 @@
-# Explicit transactions (way B)
+# Explicit transactions
 
 Every write runs in a transaction. A direct write (`PATCH`, a file in FUSE) and an order
 (`POST /v1/orders`) are transactions the kernel opens and closes within one request: one database
@@ -11,46 +11,69 @@ Typical callers: unpacking an archive with thousands of files, a series run, a m
 that stops in the middle leaves nothing behind: at the deadline the kernel rolls the work back and
 the work item stays as it was.
 
+## What can join
+
+Only orders join a transaction: `POST /v1/orders` with `"transaction": "<id>"` in the body. Within
+such an order everything it sets off runs in the transaction as well: the hooks of every module
+the operations reach (also hooks of a foreign type attached in it) and the orders and operations
+module code makes from those hooks. Without `transaction` (or with `null`) an order is what it
+always was.
+
+The single-object shortcuts (`PATCH`, `DELETE`, types, `move`, content and text writes), uploads,
+FUSE and module operations called by route (`POST /v1/modules/…/ops/…`) do not join a transaction.
+Module code has no entry of its own through its interface yet.
+
+Only the account that opened the transaction uses it; for module code that is the same module
+acting as the same carrier. For anyone else the transaction does not exist (`tx.not_found`).
+
 ## Routes
 
-| Route | What it does |
-|---|---|
-| `POST /v1/transactions` | Open one: `{"ttl": seconds, "expect": {id: version}}` (both optional). Answer: the transaction (below). |
-| `GET /v1/transactions` | The caller's transactions (module code: those of its carrier and module), `?state=open` narrows them; a tenant administrator (`grant` in the root room) sees all of the tenant with `?all=true`. |
-| `GET /v1/transactions/{id}` | One transaction: state, deadline, objects written, cause of an abort. |
-| `POST /v1/transactions/{id}/resume` | Check that it is still open and the caller's (no change); answers the transaction. |
-| `POST /v1/transactions/{id}/locks` | Lock objects for the transaction: `{"objects": [...], "mode": "read"\|"write"}`; the lock ends with it. |
-| `GET /v1/transactions/{id}/objects` | The objects the transaction wrote, as it sees them (pending state, `null` for one it deleted), with `created`; pages of 200 (`?after=<id>`, answer `next`). Only its owner. |
-| `POST /v1/transactions/{id}/end` | Make it valid: `{"expect": {id: version}, "dry_run": false}` (both optional). Answer: the order result of the end (`txn`, `_written`). With `dry_run` the end runs with its hooks and checks against the pending state and is rolled back: the transaction stays open, a failure only answers. |
-| `POST /v1/transactions/{id}/rollback` | Throw it away (state `rolledBack`). |
-| `DELETE /v1/transactions/{id}` | An administrator aborts someone else's transaction (state `aborted`, cause `broken`). |
+| Route | What it does | Answer |
+|---|---|---|
+| `POST /v1/transactions` | Open one: `{"ttl": seconds, "expect": {id: version}}` (both optional). | the transaction |
+| `GET /v1/transactions` | The caller's transactions (module code: those of its carrier and module); `?state=open` (or another state) narrows them. A tenant administrator (`grant` in the root room) sees all of the tenant with `?all=true` (anyone else: `rights.denied`). | `{"items": [transaction, …]}` |
+| `GET /v1/transactions/{id}` | One transaction (the caller's; any of the tenant for an administrator). | the transaction |
+| `POST /v1/transactions/{id}/resume` | Check that it is still open and the caller's; changes nothing. | the transaction |
+| `POST /v1/transactions/{id}/locks` | Lock objects for the transaction: `{"objects": [...], "mode": "read"\|"write"}`, as `POST /v1/locks`. | `{"lock", "mode", "objects", "expires"}` |
+| `GET /v1/transactions/{id}/objects` | The objects the transaction wrote, as it sees them. Pages of 200: `?after=<id>`, the answer names `next`. Only its owner. | `{"items": [{"id", "created", "readable", "object"}], "next"}` |
+| `POST /v1/transactions/{id}/end` | Make it valid: `{"expect": {id: version}, "dry_run": false}` (both optional). | the order result of the end (`txn`, `dry_run`, `created`, `_written`, …) |
+| `POST /v1/transactions/{id}/rollback` | Throw it away (state `rolledBack`). | the transaction |
+| `DELETE /v1/transactions/{id}` | An administrator aborts someone else's transaction (state `aborted`, cause `broken`); anyone else: `rights.denied`. | the transaction |
 
-An order joins a transaction with `"transaction": "<id>"` in its body. Without it (or with
-`null`), an order is what it always was (way A). Only the account that opened the transaction
-uses it; for module code that is the same module acting as the same carrier.
+In `objects`, `created` tells an object the transaction created; `object` is the object as
+`GET /v1/objects/{id}` shows it in the pending state, `null` for one the transaction deleted;
+`readable: false` (without `object`) marks one the caller may not read.
 
 The transaction as answered:
 
 ```json
-{"id": "…", "state": "open", "owner": "…", "deadline": "2026-12-24T10:00:00Z",
+{"id": "…", "state": "open", "owner": "…", "module": "…", "deadline": "2026-12-24T10:00:00Z",
  "objects": 12, "created": "…", "ended": null, "cause": null, "txn": null, "seq": null}
 ```
 
-`state` is one of `open`, `ending`, `committed`, `rolledBack`, `aborted`. `ending`: the end runs
-(it takes no further requests and keeps its locks); it leads only to `committed` or `aborted`. `txn` is the transaction number
-of the end (versions written by it carry it). `cause` of an aborted one: `expired`, `rejected`
-(with the error in `error`), `broken`. `seq`: the place of the end in the tenant's order of
-commits (below), set when it is `committed`.
+- `owner`: the account that opened it; `module`: the module whose code opened it (absent for a
+  person or client).
+- `objects`: how many objects it has written so far.
+- `state`: `open`, `ending`, `committed`, `rolledBack` or `aborted`. While the end runs the state
+  is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
+  only to `committed` or `aborted`. A caller that lost the answer of `end` reads the transaction
+  until it is one of them.
+- `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
+  `description`, `params`) or `broken`.
+- `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
+  tenant's order of commits (below). Both are set once it is `committed`.
+
+Ended transactions stay readable for 7 days.
 
 ### Order of ends
 
 A long transaction may become valid after one begun later. The number that follows the order in
 which transactions became valid is `seq`: every committed writing order and every end takes the
 next `seq` of its tenant right before its commit (gap-free, strictly growing, in commit order).
-The requests of a transaction take none; only its end does. A reader that follows the changes in
-order (backup, a git export) takes `seq`: `GET /v1/transactions/{id}` answers it, the backup lists
-the rows under it. `txn` (the version of the objects) comes from the begin of the end's request
-and is not in commit order across transactions; it orders the versions of one object only.
+The orders of a transaction take none; only its end does. A reader that follows the changes in
+order (backup, an export) takes `seq`: `GET /v1/transactions/{id}` answers it, the backup lists the
+rows under it. `txn` (the version of the objects) is taken when the end's request begins and is
+not in commit order across transactions; it orders the versions of one object only.
 
 ### Several writes of one object
 
@@ -59,55 +82,103 @@ state after the last of them, under the end's `txn`. The states in between are n
 never readable; `GET /v1/objects/{id}/versions` lists the transaction once. A transaction is one
 step.
 
+### Expected versions
+
+Expected versions given at `begin`, with an order of the transaction (`expectVersions`) and at
+`end` are collected and checked at the end against the valid versions, also for objects the
+transaction does not write. For each object the first expected version given counts; a later one
+for the same object does not replace it.
+
 ### Dry runs
 
 An order with `dry_run` in an open transaction runs against its pending state (it sees what the
 transaction wrote) and changes nothing: neither the transaction nor its objects, counters or
 locks. A failing dry run only answers; it does not abort the transaction. `end` with `dry_run`
-runs steps 0 to 4 below with all hooks (filter, placement, transaction hooks once there are any)
-and the kernel's checks, then rolls back: the transaction stays open.
+runs the end below with all its hooks and checks, then rolls back: the transaction stays open,
+and a failure only answers.
 
-## Answers to the module builders
+## Hooks
 
-- **Other modules in a transaction (K-a).** Everything a request of the transaction does runs in
-  it: the operations of the order, the hooks of every module they trigger (also hooks of foreign
-  types attached in it), and operations of other modules the module code calls within the request.
-  What they write is pending as well. For module code the entry through WIT
-  (`conn.beginTransaction`, `tx`) is still open; until then an order with `transaction` is the way.
-- **Who holds the locks (K-b).** The transaction owns them: a lock with the id `tx_<id>`, holder
-  the owner (for module code its carrier), until the deadline. A request of the transaction writes
-  past this lock whoever presents the other locks: a drone's lock on the work item, presented with
-  the request, and the transaction's lock do not collide. Writing **outside** the transaction an
-  object it has written is refused (`lock.held`), also for its owner: the pending version would
-  otherwise sit beside a newer valid one. Data that must be written outside (progress, portion
-  markers) belong on an object the transaction does not write, or are written in it. An object
-  the transaction has not written yet stays writable outside until it does.
-- **A broken lock (K-c).** Breaking the lock of a transaction (`DELETE /v1/locks/tx_<id>?break=true`
-  with `grant`), or releasing it, aborts the transaction (`cause` `broken`). Refreshing it is
-  refused: the deadline is not moved.
-- **Lost answers and orphans (K-d).** `GET /v1/transactions/{id}/objects` shows what the
-  transaction wrote as it sees it, so a repeated step can tell its work is there.
-  `GET /v1/transactions?state=open` names the caller's open transactions (for module code those of
-  its carrier and module), so an orphan is found and rolled back; otherwise the deadline ends it.
-- **Limits and long ends (K-i).** See [Limits](#limits). While the end runs the state is `ending`;
-  a caller that lost the answer reads `GET /v1/transactions/{id}` until it is `committed` or
-  `aborted` (a step answers `more: true` meanwhile).
-- **The id as a value (contract question 4).** The id of an open transaction may be written as an
-  attribute value of any object outside the transaction (for example on the work item): the kernel
-  never resolves such values. Only an object the transaction itself has written is refused
-  outside it (above).
+- Hooks of the phases `before` and `after` run within each order of the transaction, as in any
+  order, and see its pending state.
+- Filter hooks and filter events wait for the end: a drone must not find work in a state that is
+  still pending.
+- The deprecated phase `commit` runs at the end of each order of the transaction, as for an
+  order of its own.
+- **Transaction hooks** (phase `transaction`) run once, at the end of the transaction, on its end
+  state: per type, with every object the orders of the transaction changed and the kinds of
+  change of all of them together (an object created in one order and changed in a later one has
+  `create` and `update`). A transaction hook that refuses aborts the transaction.
+
+## Locks
+
+Writing an existing object takes the transaction's write lock on it. Nobody else writes it until
+the transaction ends (`lock.held`). New objects need no lock: nobody else sees them.
+`POST /v1/transactions/{id}/locks` locks what the transaction only reads (or writes later); asking
+for `write` on an object it holds for `read` raises the lock, a write lock stays one, and the
+answer names the mode held. All of its locks end with it; locks the caller held before stay.
+
+The lock is one lease with the id `tx_` followed by the transaction's id as 32 hex digits without
+hyphens (`tx_6f1c…`), holder the owner (for module code its carrier), expiring at the deadline.
+`GET /v1/locks` lists it, and `POST /v1/transactions/{id}/locks` answers it as `lock`. It works
+only through the transaction:
+
+- An order of the transaction writes past it, whichever other locks it presents: a drone's lock on
+  its work item and the transaction's lock do not collide.
+- An order that presents it without `transaction` is refused (`tx.lock_needs_transaction`).
+- Writing **outside** the transaction an object it has written is refused (`lock.held`), also for
+  its owner: the pending version would otherwise sit beside a newer valid one.
+- Refreshing it is refused (`tx.unsupported`): the deadline does not move.
+- Releasing it, or breaking it (`DELETE /v1/locks/tx_…?break=true` with `grant`), aborts the
+  transaction (`cause` `broken`).
+
+A lock of the transaction on a whole: whoever writes a part of the whole writes the whole, so a long
+transaction on a busy whole blocks it for everyone. Lock what you will write right after opening.
+
+## Questions and answers
+
+- **Can work outside the transaction be written while it runs (progress, portion markers)?** Yes,
+  on objects the transaction has not written: put such data on an object of its own, or write it
+  in the transaction. An object the transaction has not written stays writable outside until it
+  does.
+- **How does a caller find out whether a step it repeats is already done?**
+  `GET /v1/transactions/{id}/objects` shows what the transaction wrote as it sees it.
+- **How are orphans found?** `GET /v1/transactions?state=open` names the caller's open
+  transactions (for module code those of its carrier and module), so an orphan is found and rolled
+  back; otherwise its deadline ends it.
+- **May the id of a transaction be stored as a value?** Yes: the id of an open transaction may be
+  written as an attribute value of any object outside the transaction (for example on a work
+  item). The kernel never resolves such values.
 
 ## Failures
 
-- **Temporary conflicts refuse only the request:** `lock.held` (another holds a lock on an object
+- **Temporary conflicts refuse only the order:** `lock.held` (another holds a lock on an object
   the order writes), `value.reserved` (another open transaction wrote the same unique value),
-  `order.retry` and `tenant.busy`. Nothing of the request stays; the transaction stays open and
-  the caller tries again or rolls back. The kernel does not wait and does not move the deadline.
-- **Any other error aborts the whole transaction**: rights, hooks, integrity, uniqueness against a
-  valid value, the limits below, and errors of `end`. The state becomes `aborted` with the error
-  as cause, all pending versions go, all its locks end.
-- An order naming a transaction that is not open fails with `tx.not_open` (with its state);
-  past its deadline with `tx.expired` (and the transaction is aborted).
+  `order.retry` and `tenant.busy`, as well as faults of the database or the connection. Nothing of
+  the order stays; the transaction stays open and the caller tries again or rolls back. The kernel
+  does not wait and does not move the deadline. At `end` these errors abort the transaction like
+  any other.
+- **Any other error of an order of the transaction aborts it**: rights, hooks, integrity,
+  uniqueness against a valid value, the limits below, and every error of `end`. The state becomes
+  `aborted` with the error as cause, all pending versions go, all its locks end.
+- An error found before the order reached the transaction as its owner (a malformed order, an
+  unknown or foreign transaction) answers and leaves the transaction alone.
+
+| Error | Status | When | Params | Aborts |
+|---|---|---|---|---|
+| `tx.not_found` | 404 | no such transaction, or not the caller's | | no |
+| `tx.bad_id` | 400 | `transaction` is not an id | | no |
+| `tx.not_open` | 409 | the transaction is not open (any more) | `state` | no |
+| `tx.expired` | 409 | an order or `end` after the deadline | | yes (`expired`) |
+| `tx.bad_ttl` | 400 | `ttl` out of range at `begin` | `min`, `max` | – |
+| `tx.too_many` | 409 | the account has too many open transactions at `begin` | `max` | – |
+| `tx.too_large` | 409 | the transaction wrote more objects than allowed | `max`, `objects` | yes |
+| `tx.unsupported` | 400 | a change that cannot be made in a transaction (below), or refreshing its lock | `detail` | yes (refresh: no) |
+| `tx.lock_needs_transaction` | 400 | an order presents the transaction's lock without `transaction` | `lock` | no |
+| `value.reserved` | 409 | another open transaction holds the unique value | `attribute`, `until` | no (at `end`: yes) |
+| `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
+| `version.changed` | 409 | an expected version differs at the end | as for orders | yes |
+| `rights.denied` | 404 | `?all=true` or `DELETE` without `grant` in the root room | `art` | no |
 
 ## Data model
 
@@ -118,10 +189,12 @@ and the kernel's checks, then rolls back: the transaction stays open.
 - Table `tx_object`: per transaction the objects it wrote, with what the end needs: the kinds of
   change rows, flags (created, changed, link end, type attached or detached, search index,
   freeze), and the version the object had before the transaction.
+- Table `tx_call`: the numbers of the orders of a transaction and what each changed for the
+  transaction hooks. At the end the audit lines of these orders move to the end's number.
 - Columns `pending_tx` and `closing_tx` (uuid, NULL by default) on every versioned table: the
   type tables `t_*`, the reference tables `r_*`, `object_state`, `object_type`, `object_room`,
-  `content`, `text_part`. An empty mark means "as always" (way A); no data is rewritten.
-  - A **pending version** carries `pending_tx = T`. Between requests it is parked with
+  `content`, `text_part`. Without a mark a row is what it always was; no data is rewritten.
+  - A **pending version** carries `pending_tx = T`. Between orders it is parked with
     `valid_to = valid_from`: an empty span of validity.
   - A valid version the transaction ends carries `closing_tx = T` and stays open (`valid_to`
     NULL) for everyone else until the end.
@@ -133,18 +206,21 @@ with `valid_from <= v AND (valid_to IS NULL OR valid_to > v)`. A parked pending 
 neither, and a version the transaction ends is still current. So reads, lists, searches, views,
 FUSE, the history, the backup and the drones' conditions see the last valid state without a
 change at each of them. The only reads that list rows regardless of their validity (the history
-of an object) leave out rows with `pending_tx`.
+of an object) leave out rows with `pending_tx`. An object the transaction created has its row in
+`object` from its first order on, without any state, type or placement anyone else can read: for
+everyone else it does not exist (`object.not_found`, as for an id that was never used).
 
-Inside a request of the transaction, the kernel first **applies** it within the request's database
-transaction: pending versions become current, versions it ends are closed. The request then runs
-as any order and sees its own work. At the end of the request the kernel **parks** it again:
+Inside an order of the transaction, the kernel first **applies** it within the order's database
+transaction: pending versions become current from the order's own number on, versions it ends
+are closed at that number. The order then runs as any order and sees its own work. At the end of
+the order the kernel **parks** it again:
 
-1. pending versions closed in the request (written over within the transaction) are deleted;
+1. pending versions closed in the order (written over within the transaction) are deleted;
 2. pending versions still current get `valid_to = valid_from` again;
-3. versions the request closed get `closing_tx = T` and are reopened.
+3. versions the order closed get `closing_tx = T` and are reopened.
 
 The database commits only the parked state, so no other session ever sees the applied state. Rows
-written in the request get `pending_tx` from a row trigger (`i3cm_tx_row`, active only while the
+written in the order get `pending_tx` from a row trigger (`i3cm_tx_row`, active only while the
 setting `i3cm.tx` names a transaction); the same trigger marks closed versions with `closing_tx`
 and refuses what cannot be parked (deleting or changing a valid version in place:
 `tx.unsupported`). Derived tables without versions (`room_anc`, `room_grant`, `person_room`,
@@ -152,44 +228,33 @@ and refuses what cannot be parked (deleting or changing a valid version in place
 (`tx.unsupported`): creating or moving rooms, assignments, memberships, tokens and hiding are not
 possible in a transaction yet.
 
-The rest of what a request writes beside versions is held back as well:
+The rest of what an order writes beside versions is held back as well:
 
-- change rows (`object_change`) of the request go into `tx_object` and are written at the end;
+- change rows (`object_change`) of the order go into `tx_object` and are written at the end;
 - `object.last_txn` gets back the version before the transaction;
 - the full-text index is not touched (the end indexes the end state);
-- filter hooks and filter events wait for the end (a drone must not find work it cannot read);
-- the request's transaction number gets no `seq`: nothing of it is in the backup.
-
-## Locks
-
-Writing an existing object takes the transaction's write lock on it (a lease with the id of the
-transaction, until its deadline). Nobody else writes it until the transaction ends (`lock.held`).
-New objects need no lock: nobody else sees them. `POST /v1/transactions/{id}/locks` locks what the
-transaction only reads (or writes later). All of its locks end with it; locks the caller held
-before stay.
-
-A lock of the transaction on a whole: whoever writes a part of the whole writes the whole, so a long
-transaction on a busy whole blocks it for everyone. Lock what you will write right after opening.
+- filter hooks and filter events wait for the end;
+- the order's number gets no `seq`: nothing of it is in the backup.
 
 ## Unique values
 
 A pending value counts as taken at once: a write of the same `@unique` value by anyone else (an
 order or another transaction) is refused with `value.reserved` (with the deadline of the holding
-transaction). If the transaction rolls back, the value is free again. A pending value that meets an
-already valid one fails as before (`value.not_unique`) and aborts the transaction. `@uniqueIn` is
-checked at the end only (see "Open").
+transaction). Writes of one value run one after the other, so two transactions cannot both take
+it. If the transaction rolls back, the value is free again. A pending value that meets an already
+valid one fails as before (`value.not_unique`) and aborts the transaction. `@uniqueIn` is checked
+at the end only (see "Open").
 
 ## End
 
 `end` is a request of its own, in this order:
 
-0. the expected versions (from `begin`, the orders and `end`) are compared with the valid versions:
-   an object the transaction did not write is checked as well (`version.changed`);
-1. the transaction is applied; filter hooks and placement rules run on the end state (the filter
+1. the expected versions are compared with the valid versions (`version.changed`);
+2. the transaction is applied; filter hooks and placement rules run on the end state (the filter
    transitions against the state before the transaction);
-2. marked objects are frozen;
-3. **transaction hooks** run (`run_transaction_hooks`, the place the hook phase `transaction`
-   takes);
+3. the hooks of the phase `commit` for what the end itself changed; then the objects the
+   transaction marked are frozen, and the **transaction hooks** run once over all orders of the
+   transaction, on the end state with those objects frozen;
 4. the kernel's checks of the end state (integrity, `@requires`, cardinalities, `@uniqueIn`);
 5. switching to valid: in one database transaction all pending versions get `valid_from` and all
    ended versions `valid_to` = the number of the end, the marks go, change rows, `created_txn` and
@@ -197,35 +262,39 @@ checked at the end only (see "Open").
    state becomes `committed`, and the end gets its `seq` as the last step. The backup lists all of
    it under that `seq`; nothing is rewritten later.
 
-Any failure in 0 to 4 aborts the transaction (not in a dry run, see above).
+Any failure in 1 to 4 aborts the transaction (in a dry run it only answers).
 
 ## Deadlines and rollback
 
 The deadline is set at `begin` (`ttl`, default 15 minutes, at most the tenant's limit). The kernel
-does not extend it. A request after the deadline aborts the transaction; a sweep (every minute)
-aborts the expired ones. Rollback and abort delete the pending versions, clear `closing_tx`,
-delete the objects the transaction created and end its locks, in one database transaction.
-Uploaded contents stay in the blob store until the cleanup finds them without a reference.
-Finished transactions are kept for 7 days for `GET`.
+does not extend it. An order after the deadline aborts the transaction (`tx.expired`); a sweep
+that runs every minute aborts the others, so a transaction past its deadline may stay `open` (or
+`ending`) for up to a minute and keep its locks and reserved values that long. A transaction
+whose end is still running is left to the next round.
+
+Rollback and abort delete the pending versions, clear `closing_tx`, remove the objects the
+transaction created with everything keyed on them (as a purge does) and end its locks, in one
+database transaction. Uploaded contents stay in the blob store until the cleanup finds them
+without a reference.
 
 ## Limits
 
-Per tenant (columns of `tenant`, NULL: the default):
+Per tenant, kept in columns of `tenant` (NULL: the default). They cannot be set through the API
+yet.
 
-| Limit | Default | Error |
-|---|---|---|
-| deadline (`tx_ttl_max`, seconds) | `ttl` 15 minutes if not given; at most 1 hour, a tenant may set up to 24 hours | `tx.bad_ttl` |
-| objects written per transaction (`tx_objects_max`) | 100 000 | `tx.too_large` (aborts) |
-| open transactions per account (`tx_open_max`) | 16 | `tx.too_many` |
+| Limit | Default | Bounds | Error |
+|---|---|---|---|
+| deadline (`tx_ttl_max`, seconds) | `ttl` 15 minutes if not given, at most 1 hour | 1 s to 24 hours | `tx.bad_ttl` |
+| objects written per transaction (`tx_objects_max`) | 100 000 | 1 to 1 000 000 | `tx.too_large` (aborts) |
+| open transactions per account (`tx_open_max`) | 16 | 1 to 256 | `tx.too_many` |
 
 ## Open
 
-- Module code (`conn.beginTransaction`, `tx.keepOpen`) through WIT.
+- An entry for module code through its interface (open, keep open, end a transaction).
 - `@uniqueIn` and configuration indexes reserve pending values only at the end.
 - Rooms, assignments, memberships, tokens, hiding inside a transaction (`tx.unsupported`).
-- The end runs within its request: the state `ending` is visible to other requests while it
-  runs, but the request answers only when it is done (no polling answer yet).
-- Writes per request are tracked over all versioned tables (one statement per table and step);
-  to be measured with many types.
-- `commit` hooks run per request of the transaction (as for an order); the phase `transaction`
-  takes over at the end.
+- The end runs within its request: the state `ending` is visible to others while it runs, but the
+  request answers only when it is done.
+- Settings of the limits through the API.
+- Orders are tracked over all versioned tables (one statement per table and step); to be measured
+  with many types.

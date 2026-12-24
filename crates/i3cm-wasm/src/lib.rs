@@ -930,7 +930,12 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         }
         // placement rules and assurances: after the hooks, before the transaction hooks
         settle_rules(&shared, ctx).await.map_err(first)?;
-        transaction::transaction_phase(inner, &shared, ctx).await.map_err(first)?;
+        // a request of a long transaction: its transaction hooks run once, at its end
+        if ctx.order.transaction.is_some() && !ctx.order.tx_end {
+            transaction::step_phase(inner, &shared, ctx).await.map_err(first)?;
+        } else {
+            transaction::transaction_phase(inner, &shared, ctx).await.map_err(first)?;
+        }
         // a hook that went on after a failed order or call does not get half of it committed
         match shared.failure() {
             Some(e) => Err(e),
@@ -973,8 +978,8 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
             return Err(e);
         }
         settle_rules(&shared, ctx).await.map_err(first)?;
-        // the hook phase `transaction` runs here (once per type, on the end state)
-        run_commit_hooks(inner, &shared, ctx).await.map_err(first)?;
+        // the transaction hooks: once per type, on the end state, over all its requests
+        transaction::end_phase(inner, &shared, ctx).await.map_err(first)?;
         match shared.failure() {
             Some(e) => Err(e),
             None => Ok(()),

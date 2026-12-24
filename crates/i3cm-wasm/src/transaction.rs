@@ -304,6 +304,69 @@ async fn carrier_ctx(rt: &Inner, shared: &Shared, ctx: &Ctx, module: &str) -> IR
     Ok(c)
 }
 
+/// The changes as a request of a long transaction keeps them until its end (`tx_call.changes`).
+pub(crate) fn changes_json(c: &Changes) -> Value {
+    Value::Object(
+        c.iter()
+            .map(|(id, x)| {
+                (
+                    id.to_string(),
+                    json!({"types": x.types, "kinds": x.kinds, "deleted": x.deleted, "attached": x.attached, "detached": x.detached, "by": x.by}),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Add the changes a request kept (`changes_json`) to `into`: a later request adds to the sets
+/// and decides `deleted`.
+fn merge_changes(into: &mut Changes, v: &Value) {
+    let strs = |x: &Value| -> Vec<String> { x.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect() };
+    for (id, x) in v.as_object().into_iter().flatten() {
+        let Ok(id) = Uuid::parse_str(id) else { continue };
+        let e = into.entry(id).or_default();
+        e.types.extend(strs(&x["types"]));
+        e.kinds.extend(
+            strs(&x["kinds"]).iter().filter_map(|k| i3cm_core::catalog::TRANSACTION_KINDS.iter().find(|s| **s == k.as_str()).copied()),
+        );
+        e.attached.extend(strs(&x["attached"]));
+        e.detached.extend(strs(&x["detached"]));
+        e.by.extend(strs(&x["by"]).iter().filter_map(|s| Uuid::parse_str(s).ok()));
+        e.deleted = x["deleted"].as_bool().unwrap_or(e.deleted);
+    }
+}
+
+/// A request of a long transaction (not its end): the hooks of the deprecated phase `commit` run
+/// per request as for an order; the transaction hooks wait for the end, so the request keeps
+/// what it changed with its pending work.
+pub(crate) async fn step_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
+    super::run_commit_hooks(rt, shared, ctx).await?;
+    let changes = changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut g = shared.session.lock().await;
+    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    s.set_tx_changes(changes);
+    Ok(())
+}
+
+/// The end of a long transaction: what its requests changed, with what the end itself changed
+/// (filter hooks, placement rules), goes to the transaction hooks once, as for an order.
+pub(crate) async fn end_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
+    let kept = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.tx_kept_changes().await?
+    };
+    {
+        let mut g = shared.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::mem::take(&mut *g);
+        for v in &kept {
+            merge_changes(&mut g, v);
+        }
+        merge_changes(&mut g, &changes_json(&now));
+    }
+    transaction_phase(rt, shared, ctx).await
+}
+
 /// The end of a transaction for its hooks: the hooks of the deprecated phase `commit` (once per
 /// hook and object), then the transaction hooks on the end state, with what the transaction
 /// freezes frozen already. Both only read; any of them may refuse the transaction (the caller

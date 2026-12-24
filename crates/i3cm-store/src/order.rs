@@ -1112,7 +1112,9 @@ impl Exec<'_> {
                     .with("id", id.to_string())
                     .hint("repeat the order (with the same Idempotency-Key)"));
             }
+            // in an explicit transaction the expected versions are checked at its end
             if let Some(&expected) = self.ctx.order.expect.get(&id)
+                && self.ctx.order.transaction.is_none()
                 && expected != version
             {
                 changed.push((id, expected, version));

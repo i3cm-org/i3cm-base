@@ -302,7 +302,15 @@ pub(crate) async fn objects_of<C: GenericClient>(c: &C, t: &TxCall) -> Result<Ve
 /// End of a request of `t` (before COMMIT): park the pending work again and keep what the end
 /// needs. The request's change rows, its versions of `last_txn` and its search index wait for the
 /// end; the existing objects it wrote get the transaction's lock.
-pub(crate) async fn park(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t: &TxCall, txn: i64, sets: &TxSets) -> Result<()> {
+pub(crate) async fn park(
+    store: &Store,
+    c: &tokio_postgres::Client,
+    ctx: &Ctx,
+    t: &TxCall,
+    txn: i64,
+    sets: &TxSets,
+    changes: Option<&Value>,
+) -> Result<()> {
     let tenant = t.tenant;
     shift(store, c, t, "park", txn).await?;
     // what the request did, per object
@@ -360,9 +368,12 @@ pub(crate) async fn park(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t
     )
     .await
     .map_err(db)?;
-    c.execute("INSERT INTO tx_call (tenant_id, tx, txn) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&tenant, &t.id, &txn])
-        .await
-        .map_err(db)?;
+    c.execute(
+        "INSERT INTO tx_call (tenant_id, tx, txn, changes) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        &[&tenant, &t.id, &txn, &changes],
+    )
+    .await
+    .map_err(db)?;
     let n: i64 = c
         .query_one(
             "UPDATE tx SET objects = (SELECT count(*) FROM tx_object WHERE tenant_id=$1 AND tx=$2) WHERE tenant_id=$1 AND id=$2 RETURNING objects",
@@ -440,12 +451,22 @@ pub(crate) async fn discard(store: &Store, tenant: Uuid, t: Uuid, state: &str, c
 
 /// [`discard`]; with `skip` a transaction whose row another request holds (a long end) is left
 /// for a later round instead of waited for.
-async fn discard_in(store: &Store, tenant: Uuid, t: Uuid, state: &str, cause: Option<&str>, error: Option<Value>, skip: bool) -> Result<bool> {
+async fn discard_in(
+    store: &Store,
+    tenant: Uuid,
+    t: Uuid,
+    state: &str,
+    cause: Option<&str>,
+    error: Option<Value>,
+    skip: bool,
+) -> Result<bool> {
     let c = store.client().await?;
     c.batch_execute("BEGIN").await.map_err(db)?;
     let res = async {
         let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
-        let Some(r) = c.query_opt(&format!("SELECT state FROM tx WHERE tenant_id=$1 AND id=$2 {lock}"), &[&tenant, &t]).await.map_err(db)? else {
+        let Some(r) =
+            c.query_opt(&format!("SELECT state FROM tx WHERE tenant_id=$1 AND id=$2 {lock}"), &[&tenant, &t]).await.map_err(db)?
+        else {
             return Ok(false);
         };
         let now: String = r.get(0);
@@ -463,13 +484,17 @@ async fn discard_in(store: &Store, tenant: Uuid, t: Uuid, state: &str, cause: Op
             .map(|r| r.get(0))
             .collect();
         if !created.is_empty() {
+            // uploads of a created object as an account cannot exist yet: it was never valid
             crate::purge::purge_rows(&**c, tenant, &created).await?;
         }
         c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t)]).await.map_err(db)?;
         c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t]).await.map_err(db)?;
-        c.execute("UPDATE tx SET state=$3, cause=$4, error=$5, ended_at=now() WHERE tenant_id=$1 AND id=$2", &[&tenant, &t, &state, &cause, &error])
-            .await
-            .map_err(db)?;
+        c.execute(
+            "UPDATE tx SET state=$3, cause=$4, error=$5, ended_at=now() WHERE tenant_id=$1 AND id=$2",
+            &[&tenant, &t, &state, &cause, &error],
+        )
+        .await
+        .map_err(db)?;
         Ok(true)
     }
     .await;
@@ -683,7 +708,9 @@ impl Store {
     /// decision, or will write later); the lock ends with it.
     pub async fn lock_for_transaction(&self, ctx: &Ctx, id: Uuid, req: &crate::leases::LockRequest) -> Result<crate::leases::LockGrant> {
         self.owned_open(ctx, id).await?;
-        let mut g = self.lock_objects(ctx, req).await?;
+        let mut tc = ctx.clone();
+        tc.order.transaction = Some(id);
+        let mut g = self.lock_objects(&tc, req).await?;
         let Some(lk) = g.lock.clone() else { return Ok(g) };
         let c = self.client().await?;
         c.batch_execute("BEGIN").await.map_err(db)?;

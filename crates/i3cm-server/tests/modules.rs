@@ -8288,3 +8288,43 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         assert_eq!(code, 200, "{v}");
     });
 }
+
+/// Transaction hooks of a long transaction run once, at its end, over what all its requests
+/// changed: a request that would be refused as an order of its own goes through, the end gets the
+/// object once with the kinds of all requests and may refuse the transaction (it is aborted).
+#[test]
+fn transaction_hooks_run_once_at_the_end_of_a_long_transaction() {
+    rt().block_on(async {
+        let cat = catalog_variant("txhooks-long", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "update", "id": n, "types": {"example:Note": {"title": "late txreport"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "the hook waits for the end: {v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let changed = v["params"]["changed"].as_array().unwrap();
+        assert_eq!(changed.len(), 1, "{v}");
+        assert_eq!((changed[0]["id"].as_str(), &changed[0]["kinds"]), (Some(n.as_str()), &json!(["create", "update"])), "{v}");
+        let (_, st) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("rejected")), "{st}");
+    });
+}

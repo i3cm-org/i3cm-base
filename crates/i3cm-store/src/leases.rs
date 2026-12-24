@@ -200,9 +200,10 @@ impl Store {
     ) -> Result<Option<tokio_postgres::Row>> {
         let sql = format!(
             "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() \
-             AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') LIMIT 1"
+             AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') AND id <> $4 LIMIT 1"
         );
-        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode]).await.map_err(db)
+        // the lock of the caller's own transaction (when it locks for it) is no one else's
+        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode, &ctx.order.tx_lease()]).await.map_err(db)
     }
 
     /// Take a lock on objects (all or none) or on objects a named filter finds.

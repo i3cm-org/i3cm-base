@@ -571,7 +571,8 @@ async fn review_round_one() {
     assert!(w.post_value("/orders", &other).await.is_err());
     assert_eq!(state(&u, t).await["state"], "open");
     // a later expected version does not replace the first one
-    let later = json!({"ops": [update(x, json!({"title": "x1"}))], "transaction": t.to_string(), "expectVersions": {x.to_string(): vx + 1000}});
+    let later =
+        json!({"ops": [update(x, json!({"title": "x1"}))], "transaction": t.to_string(), "expectVersions": {x.to_string(): vx + 1000}});
     u.post_value("/orders", &later).await.unwrap();
     let objs = u.get_q_value(&format!("/transactions/{t}/objects"), &[]).await.unwrap();
     assert!(objs["items"].as_array().unwrap().iter().all(|i| i["readable"] == true), "{objs}");
@@ -580,7 +581,7 @@ async fn review_round_one() {
     // at-version reads: before the end the old state, at the end the new one
     let at = |v: i64| {
         let a = e.admin.clone();
-        async move { serde_json::to_value(a.get_object(x, Some(v)).await.unwrap()).unwrap()["types"].to_string() }
+        async move { a.get_q_value(&format!("/objects/{x}"), &[("at", v.to_string().as_str())]).await.unwrap()["types"].to_string() }
     };
     assert!(at(c - 1).await.contains("\"x\""), "{}", at(c - 1).await);
     assert!(at(c).await.contains("x1"), "{}", at(c).await);

@@ -424,6 +424,8 @@ CREATE INDEX IF NOT EXISTS tx_owner ON tx (tenant_id, owner, state);
 CREATE TABLE IF NOT EXISTS tx_object (tenant_id uuid NOT NULL, tx uuid NOT NULL, object_id uuid NOT NULL, flags int NOT NULL DEFAULT 0, kinds smallint[] NOT NULL DEFAULT '{}', before bigint, before_set boolean NOT NULL DEFAULT false, PRIMARY KEY (tenant_id, tx, object_id));
 -- the requests of a transaction (their transaction numbers; their audit lines move to the end)
 CREATE TABLE IF NOT EXISTS tx_call (tenant_id uuid NOT NULL, tx uuid NOT NULL, txn bigint NOT NULL, PRIMARY KEY (tenant_id, tx, txn));
+-- what a request changed, for the transaction hooks at the end
+ALTER TABLE tx_call ADD COLUMN IF NOT EXISTS changes jsonb;
 -- limits of explicit transactions per tenant (NULL: the server's default)
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS tx_ttl_max integer;
 ALTER TABLE tenant ADD COLUMN IF NOT EXISTS tx_objects_max bigint;

@@ -131,6 +131,9 @@ pub struct Session {
     guards: u32,
     /// The explicit transaction this request belongs to (way B), see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
+    /// What a request of an explicit transaction changed, as the transaction hooks of its end
+    /// need it (kept in `tx_call.changes`).
+    tx_changes: Option<serde_json::Value>,
 }
 
 /// What an operation that may be left out at a frozen object needs to be undone: the state of
@@ -268,6 +271,7 @@ impl Store {
             frozen_skipped: BTreeMap::new(),
             guards: 0,
             tx: None,
+            tx_changes: None,
         };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
@@ -287,9 +291,12 @@ impl Store {
         s.txn = txn;
         // the lock of a transaction is only usable through the transaction
         if let Some(l) = ctx.order.locks.iter().find(|l| crate::transactions::of_lease(l).is_some() && **l != ctx.order.tx_lease()) {
-            return Err(i3cm_core::BaseError::invalid("tx.lock_needs_transaction", "the lock of a transaction is used by joining the transaction")
-                .with("lock", l.clone())
-                .hint("send the order with \"transaction\": \"<id>\" instead of presenting its lock"));
+            return Err(i3cm_core::BaseError::invalid(
+                "tx.lock_needs_transaction",
+                "the lock of a transaction is used by joining the transaction",
+            )
+            .with("lock", l.clone())
+            .hint("send the order with \"transaction\": \"<id>\" instead of presenting its lock"));
         }
         // a request of an explicit transaction: its pending work becomes visible to it (the end
         // applies it later, after it has read the state before the transaction)
@@ -334,6 +341,24 @@ impl Session {
             st.rules_dirty = true;
         }
         Ok(())
+    }
+
+    /// Keep what this request changed for the transaction hooks at the end of its transaction.
+    pub fn set_tx_changes(&mut self, v: serde_json::Value) {
+        self.tx_changes = Some(v);
+    }
+
+    /// What the earlier requests of the transaction kept for its transaction hooks, in order.
+    pub async fn tx_kept_changes(&self) -> Result<Vec<serde_json::Value>> {
+        let Some(t) = &self.tx else { return Ok(vec![]) };
+        Ok(self
+            .client()
+            .query("SELECT changes FROM tx_call WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL ORDER BY txn", &[&t.tenant, &t.id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
     }
 
     /// What this request wrote, as the end of its transaction needs it.
@@ -932,7 +957,9 @@ impl Session {
                     Err(e) => Err(e),
                 };
                 let indexed = match (indexed, &tx) {
-                    (Ok(()), Some(t)) if tx_step => crate::transactions::park(store, &client, ctx, t, self.txn, &tx_sets).await,
+                    (Ok(()), Some(t)) if tx_step => {
+                        crate::transactions::park(store, &client, ctx, t, self.txn, &tx_sets, self.tx_changes.as_ref()).await
+                    }
                     (other, _) => other,
                 };
                 if let Err(e) = match indexed {
