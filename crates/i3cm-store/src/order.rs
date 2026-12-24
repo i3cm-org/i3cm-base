@@ -2394,6 +2394,8 @@ impl Exec<'_> {
         for own in self.personal_of_rooms(rooms).await? {
             self.check_personal(own, &explicit, id).await?;
         }
+        // and settings nowhere else
+        self.check_settings_personal(rooms, &brought).await?;
         for t in &explicit {
             if self.m.require_type(t)?.is_abstract {
                 return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", t.clone()));
@@ -2575,6 +2577,11 @@ impl Exec<'_> {
                 for t in need {
                     let r = self.check(create_art(t), t, &path);
                     self.hidden(id, r).await?;
+                }
+                // settings of a person only in the person's own room, never on an object elsewhere
+                if closure.iter().any(|t| !cur.contains_key(t) && self.m.is_settings(t)) {
+                    let rooms: Vec<Uuid> = self.placements(id).await?.into_iter().map(|(r, _)| r).collect();
+                    self.check_settings_personal(&rooms, closure.iter().filter(|t| !cur.contains_key(*t))).await?;
                 }
                 self.not_frozen(id, None).await?;
                 for t in &closure {

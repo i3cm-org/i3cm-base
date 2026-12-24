@@ -4,6 +4,36 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Settings lie only in a person's own room.** Creating an object with a subtype of
+  `base:PersonSettings`, or attaching one, anywhere else is refused with 409
+  `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
+  another module's settings to an ordinary object there, and the hooks of the object's own modules
+  (before, after, commit, delete, content, links) no longer ran on it. Hooks now leave out only the
+  settings facet of another module, never an object's other types; a `leave` decides on the types
+  the object had before the order, and its `old` state leaves out other modules' settings.
+  Placement rules do not carry settings out of the personal room either, and a catalog where a
+  type brings settings or settings imprint on another type is refused (`type.settings_implied`,
+  also in typecat).
+
+### Upgrade notes
+
+- **Settings on ordinary objects (report only).** Objects that already carry settings outside a
+  personal room keep them; the server does not repair them. The operator lists them with this
+  query (tenant and object; a module or the tenant administrator then detaches the settings type
+  or deletes the object):
+
+  ```sql
+  SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s
+  JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id
+    AND st.valid_to IS NULL AND st.deleted_at IS NULL
+  JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL
+  WHERE s.valid_to IS NULL AND s.deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
+                    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
+  ```
+
 ## 0.12.9 (2026-12-24)
 
 - **Online office: a frozen document opens read-only.** Before, a frozen document opened for
