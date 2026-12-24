@@ -12,7 +12,7 @@ use crate::sql::Param;
 use i3cm_core::Result;
 use i3cm_core::catalog::Art;
 use i3cm_core::rights::{Places, RoomSets};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -111,6 +111,9 @@ fn placed_by(o: usize, n: Option<usize>) -> String {
 
 /// Creation time of the entry object `x`.
 const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
+
+/// Most wholes above the objects of one change (all levels): a change of a part versions each.
+pub const MAX_WHOLES: usize = 10_000;
 
 impl Store {
     /// The rooms under which `me` may perform `art` on type `t`.
@@ -594,6 +597,44 @@ impl Store {
                         todo.push(p);
                     }
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The live wholes `ids` are parts of, one level up ("part of", current links), without
+    /// frozen ones (they never change), in id order.
+    pub async fn wholes_of<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut out = BTreeSet::new();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!(
+                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL \
+                 AND s.deleted_at IS NULL AND NOT s.frozen WHERE x.tenant_id=$1 AND x.a_id = ANY($2) AND x.valid_to IS NULL",
+                ref_table(r)
+            );
+            for row in c.query(&sql, &[&tenant, &ids]).await.map_err(db)? {
+                out.insert(row.get::<_, Uuid>(0));
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// The live, not frozen wholes of `ids` over all levels, each once, without `ids` themselves.
+    /// More than [`MAX_WHOLES`] refuse with `partOf.too_many_wholes`.
+    pub async fn wholes_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut out = vec![];
+        let mut level = ids.to_vec();
+        while !level.is_empty() {
+            level = self.wholes_of(c, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
+            out.extend(level.iter().copied());
+            if out.len() > MAX_WHOLES {
+                return Err(i3cm_core::BaseError::conflict("partOf.too_many_wholes", "the changed objects are parts of too many wholes")
+                    .with("max", MAX_WHOLES)
+                    .hint("a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"));
             }
         }
         Ok(out)

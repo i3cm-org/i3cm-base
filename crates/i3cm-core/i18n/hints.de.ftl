@@ -209,6 +209,7 @@ page-undeclared_template = erkläre die Seite in pages des Moduls oder entferne 
 page-unknown_field = gib einer Seite nur name, level, title, titleKey und requires
 page-unknown_level = nimm eine der Ebenen work, self, useradmin, moduleadmin, tenantadmin, operator
 partOf-too_deep = hänge den Teil an ein Ganzes weiter oben: Teile desselben Typs schachteln höchstens vier Ebenen tief
+partOf-too_many_wholes = eine Änderung an einem Teil versioniert jedes Ganze darüber; teile den Auftrag oder verbinde weniger Ganze über @partOf
 path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt
 path-bad_filter = schreibe den Filter in der dokumentierten Filtersprache

@@ -486,8 +486,11 @@ pub const HOOK_END_AMBIGUOUS: &str = "rename the end so that it is unique over t
 
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
     let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
+    if h.phase == crate::catalog::TRANSACTION_PHASE {
+        return check_transaction_hook(m, module, h);
+    }
     if !["before", "after", "commit"].contains(&h.phase.as_str()) {
-        return Err(bad("a hook runs in phase before, after or commit"));
+        return Err(bad("a hook runs in phase before, after, commit or transaction"));
     }
     if h.end.is_some() && !matches!(h.on.as_str(), "link" | "unlink") {
         return Err(bad("`end` belongs to hooks on link and unlink"));
@@ -564,6 +567,17 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 return Err(bad("hooks on freeze run in phase before or commit"));
             }
         }
+        // attaching and detaching a type, on every type of the object: in any phase, with a type only
+        ("attach" | "detach", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on attach or detach names a type only"));
+            }
+        }
         // hiding and showing again: like an update, in any phase, with a type only
         ("hide" | "unhide", None) => {
             if m.type_def(&h.type_name).is_none() {
@@ -608,9 +622,33 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         }
         _ => {
             return Err(bad(
-                "a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter",
+                "a hook has on: create, update, delete, attach, detach, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter",
             ));
         }
+    }
+    Ok(())
+}
+
+/// A transaction hook: a type (its subtypes count), no filter, end or text type, kinds of change
+/// out of [`crate::catalog::TRANSACTION_KINDS`]; it reads as a carrier of its module, so the
+/// module declares one.
+fn check_transaction_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
+    let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
+    if h.filter.is_some() || h.end.is_some() || h.text_type.is_some() {
+        return Err(bad("a transaction hook names a type only, no filter, end or text type"));
+    }
+    if m.type_def(&h.type_name).is_none() {
+        return Err(err("hook.unknown_type", "a hook names an unknown type").with("module", module).with("type", h.type_name.clone()));
+    }
+    if let Some(k) = h.kinds().into_iter().find(|k| !crate::catalog::TRANSACTION_KINDS.contains(k)) {
+        return Err(bad("a transaction hook has on: create, update, delete, attach, detach, link, unlink, content, text, freeze or part, one or a list, or none for all")
+            .with("on", k.to_string()));
+    }
+    if !m.catalog.modules.iter().any(|x| x.name == module && !x.carriers.is_empty()) {
+        return Err(err("hook.no_carrier", "a transaction hook reads as a carrier of its module: declare one")
+            .with("module", module)
+            .with("op", h.op.clone())
+            .hint("declare a carrier in the module (`carriers`); the transaction hook reads with its rights"));
     }
     Ok(())
 }

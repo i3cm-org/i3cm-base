@@ -105,7 +105,8 @@ export class JournalLine {
   (`@requires(tasks:Task)`) declares a `@partOf` reference `project`, rights on the project reach
   the step's `projects:Step` data but not its `tasks:Task` data. Rights on `tasks:Task` in the rooms of the project reach that part (a part
   lies in every room of its whole). Freezing a whole
-  freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
+  freezes its parts. A change of a part versions its whole, at every level above it (see the API
+  reference, "References, rights and deletion"). `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
   none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
   it under `partsWidened` when a new version of the module reaches a tenant, not at its first

@@ -39,6 +39,8 @@ use i3cm::module::host::{Host, HostConnection, WorkerInput};
 
 /// The world `i3cm:module@0.11.0` (`wit/compat`): components built against 0.11 keep running.
 /// Their `connection` is the same host resource; every function goes to the 0.12 implementation.
+mod transaction;
+
 mod v11 {
     wasmtime::component::bindgen!({
         path: "../../wit/compat/module-0.11.0.wit",
@@ -167,6 +169,9 @@ struct Shared {
     /// Hooks in phase `commit` that the order's operations called for: (module, operation,
     /// object, parameters), each (module, operation, object) once, run at the end of the order.
     commit: std::sync::Mutex<Vec<CommitHook>>,
+    /// What the order changed, per object, for transaction hooks (recorded only when an active
+    /// module declares one).
+    changes: std::sync::Mutex<transaction::Changes>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
     /// Most linear memory per frame (view providers); `None`: as wasmtime allows.
@@ -820,7 +825,7 @@ async fn run_open(
                 let end = async {
                     settle(inner, &order, &mut c).await?;
                     settle_rules(&order, &mut c).await?;
-                    run_commit_hooks(inner, &order, &mut c).await
+                    transaction::transaction_phase(inner, &order, &mut c).await
                 };
                 // the first failed order or call of the module comes first: a later error
                 // may only be its consequence (an aborted transaction)
@@ -887,6 +892,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
+        changes: std::sync::Mutex::new(BTreeMap::new()),
         old: std::sync::Mutex::new(BTreeMap::new()),
         memory,
         failed: std::sync::Mutex::new(None),
@@ -918,9 +924,9 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         if let Some(e) = shared.failure() {
             return Err(e);
         }
-        // placement rules and assurances: after the hooks, before the commit hooks
+        // placement rules and assurances: after the hooks, before the transaction hooks
         settle_rules(&shared, ctx).await.map_err(first)?;
-        run_commit_hooks(inner, &shared, ctx).await.map_err(first)?;
+        transaction::transaction_phase(inner, &shared, ctx).await.map_err(first)?;
         // a hook that went on after a failed order or call does not get half of it committed
         match shared.failure() {
             Some(e) => Err(e),
@@ -1352,6 +1358,38 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
+/// Attaching or detaching a type as the object's own hooks see it (`on: "attach" | "detach"`):
+/// event, every type of the object (those it carries before the operation and the type named),
+/// object, the type attached or detached. Hooks on any of these types run, so a module sees a type
+/// of another module attached to an object that carries its own type, and may refuse it.
+type TypingEvent = (&'static str, Vec<String>, Uuid, String);
+
+async fn typing_event(model: &Model, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<TypingEvent>> {
+    let (on, id, t) = match op {
+        Op::Attach { id, type_name, .. } => ("attach", id, type_name),
+        Op::Detach { id, type_name } => ("detach", id, type_name),
+        _ => return Ok(None),
+    };
+    // nothing to read while no active module hooks attach or detach (object hooks)
+    let hooked = model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !ctx.inactive.contains(&m.name))
+        .any(|m| m.hooks.iter().any(|h| h.on == on && h.phase != i3cm_core::catalog::TRANSACTION_PHASE));
+    if !hooked {
+        return Ok(None);
+    }
+    let g = shared.session.lock().await;
+    let Some(s) = g.as_ref() else { return Ok(None) };
+    let Some(uid) = s.resolve_id(id) else { return Ok(None) };
+    let mut types = shared.store.types_in(s.client(), ctx.tenant, uid).await?;
+    if !types.contains(t) {
+        types.push(t.clone());
+    }
+    Ok(Some((on, types, uid, t.clone())))
+}
+
 /// A link or unlink as hooks see it: event, types of the object at the end, that object, the
 /// end's name, the object at the other end, the reference.
 type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
@@ -1697,6 +1735,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             shared.trans.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             shared.old.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            shared.changes.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         ))
     } else {
         None
@@ -1708,10 +1747,11 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         s.frozen_guard_end(g, ctx, op, r.as_ref().err()).await?
     };
     if skipped {
-        if let Some((trans, old, commits)) = mem {
+        if let Some((trans, old, commits, changes)) = mem {
             *shared.trans.lock().unwrap_or_else(|e| e.into_inner()) = trans;
             *shared.old.lock().unwrap_or_else(|e| e.into_inner()) = old;
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).truncate(commits);
+            *shared.changes.lock().unwrap_or_else(|e| e.into_inner()) = changes;
         }
         return Ok(None);
     }
@@ -1722,6 +1762,13 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
+    let typed = Box::pin(typing_event(&rt.model, shared, ctx, op)).await?;
+    if let Some((on, types, id, t)) = &typed {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, None) {
+            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
+            hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
+        }
+    }
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
@@ -1736,6 +1783,8 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
     }
     note_before(rt, shared, ctx, op).await?;
+    // for transaction hooks: the types and wholes before the operation
+    let pre = Box::pin(transaction::before(rt, shared, ctx, op, &links)).await?;
     // showing an object again: which objects were hidden before (for the events afterwards)
     let was_hidden = match op {
         Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
@@ -1751,6 +1800,12 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
     }
+    // a freeze goes through (the caller may freeze), or an `@autoFreeze` type is created
+    let freezes = match &ev {
+        Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && created.is_some() && rt.model.auto_freezes(types.iter())),
+        None => false,
+    };
+    Box::pin(transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes)).await?;
     if !was_hidden.is_empty() {
         shown_again(rt, shared, ctx, &was_hidden).await?;
     }
@@ -1786,6 +1841,21 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
                 noted.push((module, &h.op, p.clone()));
                 shared.note_commit(module, &h.op, id, p);
             }
+        }
+    }
+    if let Some((on, types, id, t)) = &typed {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, None) {
+            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
+            hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
+        }
+        let mut noted: Vec<(&str, &str, Value)> = vec![];
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, None) {
+            let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "typeName": t });
+            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                continue;
+            }
+            noted.push((module, &h.op, p.clone()));
+            shared.note_commit(module, &h.op, Some(*id), p);
         }
     }
     for le in &links {
