@@ -914,7 +914,11 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
                 return Err(e.with("op_index", i));
             }
         }
-        settle(inner, &shared, ctx).await.map_err(first)?;
+        // a request of an explicit transaction leaves the filter hooks to its end: a drone must not
+        // find work in a state that is still pending
+        if !(ctx.order.transaction.is_some() && !ctx.order.tx_end) {
+            settle(inner, &shared, ctx).await.map_err(first)?;
+        }
         if let Some(e) = shared.failure() {
             return Err(e);
         }
@@ -931,6 +935,49 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
     match res {
         Ok(()) => session.finish(store, ctx, !order.dry_run).await,
+        Err(e) => {
+            session.discard_staged(store);
+            session.abort().await;
+            Err(e)
+        }
+    }
+}
+
+/// The end of an explicit transaction with the hooks of module code: the filter memberships of
+/// its objects before the transaction, then the transaction applied, the filter hooks and
+/// placement rules on its end state (transitions against the state before it), the transaction
+/// hooks, and the kernel's end checks in `finish`.
+async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
+    let shared = shared_with(inner, store, session);
+    let res = async {
+        let first = |e: BaseError| shared.failure().unwrap_or(e);
+        if !inner.bound.is_empty() {
+            for id in &objects {
+                let m = membership(inner, &shared, ctx, *id).await?;
+                shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
+            }
+        }
+        {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.tx_apply(store).await?;
+        }
+        settle(inner, &shared, ctx).await.map_err(first)?;
+        if let Some(e) = shared.failure() {
+            return Err(e);
+        }
+        settle_rules(&shared, ctx).await.map_err(first)?;
+        // the hook phase `transaction` runs here (once per type, on the end state)
+        run_commit_hooks(inner, &shared, ctx).await.map_err(first)?;
+        match shared.failure() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    .await;
+    let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    match res {
+        Ok(()) => session.finish(store, ctx, true).await,
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
@@ -1069,6 +1116,16 @@ impl i3cm_store::OrderRunner for HookRunner {
             }
             execute_session(&self.inner, store, session, ctx, order).await
         })
+    }
+
+    fn end_transaction<'a>(
+        &'a self,
+        store: &'a Store,
+        session: Session,
+        ctx: &'a mut Ctx,
+        objects: Vec<Uuid>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<OrderResult>> + Send + 'a>> {
+        Box::pin(end_transaction(&self.inner, store, session, ctx, objects))
     }
 
     fn lifecycle<'a>(

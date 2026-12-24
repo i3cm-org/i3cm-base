@@ -540,6 +540,12 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
                     }
                 }
             }
+            // explicit transactions past their deadline are rolled back
+            match store.sweep_transactions().await {
+                Ok(n) if n > 0 => tracing::info!(aborted = n, "transactions past their deadline rolled back"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e.description, "rolling back expired transactions failed"),
+            }
             // autosaves of office locks that expired without Unlock become versions
             match store.wopi_adopt_expired().await {
                 Ok(n) if n > 0 => tracing::info!(versions = n, "autosaves of expired office locks taken as versions"),
