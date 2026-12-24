@@ -647,21 +647,38 @@ fn tx_ddl(tb: &str) -> Vec<String> {
     ]
 }
 
-/// A pending `@unique` value counts as taken: an insert of the same value by anyone but the
-/// transaction that holds it is refused with `value.reserved` (SQLSTATE `I3R01`, the holder's
-/// deadline in the detail). The index finds the pending rows of the attribute.
-fn reserve_ddl(tb: &str, attr: &str) -> Vec<String> {
+/// A pending `@unique` value counts as taken: an insert of the same value, or an update to it, by
+/// anyone but the transaction that holds it is refused with `value.reserved` (SQLSTATE `I3R01`,
+/// the holder's deadline in the detail). The index finds the pending rows of the attribute. Only
+/// while a transaction of the tenant is open (or ending) is there anything to check: then writes of
+/// one value run one after the other (an advisory lock on the value in a canonical form that does
+/// not depend on settings of the session), so the later one sees the earlier one's pending row.
+/// Orders of a tenant without open transactions take no lock.
+fn reserve_ddl(tb: &str, attr: &str, sql: &str) -> Vec<String> {
     let key = format!("{tb}.{attr}");
     let (f, ix, c) = (hashed_name("i3cm_rsv_", &key), hashed_name("rsv_", &key), col(attr));
     let kq = key.replace('\'', "");
+    // the value as text the same in every session (no DateStyle, TimeZone, extra_float_digits;
+    // equal numbers with another scale alike)
+    let canon = match sql {
+        "numeric" => format!("trim_scale(NEW.{c})::text"),
+        "date" => format!("(NEW.{c} - DATE '2000-01-01')::text"),
+        "timestamptz" | "time" => format!("trim_scale(extract(epoch FROM NEW.{c}))::text"),
+        "boolean" => format!("CASE WHEN NEW.{c} THEN 't' ELSE 'f' END"),
+        _ => format!("NEW.{c}::text"),
+    };
+    let when = format!("NEW.valid_to IS NULL AND NEW.deleted_at IS NULL AND NEW.{c} IS NOT NULL");
     vec![
         format!("CREATE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id, {c}) WHERE pending_tx IS NOT NULL"),
         format!(
             "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE o uuid; d timestamptz;
 BEGIN
-  -- inserts of one value run one after the other: the later one sees the earlier one's pending row
-  PERFORM pg_advisory_xact_lock(hashtextextended('i3cm.rsv:{kq}:' || NEW.tenant_id::text || ':' || NEW.{c}::text, 0));
+  IF coalesce(current_setting('i3cm.tx', true), '') = ''
+     AND NOT EXISTS (SELECT 1 FROM tx WHERE tenant_id = NEW.tenant_id AND state IN ('open', 'ending')) THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('i3cm.rsv:{kq}:' || NEW.tenant_id::text || ':' || {canon}, 0));
   SELECT x.pending_tx INTO o FROM {tb} x WHERE x.tenant_id = NEW.tenant_id AND x.{c} = NEW.{c} AND x.pending_tx IS NOT NULL
     AND x.pending_tx IS DISTINCT FROM nullif(current_setting('i3cm.tx', true), '')::uuid AND x.object_id <> NEW.object_id AND x.deleted_at IS NULL LIMIT 1;
   IF o IS NOT NULL THEN
@@ -672,8 +689,9 @@ BEGIN
 END $$",
             attr.replace('\'', "")
         ),
+        format!("CREATE OR REPLACE TRIGGER i3cm_rsv_{} BEFORE INSERT ON {tb} FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION {f}()", ident(attr)),
         format!(
-            "CREATE OR REPLACE TRIGGER i3cm_rsv_{} BEFORE INSERT ON {tb} FOR EACH ROW WHEN (NEW.valid_to IS NULL AND NEW.deleted_at IS NULL AND NEW.{c} IS NOT NULL) EXECUTE FUNCTION {f}()",
+            "CREATE OR REPLACE TRIGGER i3cm_rsvu_{} BEFORE UPDATE OF {c} ON {tb} FOR EACH ROW WHEN ({when} AND NEW.{c} IS DISTINCT FROM OLD.{c}) EXECUTE FUNCTION {f}()",
             ident(attr)
         ),
     ]
@@ -711,7 +729,7 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     ident(&a.name),
                     col(&a.name)
                 ));
-                out.extend(reserve_ddl(&tb, &a.name));
+                out.extend(reserve_ddl(&tb, &a.name, sql));
             } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",

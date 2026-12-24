@@ -900,7 +900,9 @@ These commands bypass versioning; they record who removed what and when in `purg
   idempotent answers with it, and its personal room with everything that ever lay there (its
   settings of every module, with their versions). Refused: the root room, module rooms and the
   personal room of a person on its own (it goes with the account), a room that still holds
-  objects (`purge.room_in_use`), and the carrier accounts of modules (`purge.carrier_in_use`). With the operator surface:
+  objects (`purge.room_in_use`), the carrier accounts of modules (`purge.carrier_in_use`), and an
+  object an open explicit transaction has written (`purge.in_transaction`, with `id` and
+  `transaction`; repeat once it has ended or was aborted). With the operator surface:
   `POST /v1/operator/purge/object {"tenant", "id", "confirm"}`. A purge is a numbered transaction of
   the tenant (`function` `purge`) that its entry in `purge_log` names.
 * `i3cm-server gc-blobs [--tenant <name>] [--files]` (or `POST /v1/operator/gc-blobs`) first

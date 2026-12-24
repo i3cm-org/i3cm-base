@@ -655,7 +655,20 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
     let (mut done, mut objects_total) = (0usize, 0i64);
     for (id, name) in &list {
         let t0 = Instant::now();
-        let objects = if have.contains("object") { count(c, "SELECT count(*) FROM object WHERE tenant_id=$1", &[id]).await? } else { 0 };
+        // objects an open transaction created are not there yet
+        let objects = if have.contains("object") && have.contains("tx_object") {
+            count(
+                c,
+                "SELECT count(*) FROM object o WHERE o.tenant_id=$1 \
+                 AND NOT EXISTS (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.id AND b.flags & 1 <> 0)",
+                &[id],
+            )
+            .await?
+        } else if have.contains("object") {
+            count(c, "SELECT count(*) FROM object WHERE tenant_id=$1", &[id]).await?
+        } else {
+            0
+        };
         objects_total += objects;
         let txns = if have.contains("txn") { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1", &[id]).await? } else { 0 };
         let without_seq =

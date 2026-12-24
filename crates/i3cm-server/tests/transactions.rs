@@ -595,3 +595,76 @@ async fn review_round_one() {
     let errs: Vec<String> = [a, b].into_iter().filter_map(|r| r.err()).map(err_id).collect();
     assert_eq!(errs, vec!["value.reserved".to_string()]);
 }
+
+/// Review round two: changing a unique value to one a transaction holds pending is refused, also
+/// when the transaction changes its own pending value (the old one is free again); a lock by
+/// filter is not taken for a transaction; without transaction hooks nothing is kept per order; an
+/// object an open transaction wrote is not purged.
+#[tokio::test]
+async fn review_round_two() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let (k1, k2, k3) =
+        (format!("a-{}", Uuid::new_v4().simple()), format!("b-{}", Uuid::new_v4().simple()), format!("c-{}", Uuid::new_v4().simple()));
+    let x = e.item("x").await;
+    let t = begin(&u, json!({})).await;
+    let r = order(&u, Some(t), vec![create("n", json!({"key": k1}))]).await.unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    // the transaction changes its pending value: the new one is held, the old one is free
+    order(&u, Some(t), vec![update(n, json!({"key": k2}))]).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![create("b", json!({"key": k2}))]).await.unwrap_err()), "value.reserved");
+    order(&e.admin, None, vec![create("a", json!({"key": k1}))]).await.unwrap();
+    // an update of a valid object to the held value is refused as well
+    order(&u, Some(t), vec![update(x, json!({"key": k3}))]).await.unwrap();
+    let y = e.item("y").await;
+    assert_eq!(err_id(order(&e.admin, None, vec![update(y, json!({"key": k3}))]).await.unwrap_err()), "value.reserved");
+    // no lock by filter for a transaction
+    let err = u.post_value(&format!("/transactions/{t}/locks"), &json!({"filter": "x:any"})).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.unsupported");
+    assert_eq!(state(&u, t).await["state"], "open");
+    // no transaction hooks declared: nothing kept per order
+    let kept: i64 = sql()
+        .await
+        .query_one("SELECT count(*) FROM tx_call WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&e.tenant, &t])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 0);
+    // purging an object the transaction wrote waits for its end
+    let name: String = sql().await.query_one("SELECT name FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+    let err = e.store.purge_object(&name, x, Some(&name), "test").await.unwrap_err();
+    assert_eq!(err.error_id, "purge.in_transaction");
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![create("c", json!({"key": k2}))]).await.unwrap_err()), "value.not_unique");
+    e.store.purge_object(&name, x, Some(&name), "test").await.unwrap();
+}
+
+/// A write of a unique value takes an advisory lock only while a transaction of the tenant is
+/// open: bulk orders of a tenant without one take none.
+#[tokio::test]
+async fn unique_writes_lock_only_with_open_transactions() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let locks = |open: bool| {
+        let tenant = e.tenant;
+        async move {
+            let mut c = sql().await;
+            let tx = c.transaction().await.unwrap();
+            tx.execute(
+                "INSERT INTO t_x_item (tenant_id, object_id, valid_from, key) VALUES ($1, $2, 1, $3)",
+                &[&tenant, &Uuid::new_v4(), &format!("raw-{}", Uuid::new_v4().simple())],
+            )
+            .await
+            .unwrap();
+            let n: i64 =
+                tx.query_one("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()", &[]).await.unwrap().get(0);
+            tx.rollback().await.unwrap();
+            assert_eq!(n, i64::from(open), "open transaction: {open}");
+        }
+    };
+    locks(false).await;
+    let t = begin(&u, json!({})).await;
+    locks(true).await;
+    u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    locks(false).await;
+}

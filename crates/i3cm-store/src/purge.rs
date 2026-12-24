@@ -331,6 +331,21 @@ impl Store {
         if !gens.is_empty() {
             counts.insert("generator".to_string(), gens.len() as u64);
         }
+        // an object an open transaction wrote waits for its end (or its rollback)
+        if let Some(r) = tx
+            .query_opt(
+                "SELECT b.object_id, b.tx FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
+                 WHERE b.tenant_id=$1 AND b.object_id = ANY($2) AND x.state IN ('open', 'ending') LIMIT 1",
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+        {
+            let (oid, t): (Uuid, Uuid) = (r.get(0), r.get(1));
+            return Err(BaseError::conflict("purge.in_transaction", "an open transaction has written the object")
+                .with("id", oid.to_string())
+                .with("transaction", t.to_string()));
+        }
         let (rows, uploads) = purge_rows(&*tx, tenant, &ids).await?;
         counts.extend(rows);
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
