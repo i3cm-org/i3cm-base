@@ -801,20 +801,28 @@ mod tests {
         const RUNNING: &str = r#"{"error_id": "idempotency.in_progress", "description": "still running"}"#;
         const SYNCING: &str = r#"{"error_id": "tenant.syncing", "description": "syncing"}"#;
         const DENIED: &str = r#"{"error_id": "auth.invalid", "description": "denied"}"#;
+        const INTERNAL: &str = r#"{"error_id": "internal", "description": "internal error"}"#;
+        const CONFLICT: &str = r#"{"error_id": "idempotency.conflict", "description": "other body"}"#;
         const LOCKED: &str = r#"{"error_id": "lock.held", "description": "locked"}"#;
         // the answers in turn (0: the connection breaks); the result: done, refused or not known
-        let cases: [(&str, Vec<Answer>, &str); 9] = [
+        let cases: [(&str, Vec<Answer>, &str); 14] = [
             ("answered-again", vec![(0, ""), (200, "{}")], "done"),
             ("gateway-timeout", vec![(504, "<html>"), (409, RUNNING), (200, "{}")], "done"),
             ("no-answer", vec![(0, ""), (0, ""), (0, "")], "not known"),
             ("gateway-only", vec![(502, ""), (504, ""), (502, "")], "not known"),
             ("still-running", vec![(504, ""), (409, RUNNING), (409, RUNNING)], "not known"),
+            ("internal", vec![(500, INTERNAL), (200, "{}")], "done"),
+            ("unreadable", vec![(200, "<html>"), (200, "{}")], "done"),
+            ("conflict", vec![(0, ""), (409, CONFLICT), (409, CONFLICT)], "not known"),
             // these answers come before the server looks at the key
             ("syncing", vec![(0, ""), (503, SYNCING), (503, SYNCING)], "not known"),
             ("denied", vec![(0, ""), (401, DENIED), (401, DENIED)], "not known"),
             // the repeat ran and was refused: nothing was written
             ("refused-again", vec![(0, ""), (409, LOCKED)], "refused"),
             ("denied-at-once", vec![(401, DENIED)], "refused"),
+            // a proxy that lets no order through
+            ("too-large", vec![(413, "<html>")], "refused"),
+            ("too-many", vec![(0, ""), (429, ""), (429, "")], "not known"),
         ];
         for (name, answers, want) in cases {
             let n = answers.len();

@@ -175,8 +175,9 @@ copied. `load` uploads the contents of new and changed files first (see [Uploads
 to 64 MiB per file) and then writes structure, contents and hashes in one order (all or nothing); if
 the server refuses it, the command gives the uploads up again (what is left of them expires). A reverse
 proxy must pass `/upload/` on as well: the uploads go to the configured server. If no answer comes, or
-only a gateway error, `load` and `save` send the order again with the same `Idempotency-Key` for about
-a minute; if the outcome is still not known, the command says that the order may have gone through. New files
+only a gateway or internal error, `load` and `save` send the order again with the same
+`Idempotency-Key` for about a minute (a few minutes when the server accepts requests but does not
+answer them); if the outcome is still not known, the command says that the order may have gone through. New files
 are created in the module's room (the first room of its container, for a new module the room
 `studio`). `save` refuses to write or delete through a symbolic link: if the repository
 directory, `i3cm/` or anything below it on the way to a file, the file itself included, is one, it

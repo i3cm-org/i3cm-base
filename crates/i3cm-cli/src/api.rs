@@ -72,21 +72,34 @@ impl Failure {
         match self.status {
             None => lost || !self.unsent,
             Some(_) if id == Some("idempotency.in_progress") => true,
+            // an internal error may come after the order was written
+            Some(500) => true,
             // a gateway in between gave up waiting, or the server was stopped
             Some(s) if id.is_none() && (s >= 500 || s == 408) => true,
+            // a server of another version may read the same order differently
+            Some(_) if id == Some("idempotency.conflict") => lost,
             Some(s) => lost && (s >= 500 || s == 401 || s == 429 || id.is_none()),
         }
     }
 }
 
-/// Pauses before an order whose outcome is not known is sent again, and how long this goes on.
+/// Pauses before an order whose outcome is not known is sent again (a minute in all), and the time
+/// after which no further attempt starts when the attempts themselves take long.
 const ORDER_PAUSES: &[std::time::Duration] = if cfg!(test) {
     &[std::time::Duration::ZERO; 2]
 } else {
     use std::time::Duration;
-    &[Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(15)]
+    &[
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    ]
 };
-const ORDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+const ORDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// How long one call keeps repeating while the server answers 503 with `Retry-After`.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
