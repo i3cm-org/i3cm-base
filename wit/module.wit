@@ -275,7 +275,8 @@ interface host {
     /// `delete` or `freeze` on the whole object: may the identity change a foreign object that
     /// carries a facet of this module (on which the identity holds no right)? Only the calling
     /// module's own types are left out; blocks on the other types still count, and an object
-    /// without another explicit type gives false. With another art or `art@ns:Type` it is
+    /// whose explicit types are all the calling module's gives false; `exceptOwn: false` equals
+    /// plain `may`. With another art or `art@ns:Type` it is
     /// refused (`module.bad_art`); malformed options are `module.bad_may_options`.
     may-with: func(id: string, art: string, options: string) -> result<bool, string>;
     /// Open an explicit transaction (0.13.0) for this module and the handle's account (the
@@ -292,18 +293,21 @@ interface host {
     /// a database transaction of its own, with the hooks it sets off; it does not see what the
     /// open order wrote and is not undone when the open order fails. Answers the order result of
     /// the end as JSON. Not on a read-only handle; not for a transaction the open order is part
-    /// of (`tx.in_use`).
+    /// of (`tx.in_use`), nor one that holds an object the open order wrote
+    /// (`tx.written_in_order`), nor from code that runs inside an end (`tx.nested_end`). The
+    /// end does not run past the caller's own deadline.
     end-transaction: func(id: string, request: string) -> result<string, string>;
     /// Throw transaction `id` away (0.13.0), as `POST /v1/transactions/{id}/rollback`; answers
     /// the transaction as JSON. Not on a read-only handle; not for a transaction the open order
-    /// is part of (`tx.in_use`).
+    /// is part of (`tx.in_use`), nor one that holds an object the open order wrote
+    /// (`tx.written_in_order`).
     rollback-transaction: func(id: string) -> result<string, string>;
     /// Lock objects for transaction `id` (0.13.0), as `POST /v1/transactions/{id}/locks`:
     /// `request` is JSON `{"objects": ["<id>", …], "mode": "write" | "read"}` (a lock by filter
     /// is refused, `tx.unsupported`). The lock holds until the transaction ends; answers
     /// `{"lock", "mode", "objects", "expires"}`. Runs at once in a database transaction of its
     /// own. Not on a read-only handle; not for a transaction the open order is part of
-    /// (`tx.in_use`).
+    /// (`tx.in_use`), nor for an object the open order wrote (`tx.written_in_order`).
     transaction-lock: func(id: string, request: string) -> result<string, string>;
     /// The transactions of this module and the handle's account (0.13.0), newest first, as
     /// `GET /v1/transactions`: `request` is JSON `{"state": "open"}` (optional; an empty string
@@ -315,8 +319,10 @@ interface host {
     /// on the processing type at it or a valid lock by filter it holds on the object for that
     /// type. The attempt is counted at once in a database transaction of its own and stays
     /// counted when the operation fails afterwards; an object the open order wrote is refused
-    /// (`failure.written_in_order`). Answers `{"attempts", "retries", "failed", "counted",
-    /// "failureType", "retryAfter"}`. Not on a read-only handle.
+    /// (`failure.written_in_order`). Each call counts (no idempotency key): one lock by filter
+    /// covers one counted attempt, a repeat while it is valid answers `"counted": false`; to
+    /// report another attempt, take the lock anew. Answers `{"attempts", "retries", "failed",
+    /// "counted", "failureType", "retryAfter"}`. Not on a read-only handle.
     fail: func(id: string, request: string) -> result<string, string>;
   }
 }

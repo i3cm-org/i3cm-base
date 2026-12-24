@@ -80,8 +80,8 @@ and a test keeps the API handlers on the store.
 
 A write is an **order**: a list of operations executed in one database transaction, all or nothing.
 Module code runs inside it: an operation, the hooks around each operation and the calls between modules
-share the transaction; writes go in at once, any error or trap aborts the whole order, and every order has
-a deadline. Follow-up work runs after the commit. Mass work runs as one order per case, so that each
+share the transaction (explicit transactions opened by module code are units of their own); writes go in
+at once, any error or trap aborts the whole order, and every order has a deadline. Follow-up work runs after the commit. Mass work runs as one order per case, so that each
 failure is visible on its own.
 
 ## Rights

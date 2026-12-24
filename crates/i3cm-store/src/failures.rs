@@ -173,7 +173,10 @@ impl Store {
         if !ctx.subject.kernel() && !ctx.subject.may(Art::Write, &def.name, &places) {
             let leased: bool = c
                 .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type IN ($4, '!' || $4) AND expires_at > now())",
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND {} AND expires_at > now())",
+                        work::is(work::Work::Taken, "$4")
+                    ),
                     &[&ctx.tenant, &id, &ctx.me(), &def.name],
                 )
                 .await
@@ -243,7 +246,11 @@ impl Store {
                 Claim::Expired { lease, filter } => {
                     let n = c
                         .execute(
-                            "UPDATE lease SET work_type = '' WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND work_type=$4 AND NOT part AND expires_at <= now()",
+                            &format!(
+                                "UPDATE lease SET {} WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND {} AND NOT part AND expires_at <= now()",
+                                work::SET_SWEPT,
+                                work::is(work::Work::Open, "$4")
+                            ),
                             &[&tenant, lease, &id, &def.name],
                         )
                         .await
@@ -266,7 +273,11 @@ impl Store {
                 Claim::Fail { holder } => {
                     let n = c
                         .execute(
-                            "UPDATE lease SET work_type = '!' || work_type WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4",
+                            &format!(
+                                "UPDATE lease SET {} WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND {}",
+                                work::SET_CLAIMED,
+                                work::is(work::Work::Open, "$4")
+                            ),
                             &[&tenant, &id, holder, &def.name],
                         )
                         .await
@@ -278,9 +289,13 @@ impl Store {
                         // a report whose answer got lost): the same attempt as well
                         let row = c
                             .query_one(
-                                "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND work_type = ''), \
-                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND expires_at > now()), \
-                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND work_type = '!' || $4 AND expires_at > now())",
+                                &format!(
+                                    "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND {}), \
+                                            EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND expires_at > now()), \
+                                            EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND {} AND expires_at > now())",
+                                    work::is(work::Work::Swept, "$4"),
+                                    work::is(work::Work::Claimed, "$4")
+                                ),
                                 &[&tenant, &id, holder, &def.name],
                             )
                             .await
@@ -505,8 +520,10 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                "SELECT tenant_id, id, object_id, work_type, work_filter FROM lease \
-                 WHERE work_type IS NOT NULL AND work_type <> '' AND work_type NOT LIKE '!%' AND NOT part AND expires_at <= now() LIMIT 1000",
+                &format!(
+                    "SELECT tenant_id, id, object_id, work_type, work_filter FROM lease WHERE {} AND NOT part AND expires_at <= now() LIMIT 1000",
+                    work::ANY_OPEN
+                ),
                 &[],
             )
             .await
@@ -739,4 +756,44 @@ impl Store {
             .await?;
         Ok(json!({"id": id, "type": def.name, "resolution": resolution, "txn": res.txn}))
     }
+}
+
+/// What `lease.work_type` holds, and the SQL that reads and writes it: every reader goes through
+/// here, so none mistakes a claimed or counted lock for open work.
+///
+/// * `NULL`: no lock by filter (a lock by id);
+/// * the processing type: a lock by filter took the object for that work (open);
+/// * `'!'` before the type: `fail` of its holder counted the attempt (claimed; a repeat of the
+///   report while the lock is valid is the same attempt);
+/// * `''`: the sweep counted its expiry (swept).
+pub(crate) mod work {
+    /// A state of the work of a lock by filter.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Work {
+        Open,
+        Claimed,
+        /// Open or claimed: the lock was taken for the work.
+        Taken,
+        Swept,
+    }
+
+    /// The condition that the lock is in state `w` for the processing type the SQL expression
+    /// `ty` names (a parameter such as `$4`).
+    pub(crate) fn is(w: Work, ty: &str) -> String {
+        match w {
+            Work::Open => format!("work_type = {ty}"),
+            Work::Claimed => format!("work_type = '!' || {ty}"),
+            Work::Taken => format!("work_type IN ({ty}, '!' || {ty})"),
+            Work::Swept => "work_type = ''".into(),
+        }
+    }
+
+    /// Locks by filter whose work is open, of any processing type.
+    pub(crate) const ANY_OPEN: &str = "work_type IS NOT NULL AND work_type <> '' AND work_type NOT LIKE '!%'";
+    /// Marks the open work as claimed by `fail`.
+    pub(crate) const SET_CLAIMED: &str = "work_type = '!' || work_type";
+    /// Marks the work as counted by the sweep.
+    pub(crate) const SET_SWEPT: &str = "work_type = ''";
+    /// Locks by filter in any state (a work lock).
+    pub(crate) const ANY: &str = "work_type IS NOT NULL";
 }

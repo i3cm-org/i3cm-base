@@ -58,6 +58,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s; at the end of an explicit transaction 10 s per hook from its start (applying the transaction does not count) | one module must not block the instance | `module.timeout` |
+| all hooks of the end of an explicit transaction (`END_TIMEOUT`, `END_BUDGET_FACTOR` × `ORDER_TIMEOUT`) | 5 min; an end module code calls not past that code's own deadline; no end from code inside an end | a large end must not run without bound | `module.timeout`, `tx.nested_end` |
+| lock wait of a request of module code beside its open order (`SIDE_LOCK_TIMEOUT_SECS`) | 5 s | the open order waits for the request and would never free its rows | `order.retry` (409) |
+| requests of module code beside their open orders at once (`side_slots`), wait for one (`SIDE_SLOT_WAIT_SECS`) | a quarter of the database pool, at least 1; 2 s | each holds a second connection beside its order's | `server.busy` (409) |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
 | deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour (a tenant's column allows 1 s to 24 hours; not settable through the API yet) | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
 | objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000 = `MAX_OBJECTS_CAP`) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
@@ -456,8 +459,9 @@ object at the same time, one per processing type.
   with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
   about the object's state. The report claims the work of the caller's lock by filter: a repeat of
   the report while that lock is valid (an answer that got lost) is the same attempt and answers
-  `"counted": false` with the attempts as they are. With an `Idempotency-Key` a repeat gets the
-  first answer itself. A valid write lock of someone else refuses it (409 `lock.held`); the object
+  `"counted": false` with the attempts as they are: one lock by filter covers one counted attempt;
+  to report another attempt, take the lock anew. With an `Idempotency-Key` a repeat gets the
+  first answer itself (module code's `fail` has no key: each call counts as above). A valid write lock of someone else refuses it (409 `lock.held`); the object
   carries the type (409 `failure.not_attached`),
   has no open failure of it (409 `failure.open`); `message` is 1 to 1000 characters without
   content of the object (`failure.bad_message`), `log` at most 64 KiB of technical details

@@ -8757,3 +8757,27 @@ fn a_hook_past_the_deadline_is_a_timeout() {
         assert_eq!(v["params"]["hook"].as_str(), Some("example:onUpdate"), "{v}");
     });
 }
+
+/// A request of a transaction from module code that would use an object the open order wrote is
+/// refused (`tx.written_in_order`, 409) instead of waiting for that order's row lock; the module
+/// catches the error and its order goes on.
+#[test]
+fn module_transactions_leave_objects_of_the_open_order_alone() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("calm", json!({})).await;
+        let (code, t) = e.tx(json!({"action": "begin", "carrier": true})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "writeThenUse", "carrier": true, "transaction": t, "id": id, "title": "outer"})).await;
+        assert_eq!(code, 200, "{v}");
+        for k in ["order", "lock"] {
+            let err: Value = serde_json::from_str(v[k].as_str().unwrap_or_else(|| panic!("{k}: {v}"))).unwrap();
+            assert_eq!((err["error_id"].as_str(), err["status"].as_u64()), (Some("tx.written_in_order"), Some(409)), "{k}: {v}");
+        }
+        let (_, n) = e.get(&format!("/v1/objects/{id}")).await;
+        assert!(n.to_string().contains("\"outer\"") && !n.to_string().contains("outer-tx"), "the open order committed: {n}");
+        let (_, st) = e.tx(json!({"action": "list", "carrier": true})).await;
+        assert!(st["items"].as_array().unwrap().iter().any(|x| x["id"] == json!(t) && x["state"] == "open"), "{st}");
+    });
+}

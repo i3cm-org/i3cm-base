@@ -788,6 +788,14 @@ fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
             let e = h.fail(&id, &req("request")).err();
             Ok(json!({ "id": id, "error": e }).to_string())
         }
+        // the open order changes the object, then the transaction tries to use it
+        "writeThenUse" => {
+            write("", &s("id"), &s("title"))?;
+            let t = s("transaction");
+            let order = write(&t, &s("id"), &format!("{}-tx", s("title"))).err();
+            let lock = h.transaction_lock(&t, &json!({ "objects": [s("id")] }).to_string()).err();
+            Ok(json!({ "order": order, "lock": lock }).to_string())
+        }
         other => Err(format!("unknown tx action {other}")),
     }
 }

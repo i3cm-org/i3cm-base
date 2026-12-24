@@ -879,7 +879,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tx.bad_ttl", "give ttl in seconds within the tenant's limit"),
     ("tx.bad_id", "name the transaction by the id POST /v1/transactions answered"),
     ("tx.bad_request", "send the request of the transaction function as a JSON object with the fields of its route, or an empty string"),
-    ("tx.in_use", "end or roll back the transaction in a later call, outside the operation that runs inside it"),
+    ("tx.in_use", "end, roll back or lock for the transaction in a later call, outside the operation that runs inside it"),
+    ("tx.written_in_order", "use the object in the transaction in a later call, after the order that wrote it has ended"),
+    ("tx.nested_end", "end the transaction in a later call, after the end that runs this code"),
+    ("server.busy", "repeat the request after a moment"),
     ("value.reserved", "another open transaction holds the value: try again after it ends (params.until), or choose another value"),
 ];
 

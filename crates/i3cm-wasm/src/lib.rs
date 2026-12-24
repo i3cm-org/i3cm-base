@@ -132,6 +132,19 @@ pub mod worker;
 const TICK_MS: u64 = 10;
 /// Hard deadline of an order.
 pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The end of an explicit transaction gives each hook the whole [`ORDER_TIMEOUT`] from its start,
+/// but runs at most this many of them in all (5 min): `module.timeout` after that.
+pub const END_BUDGET_FACTOR: u64 = 30;
+
+/// The whole time of the end of an explicit transaction (`END_BUDGET_FACTOR` × `ORDER_TIMEOUT`).
+pub const END_TIMEOUT: Duration = Duration::from_secs(300);
+
+tokio::task_local! {
+    /// While module code ends a transaction (`end-transaction`): the tick of that code's own
+    /// deadline, which the end does not go past; an end inside it is refused (`tx.nested_end`).
+    static END_CALLER: u64;
+}
 const MAX_DEPTH: u32 = 16;
 /// Targets per reference end reported by `get`; more are read with `ends`.
 const REFS_PER_END: i64 = 100;
@@ -178,6 +191,9 @@ struct Shared {
     /// Each hook gets the whole budget, counted from its start: the end of an explicit
     /// transaction, where applying the transaction is the kernel's work and must not eat it.
     per_hook: std::sync::atomic::AtomicBool,
+    /// The tick no deadline of the order goes past (the end of an explicit transaction: at most
+    /// [`END_BUDGET_FACTOR`] budgets in all, and not past the module code that ended it).
+    cap_tick: AtomicU64,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
     trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
@@ -208,7 +224,8 @@ impl Shared {
     /// Module code gets its whole budget again from now on (the end of an explicit transaction:
     /// the kernel's work before a hook does not count against the hook).
     fn fresh_deadline(&self, rt: &Inner) {
-        self.deadline_tick.store(rt.ticks.load(Ordering::SeqCst) + self.budget_ticks, Ordering::SeqCst);
+        let next = (rt.ticks.load(Ordering::SeqCst) + self.budget_ticks).min(self.cap_tick.load(Ordering::SeqCst));
+        self.deadline_tick.store(next, Ordering::SeqCst);
     }
 
     /// Remember the first failed `order` or `call` of module code (see `failed`).
@@ -935,6 +952,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         deadline_tick: Arc::new(AtomicU64::new(now + (budget.as_millis() as u64 / TICK_MS).max(1))),
         budget_ticks: (budget.as_millis() as u64 / TICK_MS).max(1),
         per_hook: std::sync::atomic::AtomicBool::new(false),
+        cap_tick: AtomicU64::new(u64::MAX),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
@@ -1008,34 +1026,43 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
     // applying a large transaction takes the kernel a while: each hook of the end gets the whole
-    // budget of module code from its own start
+    // budget of module code from its own start, all of them together at most END_BUDGET_FACTOR
+    // budgets, and an end that module code called not past that code's own deadline
     shared.per_hook.store(true, Ordering::SeqCst);
-    let res = async {
-        let first = |e: BaseError| shared.failure().unwrap_or(e);
-        if !inner.bound.is_empty() {
-            for id in &objects {
-                let m = membership(inner, &shared, ctx, *id).await?;
-                shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
-            }
-        }
-        {
-            let mut g = shared.session.lock().await;
-            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
-            s.tx_apply(store).await?;
-        }
-        settle(inner, &shared, ctx).await.map_err(first)?;
-        if let Some(e) = shared.failure() {
-            return Err(e);
-        }
-        settle_rules(&shared, ctx).await.map_err(first)?;
-        // the transaction hooks: once per type, on the end state, over all its requests
-        transaction::end_phase(inner, &shared, ctx).await.map_err(first)?;
-        match shared.failure() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+    let mut cap = inner.ticks.load(Ordering::SeqCst) + shared.budget_ticks * END_BUDGET_FACTOR;
+    if let Ok(caller) = END_CALLER.try_with(|t| *t) {
+        cap = cap.min(caller);
     }
-    .await;
+    shared.cap_tick.store(cap, Ordering::SeqCst);
+    shared.deadline_tick.fetch_min(cap, Ordering::SeqCst);
+    // module code inside the end cannot end a transaction again (`tx.nested_end`)
+    let res = END_CALLER
+        .scope(cap, async {
+            let first = |e: BaseError| shared.failure().unwrap_or(e);
+            if !inner.bound.is_empty() {
+                for id in &objects {
+                    let m = membership(inner, &shared, ctx, *id).await?;
+                    shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
+                }
+            }
+            {
+                let mut g = shared.session.lock().await;
+                let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+                s.tx_apply(store).await?;
+            }
+            settle(inner, &shared, ctx).await.map_err(first)?;
+            if let Some(e) = shared.failure() {
+                return Err(e);
+            }
+            settle_rules(&shared, ctx).await.map_err(first)?;
+            // the transaction hooks: once per type, on the end state, over all its requests
+            transaction::end_phase(inner, &shared, ctx).await.map_err(first)?;
+            match shared.failure() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+        .await;
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
     match res {
         Ok(()) => {
@@ -2472,13 +2499,17 @@ impl HostState {
         ctx.order.tx_dry = false;
         ctx.order.tx_entered = Default::default();
         ctx.order.locks.clear();
+        // objects the open order wrote: their rows stay locked by it until it ends
+        let mut named = BTreeSet::new();
+        uuids_in(&serde_json::to_value(&ops).unwrap_or_default(), &mut named);
+        self.refuse_written(named).await?;
         let audit = Audit { module: ctx.order.module.clone(), function: Some("order".into()), tool: None };
         let order = Order { ops, ..Default::default() };
         let (inner, store) = (self.rt.clone(), self.order.store.clone());
-        let res = Box::pin(async {
+        let res = Box::pin(side(&store, async {
             let session = store.begin(&ctx, &audit).await?;
             execute_session(&inner, &store, session, &mut ctx, &order).await
-        })
+        }))
         .await;
         match res {
             Ok(r) => {
@@ -3312,7 +3343,8 @@ impl HostConnection for HostState {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
-        Ok(self.order.store.begin_transaction(&tx_ctx(&c), &req).await.map(|v| v.to_string()).map_err(err))
+        let store = self.order.store.clone();
+        Ok(side(&store, store.begin_transaction(&tx_ctx(&c), &req)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn end_transaction(
@@ -3330,9 +3362,19 @@ impl HostConnection for HostState {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
-        // the end runs the hooks it sets off in module code of its own
+        // an end inside an end would get a budget of its own again
+        if END_CALLER.try_with(|_| ()).is_ok() {
+            return Ok(Err(err(BaseError::conflict("tx.nested_end", "module code cannot end a transaction while a transaction ends")
+                .with("transaction", t.to_string()))));
+        }
         let (store, ctx) = (self.order.store.clone(), tx_ctx(&c));
-        let res = Box::pin(async move { store.end_transaction(&ctx, t, &req).await }).await;
+        if let Err(e) = self.refuse_written(store.pending_objects(ctx.tenant, t).await.unwrap_or_default()).await {
+            return Ok(Err(err(e)));
+        }
+        // the end runs the hooks it sets off in module code of its own, not past the deadline of
+        // the code that ends it
+        let caller = self.order.deadline_tick.load(Ordering::SeqCst);
+        let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, store.end_transaction(&ctx, t, &req)).await })).await;
         Ok(res.map(|r| serde_json::to_value(r).unwrap_or_default().to_string()).map_err(err))
     }
 
@@ -3342,7 +3384,11 @@ impl HostConnection for HostState {
             Ok(t) => t,
             Err(e) => return Ok(Err(err(e))),
         };
-        Ok(self.order.store.rollback_transaction(&tx_ctx(&c), t).await.map(|v| v.to_string()).map_err(err))
+        let (store, ctx) = (self.order.store.clone(), tx_ctx(&c));
+        if let Err(e) = self.refuse_written(store.pending_objects(ctx.tenant, t).await.unwrap_or_default()).await {
+            return Ok(Err(err(e)));
+        }
+        Ok(side(&store, store.rollback_transaction(&ctx, t)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn transaction_lock(
@@ -3360,10 +3406,11 @@ impl HostConnection for HostState {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
-        Ok(self
-            .order
-            .store
-            .lock_for_transaction(&tx_ctx(&c), t, &req)
+        if let Err(e) = self.refuse_written(req.objects.iter().copied()).await {
+            return Ok(Err(err(e)));
+        }
+        let store = self.order.store.clone();
+        Ok(side(&store, store.lock_for_transaction(&tx_ctx(&c), t, &req))
             .await
             .map(|g| serde_json::to_value(g).unwrap_or_default().to_string())
             .map_err(err))
@@ -3375,10 +3422,8 @@ impl HostConnection for HostState {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
-        Ok(self
-            .order
-            .store
-            .transactions(&tx_ctx(&c), false, req.state.as_deref())
+        let store = self.order.store.clone();
+        Ok(side(&store, store.transactions(&tx_ctx(&c), false, req.state.as_deref()))
             .await
             .map(|items| json!({ "items": items }).to_string())
             .map_err(err))
@@ -3407,10 +3452,8 @@ impl HostConnection for HostState {
             )
             .with("id", uid.to_string()))));
         }
-        Ok(self
-            .order
-            .store
-            .fail(&tx_ctx(&c), uid, &req)
+        let store = self.order.store.clone();
+        Ok(side(&store, store.fail(&tx_ctx(&c), uid, &req))
             .await
             .map(|a| serde_json::to_value(a).unwrap_or_default().to_string())
             .map_err(err))
@@ -3478,7 +3521,44 @@ fn read_only(c: &ConnRep) -> Option<BaseError> {
     })
 }
 
+/// Run a side request of module code (see [`i3cm_store::context::side_request`]) in a slot of
+/// its own (`server.busy` when none comes free in time).
+async fn side<T, F: std::future::Future<Output = IResult<T>>>(store: &Store, f: F) -> IResult<T> {
+    let _slot = store.side_slot().await?;
+    i3cm_store::context::side_request(f).await
+}
+
+/// Every string in `v` that is an object id.
+fn uuids_in(v: &Value, out: &mut BTreeSet<Uuid>) {
+    match v {
+        Value::String(s) => {
+            if let Ok(u) = Uuid::parse_str(s) {
+                out.insert(u);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| uuids_in(x, out)),
+        Value::Object(m) => m.values().for_each(|x| uuids_in(x, out)),
+        _ => {}
+    }
+}
+
 impl HostState {
+    /// `tx.written_in_order` when a side request would touch an object the open order created or
+    /// changed: its row stays locked by the order, which waits for the side request.
+    async fn refuse_written(&mut self, ids: impl IntoIterator<Item = Uuid>) -> IResult<()> {
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(()) };
+        let written = sess.written();
+        if let Some(id) = ids.into_iter().find(|i| written.contains(i)) {
+            return Err(BaseError::conflict(
+                "tx.written_in_order",
+                "the open order wrote this object; the transaction cannot use it before that order ends",
+            )
+            .with("id", id.to_string()));
+        }
+        Ok(())
+    }
+
     /// The transaction `id` that `end-transaction`, `rollback-transaction` or `transaction-lock`
     /// acts on: a writable
     /// handle, and not the transaction the open order runs in (its row stays locked by the order).

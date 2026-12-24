@@ -1956,7 +1956,7 @@ impl Store {
             .map(|r| r.get(0))
             .collect();
         for tenant in tenants {
-            c.batch_execute("BEGIN").await.map_err(db)?;
+            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
             match self.migrate_generators_of(c, tenant).await {
                 Ok(n) => {
                     c.batch_execute("COMMIT").await.map_err(db)?;
@@ -1976,7 +1976,7 @@ impl Store {
                 }
             }
         }
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-generators-migration', 0))", &[]).await.map_err(db)?;
             if !Self::old_generator_tables(c).await? {

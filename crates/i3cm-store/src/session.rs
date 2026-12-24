@@ -245,7 +245,7 @@ pub(crate) async fn clock<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid)
             }
         })?
         .get(0);
-    c.batch_execute("SET LOCAL lock_timeout = 0").await.map_err(db)?;
+    c.batch_execute(crate::context::lock_timeout_sql()).await.map_err(db)?;
     let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
     Ok((txn, seq))
 }
@@ -256,7 +256,7 @@ impl Store {
     /// and the tenant's commit number is taken right before COMMIT.
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
         let client = self.client().await?;
-        client.batch_execute("BEGIN").await.map_err(db)?;
+        client.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
         let mut s = Session {

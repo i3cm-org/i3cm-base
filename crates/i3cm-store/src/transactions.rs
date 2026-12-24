@@ -466,7 +466,7 @@ async fn discard_in(
     skip: bool,
 ) -> Result<bool> {
     let c = store.client().await?;
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = async {
         let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
         let Some(r) =
@@ -585,7 +585,7 @@ impl Store {
         let owner = ctx.me();
         let id = Uuid::new_v4();
         // count and insert under one lock per account: parallel begins do not both pass the limit
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm.tx.open:' || $1::uuid::text || ':' || $2::uuid::text, 0))", &[&ctx.tenant, &owner])
                 .await
@@ -684,6 +684,25 @@ impl Store {
     }
 
     /// `POST /v1/transactions/{id}/rollback`: the owner throws it away.
+    /// A slot for a side request of module code (see [`crate::context::side_request`]): waits at
+    /// most [`crate::SIDE_SLOT_WAIT_SECS`], then `server.busy`. The slot is held while the side
+    /// request runs.
+    pub async fn side_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        match tokio::time::timeout(std::time::Duration::from_secs(crate::SIDE_SLOT_WAIT_SECS), self.side_slots.clone().acquire_owned())
+            .await
+        {
+            Ok(Ok(p)) => Ok(p),
+            _ => Err(BaseError::conflict("server.busy", "too many requests of module code beside their orders run at the moment")
+                .hint("repeat the request")),
+        }
+    }
+
+    /// The objects transaction `t` holds pending work of.
+    pub async fn pending_objects(&self, tenant: Uuid, t: Uuid) -> Result<Vec<Uuid>> {
+        let c = self.client().await?;
+        objects_of(&**c, &TxCall { id: t, tenant, end: false }).await
+    }
+
     pub async fn rollback_transaction(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         self.owned_open(ctx, id).await?;
         if !discard(self, ctx.tenant, id, "rolledBack", None, None).await? {
@@ -728,7 +747,7 @@ impl Store {
         let mut g = self.lock_objects(&tc, req).await?;
         let Some(lk) = g.lock.clone() else { return Ok(g) };
         let c = self.client().await?;
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute(
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \
@@ -743,7 +762,10 @@ impl Store {
             // write lock when asked for; a write lock stays one)
             // a work lock (taken by filter for a processing type) stays what it is
             let work: bool = c
-                .query_one("SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND work_type IS NOT NULL)", &[&ctx.tenant, &lk])
+                .query_one(
+                    &format!("SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND {})", crate::failures::work::ANY),
+                    &[&ctx.tenant, &lk],
+                )
                 .await
                 .map_err(db)?
                 .get(0);

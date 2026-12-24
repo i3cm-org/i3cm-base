@@ -14,16 +14,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   with it. Its requests and its end run in database transactions of their own beside the open
   order; their errors come back to module code as errors it may catch and do not abort the open
   order (a schedule run that catches them and returns normally succeeds). A run that fails
-  (also by a trap or its deadline) leaves them as they are: ended ones committed, open ones open for
-  the next run of the module as that account. The open transactions of
-  an account count together, whichever module or client opened them. Components built against
-  0.12.0 keep running (`wit/compat/module-0.12.0.wit`); `GET /v1/version` lists the feature
+  (also by a trap or its deadline) leaves its transactions as they are: ended ones committed, open
+  ones open for the next run of the module as that account. A request that would use an object the
+  open order wrote is refused (`tx.written_in_order`, 409); any other row lock of the open order
+  ends its wait after 5 s (`order.retry`); at most a quarter of the database pool serves such
+  requests at once (`server.busy`, 409). An end from code inside an end is refused
+  (`tx.nested_end`). The open transactions of an account count together, whichever module or
+  client opened them. 0.13.0 changes no existing function; components built against 0.12.0 keep
+  running (`wit/compat/module-0.12.0.wit`); `GET /v1/version` lists the feature
   `module-transactions`.
 - **Module operations by route inside a transaction.** `POST /v1/modules/{name}/ops/{op}?transaction=<id>`
   runs the operation as a request of the caller's transaction: what its code writes in the open
   order is pending until the caller ends the transaction; an operation that fails inside it aborts
-  the transaction unless the error is a temporary conflict. Module code cannot end or roll back the
-  transaction it runs in (`tx.in_use`).
+  the transaction unless the error is a temporary conflict. Module code cannot end, roll back or
+  lock for the transaction it runs in (`tx.in_use`, an error it may catch).
 - **`fail` for module code (WIT 0.13.0)**, as `POST /v1/objects/{id}/fail`, counted at once in a
   database transaction of its own; an object the open order wrote is refused
   (`failure.written_in_order`).
@@ -34,16 +38,35 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   with a facet on a foreign object asks whether the caller may change that object.
 - **The end of a large explicit transaction no longer runs its hooks out of time.** Applying the
   transaction is the kernel's work; each hook of the end (filter hooks, transaction hooks) gets the
-  whole 10 s of module code from its own start. Before, applying a few thousand objects could use
-  up the deadline and the transaction hook failed, which aborted the transaction.
+  whole 10 s of module code from its own start, all hooks of one end together at most 5 min
+  (`END_TIMEOUT`); an end module code calls does not run past that code's own deadline. Before,
+  applying a few thousand objects could use up the deadline and the transaction hook failed, which
+  aborted the transaction.
 - **A hook that runs into the deadline answers `module.timeout`** (400), as an operation does,
   instead of `module.trap`.
 - **`POST /v1/objects/{id}/fail` honours `Idempotency-Key`**, and a repeat of a report whose lock by
   filter it already claimed is the same attempt (`"counted": false`): a lost answer no longer counts
   an attempt twice.
 - **Features `failures` and `module-transactions`** in `GET /v1/version` and the image label.
+- **Documented: errors after a failed order of module code.** When an `order` or `call` fails and
+  the module returns an error of its own, that error goes out; only an error with the same
+  `error_id` as the failed one passes the kernel's error (with its status) on. Reads after a failure
+  a kernel check reported are allowed (modules.md, Errors of module code). This describes existing
+  behaviour.
+- **A generated failure type can be named in a module profile** (room `root`), for example to let a
+  role list and clear the failures of its processing type (types.md).
 - The example module has a processing type `example:Review` and a profile `example:failures` that
   names the generated failure type `example:ReviewFailure` at the room `root`.
+
+### Upgrade notes
+
+- A hook that runs into the deadline of module code now answers `module.timeout` instead of
+  `module.trap`; clients that matched on `module.trap` for this case match on `module.timeout`.
+- A second `POST /v1/objects/{id}/fail` under the same valid lock by filter is the same attempt
+  (`"counted": false`); to report another attempt, take the lock anew.
+- Transactions module code opens on a person's handle count against that person's open
+  transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
+
 
 ## 0.13.0-alpha.1 (2026-12-24)
 

@@ -31,7 +31,9 @@ Module code has its own entry through its interface (WIT 0.13.0, see
 transaction it opens belongs to the module and the handle's account (the person, or the carrier
 after `impersonate`) and stays open across calls: later requests, schedules and workers of the same
 module acting as the same account go on with it. Its requests and its end run in database
-transactions of their own beside the open order of the call. Their errors come back to module code
+transactions of their own beside the open order of the call; one that would use an object the open
+order wrote is refused (`tx.written_in_order`), and any other row lock of the open order ends its
+wait after 5 s (`order.retry`). Their errors come back to module code
 as errors it may catch and do not abort the open order; the transaction itself is aborted by them
 as below. A run that fails afterwards (an error, a trap, its deadline) leaves the transactions
 it touched as they are: ended ones stay committed, open ones stay open for the next run of the
@@ -41,15 +43,15 @@ Only the account that opened the transaction uses it; for module code that is th
 acting as the same account. For anyone else the transaction does not exist (`tx.not_found`): a
 person does not reach through the routes what module code opened on the person's handle, and
 module code does not reach what the person opened. A module operation the person calls by route
-with `?transaction=` runs in the person's transaction, but its code cannot end or roll it back
-(`tx.in_use`).
+with `?transaction=` runs in the person's transaction, but its code cannot end, roll back or lock
+for it (`tx.in_use`, an error the code may catch; the operation goes on).
 
 ## Routes
 
 | Route | What it does | Answer |
 |---|---|---|
 | `POST /v1/transactions` | Open one: `{"ttl": seconds, "expect": {id: version}}` (both optional). | the transaction |
-| `GET /v1/transactions` | The caller's transactions (module code: those of its carrier and module); `?state=open` (or another state) narrows them. A tenant administrator (`grant` in the root room) sees all of the tenant with `?all=true` (anyone else: `rights.denied`). | `{"items": [transaction, …]}` |
+| `GET /v1/transactions` | The caller's transactions (module code: those of the handle's account, the person or the carrier after `impersonate`, and the module); `?state=open` (or another state) narrows them. A tenant administrator (`grant` in the root room) sees all of the tenant with `?all=true` (anyone else: `rights.denied`). | `{"items": [transaction, …]}` |
 | `GET /v1/transactions/{id}` | One transaction (the caller's; any of the tenant for an administrator). | the transaction |
 | `POST /v1/transactions/{id}/resume` | Check that it is still open and the caller's; changes nothing. | the transaction |
 | `POST /v1/transactions/{id}/locks` | Lock objects for the transaction: `{"objects": [...], "mode": "read"\|"write"}`, as `POST /v1/locks`. | `{"lock", "mode", "objects", "expires"}` |
@@ -137,7 +139,7 @@ for `write` on an object it holds for `read` raises the lock, a write lock stays
 answer names the mode held. All of its locks end with it; locks the caller held before stay.
 
 The lock is one lease with the id `tx_` followed by the transaction's id as 32 hex digits without
-hyphens (`tx_6f1c…`), holder the owner (for module code its carrier), expiring at the deadline.
+hyphens (`tx_6f1c…`), holder the owner (for module code the handle's account: the person, or the carrier after `impersonate`), expiring at the deadline.
 `GET /v1/locks` lists it, and `POST /v1/transactions/{id}/locks` answers it as `lock`. It works
 only through the transaction:
 
@@ -168,7 +170,8 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 - **How does a caller find out whether a step it repeats is already done?**
   `GET /v1/transactions/{id}/objects` shows what the transaction wrote as it sees it.
 - **How are orphans found?** `GET /v1/transactions?state=open` names the caller's open
-  transactions (for module code those of its carrier and module), so an orphan is found and rolled
+  transactions (for module code those of the handle's account, the person or the carrier after
+  `impersonate`, and the module), so an orphan is found and rolled
   back; otherwise its deadline ends it.
 - **May the id of a transaction be stored as a value?** Yes: the id of an open transaction may be
   written as an attribute value of any object outside the transaction (for example on a work
@@ -207,7 +210,9 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `tx.too_many` | 409 | the account has too many open transactions at `begin` | `max` | – |
 | `tx.too_large` | 409 | the transaction wrote more objects than allowed | `max`, `objects` | yes |
 | `tx.unsupported` | 400 | a change that cannot be made in a transaction (below), or refreshing its lock | `detail` | yes (refresh: no) |
-| `tx.in_use` | 409 | module code ends or rolls back the transaction its operation runs in | `transaction` | yes (the operation fails) |
+| `tx.in_use` | 409 | module code ends, rolls back or locks for the transaction its operation runs in | `transaction` | no (module code may catch it; the operation goes on) |
+| `tx.written_in_order` | 409 | a request, lock, end or rollback of module code would use an object the open order wrote | `id` | no (module code may catch it) |
+| `tx.nested_end` | 409 | module code that runs inside the end of a transaction ends a transaction | `transaction` | no (module code may catch it) |
 | `tx.bad_request` | 400 | module code passes a request that is not a JSON object | `function`, `detail` | no |
 | `tx.lock_needs_transaction` | 400 | an order presents the transaction's lock without `transaction` | `lock` | no |
 | `value.reserved` | 409 | another open transaction holds the unique value | `attribute`, `until` | no (at `end`: yes) |
@@ -327,7 +332,9 @@ yet.
 
 The open transactions of an account count together, whichever client or module opened them: those
 module code opens on a person's handle count for the person, those it opens as a carrier for the
-carrier, across all operations, schedules and workers that act as it.
+carrier, across all operations, schedules and workers that act as it. A transaction module code
+opened on a person's handle counts against that person's limit (`tx.too_many`), but the person's
+own routes do not reach it (`tx.not_found`): only the module acting as the person does.
 
 ## Open
 
