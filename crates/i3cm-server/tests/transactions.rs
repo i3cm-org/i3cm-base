@@ -1,0 +1,452 @@
+//! Explicit transactions (way B): pending versions seen only by the transaction (reads, lists,
+//! search, history, backup), the end making all of it valid under one number, rollback, the
+//! deadline, temporary conflicts that refuse only the request, other errors that abort the
+//! transaction, pending unique values (`value.reserved`), expected versions, broken locks and the
+//! limits per tenant.
+
+use i3cm_client::{Client, ClientError, ListQuery, Order};
+use i3cm_core::Model;
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
+use i3cm_store::Store;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+static DB_URL: OnceLock<String> = OnceLock::new();
+static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+/// Stop the embedded PostgreSQL when the test binary exits.
+extern "C" fn stop_pg() {
+    if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
+        let _ = std::process::Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+fn db_url() -> String {
+    DB_URL
+        .get_or_init(|| {
+            std::thread::spawn(|| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                    let url = db.database("tx_test").await.unwrap();
+                    let st = db.pg.settings();
+                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    unsafe { atexit(stop_pg) };
+                    Box::leak(Box::new(db));
+                    url
+                })
+            })
+            .join()
+            .unwrap()
+        })
+        .clone()
+}
+
+/// The kernel catalog plus a module `x`: items with a searchable title and a unique key, and a
+/// profile that writes them.
+fn model() -> Model {
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
+    let mut c: Catalog = serde_json::from_str(&json).unwrap();
+    c.types.push(
+        serde_json::from_value(json!({"name": "x:Item", "ns": "x", "local": "Item", "abstract": false, "extends": null,
+            "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": false, "searchable": "A"},
+                           {"name": "key", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": true}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
+    c.modules.push(
+        serde_json::from_value(json!({"name": "x", "requires": ["base"], "rooms": [], "mandatory": true,
+            "i18n": {"en": "x-Item-name = { $title }\n"},
+            "profiles": [{"name": "x:writer", "rights": [plus(&["read", "write", "create", "delete", "history"], &["x:Item"])]}]}))
+        .unwrap(),
+    );
+    Model::new(c).unwrap()
+}
+
+struct Env {
+    admin: Client,
+    base: String,
+    store: Store,
+    tenant: Uuid,
+}
+
+async fn env() -> Env {
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-tx-{}", Uuid::new_v4())))
+        .unwrap();
+    let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let base = format!("http://{addr}");
+    Env { admin: Client::new(&base, &init.token), base, store, tenant: init.tenant }
+}
+
+async fn sql() -> tokio_postgres::Client {
+    let (c, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c
+}
+
+impl Env {
+    async fn user(&self) -> (Uuid, Client) {
+        let mut o = Order::new();
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
+        let id = self.admin.order(&o).await.unwrap().created["p"];
+        self.admin.assign("x:writer", id).await.unwrap();
+        let tok = self.admin.create_token(id).await.unwrap();
+        (id, Client::new(&self.base, &tok))
+    }
+
+    async fn item(&self, title: &str) -> Uuid {
+        let mut o = Order::new();
+        o.create("i", None, json!({"x:Item": {"title": title}}));
+        self.admin.order(&o).await.unwrap().created["i"]
+    }
+
+    async fn limit(&self, col: &str, v: i64) {
+        sql().await.execute(&format!("UPDATE tenant SET {col} = {v} WHERE id=$1"), &[&self.tenant]).await.unwrap();
+    }
+}
+
+async fn begin(c: &Client, body: Value) -> Uuid {
+    let v = c.post_value("/transactions", &body).await.unwrap();
+    assert_eq!(v["state"], "open", "{v}");
+    v["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// An order in transaction `t` (none: an order of its own).
+async fn order(c: &Client, t: Option<Uuid>, ops: Vec<Value>) -> Result<Value, ClientError> {
+    let mut body = json!({ "ops": ops });
+    if let Some(t) = t {
+        body["transaction"] = json!(t.to_string());
+    }
+    c.post_value("/orders", &body).await
+}
+
+fn create(local: &str, values: Value) -> Value {
+    json!({"op": "create", "ref": local, "types": {"x:Item": values}})
+}
+
+fn update(id: Uuid, values: Value) -> Value {
+    json!({"op": "update", "id": id.to_string(), "types": {"x:Item": values}})
+}
+
+fn err_id(e: ClientError) -> String {
+    e.error_id().unwrap_or_default().to_string()
+}
+
+async fn state(c: &Client, t: Uuid) -> Value {
+    c.get_q_value(&format!("/transactions/{t}"), &[]).await.unwrap()
+}
+
+async fn title(c: &Client, id: Uuid) -> Option<String> {
+    let v = c.get_object(id, None).await.ok()?;
+    v.types.iter().find(|t| t.type_name == "x:Item").map(|t| t.display_name.clone())
+}
+
+async fn listed(c: &Client) -> Vec<String> {
+    c.list("x:Item", &ListQuery::default()).await.unwrap().iter().map(|s| s.id.to_string()).collect()
+}
+
+/// Every line of the backup of the tenant after `after`.
+async fn backup(e: &Env, after: i64) -> Vec<Value> {
+    let mut rx = e.store.backup_changes(e.tenant, after, 100_000).await.unwrap();
+    let mut out = vec![];
+    while let Some(l) = rx.recv().await {
+        for line in l.unwrap().lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+async fn last_seq(e: &Env) -> i64 {
+    sql().await.query_one("SELECT coalesce(max(seq), 0) FROM txn WHERE tenant_id=$1", &[&e.tenant]).await.unwrap().get(0)
+}
+
+/// What a transaction writes is pending: nobody else sees it (by id, in lists, in the search,
+/// in the history, in the backup), the transaction itself does in its next request and in its
+/// objects; the end makes all of it valid at once, as one version under the end's number, and
+/// the backup lists it under the end's `seq`.
+#[tokio::test]
+async fn pending_until_the_end() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("old").await;
+    let before = e.admin.get_object(x, None).await.unwrap().version;
+    let seq0 = last_seq(&e).await;
+    let t = begin(&u, json!({})).await;
+    let r = order(&u, Some(t), vec![create("n", json!({"title": "fresh"})), update(x, json!({"title": "newer"}))]).await.unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    // nobody else sees it, the writer outside the transaction neither
+    for c in [&e.admin, &u] {
+        assert_eq!(title(c, x).await.as_deref(), Some("old"));
+        assert_eq!(title(c, n).await, None, "a pending object is not found");
+        let l = listed(c).await;
+        assert!(l.contains(&x.to_string()) && !l.contains(&n.to_string()), "{l:?}");
+    }
+    assert_eq!(e.admin.get_object(x, None).await.unwrap().version, before, "the version stays");
+    let hits = e.admin.get_q_value("/search", &[("q", "fresh")]).await.map(|v| v.to_string()).unwrap_or_default();
+    assert!(!hits.contains(&n.to_string()), "{hits}");
+    let versions = e.admin.get_q_value(&format!("/objects/{x}/versions"), &[]).await.unwrap().to_string();
+    let lines = backup(&e, seq0).await;
+    assert!(!lines.iter().any(|l| l.to_string().contains(&n.to_string())), "nothing pending in the backup");
+    // the transaction sees its own work, in the next request and in its objects
+    order(&u, Some(t), vec![update(n, json!({"title": "fresh2"}))]).await.unwrap();
+    let objs = u.get_q_value(&format!("/transactions/{t}/objects"), &[]).await.unwrap();
+    let items = objs["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{objs}");
+    assert!(objs.to_string().contains("fresh2") && objs.to_string().contains("newer"), "{objs}");
+    assert_eq!(title(&e.admin, n).await, None);
+    assert_eq!(state(&u, t).await["objects"], 2);
+    // the end: all at once, one version
+    let end = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    let txn = end["txn"].as_i64().unwrap();
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("newer"));
+    assert_eq!(title(&e.admin, n).await.as_deref(), Some("fresh2"));
+    assert_eq!(e.admin.get_object(x, None).await.unwrap().version, txn);
+    assert_eq!(e.admin.get_object(n, None).await.unwrap().version, txn);
+    let after = e.admin.get_q_value(&format!("/objects/{x}/versions"), &[]).await.unwrap().to_string();
+    assert_ne!(versions, after);
+    let st = state(&u, t).await;
+    assert_eq!((st["state"].as_str(), st["txn"].as_i64()), (Some("committed"), Some(txn)), "{st}");
+    // the backup lists the new rows under the end's seq, and no number of the requests
+    let seq: i64 = sql().await.query_one("SELECT seq FROM txn WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &txn]).await.unwrap().get(0);
+    let lines = backup(&e, seq0).await;
+    let of_n: Vec<&Value> = lines.iter().filter(|l| l.to_string().contains(&n.to_string())).collect();
+    assert!(!of_n.is_empty());
+    assert!(of_n.iter().all(|l| l["seq"] == seq), "{of_n:?}");
+    assert!(!lines.iter().any(|l| l["row"].get("pendingTx").is_some() || l["row"].get("closingTx").is_some()));
+    let calls: Vec<i64> = sql()
+        .await
+        .query("SELECT txn FROM tx_call WHERE tenant_id=$1 AND tx=$2", &[&e.tenant, &t])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let seqs: Vec<Option<i64>> = sql()
+        .await
+        .query("SELECT seq FROM txn WHERE tenant_id=$1 AND id = ANY($2)", &[&e.tenant, &calls])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(seqs.iter().all(Option::is_none), "requests of a transaction get no seq");
+    // no rows with marks are left
+    let marks: i64 = sql()
+        .await
+        .query_one("SELECT count(*) FROM t_x_item WHERE tenant_id=$1 AND (pending_tx IS NOT NULL OR closing_tx IS NOT NULL)", &[&e.tenant])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marks, 0);
+    // the lock of the transaction ended: anyone writes again
+    order(&e.admin, None, vec![update(x, json!({"title": "later"}))]).await.unwrap();
+}
+
+/// Rollback throws all of it away: the object created goes, the changed one keeps its state,
+/// its lock ends.
+#[tokio::test]
+async fn rollback_throws_away() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("old").await;
+    let t = begin(&u, json!({})).await;
+    let r = order(&u, Some(t), vec![create("n", json!({"title": "fresh"})), update(x, json!({"title": "newer"}))]).await.unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    let v = u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    assert_eq!(v["state"], "rolledBack");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("old"));
+    let gone: i64 =
+        sql().await.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &n]).await.unwrap().get(0);
+    assert_eq!(gone, 0);
+    let rows: i64 = sql()
+        .await
+        .query_one(
+            "SELECT count(*) FROM t_x_item WHERE tenant_id=$1 AND (object_id=$2 OR pending_tx IS NOT NULL OR closing_tx IS NOT NULL)",
+            &[&e.tenant, &n],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 0);
+    order(&e.admin, None, vec![update(x, json!({"title": "free"}))]).await.unwrap();
+    // a request after the end is refused
+    assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.not_open");
+}
+
+/// Past its deadline a transaction is rolled back: by the next request (`tx.expired`) or by the
+/// sweep.
+#[tokio::test]
+async fn deadline_rolls_back() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("old").await;
+    let t = begin(&u, json!({"ttl": 1})).await;
+    order(&u, Some(t), vec![update(x, json!({"title": "newer"}))]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.expired");
+    let st = state(&u, t).await;
+    assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("expired")), "{st}");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("old"));
+    // the sweep
+    let t2 = begin(&u, json!({"ttl": 1})).await;
+    order(&u, Some(t2), vec![update(x, json!({"title": "newer"}))]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(e.store.sweep_transactions().await.unwrap() >= 1);
+    assert_eq!(state(&u, t2).await["state"], "aborted");
+    order(&e.admin, None, vec![update(x, json!({"title": "free"}))]).await.unwrap();
+}
+
+/// A lock held by someone else refuses only the request: the transaction stays open with its
+/// work. Writing an object the transaction holds is refused outside of it, also for its owner.
+/// Any other error aborts the transaction.
+#[tokio::test]
+async fn conflicts_and_aborts() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let (_, w) = e.user().await;
+    let (x, y) = (e.item("x").await, e.item("y").await);
+    let t1 = begin(&u, json!({})).await;
+    let t2 = begin(&w, json!({})).await;
+    order(&u, Some(t1), vec![update(x, json!({"title": "x1"}))]).await.unwrap();
+    order(&w, Some(t2), vec![update(y, json!({"title": "y2"}))]).await.unwrap();
+    // outside, also the owner: lock.held
+    for c in [&e.admin, &u] {
+        assert_eq!(err_id(order(c, None, vec![update(x, json!({"title": "o"}))]).await.unwrap_err()), "lock.held");
+    }
+    // another transaction's object: refuses the request only
+    assert_eq!(
+        err_id(order(&u, Some(t1), vec![create("n", json!({"title": "n"})), update(y, json!({"title": "y1"}))]).await.unwrap_err()),
+        "lock.held"
+    );
+    assert_eq!(state(&u, t1).await["state"], "open");
+    assert_eq!(state(&u, t1).await["objects"], 1, "the refused request left nothing");
+    // any other error aborts
+    assert_eq!(err_id(order(&u, Some(t1), vec![update(Uuid::new_v4(), json!({"title": "?"}))]).await.unwrap_err()), "object.not_found");
+    let st = state(&u, t1).await;
+    assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("rejected")), "{st}");
+    assert_eq!(st["error"]["error_id"], "object.not_found");
+    order(&e.admin, None, vec![update(x, json!({"title": "free"}))]).await.unwrap();
+    // only its owner uses a transaction
+    assert_eq!(err_id(order(&u, Some(t2), vec![update(y, json!({"title": "?"}))]).await.unwrap_err()), "tx.not_found");
+    w.post_value(&format!("/transactions/{t2}/end"), &json!({})).await.unwrap();
+    assert_eq!(title(&e.admin, y).await.as_deref(), Some("y2"));
+}
+
+/// A pending unique value counts as taken (`value.reserved`, only the request is refused), free
+/// again after a rollback; after the end it is a valid value.
+#[tokio::test]
+async fn pending_unique_values_are_reserved() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let key = format!("k-{}", Uuid::new_v4().simple());
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![create("a", json!({"title": "a", "key": key}))]).await.unwrap();
+    let err = order(&e.admin, None, vec![create("b", json!({"title": "b", "key": key}))]).await.unwrap_err();
+    let ClientError::Api { error_id, params, .. } = err else { panic!() };
+    assert_eq!(error_id, "value.reserved");
+    assert!(params["until"].as_str().is_some_and(|s| s.ends_with('Z')), "{params}");
+    // another transaction: refused, stays open
+    let (_, w) = e.user().await;
+    let t2 = begin(&w, json!({})).await;
+    assert_eq!(err_id(order(&w, Some(t2), vec![create("b", json!({"key": key}))]).await.unwrap_err()), "value.reserved");
+    assert_eq!(state(&w, t2).await["state"], "open");
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![create("b", json!({"key": key}))]).await.unwrap_err()), "value.not_unique");
+    // rolled back: free again
+    let key2 = format!("k-{}", Uuid::new_v4().simple());
+    order(&w, Some(t2), vec![create("c", json!({"key": key2}))]).await.unwrap();
+    w.post_value(&format!("/transactions/{t2}/rollback"), &json!({})).await.unwrap();
+    order(&e.admin, None, vec![create("c", json!({"key": key2}))]).await.unwrap();
+}
+
+/// Expected versions are checked at the end, also for an object the transaction did not write;
+/// a difference aborts it.
+#[tokio::test]
+async fn expected_versions_at_the_end() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let (x, y) = (e.item("x").await, e.item("y").await);
+    let vy = e.admin.get_object(y, None).await.unwrap().version;
+    let vx = e.admin.get_object(x, None).await.unwrap().version;
+    // written twice in the transaction: the expected version is the valid one, not its own
+    let t = begin(&u, json!({"expect": {x.to_string(): vx}})).await;
+    order(&u, Some(t), vec![update(x, json!({"title": "1"}))]).await.unwrap();
+    order(&u, Some(t), vec![update(x, json!({"title": "2"}))]).await.unwrap();
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    // an object only read: changed meanwhile
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![update(x, json!({"title": "3"}))]).await.unwrap();
+    order(&e.admin, None, vec![update(y, json!({"title": "changed"}))]).await.unwrap();
+    let err = u.post_value(&format!("/transactions/{t}/end"), &json!({"expect": {y.to_string(): vy}})).await.unwrap_err();
+    assert_eq!(err_id(err), "version.changed");
+    assert_eq!(state(&u, t).await["state"], "aborted");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("2"));
+}
+
+/// Breaking (or releasing) the lock of a transaction aborts it.
+#[tokio::test]
+async fn broken_lock_aborts() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("x").await;
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![update(x, json!({"title": "x1"}))]).await.unwrap();
+    let lock = format!("tx_{}", t.simple());
+    let http = reqwest::Client::new();
+    let r = http.delete(format!("{}/v1/locks/{lock}?break=true", e.base)).bearer_auth(e.admin.token()).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let st = state(&u, t).await;
+    assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("broken")), "{st}");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("x"));
+    order(&e.admin, None, vec![update(x, json!({"title": "free"}))]).await.unwrap();
+}
+
+/// The limits per tenant: the deadline, the objects per transaction (exceeding them aborts) and
+/// the open transactions per account. The carrier lists its open transactions.
+#[tokio::test]
+async fn limits_per_tenant() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let err = u.post_value("/transactions", &json!({"ttl": 999_999})).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.bad_ttl");
+    e.limit("tx_objects_max", 2).await;
+    let t = begin(&u, json!({})).await;
+    let err = order(&u, Some(t), vec![create("a", json!({})), create("b", json!({})), create("c", json!({}))]).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.too_large");
+    assert_eq!(state(&u, t).await["state"], "aborted");
+    e.limit("tx_open_max", 1).await;
+    let t1 = begin(&u, json!({})).await;
+    assert_eq!(err_id(u.post_value("/transactions", &json!({})).await.unwrap_err()), "tx.too_many");
+    let open = u.get_q_value("/transactions", &[("state", "open")]).await.unwrap();
+    let ids: Vec<&str> = open["items"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+    assert_eq!(ids, vec![t1.to_string().as_str()]);
+    // an administrator sees and aborts it
+    let all = e.admin.get_q_value("/transactions", &[("all", "true"), ("state", "open")]).await.unwrap();
+    assert!(all.to_string().contains(&t1.to_string()));
+    let ctx = e.store.ctx(e.tenant, sql().await.query_one("SELECT owner FROM tx WHERE id=$1", &[&t1]).await.unwrap().get(0)).await.unwrap();
+    assert_eq!(err_id_store(e.store.break_transaction(&ctx, t1).await.unwrap_err()), "rights.denied");
+}
+
+fn err_id_store(e: i3cm_core::BaseError) -> String {
+    e.error_id
+}
