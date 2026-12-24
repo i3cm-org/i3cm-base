@@ -1854,8 +1854,14 @@ orders and their audit lines record the person (the column `on_behalf_of` of `tx
 `txn_audit`; no route shows it yet). It never breaks a lock of someone else, takes a lock only
 with the right the lock protects (`delete` for a delete lock, `write` otherwise; an agent invited
 read only takes none), and gets an upload token only with a right to write or create somewhere
-(never in read mode). Module code acting for it as a carrier
-(`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
+(never in read mode). Its orders create no assignment, group, membership or token, and end none
+either (a block is an assignment too): a `delete`, `detach` or `unlink` of one, and a delete
+whose cascade would end one (a group with its memberships, an account with its assignments), are
+refused. The agent's own request gets `rights.denied` (`reason: delegated`); module code acting
+for it as a carrier (`impersonate`), also in a hook its write fired at any depth, gets
+`grant.reserved` (`reason: delegated`, `type` naming what), whatever the carrier's own `grant`,
+and the whole order is rolled back; `revoke-tokens` of a module is refused alike. The same order
+of the person goes through. An operation
 marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
 `rights.denied` (`reason: delegated`), whatever its rights, at every route under these paths:
 tokens, devices, invitations (redeeming excepted), agent invitations, assignments, drones, workers,
@@ -1910,7 +1916,7 @@ idempotency store, a URL or a log.
 | `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
 | `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, releasing a pickup ticket or upload session of another account, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
-| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
+| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account (also in a hook its order fired) creating or ending an assignment, block, group, membership or token |
 
 ### Agent accounts of a module
 

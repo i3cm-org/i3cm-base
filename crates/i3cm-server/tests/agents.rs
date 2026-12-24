@@ -639,6 +639,69 @@ fn a_delegated_account_never_reaches_administration() {
     });
 }
 
+/// an order of a delegated account ends no assignment, block or membership either: not by its own
+/// request, not through module code acting for it as a carrier, and not through a hook its write
+/// fires (the whole order is refused); the same writes by the person go through.
+#[test]
+fn a_delegated_account_ends_no_rights() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (_, pt) = e.person("eve", &["base:agentInviter", "agents:writer"]).await;
+        let (_, _agent, at) = e.invited(&pt, "own").await;
+        let (other, _) = e.person("blocked", &[]).await;
+        let mroom = e.module_room().await;
+        let live = |id: Uuid| {
+            let e = &e;
+            async move { e.admin("GET", &format!("/v1/objects/{id}"), None).await.0 == 200 }
+        };
+
+        // (a) a block at the module's room: the agent neither deletes it itself nor through the carrier
+        let block = e.assign("agents:keeper", other, Some(mroom), false).await;
+        let (code, v) = e.order(&at, json!([{"op": "delete", "id": block}])).await;
+        assert_eq!(code, 404, "{v}");
+        let end = |id: Uuid| json!({"order": [{"op": "delete", "id": id}]});
+        let (_, v) = e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(end(block))).await;
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+        assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "{v}");
+        assert!(live(block).await, "the block stays");
+        // nor a membership or a group
+        let g = e.group("crew", &[]).await;
+        let (code, v) = e.add_member(&e.token, g, other).await;
+        assert_eq!(code, 200, "{v}");
+        let m = Env::created(&v, "m");
+        for id in [m, g] {
+            let (_, v) = e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(end(id))).await;
+            assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+            assert!(live(id).await, "{id} stays");
+        }
+
+        // (b) detaching `agents:Archived` fires a hook whose carrier lifts the block: refused, and
+        // the detach is undone with it
+        let (code, v) = e
+            .order(
+                &at,
+                json!([{"op": "create", "ref": "d", "types": {"agents:Doc": {"title": format!("lift:{block}")}, "agents:Archived": {"reason": "old"}}}]),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let doc = id_of(&v);
+        let (code, v) = e.order(&at, json!([{"op": "detach", "id": doc, "type": "agents:Archived"}])).await;
+        assert_ne!(code, 200, "{v}");
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+        assert!(live(block).await, "the block stays");
+        let (code, v) = e.admin("GET", &format!("/v1/objects/{doc}"), None).await;
+        assert!(code == 200 && v.to_string().contains("agents:Archived"), "the detach rolled back: {v}");
+
+        // (c) the person: the hook lifts the block, and the carrier ends a membership
+        let (code, v) = e.order(&pt, json!([{"op": "detach", "id": doc, "type": "agents:Archived"}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!live(block).await, "the block is lifted");
+        let (code, v) = e.call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(end(m))).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!live(m).await, "the membership ended");
+    });
+}
+
 /// an agent invited read only reads what the person reads; writes and operations
 /// that are no data source are refused, data sources run; an assignment for it needs the mask
 /// `read` (`agent.read_only`, also for the tenant administrator); two agents of one person, each in

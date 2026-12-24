@@ -6,6 +6,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Security, behaviour change: an invited agent's order ends no rights either.** Module code
+  acting for an agent a person invited (a delegated account) could already create no assignment,
+  membership or token, but it could end them: an `after` hook fired by the agent's write could,
+  through a carrier with `grant`, delete an assignment, for example lift a block the agent could
+  never have set. Now an order of a delegated account, in every hook it fires and every carrier
+  handle reached from there, refuses to end an assignment (blocks included), group, membership
+  or token: `delete`, `detach` and `unlink` of one, a delete whose cascade would end one, and
+  `revoke-tokens`. Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming
+  what), the agent's own request 404 `rights.denied` (`reason: delegated`), and the whole order
+  is rolled back. The same order of the person, and the kernel's own work (an administrator
+  deleting an account, expiry, sweeps), are not affected.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

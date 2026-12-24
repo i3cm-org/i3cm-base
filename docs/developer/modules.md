@@ -807,7 +807,8 @@ export const filters: Record<string, FilterDef> = {
   or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
   (`base` and the bundled modules have no such operation today); this includes the operations that make agent
   accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
-  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
+  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`), and to end
+  them as well (see the next point). An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
   [agents a person invites](api.md#agents-a-person-invites).
 * An operation marked `secretResult: true` answers a secret (a redemption code from
@@ -823,7 +824,15 @@ export const filters: Record<string, FilterDef> = {
 * Hooks run in the identity of the frame whose write fired them: a person's own order runs them
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
-  rights checks them (`may`, `get`) before it impersonates. Hooks get `{"phase", "on", "type",
+  rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
+  an order an agent a person invited started stays such an order in every hook it fires and in
+  every carrier handle reached from there, at any depth. In it, nothing ends an assignment (a
+  block too), a group, a membership or a token: a `delete`, `detach` or `unlink` of one, and a
+  delete whose cascade would end one, are refused with 404 `grant.reserved` (`reason: delegated`,
+  `type` naming what), whatever the carrier's own `grant`, and the whole order is rolled back.
+  Example: the agent detaches a facet, and an `after` hook lifts a block through the carrier: the
+  agent's order is refused. The same order of the person goes through. The kernel's own work
+  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
