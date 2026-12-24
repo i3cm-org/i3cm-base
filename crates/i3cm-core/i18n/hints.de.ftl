@@ -263,6 +263,7 @@ object-not_in_room = lies `rooms` des Objekts und nenne einen davon
 object-frozen = ein eingefrorenes Objekt behält seine Daten: lege ein neues Objekt an, das darauf verweist; abgeleitete Texte schreibt, wer das Recht `derive` hat
 object-frozen--description = das Objekt ist eingefroren
 object-no_freeze = Objekte dieses Typs lassen sich nicht einfrieren; friere die Objekte ein, die seine Daten tragen
+object-office_session = warte, bis die Office-Sitzung endet, übernimm oder verwirf ihre Zwischenspeicherung und friere dann erneut ein
 placement-owned = die Ablage kommt vom Ganzen des Objekts oder von einer Ablageregel (die params nennen sie); nimm das Ganze aus dem Raum oder löse den Teil, oder ändere, was die Regel auslöst
 room-not_empty = verschiebe oder lösche zuerst die Objekte des Raums
 room-root_fixed = der Wurzelraum hat keinen Elternraum; verschiebe andere Räume

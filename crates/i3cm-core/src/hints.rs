@@ -678,6 +678,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("via.incomplete", "give `at`, `via` and `end` together, as the entry of the frozen object's end names them"),
     ("version.unknown", "take a version from the object's version list or the `at` of an entry of its end"),
     ("object.no_freeze", "objects of this type cannot be frozen; freeze the objects that hold its data instead"),
+    ("object.office_session", "wait until the office session ends, then take its autosave over or drop it, and freeze again"),
     (
         "placement.owned",
         "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule",

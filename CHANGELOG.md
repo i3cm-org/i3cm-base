@@ -4,6 +4,21 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.12.9 (2026-12-24)
+
+- **Online office: a frozen document opens read-only.** Before, a frozen document opened for
+  editing; the office then kept saving into an autosave buffer that could never become a version,
+  and the work was lost without notice. Now `POST /v1/objects/{id}/wopi-session` with `mode: edit`
+  on a frozen object issues a view pass, and its answer names the effective `mode`; CheckFileInfo
+  reports `UserCanWrite: false` and `ReadOnly: true`. An edit pass issued before the object was
+  frozen can no longer lock or save (`wopi.view_only`). The `office` module offers only "View in
+  office" on a frozen object.
+- **Freezing waits for the online office.** `freeze` is refused with 409 `object.office_session`
+  while an office lock runs on the object or one of its parts, or an autosave buffer waits; the
+  hint names `wopi-buffer/adopt` and `DELETE …/wopi-buffer`.
+- Docs: modules register entries and the frame decides how they behave (decision record 0048),
+  old node addresses, plan editing in the attribute view, tasks with a role.
+
 ## 0.12.8 (2026-12-19)
 
 - **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)
