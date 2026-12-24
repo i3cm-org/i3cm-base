@@ -239,7 +239,10 @@ pub struct FilterDef {
 
 /// A hook: an operation of the module run around writes. Either on a type (`on`: `create`,
 /// `update`, `delete`, `content`, `text`) or on a named filter (`filter` with `on`: `enter`,
-/// `leave`: an object written in the order entered or left the filter).
+/// `leave`: an object written in the order entered or left the filter). A hook in phase
+/// `transaction` runs once at the end of a transaction with the list of the changed objects of
+/// its type; its `on` is one kind, a list of kinds (stored comma-separated, see
+/// [`HookDef::kinds`]) or empty for all kinds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookDef {
     #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
@@ -253,10 +256,52 @@ pub struct HookDef {
     /// Only for `on: "link"` / `"unlink"`: the reference end, seen from an object of `type`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
+    /// The event; in phase `transaction` the kinds of change, comma-separated (written as a list
+    /// in the manifest and the catalog), empty for all.
+    #[serde(default, skip_serializing_if = "String::is_empty", serialize_with = "on_ser", deserialize_with = "on_de")]
     pub on: String,
     #[serde(default = "after_phase")]
     pub phase: String,
     pub op: String,
+}
+
+/// The phase of transaction hooks: once at the end of a transaction, per type, with the list of
+/// the changed objects.
+pub const TRANSACTION_PHASE: &str = "transaction";
+
+/// The kinds of change a transaction hook can ask for (`on`).
+pub const TRANSACTION_KINDS: &[&str] =
+    &["create", "update", "delete", "attach", "detach", "link", "unlink", "content", "text", "freeze", "part"];
+
+impl HookDef {
+    /// The kinds of change of a transaction hook (`on`); empty: all kinds.
+    pub fn kinds(&self) -> Vec<&str> {
+        self.on.split(',').map(str::trim).filter(|k| !k.is_empty()).collect()
+    }
+
+    /// Whether a transaction hook asks for a change of one of these kinds.
+    pub fn wants_any<'a>(&self, kinds: impl IntoIterator<Item = &'a str>) -> bool {
+        let want = self.kinds();
+        want.is_empty() || kinds.into_iter().any(|k| want.contains(&k))
+    }
+}
+
+/// `on` as written: one kind as a string, several (phase `transaction`) as a list.
+fn on_ser<S: serde::Serializer>(on: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    if on.contains(',') { s.collect_seq(on.split(',').map(str::trim)) } else { s.serialize_str(on) }
+}
+
+fn on_de<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum On {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match On::deserialize(d)? {
+        On::One(s) => s,
+        On::Many(v) => v.join(","),
+    })
 }
 
 fn after_phase() -> String {

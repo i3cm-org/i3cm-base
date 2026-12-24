@@ -167,7 +167,8 @@ export interface PaneDef { type: string; show: string; keys: string }
  *  if given). A `before` hook may reject the order. A filter hook runs `op` after an order in which
  *  a written object entered (`enter`) or left (`leave`) the named `filter`; such a filter may not
  *  use `%me`, `now()`, `today()` or paths over references. Phase `commit` runs once per hook and
- *  object at the end of the order, read-only on the end state, and may still refuse it. */
+ *  object at the end of the order, read-only on the end state, and may still refuse it; it is
+ *  deprecated in favour of phase `transaction`. */
 export type HookDef =
   | { type: string; on: "create" | "update" | "delete" | "content"; phase?: "before" | "after" | "commit"; op: string }
   | { type: string; on: "text"; textType?: string; phase?: "before" | "after" | "commit"; op: string }
@@ -184,7 +185,16 @@ export type HookDef =
    *  tenant (`upgrade`, params `{ on, module, from, to }`). A failing hook refuses the activation or
    *  the sync of the module as a whole. Write it idempotent: it may run again (a module active
    *  before versions were recorded runs `activate` once at the next sync). */
-  | { on: "activate" | "upgrade"; phase?: "after"; op: string };
+  | { on: "activate" | "upgrade"; phase?: "after"; op: string }
+  /** Transaction hook: once at the end of every transaction that changed objects of `type` (or a
+   *  subtype), with the list of those objects and their kinds of change (`on`: one kind, a list,
+   *  or none for all; `part`: a part of the object was created, changed, deleted or moved to
+   *  another whole). It reads as the module's (first) carrier, only reads, and may refuse the
+   *  transaction. The module needs a carrier. */
+  | { type: string; phase: "transaction"; on?: TransactionKind | TransactionKind[]; op: string };
+/** The kinds of change a transaction hook asks for. */
+export type TransactionKind =
+  | "create" | "update" | "delete" | "attach" | "detach" | "link" | "unlink" | "content" | "text" | "freeze" | "part";
 /** A scheduled run of operation `op` per tenant, RRULE (RFC 5545), in the module's own identity. */
 export interface ScheduleDef { op: string; rrule: string }
 /** A rights carrier owned by the module (an agent account created on activation); `forTenantGenerators` lets tenant administrators run tenant generators as it. */

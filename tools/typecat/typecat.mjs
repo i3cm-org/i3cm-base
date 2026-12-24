@@ -18,6 +18,9 @@ import { spawnSync } from "node:child_process";
 
 export const FORMAT = 1;
 
+// The kinds of change a hook in phase `transaction` can ask for (`on`).
+export const TRANSACTION_KINDS = ["create", "update", "delete", "attach", "detach", "link", "unlink", "content", "text", "freeze", "part"];
+
 // `mandatory` of a module: true (every tenant), false, or "development" (every development
 // tenant, nowhere else; needs developmentOnly: true so that other tenants cannot activate it)
 function mandatoryOf(v) {
@@ -488,6 +491,18 @@ export function buildCatalog(typesDir, opts = {}) {
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {
         if (!opNames.has(h.op)) throw new CatError("typecat.unknown_operation", "hook names an operation the module does not declare", { module: mod.name, op: h.op });
+        // transaction hooks: once at the end of a transaction, per type, with the list of the
+        // changed objects; `on` is one kind of change, a list of them or none (all kinds)
+        if (h.phase === "transaction") {
+          const kinds = h.on === undefined ? [] : Array.isArray(h.on) ? h.on : [h.on];
+          if (!h.type || h.filter || h.end || h.textType || !kinds.every((k) => TRANSACTION_KINDS.includes(k)))
+            throw new CatError("typecat.bad_hook",
+              `a transaction hook names a type (no filter, end or textType) and on: one or a list of ${TRANSACTION_KINDS.join("|")}, or none for all`,
+              { module: mod.name, op: h.op });
+          if (mod.carriers.length === 0)
+            throw new CatError("typecat.transaction_hook_carrier", "a transaction hook reads as a carrier of its module: the module needs a carrier", { module: mod.name, op: h.op });
+          continue;
+        }
         const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter && !h.end;
         const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
@@ -496,7 +511,7 @@ export function buildCatalog(typesDir, opts = {}) {
         const onHide = ["hide", "unhide"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
         if (!(onType || onLink || onFilter || onLife || onFreeze || onHide) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier), or type in phase transaction",
             { module: mod.name, op: h.op });
       }
       // lifecycle hooks run when the version changes: the kernel orders versions by semantic

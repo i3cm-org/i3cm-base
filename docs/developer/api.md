@@ -1230,7 +1230,12 @@ ends are data.
   both objects. Two references need more: `@partOf` and the parent of a room (see
   [Rooms and placements](#rooms-and-placements)).
 * **Versions:** only objects at a datum end get a version when a link is made or ended
-  (`_version`, kind `reference` in the version list). An object at a lookup end keeps its version,
+  (`_version`, kind `reference` in the version list). A change of a part is a change of its whole:
+  creating, changing or deleting a part, or moving it to another whole, gives each whole above it
+  (`@partOf`, over all levels, not frozen ones) a new version too, one per order however many of
+  its parts the order changes. The order locks those wholes as well: a write lock someone else
+  holds on a whole refuses writing its parts (`lock.held`), and `expectVersions` of a whole see the
+  change. A change of the whole versions no part. An object at a lookup end keeps its version,
   and a write lock someone else holds on it does not stop linking to it; its cardinalities are
   still checked on the end state of the order. Deleting an object ends its links at both kinds of
   ends; the objects at datum ends of those links get a version.

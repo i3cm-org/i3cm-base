@@ -962,6 +962,37 @@ impl Exec<'_> {
     }
 
     async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
+        let versioned = self.lock_now(ids, bump).await?;
+        // a part versions its wholes, over all levels, once per order each
+        if !versioned.is_empty() {
+            self.version_wholes(&versioned).await?;
+        }
+        Ok(())
+    }
+
+    /// A change of a part is a change of its whole: the live wholes of `ids` (not frozen), over
+    /// all levels, are locked and get a new version, each at most once per order. The wholes
+    /// are locked after the parts (a whole in an order that writes it first and a part later
+    /// may meet a part's order the other way round: one of them repeats, `order.retry`).
+    async fn version_wholes(&mut self, ids: &[Uuid]) -> Result<()> {
+        let tenant = self.tenant();
+        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut level: Vec<Uuid> = ids.to_vec();
+        while !level.is_empty() && seen.len() < 10_000 {
+            let up: Vec<Uuid> = self.store.wholes_of(self.tx, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
+            let fresh: Vec<Uuid> = up.iter().copied().filter(|w| !self.bumped.contains(w) && !self.new_objects.contains(w)).collect();
+            if !fresh.is_empty() {
+                self.lock_now(&fresh, true).await?;
+            }
+            level = up;
+        }
+        Ok(())
+    }
+
+    /// Lock `ids` (see `lock`); with `bump` they get a new version. Answers the objects that got
+    /// their new version in this call.
+    async fn lock_now(&mut self, ids: &[Uuid], bump: bool) -> Result<Vec<Uuid>> {
+        let mut versioned = vec![];
         // locked earlier without a new version: the version follows now
         if bump {
             let late: Vec<Uuid> = ids
@@ -973,13 +1004,14 @@ impl Exec<'_> {
                 .collect();
             if !late.is_empty() {
                 self.bump(&late).await?;
+                versioned.extend(late);
             }
         }
         let mut want: Vec<Uuid> = ids.iter().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
         want.sort();
         want.dedup();
         if want.is_empty() {
-            return Ok(());
+            return Ok(versioned);
         }
         let tenant = self.tenant();
         let rows = self
@@ -1077,9 +1109,10 @@ impl Exec<'_> {
         }
         if bump {
             self.bump(&want).await?;
+            versioned.extend(want.iter().copied());
         }
         self.locked.extend(want);
-        Ok(())
+        Ok(versioned)
     }
 
     /// A new version of locked objects: `_version` and the object's history.

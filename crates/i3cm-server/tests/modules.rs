@@ -8124,3 +8124,89 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Transaction hooks (phase `transaction`): once at the end of the order, per type, with the list
+/// of the changed objects of the type and their kinds of change; a change of a part reaches the
+/// whole's hook as `part`; they read as the module's carrier, only read, see the end state with
+/// what the order froze, come in pages of 100, and may refuse the order. `on` narrows the kinds
+/// (`freeze` for documents here).
+#[test]
+fn transaction_hooks_get_the_changed_objects_per_type() {
+    rt().block_on(async {
+        let cat = catalog_variant("txhooks", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+            hooks.push(json!({"type": "example:Doc", "phase": "transaction", "on": ["freeze"], "op": "txCheck"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let carrier = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap();
+        let order = |ops: Value| {
+            let e = &e;
+            async move { e.post("/v1/orders", json!({ "ops": ops })).await }
+        };
+        // a note and a document that is part of it
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole"}}},
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "part"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (w, d) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+
+        // changing the part alone: the note's hook gets the note with `part`, as the carrier
+        let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part txreport"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let p = &v["params"];
+        assert_eq!(p["changed"], json!([{"id": w, "kinds": ["part"], "deleted": false}]), "{v}");
+        assert_eq!((p["type"].as_str(), p["pages"].as_u64(), p["me"].as_str()), (Some("example:Note"), Some(1), Some(carrier.to_string().as_str())), "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{d}")).await;
+        let name = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Doc").map(|p| p["attributes"]["name"].clone());
+        assert_eq!(name, Some(json!("part")), "the refused order left the part as it was: {o}");
+
+        // the kinds of change of one object, each once; a refusal names them
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "new"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"title": "new txrefuse"}}},
+            {"op": "update", "id": "n", "types": {"example:Note": {"author": "x"}}}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_refused")), "{v}");
+        assert_eq!(v["params"]["kinds"], json!(["create", "update"]), "{v}");
+
+        // read-only
+        let (code, v) = order(json!([{"op": "update", "id": w, "types": {"example:Note": {"title": "txwrite"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.read_only")), "{v}");
+
+        // a long list comes in pages of 100
+        let mut ops: Vec<Value> = (0..150).map(|i| json!({"op": "create", "types": {"example:Note": {"title": format!("bulk {i}")}}})).collect();
+        ops.push(json!({"op": "create", "types": {"example:Note": {"title": "bulk txreport"}}}));
+        let (code, v) = order(Value::Array(ops)).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let len = v["params"]["changed"].as_array().unwrap().len();
+        assert_eq!(v["params"]["pages"].as_u64(), Some(2), "{v}");
+        assert!((1..=100).contains(&len), "a page holds at most 100 objects: {len}");
+
+        // freezing (`on: freeze`): the document hook runs only for the freeze, on the frozen end state
+        let (code, v) = order(json!([{"op": "create", "ref": "f", "types": {"example:Doc": {"name": "txreport frozen"}}}])).await;
+        assert_eq!(code, 200, "the document hook asks only for freeze: {v}");
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "freeze", "id": f}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": f, "kinds": ["freeze"], "deleted": false}]), "{v}");
+        assert_eq!(v["params"]["frozen"], json!(true), "the hook sees what the order froze: {v}");
+        let (_, o) = e.get(&format!("/v1/objects/{f}")).await;
+        assert_eq!(o["frozen"], json!(false), "refused: not frozen: {o}");
+
+        // deleting the part: `part` at the whole, which is still there
+        let (code, v) = order(json!([
+            {"op": "update", "id": w, "types": {"example:Note": {"title": "whole txreport"}}},
+            {"op": "delete", "id": d}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["part", "update"], "deleted": false}]), "{v}");
+    });
+}

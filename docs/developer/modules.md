@@ -586,7 +586,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "content", op: "onContent" },       // new content (phase after by default)
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
-  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { type: "example:Note", phase: "transaction", on: ["update", "part"], op: "checkNotes" }, // once per order, all changed notes
+  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // deprecated: per object, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
   { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase, after by default
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
@@ -734,7 +735,8 @@ export const filters: Record<string, FilterDef> = {
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
-* Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
+* Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
+  references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
@@ -743,6 +745,30 @@ export const filters: Record<string, FilterDef> = {
   triggers). The same event stands there twice when it happened twice: two updates of one object
   give two `update` triggers. When several hooks with the same `op` and the same `type` match one
   event, it counts once.
+* Phase `transaction` (`type`, no `end`, `filter` or `textType`) runs once at the end of every
+  order that changed objects of the type (or of a subtype), with the list of those objects:
+  `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted"}], "page", "pages"}`.
+  `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
+  `delete`, `attach`, `detach` (a type attached or detached), `link`, `unlink` (a link at one of its
+  ends made or ended), `content`, `text`, `freeze` (frozen by the order, also an `@autoFreeze`
+  type created) and `part`: a part of the object (`@partOf`, at any level below it) was created,
+  changed, deleted or moved to another whole. `on` narrows the hook to some kinds, one or a list
+  (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
+  objects fit together: it reads the end state of the whole order, including what the order
+  freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
+  reads as the module's first carrier, not as the caller, so it sees what the carrier may read;
+  a module with a transaction hook declares a carrier (`hook.no_carrier` when the catalog is loaded,
+  `typecat.transaction_hook_carrier` in typecat). An object deleted in the order has `"deleted":
+  true` and cannot be read any more. The hooks run after the filter hooks, the placement rules and
+  the `commit` hooks, in the order of the module requirements (a required module first), within a
+  module by type name; more than 100 objects come in pages of 100, one call each (`page` from 0,
+  `pages` in all), within the order's time limit. Nothing is recorded for transaction hooks while
+  no active module declares one. A hook that wants to answer the end state with a change does it in
+  a filter hook of the same order or later, in an order of its own (a schedule or a drone).
+* A change of a part is a change of its whole, over all levels: creating, changing, deleting a
+  part or moving it to another whole gives every whole above it a new `_version` (once per order,
+  however many of its parts the order changes) and reaches the wholes' transaction hooks as
+  `part`. Phases `before`, `after` and `commit` of the whole do not run for it.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook

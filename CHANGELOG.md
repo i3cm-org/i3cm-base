@@ -4,6 +4,19 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Transaction hooks (phase `transaction`):** a hook declared per type runs once at the end of an
+  order with the list of the objects of that type the order changed and the kinds of change
+  (`create`, `update`, `delete`, `attach`, `detach`, `link`, `unlink`, `content`, `text`, `freeze`,
+  `part`); `on` narrows it to some kinds, one or a list. It reads the end state, with what the order
+  freezes already frozen, as the module's first carrier, only reads, and may refuse the order.
+  Lists longer than 100 objects come in pages. Phase `commit` is deprecated and keeps working.
+- **A change of a part versions its whole, over all levels:** changing, deleting or moving a part
+  to another whole (not only creating one) gives each whole above it one new version per order,
+  locks it (a write lock of someone else on a whole now refuses writing its parts) and reaches the
+  wholes' transaction hooks as `part`.
+
 ## 0.12.8 (2026-12-19)
 
 - **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)

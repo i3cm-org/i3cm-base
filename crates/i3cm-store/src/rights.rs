@@ -12,7 +12,7 @@ use crate::sql::Param;
 use i3cm_core::Result;
 use i3cm_core::catalog::Art;
 use i3cm_core::rights::{Places, RoomSets};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -595,6 +595,39 @@ impl Store {
                     }
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// The live wholes `ids` are parts of, one level up ("part of", current links), without
+    /// frozen ones (they never change), in id order.
+    pub async fn wholes_of<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut out = BTreeSet::new();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!(
+                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL \
+                 AND s.deleted_at IS NULL AND NOT s.frozen WHERE x.tenant_id=$1 AND x.a_id = ANY($2) AND x.valid_to IS NULL",
+                ref_table(r)
+            );
+            for row in c.query(&sql, &[&tenant, &ids]).await.map_err(db)? {
+                out.insert(row.get::<_, Uuid>(0));
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// The live, not frozen wholes of `ids` over all levels (each once, at most 10 000), without
+    /// `ids` themselves.
+    pub async fn wholes_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut out = vec![];
+        let mut level = ids.to_vec();
+        while !level.is_empty() && out.len() < 10_000 {
+            level = self.wholes_of(c, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
+            out.extend(level.iter().copied());
         }
         Ok(out)
     }
