@@ -1,0 +1,222 @@
+// The search slot: when it asks, debounce, cancelling and late answers, the hit count, Escape, and
+// the element <base-search-slot>.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { installDom, settle } from "../lib/testing.js";
+import { queryable, searchAsYouType, hitCount, escapeAction, SLOT_MIN, HEADER_MIN, SLOT_DELAY } from "../lib/search-slot.js";
+
+/** A timer the test runs by hand. */
+function handTimer() {
+  const q = new Map();
+  let id = 0;
+  return {
+    set: (f, ms) => { q.set(++id, { f, ms }); return id; },
+    clear: (h) => { q.delete(h); },
+    run() { const due = [...q.values()]; q.clear(); for (const x of due) x.f(); },
+    get waiting() { return [...q.values()].map((x) => x.ms); },
+  };
+}
+/** A fetch whose answers the test releases one by one, in any order; it records the signals. */
+function heldFetch() {
+  const held = new Map();
+  const fetch = (text, signal) => new Promise((resolve, reject) => {
+    held.set(text, { signal, answer: resolve, fail: reject });
+  });
+  return { fetch, held };
+}
+
+test("a text is asked from 2 characters, trimmed; the header waits for 3", () => {
+  assert.deepEqual([SLOT_MIN, HEADER_MIN, SLOT_DELAY], [2, 3, 150]);
+  assert.equal(queryable(""), false);
+  assert.equal(queryable("a"), false);
+  assert.equal(queryable(" a  "), false, "spaces do not count");
+  assert.equal(queryable("ab"), true);
+  assert.equal(queryable("ab", HEADER_MIN), false);
+  assert.equal(queryable("abc", HEADER_MIN), true);
+  assert.equal(queryable("😀😀"), true, "characters, not UTF-16 units");
+  assert.equal(queryable("😀", 2), false);
+  assert.equal(queryable(null), false);
+});
+
+test("the hit count: one, many, more than n, none with the text", () => {
+  assert.equal(hitCount({ n: 1 }), "1 hit");
+  assert.equal(hitCount({ n: 7 }), "7 hits");
+  assert.equal(hitCount({ n: 20, more: true }), "More than 20 hits");
+  assert.equal(hitCount({ n: 0, q: " zuc " }), "No hits for “zuc”");
+  const de = { "{n} hits": "{n} Treffer", "1 hit": "1 Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“" };
+  const T = (s) => de[s] ?? s;
+  assert.equal(hitCount({ n: 3 }, T), "3 Treffer");
+  assert.equal(hitCount({ n: 50, more: true }, T), "Mehr als 50 Treffer");
+  assert.equal(hitCount({ n: 0, q: "x" }, T), "Keine Treffer für „x“");
+});
+
+test("Escape clears a text and leaves an empty slot", () => {
+  assert.equal(escapeAction("ab"), "clear");
+  assert.equal(escapeAction(" "), "clear", "even spaces are cleared first");
+  assert.equal(escapeAction(""), "leave");
+  assert.equal(escapeAction(null), "leave");
+});
+
+test("typing waits for the delay after the last key press, then asks once with the trimmed text", async () => {
+  const timer = handTimer(), asked = [], got = [];
+  const c = searchAsYouType({ timer, fetch: async (text, signal) => { asked.push([text, signal instanceof AbortSignal]); return { items: [text] }; },
+    onresult: (r, text) => got.push([r.items, text]) });
+  c.input("g"); c.input("ga"); c.input("gar ");
+  assert.deepEqual(timer.waiting, [150], "one request waits, the earlier ones were dropped");
+  assert.deepEqual(asked, []);
+  timer.run();
+  await settle();
+  assert.deepEqual(asked, [["gar", true]]);
+  assert.deepEqual(got, [[["gar"], "gar"]]);
+  c.input("gar  ");
+  assert.deepEqual(timer.waiting, [], "the same text is not asked again");
+  c.delay = 0;
+  c.input("garden");
+  assert.deepEqual(timer.waiting, [0], "the delay can be changed");
+});
+
+test("a new request aborts the one running; a late answer is dropped", async () => {
+  const timer = handTimer(), { fetch, held } = heldFetch(), got = [], errors = [];
+  const c = searchAsYouType({ timer, fetch, onresult: (r, t) => got.push([r, t]), onerror: (e) => errors.push(e) });
+  c.input("old"); timer.run();
+  await settle();
+  c.input("new"); timer.run();
+  await settle();
+  assert.equal(held.get("old").signal.aborted, true);
+  assert.equal(held.get("new").signal.aborted, false);
+  assert.equal(c.busy, true);
+  held.get("new").answer("N");
+  await settle();
+  held.get("old").answer("O");
+  held.get("old").fail(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  await settle();
+  assert.deepEqual(got, [["N", "new"]]);
+  assert.deepEqual(errors, [], "an abort is no error");
+  assert.equal(c.busy, false);
+});
+
+test("errors are reported for the current text only; the text can be asked again after one", async () => {
+  const timer = handTimer(), { fetch, held } = heldFetch(), errors = [];
+  const c = searchAsYouType({ timer, fetch, onerror: (e, t) => errors.push([e.status, t]) });
+  c.input("ab"); timer.run();
+  await settle();
+  held.get("ab").fail({ status: 503 });
+  await settle();
+  assert.deepEqual(errors, [[503, "ab"]]);
+  c.input("ab");
+  assert.deepEqual(timer.waiting, [150], "after an error the same text is asked again");
+});
+
+test("a text too short or empty cancels and clears; cancel drops what is running", async () => {
+  const timer = handTimer(), { fetch, held } = heldFetch(), got = [];
+  let cleared = 0, started = [];
+  const c = searchAsYouType({ timer, fetch, onstart: (t) => started.push(t), onresult: (r) => got.push(r), onclear: () => cleared++ });
+  c.input("a");
+  assert.equal(cleared, 0, "a first character clears nothing");
+  assert.deepEqual(timer.waiting, []);
+  c.input("ab"); timer.run();
+  await settle();
+  c.input("a");
+  assert.equal(cleared, 1);
+  assert.equal(held.get("ab").signal.aborted, true);
+  held.get("ab").answer("late");
+  await settle();
+  assert.deepEqual(got, [], "the answer of a cleared text is dropped");
+  c.input("");
+  assert.equal(cleared, 2, "an empty slot always shows everything again");
+  c.input("xy");
+  c.cancel();
+  timer.run();
+  assert.deepEqual(started, ["ab"], "a cancelled request does not start");
+  c.run("now");
+  assert.deepEqual(started, ["ab", "now"], "run asks at once");
+  c.cancel();
+});
+
+// ---- <base-search-slot> ----
+installDom();
+await import("../components/search-slot.js");
+const slot = (search) => {
+  const s = document.connect(document.createElement("base-search-slot"));
+  Object.assign(s, { t: (x) => x, delay: 0 });
+  if (search) s.search = search;
+  return s;
+};
+const type = (s, v) => { s.input.value = v; s.input.dispatchEvent({ type: "input" }); };
+const wait = async () => { await new Promise((r) => setTimeout(r, 5)); await settle(); };
+
+test("the slot: a labelled search input, a live line, its own id", () => {
+  const a = slot(), b = slot();
+  assert.equal(a.input.getAttribute("type"), "search");
+  assert.equal(a.input.getAttribute("placeholder"), "Search…");
+  const label = a.querySelector("label");
+  assert.equal(label.getAttribute("for"), a.input.getAttribute("id"));
+  assert.equal(label.textContent, "Search");
+  assert.notEqual(a.input.getAttribute("id"), b.input.getAttribute("id"));
+  assert.equal(a.count.getAttribute("role"), "status");
+  assert.equal(a.count.getAttribute("aria-live"), "polite");
+  const de = document.createElement("base-search-slot");
+  de.setAttribute("label", "Search devices");
+  de.t = (x) => ({ "Search devices": "Geräte durchsuchen", "Search…": "Suchen…" })[x] ?? x;
+  assert.equal(de.querySelector("label").textContent, "Geräte durchsuchen");
+  assert.equal(de.input.getAttribute("placeholder"), "Suchen…");
+});
+
+test("the slot asks its search while typing and says how many hits there are", async () => {
+  const asked = [];
+  const s = slot(async (text, signal) => { asked.push([text, !!signal]); return text === "zu" ? { items: [1, 2, 3], more: true } : { items: [] }; });
+  const events = [];
+  for (const k of ["query", "results", "clear"]) s.addEventListener(k, (ev) => events.push([k, ev.detail]));
+  type(s, "z");
+  await wait();
+  assert.deepEqual(asked, [], "one character is not asked");
+  type(s, "zu");
+  await wait();
+  assert.deepEqual(asked, [["zu", true]]);
+  assert.deepEqual(events, [["query", "zu"], ["results", { text: "zu", items: [1, 2, 3], more: true }]]);
+  assert.equal(s.count.textContent, "More than 3 hits");
+  type(s, "zux");
+  await wait();
+  assert.equal(s.count.textContent, "No hits for “zux”");
+  type(s, "z");
+  assert.equal(s.count.textContent, "");
+  assert.equal(events.at(-1)[0], "clear");
+});
+
+test("the slot: Escape clears first, then leaves; an error shows in the line", async () => {
+  const s = slot(async () => { throw { status: 503, error_id: "search.unavailable" }; });
+  const events = [];
+  for (const k of ["clear", "leave"]) s.addEventListener(k, () => events.push(k));
+  type(s, "ab");
+  await wait();
+  assert.equal(s.count.textContent, "The search is not available right now. Try again later.");
+  assert.ok(s.count.getAttribute("class").includes("error"));
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(s.value, "");
+  assert.deepEqual(events, ["clear"]);
+  assert.equal(s.count.textContent, "");
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.deepEqual(events, ["clear", "leave"]);
+});
+
+test("the slot without a search reports the text only; setting value asks it", async () => {
+  const s = slot();
+  const asked = [];
+  s.addEventListener("query", (ev) => asked.push(ev.detail));
+  s.value = "garden";
+  await wait();
+  assert.deepEqual(asked, ["garden"]);
+  assert.equal(s.count.textContent, "", "no count without a search");
+});
+
+test("every text of the slot has a German entry in the frame", () => {
+  const src = ["../components/search-slot.js", "../lib/search-slot.js"].map((f) => readFileSync(new URL(f, import.meta.url), "utf8")).join("\n");
+  const keys = new Set();
+  for (const [, args] of src.matchAll(/\b[Tt]\(([^()]*)\)/g)) for (const [, k] of args.matchAll(/"((?:[^"\\]|\\.)+)"/g)) keys.add(k);
+  for (const [, k] of src.matchAll(/\|\| "([^"]+)"\)/g)) keys.add(k);
+  const de = readFileSync(new URL("../frame.js", import.meta.url), "utf8") + readFileSync(new URL("../lib/texts-de.js", import.meta.url), "utf8");
+  assert.ok(keys.size >= 6, `found ${keys.size} texts`);
+  const missing = [...keys].filter((k) => !de.includes(`"${k}": "`));
+  assert.deepEqual(missing, []);
+});

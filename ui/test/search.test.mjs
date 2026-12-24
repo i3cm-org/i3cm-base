@@ -21,6 +21,7 @@ test("the request: query trimmed, page size, the marker of the next page", () =>
   assert.equal(searchPath({ q: "  rechnung mai " }), "/v1/search?q=rechnung+mai&limit=20");
   assert.equal(searchPath({ q: "a&b", after: "xyz", limit: 5 }), "/v1/search?q=a%26b&limit=5&after=xyz");
   assert.equal(searchPath({ q: "a", all: true }), "/v1/search?q=a&limit=20&all=true", "all only when asked for");
+  assert.equal(searchPath({ q: "gar", limit: 8, prefix: true }), "/v1/search?q=gar&limit=8&prefix=true", "prefix only when asked for");
   assert.equal(nextMarker(new Map([["i3cm-next", "m2"]])), "m2");
   assert.equal(nextMarker(new Map()), null);
 });
@@ -354,6 +355,138 @@ test("the frame's search page: address, Back from an object, all types", async (
   await settle();
   assert.deepEqual(entries.at(-1), ["replace", "#s=zucchini&all=1"]);
   assert.equal(api.calls.at(-1).path, "/v1/search?q=zucchini&limit=20&all=true");
+});
+
+// ---- suggestions of the header field ----
+const field = (api) => {
+  const f = document.connect(document.createElement("base-search"));
+  Object.assign(f, { t: (s) => s, delay: 0 });
+  if (api) f.api = api;
+  return f;
+};
+const typeIn = (f, v) => { f.input.value = v; f.input.dispatchEvent({ type: "input" }); };
+const press = (f, key) => { let prevented = false; f.input.dispatchEvent({ type: "keydown", key, preventDefault: () => (prevented = true) }); return prevented; };
+const pause = async () => { await new Promise((r) => setTimeout(r, 5)); await settle(); };
+const SUGGEST = "GET /v1/search?q=gar&limit=8&prefix=true";
+
+test("suggestions: from 3 characters, a prefix search of 8, as an ARIA combobox", async () => {
+  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Garage", roomName: "Finance", defaultViews: [] }, { id: "broken", displayName: "No id" }], total: 3 } } });
+  const f = field(api);
+  const input = f.input;
+  assert.equal(input.getAttribute("role"), "combobox");
+  assert.equal(input.getAttribute("aria-expanded"), "false");
+  assert.equal(input.getAttribute("aria-controls"), "search-suggest");
+  assert.equal(f.list.getAttribute("id"), "search-suggest");
+  assert.equal(f.list.getAttribute("role"), "listbox");
+  typeIn(f, "ga");
+  await pause();
+  assert.equal(api.calls.length, 0, "two characters are not enough in the header");
+  typeIn(f, "gar");
+  await pause();
+  assert.deepEqual(api.calls.map((c) => c.path), ["/v1/search?q=gar&limit=8&prefix=true"]);
+  assert.equal(f.pop.hidden, false);
+  assert.equal(input.getAttribute("aria-expanded"), "true");
+  const opts = f.list.children;
+  assert.equal(opts.length, 2, "a hit that cannot be opened is no suggestion");
+  assert.deepEqual(opts.map((o) => [o.getAttribute("role"), o.getAttribute("id")]), [["option", "search-suggest-0"], ["option", "search-suggest-1"]]);
+  assert.equal(text(one(opts[0], "sb-title")), "Garden (wiki)");
+  assert.equal(text(one(opts[0], "sb-type")), "wiki:Page");
+  assert.equal(text(one(opts[1], "sb-room")), "Finance");
+  assert.equal(f.status.textContent, "3 hits");
+});
+
+test("suggestions: arrow keys move, Enter opens the highlighted one, Enter without one searches", async () => {
+  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT, { id: ID2, types: ["dms:Doc"], displayName: "Garage", defaultViews: [] }], total: 2 } } });
+  const f = field(api);
+  const opened = [], asked = [];
+  f.addEventListener("open", (ev) => opened.push(ev.detail));
+  f.addEventListener("query", (ev) => asked.push(ev.detail));
+  typeIn(f, "gar");
+  await pause();
+  assert.equal(press(f, "ArrowDown"), true);
+  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-0");
+  assert.equal(f.list.children[0].getAttribute("aria-selected"), "true");
+  press(f, "ArrowDown");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-1");
+  assert.equal(f.list.children[0].getAttribute("aria-selected"), "false");
+  press(f, "ArrowDown");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-0", "the list wraps");
+  press(f, "ArrowUp");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), "search-suggest-1");
+  assert.equal(press(f, "Enter"), true, "Enter on a suggestion does not submit the form");
+  assert.deepEqual(opened, [{ id: ID2, href: `#a=_id&n=o:${ID2}` }]);
+  assert.equal(f.pop.hidden, true);
+  assert.equal(f.input.getAttribute("aria-expanded"), "false");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), null);
+  // again, without highlighting: Enter submits the form as before
+  typeIn(f, "garden");
+  typeIn(f, "gar");
+  await pause();
+  assert.equal(press(f, "Enter"), false);
+  f.form.dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.deepEqual(asked, ["gar"]);
+  assert.equal(f.pop.hidden, true, "searching closes the suggestions");
+  // a click on a suggestion opens it too
+  typeIn(f, "garden"); typeIn(f, "gar");
+  await pause();
+  let kept = false;
+  f.list.children[0].dispatchEvent({ type: "mousedown", preventDefault: () => (kept = true) });
+  f.list.children[0].dispatchEvent({ type: "click" });
+  assert.ok(kept, "the field keeps the focus");
+  assert.deepEqual(opened.at(-1), { id: ID, href: `#a=_id&n=o:${ID}` });
+});
+
+test("suggestions: Escape closes them and clears, a second Escape leaves; no hits say so", async () => {
+  const api = fakeApi({ [SUGGEST]: { body: { hits: [HIT], total: 1 } }, "GET /v1/search?q=xyz&limit=8&prefix=true": { body: { hits: [], total: 0 } } });
+  const f = field(api);
+  let blurred = 0;
+  f.input.blur = () => blurred++;
+  typeIn(f, "gar");
+  await pause();
+  assert.equal(f.pop.hidden, false);
+  press(f, "Escape");
+  assert.deepEqual([f.pop.hidden, f.value, blurred], [true, "", 0]);
+  press(f, "Escape");
+  assert.equal(blurred, 1);
+  typeIn(f, "xyz");
+  await pause();
+  assert.equal(f.pop.hidden, false);
+  assert.equal(f.input.getAttribute("aria-expanded"), "false", "an empty listbox is not expanded");
+  assert.equal(f.note.textContent, "No hits for “xyz”");
+  f.input.dispatchEvent({ type: "blur" });
+  assert.equal(f.pop.hidden, true, "leaving the field closes the suggestions");
+});
+
+test("suggestions: a late answer is dropped, Enter cancels a pending one, no api means none", async () => {
+  const { api, held } = heldApi();
+  const f = field(api);
+  typeIn(f, "gar");
+  await pause();
+  typeIn(f, "garden");
+  await pause();
+  assert.equal(held.get("gar").signal?.aborted, true);
+  held.get("garden").answer({ hits: [{ ...HIT, id: ID2, displayName: "New", defaultViews: [] }], total: 1 });
+  await settle();
+  held.get("gar").answer({ hits: [HIT, HIT], total: 2 });
+  await settle();
+  assert.deepEqual(f.list.children.map((o) => text(one(o, "sb-title"))), ["New"]);
+  // the answer of a text already searched with Enter does not open the list again
+  typeIn(f, "garde");
+  await pause();
+  f.form.dispatchEvent({ type: "submit", preventDefault() {} });
+  held.get("garde").answer({ hits: [HIT], total: 1 });
+  await settle();
+  assert.equal(f.pop.hidden, true);
+  // the frame's value setter (the address of the hits) asks nothing
+  const quiet = fakeApi({});
+  const g = field(quiet);
+  g.value = "garden";
+  await pause();
+  assert.equal(quiet.calls.length, 0);
+  const none = field();
+  typeIn(none, "garden");
+  await pause();
+  assert.equal(none.pop.hidden, true, "without an api the field behaves as before");
 });
 
 test("every text of the search has a German entry in the frame", () => {

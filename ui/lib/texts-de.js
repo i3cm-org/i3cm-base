@@ -33,3 +33,9 @@ export const CONSOLE_DE = {
   "{name} was active already": "{name} war schon aktiv", "The server activated the module, but its answer could not be read.": "Der Server hat das Modul aktiviert, seine Antwort war aber nicht lesbar.",
   "Operator": "Betreiber", "Light": "Hell", "Dark": "Dunkel",
 };
+
+// German texts of the search slot (lists, trees, pickers) and of the suggestions of the header search.
+export const SEARCH_DE = {
+  "Search": "Suchen", "Search…": "Suchen…", "Suggestions": "Vorschläge",
+  "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",
+};

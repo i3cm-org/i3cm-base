@@ -1,46 +1,138 @@
 import { el } from "../lib/dom.js";
 import { renderDescription } from "../lib/markdown.js";
 import { searchPath, nextMarker, hitView, snippetParts, searchMessage, searchNotes, SEARCH_PAGE } from "../lib/search.js";
+import { searchAsYouType, hitCount, escapeAction, HEADER_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
 const T0 = (s) => s;
 /** A text of the frame with `{name}` filled in. */
 const fill = (s, args = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (args[k] != null ? String(args[k]) : m));
 
+/** Suggestions the header search shows while the person types. */
+export const SUGGEST_LIMIT = 8;
+
 /**
  * <base-search>: the search field of the header, a form with `role="search"` and a label. Enter
  * fires `query` (detail: the trimmed query; nothing for an empty one; not `search`, which Chromium
- * fires itself on a search input), Escape clears the field
- * (and leaves it when it is empty already). Properties: `t` (the frame's texts), `value`.
+ * fires itself on a search input), Escape clears the field (and leaves it when it is empty
+ * already). With `api` set, typing shows suggestions below the field from 3 characters on
+ * (`GET /v1/search?prefix=true&limit=8`, about 150 ms after the last key press, a new text
+ * cancels the request still running): an ARIA combobox with a listbox; arrow keys move, Enter or
+ * a click on a suggestion fires `open` (detail: { id, href }), Enter without one fires `query` as
+ * before. Escape closes the suggestions together with clearing the text. Typing changes no address.
+ * Properties: `t` (the frame's texts), `api`, `value`, `delay`.
  */
 export class BaseSearch extends HTMLElement {
   #t = T0;
+  api = null;
+  #hits = [];
+  #active = -1;
+  #suggest = searchAsYouType({
+    min: HEADER_MIN, delay: SLOT_DELAY,
+    fetch: async (q, signal) => {
+      const r = await this.api(searchPath({ q, limit: SUGGEST_LIMIT, prefix: true }), signal ? { signal } : {});
+      const body = await r.json();
+      const hits = (Array.isArray(body?.hits) ? body.hits : []).map(hitView).filter((v) => v.href);
+      return { hits, n: body?.totalAtLeast ?? body?.total ?? hits.length, more: body?.totalAtLeast != null };
+    },
+    onresult: (r, q) => this.show(r, q),
+    // a failed suggestion is quiet: Enter still shows the hits and their error
+    onerror: () => this.close(),
+    onclear: () => this.close(),
+  });
   set t(fn) { this.#t = fn ?? T0; this.render(); }
   get t() { return this.#t; }
+  /** Milliseconds after the last key press before the suggestions are asked. */
+  get delay() { return this.#suggest.delay; }
+  set delay(ms) { this.#suggest.delay = Math.max(0, Number(ms) || 0); }
   connectedCallback() { if (!this.input) this.render(); }
+  disconnectedCallback() { this.#suggest.cancel(); }
   render() {
     const value = this.input?.value ?? "";
     this.input = el("input", {
       type: "search", id: "search-q", name: "q", class: "sb-input", autocomplete: "off", spellcheck: "false",
       maxlength: "1024", placeholder: this.#t("Search…"), "aria-keyshortcuts": "/",
+      role: "combobox", "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": "search-suggest",
       onkeydown: (ev) => this.key(ev),
+      oninput: () => { if (typeof this.api === "function") this.#suggest.input(this.input.value); },
+      onblur: () => this.close(),
     });
     this.input.value = value;
+    this.list = el("ul", { id: "search-suggest", role: "listbox", class: "sb-list", "aria-label": this.#t("Suggestions") });
+    this.note = el("p", { class: "sb-note" });
+    this.pop = el("div", { class: "sb-pop" }, this.list, this.note);
+    this.pop.hidden = true;
+    this.status = el("span", { class: "sr-only", role: "status", "aria-live": "polite" });
     this.form = el("form", { role: "search", class: "sb", "aria-label": this.#t("Search objects"), onsubmit: (ev) => this.submit(ev) },
-      el("label", { for: "search-q", class: "sr-only" }, this.#t("Search objects")), this.input);
+      el("label", { for: "search-q", class: "sr-only" }, this.#t("Search objects")), this.input, this.pop, this.status);
     this.replaceChildren(this.form);
+    this.#hits = []; this.#active = -1;
   }
   get value() { return this.input?.value ?? ""; }
-  set value(v) { if (!this.input) this.render(); this.input.value = v ?? ""; }
+  set value(v) { if (!this.input) this.render(); this.input.value = v ?? ""; this.#suggest.cancel(); this.close(); }
   submit(ev) {
     ev?.preventDefault?.();
+    this.#suggest.cancel(); this.close();
     const q = String(this.input?.value ?? "").trim();
     if (q) this.dispatchEvent(new CustomEvent("query", { detail: q }));
   }
   key(ev) {
+    const open = !this.pop.hidden && this.#hits.length > 0;
+    if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && this.#hits.length) {
+      ev.preventDefault?.();
+      if (this.pop.hidden) this.pop.hidden = false;
+      const n = this.#hits.length, i = this.#active;
+      this.highlight(ev.key === "ArrowDown" ? (i + 1) % n : i <= 0 ? n - 1 : i - 1);
+      this.input.setAttribute("aria-expanded", "true");
+      return;
+    }
+    if (ev.key === "Enter" && open && this.#active >= 0) {
+      ev.preventDefault?.();
+      this.choose(this.#hits[this.#active]);
+      return;
+    }
     if (ev.key !== "Escape") return;
     ev.preventDefault?.();
-    if (this.input.value) this.input.value = "";
+    this.#suggest.cancel(); this.close();
+    if (escapeAction(this.input.value) === "clear") this.input.value = "";
     else this.input.blur?.();
+  }
+
+  /** The suggestions of an answer below the field; none closes the list and says so. */
+  show({ hits, n, more }, q) {
+    const T = this.#t;
+    this.#hits = hits; this.#active = -1;
+    this.list.replaceChildren(...hits.map((v, i) => el("li", {
+      id: `search-suggest-${i}`, role: "option", class: "sb-option", "aria-selected": "false",
+      // the field keeps the focus, so that the click still finds the list
+      onmousedown: (ev) => ev.preventDefault?.(),
+      onclick: () => this.choose(v),
+    }, el("span", { class: "sb-title" }, v.title), v.type ? el("span", { class: "sb-type" }, v.type) : null,
+      v.room ? el("span", { class: "sb-room" }, v.room) : null)));
+    this.note.replaceChildren(hits.length ? "" : hitCount({ n: 0, q }, T));
+    this.note.hidden = hits.length > 0;
+    this.pop.hidden = false;
+    this.input.setAttribute("aria-expanded", hits.length ? "true" : "false");
+    this.input.removeAttribute("aria-activedescendant");
+    this.status.replaceChildren(hitCount({ n: hits.length ? n : 0, more, q }, T));
+  }
+  highlight(i) {
+    this.#active = i;
+    [...this.list.children].forEach((li, k) => li.setAttribute?.("aria-selected", k === i ? "true" : "false"));
+    if (i >= 0) this.input.setAttribute("aria-activedescendant", `search-suggest-${i}`);
+    else this.input.removeAttribute("aria-activedescendant");
+    this.list.children[i]?.scrollIntoView?.({ block: "nearest" });
+  }
+  close() {
+    if (!this.pop) return;
+    this.pop.hidden = true;
+    this.#active = -1;
+    this.input.setAttribute("aria-expanded", "false");
+    this.input.removeAttribute("aria-activedescendant");
+  }
+  /** Open the object of a suggestion (the frame sets the address). */
+  choose(v) {
+    this.#suggest.cancel(); this.close();
+    if (v?.href) this.dispatchEvent(new CustomEvent("open", { detail: { id: v.id, href: v.href } }));
   }
   focus() { this.input?.focus?.(); this.input?.select?.(); }
 }
