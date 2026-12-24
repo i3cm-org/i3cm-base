@@ -183,6 +183,7 @@ redact-reason_required = nenne in "reason" den Grund des Schwärzens (1 bis 2000
 redact-required = gib dem Pflichtattribut einen Ersatzwert statt null
 redact-unknown_attribute = nenne Attribute als ns:Typ.attribut eines Typs, Texte nach Textart und den Inhalt nur, wo das Objekt sie trug
 redact-who_required = nenne mit --who, wer verantwortlich ist (1 bis 200 Zeichen)
+settings-not_personal = Einstellungen einer Person liegen nur in ihrem eigenen Raum: schreibe sie mit PUT /v1/settings/{module}
 signin-not_local = öffne die Installation auf diesem Rechner (http://localhost); über einfaches HTTP meldet man sich nur hier an
 signin-not_local--description = auf dieser Installation meldet man sich nur von diesem Rechner aus an
 operator-install_note = die Installation gilt nach dem nächsten Start des Servers

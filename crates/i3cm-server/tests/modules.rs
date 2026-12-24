@@ -6943,7 +6943,8 @@ fn writing_settings_is_one_transaction_and_takes_turns() {
 }
 
 /// Catalog with a second module that has settings and no code, hooks of the example module on
-/// settings (a filter on the second module's type, a type hook on every module's settings), an
+/// settings (a filter on the second module's type, a type hook on every module's settings) and on
+/// notes (before an update, in phase transaction), an
 /// account that can be a part of a label, and settings and notes that can be parts of each other.
 fn settings_catalog() -> PathBuf {
     catalog_variant("settings", |cat| {
@@ -6962,6 +6963,9 @@ fn settings_catalog() -> PathBuf {
             .as_array_mut()
             .unwrap()
             .push(json!({"type": "base:PersonSettings", "on": "update", "op": "peekSettings", "phase": "after"}));
+        // the example module's checks of its notes, before an update and at the end of the transaction
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "update", "phase": "before", "op": "checkNote"}));
+        ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
         let refs = cat["references"].as_array_mut().unwrap();
         refs.push(
             json!({"name": "example:PersonAccount.unit", "holder": {"type": "base:PersonAccount", "end": "unit", "min": 0, "max": 1},
@@ -7082,6 +7086,67 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
             .unwrap()
             .get(0);
         assert_eq!(grants, 0);
+    });
+}
+
+/// Settings lie only in a person's own room: attaching them to an ordinary object, or creating one
+/// with them, is refused. And an object that carries the settings of another module anyway
+/// (written past the kernel) keeps the hooks of the module of its other types: before, after,
+/// delete and transaction.
+#[test]
+fn settings_on_an_ordinary_object_are_refused_and_never_silence_its_hooks() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&settings_catalog(), &settings_db()).await;
+        e.activate().await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        for t in ["second:Settings", "example:Settings"] {
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "attach", "id": note, "type": t, "values": {}}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+            let mut both = json!({"example:Note": {"title": "with settings"}});
+            both[t] = json!({});
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": both}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+            let mut only = json!({});
+            only[t] = json!({});
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "types": only}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("settings.not_personal")), "{t}: {v}");
+        }
+        // the note carries the second module's settings anyway
+        let c = e.store.client().await.unwrap();
+        let id = uuid::Uuid::parse_str(&note).unwrap();
+        c.execute(
+            "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) \
+             SELECT tenant_id, object_id, 'second:Settings', false, valid_from FROM object_type \
+             WHERE tenant_id=$1 AND object_id=$2 AND type_name='example:Note' AND valid_to IS NULL",
+            &[&e.tenant, &id],
+        )
+        .await
+        .unwrap();
+        for table in ["t_second_settings", "t_base_personsettings"] {
+            c.execute(
+                &format!(
+                    "INSERT INTO {table} (tenant_id, object_id, valid_from) SELECT tenant_id, object_id, valid_from FROM object_type \
+                     WHERE tenant_id=$1 AND object_id=$2 AND type_name='example:Note' AND valid_to IS NULL"
+                ),
+                &[&e.tenant, &id],
+            )
+            .await
+            .unwrap();
+        }
+        let update = |title: &str| json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": title}}}]});
+        let (code, v) = e.post("/v1/orders", update("forbidden now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "the before hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("fail now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.after_failed")), "the after hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("txrefuse now")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_refused")), "the transaction hook ran: {v}");
+        let (code, v) = e.post("/v1/orders", update("nodetach")).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "detach", "id": note, "type": "example:Note"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.no_detach")), "the delete hook ran: {v}");
     });
 }
 

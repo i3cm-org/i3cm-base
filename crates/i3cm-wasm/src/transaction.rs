@@ -11,7 +11,7 @@
 //! transaction. A type without transaction hooks costs nothing: nothing is recorded unless an
 //! active module declares one.
 
-use super::{Inner, Shared, foreign_settings, hook_frame};
+use super::{Inner, Shared, hook_frame, hook_sees};
 use i3cm_core::catalog::{HookDef, Model, TRANSACTION_PHASE};
 use i3cm_core::{BaseError, Result as IResult};
 use i3cm_store::context::Ctx;
@@ -396,12 +396,7 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
     for (module, h) in hs {
         let list: Vec<Value> = changes
             .iter()
-            .filter(|(_, c)| {
-                let types: Vec<String> = c.types.iter().cloned().collect();
-                c.types.iter().any(|t| t == &h.type_name || rt.model.is_a(t, &h.type_name))
-                    && !foreign_settings(&rt.model, &types, module)
-                    && h.wants_any(c.kinds.iter().copied())
-            })
+            .filter(|(_, c)| hook_sees(&rt.model, &c.types, module, &h.type_name) && h.wants_any(c.kinds.iter().copied()))
             .map(|(id, c)| {
                 let mut v = json!({ "id": id, "kinds": c.kinds.iter().collect::<Vec<_>>(), "deleted": c.deleted });
                 if !c.attached.is_empty() {

@@ -17,6 +17,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   locks it (a write lock of someone else on a whole now refuses writing its parts) and reaches the
   wholes' transaction hooks as `part`.
 
+- **Settings lie only in a person's own room.** Creating an object with a subtype of
+  `base:PersonSettings`, or attaching one, anywhere else is refused with 409
+  `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
+  another module's settings to an ordinary object there, and the hooks of the object's own modules
+  (before, after, delete, content, links, transaction) no longer ran on it. Hooks now leave out only
+  the settings facet of another module, never an object's other types.
+
 ## 0.12.9 (2026-12-24)
 
 - **Online office: a frozen document opens read-only.** Before, a frozen document opened for

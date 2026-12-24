@@ -1505,7 +1505,7 @@ fn hooks_for_link<'a>(
             if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
+            if hook_sees(model, types, &m.name, &h.type_name) {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -1550,7 +1550,7 @@ fn hooks_for<'a>(
             {
                 continue;
             }
-            if types.iter().any(|t| t == &h.type_name || model.is_a(t, &h.type_name)) && !foreign_settings(model, types, &m.name) {
+            if hook_sees(model, types, &m.name, &h.type_name) {
                 out.push((m.name.as_str(), h));
             }
         }
@@ -1558,10 +1558,33 @@ fn hooks_for<'a>(
     out
 }
 
-/// Whether an object of `types` is the settings of a module other than `module`: its hooks do not
-/// run on them (a person's settings reach module code only of their own module).
-fn foreign_settings(model: &Model, types: &[String], module: &str) -> bool {
-    types.iter().any(|t| model.is_settings(t) && t != i3cm_core::catalog::PERSON_SETTINGS && Model::module_of(t) != module)
+/// Whether type `t` is the settings of a person of a module other than `module`.
+fn foreign_settings(model: &Model, t: &str, module: &str) -> bool {
+    model.is_settings(t) && t != i3cm_core::catalog::PERSON_SETTINGS && Model::module_of(t) != module
+}
+
+/// Whether a hook of `module` on `hook_type` sees an object of `types`: one of its types is or
+/// extends `hook_type`, not counting the settings of other modules (a person's settings reach
+/// module code only of their own module). Only that facet is left out: the object's other types
+/// keep the hooks of their modules, whatever else the object carries.
+fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, module: &str, hook_type: &str) -> bool {
+    types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
+}
+
+/// Whether a hook of `module` on a filter over `filter_type` sees an object of `types` (as it is
+/// now: a type it left by a detach is gone, a deleted object has none). Not when the filter is over
+/// the settings of another module, nor when the object is of the filter's type only through such
+/// settings; an object without a type of the filter's any more is left out only when all that is
+/// left of it are such settings.
+fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: &str) -> bool {
+    if foreign_settings(model, filter_type, module) {
+        return false;
+    }
+    let matching: Vec<&String> = types.iter().filter(|t| *t == filter_type || model.is_a(t, filter_type)).collect();
+    if matching.is_empty() {
+        return types.is_empty() || !types.iter().all(|t| foreign_settings(model, t, module));
+    }
+    !matching.iter().all(|t| foreign_settings(model, t, module))
 }
 
 /// The object an operation changes, if it already exists (for filter transitions).
@@ -1749,7 +1772,7 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                 let run: Vec<&(String, HookDef)> = b
                     .hooks
                     .iter()
-                    .filter(|(m, h)| h.on == on && !ctx.inactive.contains(m) && !foreign_settings(&rt.model, &types, m))
+                    .filter(|(m, h)| h.on == on && !ctx.inactive.contains(m) && filter_hook_sees(&rt.model, &types, m, &b.type_name))
                     .collect();
                 for (module, h) in run {
                     fired = true;
