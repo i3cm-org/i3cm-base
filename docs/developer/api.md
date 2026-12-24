@@ -330,10 +330,11 @@ or deleting it releases its locks at once.
 **Configuration.** Attach `base:DroneConfig` to the drone account (`{"op": "attach", "id":
 "<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
 "ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
-works on (`ns:name`, see `GET /v1/filters`); `paused: true` (default false) stops the drone from
-fetching new work: a lock by filter answers as one that found nothing (`{"lock": null, "objects":
-[], "expires": null}`), the locks it holds stay until it releases them or they expire, and locks
-on named ids still work; `paused: false` lets it fetch again. free settings go into the text `base:settings`, a JSON
+works on (`ns:name`, see `GET /v1/filters`). `paused: true` (default false) is a hint to the
+drone, not a lock-out: a lock by filter answers as one that found nothing (`{"lock": null,
+"objects": [], "expires": null}`), but reading, events and locks on named ids go on, and the
+locks it holds stay until it releases them or they expire; to stop a drone, deactivate it.
+`paused: false` lets it fetch again. Free settings go into the text `base:settings`, a JSON
 object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
 "{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
 go there. The check is a heuristic against mistakes, not a protection: a key that names one is
@@ -828,9 +829,14 @@ hooks. It translates into SQL; what does not translate is refused when the catal
 * `_freezable = true` / `_freezable = false` (also `!=`): no type of the object or of a part of it,
   at any depth, is marked `@noFreeze` (a facet for work still to do, or a structural type), or one
   is; whether the object is frozen already, blocks and rights do not count, so a filter for work
-  done reads `_freezable = true and _frozen = false`. Only in named filters of the catalog (it
-  counts types the caller may not read): a free query gets 400 `path.freezable_in_query`, a query
-  with the named filter alone (`where=@ns:name`) works; a named filter with it has no events;
+  done reads `_freezable = true and _frozen = false`. Only in named filters of the catalog: a
+  free query gets 400 `path.freezable_in_query`, also a named filter combined with further terms
+  (`where=@ns:name and title = 'x'`). A query with the named filter alone (`where=@ns:name`)
+  works in lists of a type; full-text search always checks its `where` as a free query, so there
+  even `@ns:name` alone is `path.freezable_in_query`. A named filter with it has no events.
+  **A named filter with `_freezable` tells every caller who may use it something about the parts
+  of an object, also parts and types that caller cannot read** (whether some part carries a type
+  marked `@noFreeze`); the module that declares such a filter publishes that on purpose;
 * `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
   only in queries of a caller who holds `hide` somewhere (others get 400
   `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
@@ -1283,7 +1289,9 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   works off, an error): while it hangs at the object or at one of its parts, of whatever module,
   the freeze is refused with 409 `object.no_freeze`. `params` name the type (`type`, the one the
   object carries), the object or part that carries it (`id`) and, for a part, the object frozen
-  (`whole`); the description says the same. Detach the facet when the work is done, then freeze.
+  (`whole`); the description says the same. A part the caller cannot read is not named: then
+  `params` hold only `whole`, and the description says that a part holds the object open. Detach
+  the facet when the work is done, then freeze.
   `_freezable` in a named filter finds the objects that no such type holds open (see
   [Filters](#filters)); a schedule or a drone freezes what it finds. Nothing is attached to a
   frozen object, so such work cannot come later: a later result is an object of its own that

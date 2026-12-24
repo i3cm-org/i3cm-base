@@ -52,8 +52,11 @@ export class JournalLine {
   memberships and accounts carry it and are never frozen; on a facet or a part type it marks work
   still to do, such as a job a drone works off or an error: the object is frozen once it is
   detached; a facet with `@noFreeze` that can be attached to an `@autoFreeze` type of its module,
-  or a subtype of one, is the warning `nofreeze.on_autofreeze`). `@autoFreeze` and `@noFreeze` in
-  one line of inheritance are `freeze.conflict`.
+  or a subtype of one, is the warning `nofreeze.on_autofreeze`; known limits: the warning looks
+  at `@autoFreeze` types of the facet's own module only, and a `@noFreeze` type of the base that
+  is a part (`@partOf`) of a module's type holds the whole open as well, so such a whole is not
+  frozen while that part hangs at it). `@autoFreeze` and `@noFreeze` in one line of inheritance
+  are `freeze.conflict`.
   `@movesWithHost` (only on a facet, a type with `@requires`, `@requiresAll` or `@imprintsOn`;
   elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`): on an
   object that carries a host of the facet, `place` and `remove` (by people, module code and

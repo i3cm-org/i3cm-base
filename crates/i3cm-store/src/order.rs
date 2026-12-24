@@ -563,8 +563,16 @@ pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
 
 /// `object.no_freeze`: object `x` (a part of `whole`, when it is not the object frozen) carries
 /// type `t`, marked `@noFreeze` itself or through a supertype. A facet or part type so marked is
-/// work still to do: the message names it and where it hangs.
-fn no_freeze_error(m: &Model, x: Uuid, whole: Option<Uuid>, t: &str, set: &BTreeMap<String, bool>) -> BaseError {
+/// work still to do: the message names it and where it hangs. A part the caller cannot read is
+/// not named: then only `whole` and a general description.
+fn no_freeze_error(m: &Model, x: Uuid, whole: Option<Uuid>, t: &str, set: &BTreeMap<String, bool>, readable: bool) -> BaseError {
+    if let (Some(w), false) = (whole, readable) {
+        return BaseError::conflict(
+            "object.no_freeze",
+            format!("a part of object {w} carries a type marked @noFreeze: the object is not frozen while it hangs there"),
+        )
+        .with("whole", w.to_string());
+    }
     // the type the object carries that is (or derives from) the marked one
     let carried = set.keys().find(|c| m.ancestors(c).iter().any(|d| d.name == t)).map_or(t, String::as_str);
     let facet = m.type_def(carried).is_some_and(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty());
@@ -1662,7 +1670,8 @@ impl Exec<'_> {
             // `freeze` (or before it, in any order) count as well
             let set = types_of(self.tx, self.tenant(), x, None).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
-                return Err(no_freeze_error(self.m, x, (x != marked).then_some(marked), &t, &set));
+                let readable = x == marked || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                return Err(no_freeze_error(self.m, x, (x != marked).then_some(marked), &t, &set, readable));
             }
             if explicit {
                 let (_, p) = self.live(x).await?;
@@ -2889,7 +2898,8 @@ impl Exec<'_> {
                     }
                     let set = types_of(self.tx, tenant, x, None).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
-                        return Err(no_freeze_error(self.m, x, (x != id).then_some(id), &t, &set));
+                        let readable = x == id || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                        return Err(no_freeze_error(self.m, x, (x != id).then_some(id), &t, &set, readable));
                     }
                 }
                 self.to_freeze.marked.insert(id);
