@@ -38,6 +38,12 @@ test("a hit shows what its default view declares; the hit itself stands in witho
   assert.deepEqual([bare.title, bare.type, bare.icon, bare.views.length], ["Scan", "dms:Doc", null, 0]);
   assert.equal(hitView({ id: ID2, roomName: "Finance" }).room, "Finance");
   assert.equal(hitView({ id: ID2, defaultViews: [{ icon: "https://evil/x.svg" }] }).icon, null, "icons only from the API");
+  for (const icon of ["/v1/ui/modules/../objects/x", "/v1/ui/modules/wiki/../../objects", "/v1/ui/modules/%2e%2e/objects", "/v1/ui/modules/.%2E/x", "/v1/ui/modules//x", "/v1/ui/modules/a\"),url(\"x",
+    "/v1/ui/modules/./x", "/v1/ui/modules/%2e/x", "/v1/ui/modules/%2e./x", "/v1/ui/modules/%2E%2E/x", "/v1/ui/modules/wiki/..", "/v1/ui/modules/wiki/",
+    "/v1/ui/modules/..\\x", "/v1/ui/modules/x%2f..%2fy", "/v1/ui/modules/x%5C..%5Cy"])
+    assert.equal(hitView({ id: ID2, defaultViews: [{ icon }] }).icon, null, icon);
+  for (const icon of ["/v1/ui/modules/wiki/icons/page.v2.svg", "/v1/ui/modules/wiki/icons/..page.svg", "/v1/ui/modules/wiki/icons/a%2eb.svg", "/v1/ui/modules/wiki/icons/a%20b.svg", "/v1/ui/modules/wiki/.../x.svg"])
+    assert.equal(hitView({ id: ID2, defaultViews: [{ icon }] }).icon, icon, icon);
   assert.equal(hitView({ id: "not-an-id" }).href, null);
 });
 
