@@ -6,11 +6,13 @@
 //!
 //! Writing: a written file is buffered and sent when the last handle that opened it for writing
 //! is released, or earlier on `fsync`. A `flush` (every `close`, also of a duplicated descriptor)
-//! sends nothing: a shell's `echo x > f` closes a duplicate before it writes. Each send is one
-//! order on the server, so rights and checks apply as always. A rejected send returns `EIO` to
-//! `fsync` (the kernel does not pass the answer to `release` on to the program), and the server's
-//! message is kept in `/.i3cm-errors`. A new file in a folder whose view declares `dropType`
-//! creates an object; it stays visible under its name until its last handle is released.
+//! sends nothing: a shell's `echo x > f` closes a duplicate before it writes. `O_TRUNC` comes with
+//! the open (atomic `O_TRUNC`), so a truncation is never sent on its own. Each send is one order on
+//! the server, so rights and checks apply as always. A rejected send returns `EIO` to `fsync` (the
+//! kernel does not pass the answer to `release` on to the program, so `close` reports nothing),
+//! and the server's message is kept in `/.i3cm-errors`. A new file in a folder whose view declares
+//! `dropType` creates an object at its first send; later sends write that object's file. Buffers
+//! still unsent at unmount are sent then.
 //!
 //! Installing: `/_registry/<name>/` lists what the operator offers, a file per version and
 //! `latest`; `/_installed/<name>` is an install of the tenant. `mv _registry/<m> _installed/<m>`
@@ -99,8 +101,9 @@ struct WBuf {
     opens: u32,
     /// Counts changes: a send marks the buffer clean only if nothing changed while it ran.
     changes: u64,
-    /// A new file was sent already (by `fsync`): it is an object now and cannot be sent again.
-    sent: bool,
+    /// A new file whose object exists already (an earlier send created it): it keeps its name in
+    /// the folder until its last release.
+    created: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,8 +138,8 @@ pub struct Fs {
     gid: u32,
     started: SystemTime,
     st: Mutex<State>,
-    /// One send at a time: two sends of one file must not overtake each other.
-    send: Mutex<()>,
+    /// One send at a time per file: two sends of one file must not overtake each other.
+    sending: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
 }
 
 fn time(s: &Option<String>, default: SystemTime) -> SystemTime {
@@ -174,7 +177,7 @@ impl Fs {
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let mut st = State { next_dir: DIR_BASE, next_new: NEW_BASE, ..Default::default() };
         st.inodes.insert(1, Ino { kind: Kind::Root, dir: true, size: 0, nlink: 1, mtime: SystemTime::now(), parent: 1, path: "/".into() });
-        Fs { api, ttl, uid, gid, started: SystemTime::now(), st: Mutex::new(st), send: Mutex::new(()) }
+        Fs { api, ttl, uid, gid, started: SystemTime::now(), st: Mutex::new(st), sending: Mutex::default() }
     }
 
     fn attr(&self, id: u64, i: &Ino) -> FileAttr {
@@ -539,14 +542,22 @@ impl Fs {
 }
 
 impl Fs {
-    /// Start or continue writing `ino`: the buffer holds the current bytes. With `open` a write
-    /// handle is counted in the same step, so that a release of another handle cannot drop the
-    /// buffer in between.
-    fn wbuf_open(&self, ino: u64, open: bool) -> Result<(), Errno> {
+    /// Start or continue writing `ino`: the buffer holds the current bytes, none with `trunc`.
+    /// With `open` a write handle is counted in the same step, so that a release of another handle
+    /// cannot drop the buffer in between.
+    fn wbuf_open(&self, ino: u64, open: bool, trunc: bool) -> Result<(), Errno> {
+        let cut = |b: &mut WBuf| {
+            b.data.clear();
+            b.dirty = true;
+            b.changes += 1;
+        };
         {
             let mut st = self.st.lock().unwrap();
             if let Some(b) = st.wbuf.get_mut(&ino) {
                 b.opens += u32::from(open);
+                if trunc {
+                    cut(b);
+                }
                 return Ok(());
             }
         }
@@ -555,10 +566,13 @@ impl Fs {
             Kind::File { .. } | Kind::Index { .. } | Kind::New { .. } => {}
             _ => return Err(Errno::EACCES),
         }
-        let cur = self.data(ino)?;
+        let cur = if trunc { Arc::new(vec![]) } else { self.data(ino)? };
         let mut st = self.st.lock().unwrap();
         let b = st.wbuf.entry(ino).or_insert_with(|| WBuf { data: cur.as_ref().clone(), ..Default::default() });
         b.opens += u32::from(open);
+        if trunc {
+            cut(b);
+        }
         Ok(())
     }
 
@@ -569,22 +583,25 @@ impl Fs {
         }
     }
 
-    /// Send a dirty buffer to the server (one order). On failure the message goes to the log. The
-    /// buffer (and a new file's node) stays until its last handle is released.
-    fn commit(&self, ino: u64) -> Result<(), Errno> {
-        let _one = self.send.lock().unwrap();
+    /// Send a dirty buffer to the server (one order). On failure the message goes to the log; the
+    /// buffer stays dirty unless this is the `last` attempt (the last release), which then tries
+    /// again. A new file's first send creates its object; the node then stands for that object's
+    /// file, so later sends write it instead of creating another one.
+    fn commit(&self, ino: u64, last: bool) -> Result<(), Errno> {
+        let lock = self.sending.lock().unwrap().entry(ino).or_default().clone();
+        let _one = lock.lock().unwrap();
         let (kind, data, path, seen) = {
             let mut st = self.st.lock().unwrap();
             let Some(b) = st.wbuf.get(&ino) else { return Ok(()) };
             if !b.dirty {
                 return Ok(());
             }
-            let (data, seen, sent) = (b.data.clone(), b.changes, b.sent);
+            let (data, seen, created) = (b.data.clone(), b.changes, b.created);
             let i = st.inodes.get(&ino).ok_or(Errno::ENOENT)?;
             let (kind, path) = (i.kind.clone(), i.path.clone());
-            if let (true, Kind::New { name, .. }) = (sent, &kind) {
-                // the object exists already; a second drop would create another one
-                let line = format!("{} {}: written after it was stored (fsync); the later bytes were not sent", chrono_now(), clean(name));
+            if let (true, Kind::New { name, .. }) = (created, &kind) {
+                // created, but the server named no object: a second drop would create another one
+                let line = format!("{} {}: written after it was stored; the later bytes were not sent", chrono_now(), clean(name));
                 Self::log_error(&mut st, line);
                 if let Some(b) = st.wbuf.get_mut(&ino) {
                     b.dirty = false;
@@ -593,9 +610,10 @@ impl Fs {
             }
             (kind, data, path, seen)
         };
+        let len = data.len() as u64;
         let res = match &kind {
-            Kind::File { aspect, node, name } => self.api.put_file(aspect, node, name, data),
-            Kind::Index { aspect, node, .. } => self.api.put_index(aspect, node, data),
+            Kind::File { aspect, node, name } => self.api.put_file(aspect, node, name, data).map(|_| None),
+            Kind::Index { aspect, node, .. } => self.api.put_index(aspect, node, data).map(|_| None),
             Kind::New { aspect, folder, name } => self.api.drop_file(aspect, folder, name, data),
             _ => Err("not writable".into()),
         };
@@ -603,17 +621,33 @@ impl Fs {
         // what was read before is stale now
         st.data.clear();
         st.listings.clear();
-        // the attempt is over either way; changes made while it ran are still to be sent
+        let ok = res.is_ok();
         if let Some(b) = st.wbuf.get_mut(&ino) {
-            if b.changes == seen {
+            // changes made while the send ran are still to be sent
+            if b.changes == seen && (ok || last) {
                 b.dirty = false;
-            }
-            if res.is_ok() && matches!(kind, Kind::New { .. }) {
-                b.sent = true;
             }
         }
         match res {
-            Ok(()) => Ok(()),
+            Ok(created) => {
+                if let Kind::New { aspect, name, .. } = kind {
+                    if let Some(b) = st.wbuf.get_mut(&ino) {
+                        b.created = true;
+                    }
+                    if let (Some(id), Some(i)) = (created, st.inodes.get_mut(&ino)) {
+                        i.kind = Kind::File { aspect, node: format!("o:{id}"), name };
+                        i.nlink = 2;
+                    }
+                }
+                // a file holds what was sent (an index is rendered anew by the server); the
+                // node of a new file is in no listing that would correct its size
+                if let Some(i) = st.inodes.get_mut(&ino)
+                    && matches!(i.kind, Kind::File { .. })
+                {
+                    (i.size, i.mtime) = (len, SystemTime::now());
+                }
+                Ok(())
+            }
             Err(e) => {
                 let what = match &kind {
                     Kind::File { name, .. } | Kind::New { name, .. } => name.clone(),
@@ -796,9 +830,17 @@ impl Fs {
     pub fn lookup_name(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
         let pending = {
             let st = self.st.lock().unwrap();
+            // a new file, also one whose object exists already while it is still open
             st.inodes
                 .iter()
-                .find(|(_, i)| i.parent == parent && matches!(&i.kind, Kind::New { name: n, .. } if n == name))
+                .find(|(id, i)| {
+                    i.parent == parent
+                        && match &i.kind {
+                            Kind::New { name: n, .. } => n == name,
+                            Kind::File { name: n, .. } => n == name && st.wbuf.get(id).is_some_and(|b| b.created),
+                            _ => false,
+                        }
+                })
                 .map(|(id, _)| *id)
         };
         let found = if let Some(p) = pending {
@@ -836,9 +878,22 @@ impl Fs {
         self.data(ino)
     }
 
-    /// `open` for writing: the file handle.
-    pub fn open_write(&self, ino: u64) -> Result<u64, Errno> {
-        self.wbuf_open(ino, true)?;
+    /// `count` bytes of a file from `offset` (a read through a handle).
+    pub fn read_at(&self, ino: u64, offset: u64, count: u32) -> Result<Vec<u8>, Errno> {
+        let slice = |d: &[u8]| {
+            let start = (offset as usize).min(d.len());
+            let end = start.saturating_add(count as usize).min(d.len());
+            d[start..end].to_vec()
+        };
+        if let Some(b) = self.st.lock().unwrap().wbuf.get(&ino) {
+            return Ok(slice(&b.data));
+        }
+        Ok(slice(&self.data(ino)?))
+    }
+
+    /// `open` for writing (`trunc`: with `O_TRUNC`): the file handle.
+    pub fn open_write(&self, ino: u64, trunc: bool) -> Result<u64, Errno> {
+        self.wbuf_open(ino, true, trunc)?;
         Ok(WRITE_FH)
     }
 
@@ -869,9 +924,8 @@ impl Fs {
         Ok((attr, WRITE_FH))
     }
 
-    /// `write` at `offset`: into the buffer only.
+    /// `write` at `offset` through a write handle: into the buffer only.
     pub fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
-        self.wbuf_open(ino, false)?;
         let mut st = self.st.lock().unwrap();
         let b = st.wbuf.get_mut(&ino).ok_or(Errno::EBADF)?;
         let end = offset as usize + data.len();
@@ -884,10 +938,14 @@ impl Fs {
         Ok(data.len() as u32)
     }
 
-    /// Truncate or extend to `size` (`O_TRUNC`, `ftruncate`, `truncate`). Without a write handle
-    /// (`truncate` by path) the change is sent at once, since no release will follow.
-    pub fn set_size(&self, ino: u64, size: u64) -> Result<(), Errno> {
-        self.wbuf_open(ino, false)?;
+    /// Truncate or extend to `size`. Through a write handle (`ftruncate`) the buffer changes and is
+    /// sent at the last release. By path (`truncate`) without a write handle open the change is
+    /// sent at once, since no release follows. (`open` with `O_TRUNC` does not come here: it
+    /// arrives as one open with the flag, see `init`.)
+    pub fn set_size(&self, ino: u64, size: u64, handle: bool) -> Result<(), Errno> {
+        if !handle {
+            self.wbuf_open(ino, false, false)?;
+        }
         let unheld = {
             let mut st = self.st.lock().unwrap();
             let b = st.wbuf.get_mut(&ino).ok_or(Errno::EBADF)?;
@@ -899,7 +957,7 @@ impl Fs {
             b.opens == 0
         };
         if unheld {
-            let res = self.commit(ino);
+            let res = self.commit(ino, true);
             self.drop_unheld(ino);
             res?;
         }
@@ -914,13 +972,15 @@ impl Fs {
         Ok(())
     }
 
-    /// `fsync`: send now, and report a refusal to the caller.
+    /// `fsync`: send now, and report a refusal to the caller. A refused buffer stays dirty: the
+    /// last release tries once more.
     pub fn fsync_file(&self, ino: u64) -> Result<(), Errno> {
-        self.commit(ino)
+        self.commit(ino, false)
     }
 
-    /// `release` of a handle. The last write handle sends the file; then the buffer goes, and a
-    /// new file's node with it (its object, if sent, shows in the folder's listing). A refusal is
+    /// `release` of a handle. The last write handle sends the file; then the buffer goes. A new
+    /// file whose send failed goes with it; one whose object was created stays known under its
+    /// inode as that object's file, so a name the kernel still caches keeps working. A refusal is
     /// logged in `/.i3cm-errors`; the error returned here does not reach the program, since
     /// `close` has returned already.
     pub fn release_file(&self, ino: u64, fh: u64) -> Result<(), Errno> {
@@ -940,13 +1000,29 @@ impl Fs {
         if !last {
             return Ok(());
         }
-        let res = self.commit(ino);
+        let res = self.commit(ino, true);
         self.drop_unheld(ino);
         res
     }
 
+    /// Send every buffer not yet sent (at unmount). Failures are logged and printed; returns
+    /// how many failed.
+    pub fn send_all(&self) -> usize {
+        let dirty: Vec<u64> = self.st.lock().unwrap().wbuf.iter().filter(|(_, b)| b.dirty).map(|(id, _)| *id).collect();
+        let mut failed = 0;
+        for ino in dirty {
+            if self.commit(ino, true).is_err() {
+                failed += 1;
+                if let Some(line) = self.st.lock().unwrap().errors.last() {
+                    eprintln!("i3cm-mount: not stored: {line}");
+                }
+            }
+        }
+        failed
+    }
+
     /// Drop a buffer no handle holds any more and that has nothing left to send (it may have
-    /// been opened again while it was sent), and with it a new file's node.
+    /// been opened again while it was sent), and with it the node of a new file never stored.
     fn drop_unheld(&self, ino: u64) {
         let mut st = self.st.lock().unwrap();
         if st.wbuf.get(&ino).is_some_and(|b| b.opens == 0 && !b.dirty) {
@@ -954,11 +1030,29 @@ impl Fs {
             if matches!(st.inodes.get(&ino).map(|i| &i.kind), Some(Kind::New { .. })) {
                 st.inodes.remove(&ino);
             }
+            drop(st);
+            let mut sending = self.sending.lock().unwrap();
+            if sending.get(&ino).is_some_and(|l| Arc::strong_count(l) == 1) {
+                sending.remove(&ino);
+            }
         }
     }
 }
 
 impl fuser::Filesystem for Fs {
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        // `open(O_TRUNC)` arrives as one open with the flag, not as an open followed by a
+        // truncation that would have to be sent on its own
+        if let Err(e) = config.add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC) {
+            eprintln!("i3cm-mount: the kernel refused capabilities {e:?}");
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        self.send_all();
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
         match self.lookup_name(parent.0, name) {
@@ -976,7 +1070,7 @@ impl fuser::Filesystem for Fs {
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         if flags.acc_mode() != fuser::OpenAccMode::O_RDONLY {
-            return match self.open_write(ino.0) {
+            return match self.open_write(ino.0, flags.0 & libc::O_TRUNC != 0) {
                 Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
                 Err(e) => reply.error(e),
             };
@@ -1003,12 +1097,8 @@ impl fuser::Filesystem for Fs {
         _lock: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
-        match self.data(ino.0) {
-            Ok(d) => {
-                let start = (offset as usize).min(d.len());
-                let end = (start + size as usize).min(d.len());
-                reply.data(&d[start..end]);
-            }
+        match self.read_at(ino.0, offset, size) {
+            Ok(d) => reply.data(&d),
             Err(e) => reply.error(e),
         }
     }
@@ -1043,7 +1133,7 @@ impl fuser::Filesystem for Fs {
         _atime: Option<fuser::TimeOrNow>,
         _mtime: Option<fuser::TimeOrNow>,
         _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
@@ -1052,7 +1142,7 @@ impl fuser::Filesystem for Fs {
         reply: ReplyAttr,
     ) {
         if let Some(n) = size
-            && let Err(e) = self.set_size(ino.0, n)
+            && let Err(e) = self.set_size(ino.0, n, fh.is_some())
         {
             return reply.error(e);
         }

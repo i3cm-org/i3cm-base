@@ -271,16 +271,19 @@ fn a_written_file_is_sent_at_its_last_release() {
     assert_eq!(after.len(), 3, "one object per new file");
     let new = after.iter().find(|i| !before.contains(i)).unwrap();
     assert_eq!(rt().block_on(env.admin.get_content(*new)).unwrap(), b"hallo\n");
-    // the pending node is gone; the folder lists the object
-    assert!(fs.lookup_name(folder, "sh.txt").map(|a| a.ino.0 != ino).unwrap_or(true));
+    // the folder lists the object; the inode the kernel may still cache reads the stored file
     assert!(fs.entries(folder).unwrap().iter().any(|e| e.0.starts_with("sh.txt")), "{:?}", fs.entries(folder));
+    assert_eq!(*fs.content(ino).unwrap(), b"hallo\n");
+    assert_eq!(fs.getattr_of(ino).unwrap().size, 6);
+    // writing needs a write handle
+    assert!(fs.write_at(ino, 0, b"x").is_err());
 
-    // an existing text: O_TRUNC, dup2, close, write, close
+    // an existing text: open with O_TRUNC (one request with atomic O_TRUNC), dup2, close, write, close
     let m = fs.lookup_name(day, &mails[0]).unwrap().ino.0;
     let md = fs.lookup_name(m, "mail.md").unwrap().ino.0;
     let old = rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap();
-    let fh = fs.open_write(md).unwrap();
-    fs.set_size(md, 0).unwrap();
+    let fh = fs.open_write(md, true).unwrap();
+    assert!(fs.read_at(md, 0, 100).unwrap().is_empty());
     fs.flush_file(md, fh).unwrap();
     assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), old, "stored empty on flush");
     fs.write_at(md, 0, b"# Neu\n").unwrap();
@@ -290,14 +293,37 @@ fn a_written_file_is_sent_at_its_last_release() {
     assert_eq!(*fs.content(md).unwrap(), b"# Neu\n");
 
     // two handles on one text (a second open for writing): sent once the last one is released
-    let fh1 = fs.open_write(md).unwrap();
-    let fh2 = fs.open_write(md).unwrap();
-    fs.set_size(md, 0).unwrap();
+    let fh1 = fs.open_write(md, false).unwrap();
+    let fh2 = fs.open_write(md, false).unwrap();
+    fs.set_size(md, 0, true).unwrap();
     fs.write_at(md, 0, b"# Zwei\n").unwrap();
     fs.release_file(md, fh1).unwrap();
     assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Neu\n");
     fs.release_file(md, fh2).unwrap();
     assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Zwei\n");
+
+    // fsync of a new file, then more writes: the object made by the first send is written again,
+    // no second object
+    let before = attachment_ids(&env, mail);
+    let (a, fh) = fs.create_file(folder, "spaet.txt").unwrap();
+    let ino = a.ino.0;
+    fs.fsync_file(ino).unwrap();
+    let after = attachment_ids(&env, mail);
+    assert_eq!(after.len(), before.len() + 1);
+    let new = *after.iter().find(|i| !before.contains(i)).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_content(new)).unwrap(), b"");
+    assert_eq!(fs.lookup_name(folder, "spaet.txt").unwrap().ino.0, ino, "still the open file");
+    fs.write_at(ino, 0, b"jetzt\n").unwrap();
+    fs.release_file(ino, fh).unwrap();
+    assert_eq!(attachment_ids(&env, mail).len(), before.len() + 1, "a second object");
+    assert_eq!(rt().block_on(env.admin.get_content(new)).unwrap(), b"jetzt\n");
+
+    // at unmount, buffers still held are sent
+    let fh = fs.open_write(md, true).unwrap();
+    fs.write_at(md, 0, b"# Ende\n").unwrap();
+    assert_eq!(fs.send_all(), 0);
+    assert_eq!(rt().block_on(env.admin.get_text(mail, "sample:mail.md")).unwrap(), "# Ende\n");
+    fs.release_file(md, fh).unwrap();
 }
 
 /// A refused send: `fsync` and `release` return the error, the server's message is a line in
@@ -328,10 +354,11 @@ fn a_refused_send_is_reported() {
     rt().block_on(env.admin.order(&o)).unwrap();
     assert!(fs.fsync_file(b.ino.0).is_err());
     assert!(fs.release_file(a.ino.0, fha).is_err());
-    fs.release_file(b.ino.0, fhb).unwrap();
+    // the last release tries a file refused on fsync once more
+    assert!(fs.release_file(b.ino.0, fhb).is_err());
     let err = fs.lookup_name(1, ".i3cm-errors").unwrap().ino.0;
     let text = String::from_utf8(fs.content(err).unwrap().to_vec()).unwrap();
-    assert!(text.contains(" a.txt: ") && text.contains(" b.txt: "), "{text}");
+    assert_eq!((text.matches(" a.txt: ").count(), text.matches(" b.txt: ").count()), (1, 2), "{text}");
     for n in ["a.txt", "b.txt"] {
         assert!(fs.lookup_name(folder, n).is_err(), "{n} still there");
     }

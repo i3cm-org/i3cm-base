@@ -286,11 +286,18 @@ fn writing_through_the_mount() {
         let ends = rt().block_on(env.admin.ends(id, "attachments", 100, 0)).unwrap();
         let new = ends.iter().find(|e| !before.contains(&e.id)).unwrap();
         assert_eq!(rt().block_on(env.admin.get_content(new.id)).unwrap(), b"hallo\n");
+        // the name still reads right after the redirection (no ENOENT or ESTALE)
+        assert_eq!(sh(&format!("cd '{}' && echo hallo > sh2.txt && cat sh2.txt", folder.display())), "hallo\n");
+        eventually("sh2.txt arrives", || count() == 5);
         // sed -i on the mount runs on the server as one order
         let path = format!("{}:/usr/bin:/bin", env.home.join("bin").display());
         let out = env.run("sed", &["-i", "s/Neu/Neuer/", mail.join("mail.md").to_str().unwrap()], &[("PATH", &path)], None);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(rt().block_on(env.admin.get_text(id, "sample:mail.md")).unwrap(), "# Neuer\n");
+        // a redirection into an existing file
+        sh(&format!("echo anders > '{}'", mail.join("mail.md").display()));
+        eventually("mail.md replaced", || rt().block_on(env.admin.get_text(id, "sample:mail.md")).unwrap() == "anders\n");
+        assert_eq!(std::fs::read_to_string(mail.join("mail.md")).unwrap(), "anders\n");
     }));
     umount(&mp, child);
     if let Err(e) = result {

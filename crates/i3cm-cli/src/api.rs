@@ -177,8 +177,13 @@ impl Api {
     }
 
     /// A new file in a folder with `dropType`.
-    pub fn drop_file(&self, aspect: &str, folder: &str, name: &str, data: Vec<u8>) -> Result<(), String> {
-        self.put(reqwest::Method::POST, &format!("/aspects/{aspect}/drop"), &[("node", folder), ("name", name)], data)
+    /// Returns the id of the object created, as the server names it.
+    pub fn drop_file(&self, aspect: &str, folder: &str, name: &str, data: Vec<u8>) -> Result<Option<String>, String> {
+        let r = Self::send(
+            self.req(reqwest::Method::POST, &format!("/aspects/{aspect}/drop")).query(&[("node", folder), ("name", name)]).body(data),
+        )?;
+        let v: Value = r.json().unwrap_or_default();
+        Ok(v["created"].as_object().and_then(|m| m.values().next()).and_then(|x| x.as_str()).map(String::from))
     }
 
     /// Several files at once: items `{"node", "name"}` or `{"node", "index": true, "name"}`.
