@@ -68,6 +68,12 @@ enum Kind {
         node: String,
         dir: String,
     },
+    /// The content of an object created here by a drop: read and written through the object
+    /// itself, since the view need not show it under the dropped name.
+    Content {
+        id: String,
+        name: String,
+    },
     /// Created here, sent at the last release (drop into a folder).
     New {
         aspect: String,
@@ -459,6 +465,7 @@ impl Fs {
         }
         let bytes = match &ino.kind {
             Kind::File { aspect, node, name } => self.api.file(aspect, node, name),
+            Kind::Content { id, .. } => self.api.content(id),
             Kind::Index { aspect, node, dir } => self.api.index(aspect, node, dir),
             _ => return Err(Errno::EISDIR),
         }
@@ -564,7 +571,7 @@ impl Fs {
         }
         let kind = self.st.lock().unwrap().inodes.get(&ino).map(|i| i.kind.clone()).ok_or(Errno::ENOENT)?;
         match kind {
-            Kind::File { .. } | Kind::Index { .. } | Kind::New { .. } => {}
+            Kind::File { .. } | Kind::Index { .. } | Kind::New { .. } | Kind::Content { .. } => {}
             _ => return Err(Errno::EACCES),
         }
         let cur = if trunc { Arc::new(vec![]) } else { self.data(ino)? };
@@ -618,6 +625,12 @@ impl Fs {
         let len = data.len() as u64;
         let res = match &kind {
             Kind::File { aspect, node, name } => self.api.put_file(aspect, node, name, data).map(|_| None),
+            // the media type the drop gave it stays
+            Kind::Content { id, name } => self
+                .api
+                .content_type(id)
+                .and_then(|t| self.api.put_content(id, data, t.as_deref().unwrap_or("application/octet-stream"), name))
+                .map(|_| None),
             Kind::Index { aspect, node, .. } => self.api.put_index(aspect, node, data).map(|_| None),
             Kind::New { aspect, folder, name } => self.api.drop_file(aspect, folder, name, data),
             _ => Err("not writable".into()),
@@ -635,19 +648,19 @@ impl Fs {
         }
         match res {
             Ok(created) => {
-                if let Kind::New { aspect, name, .. } = kind {
+                if let Kind::New { name, .. } = kind {
                     if let Some(b) = st.wbuf.get_mut(&ino) {
                         b.created = true;
                     }
                     if let (Some(id), Some(i)) = (created, st.inodes.get_mut(&ino)) {
                         // its own inode, not the one the listing gives the object's file: one link
-                        i.kind = Kind::File { aspect, node: format!("o:{id}"), name };
+                        i.kind = Kind::Content { id, name };
                     }
                 }
                 // a file holds what was sent (an index is rendered anew by the server); the
                 // node of a new file is in no listing that would correct its size
                 if let Some(i) = st.inodes.get_mut(&ino)
-                    && matches!(i.kind, Kind::File { .. })
+                    && matches!(i.kind, Kind::File { .. } | Kind::Content { .. })
                 {
                     (i.size, i.mtime) = (len, SystemTime::now());
                 }
@@ -655,7 +668,7 @@ impl Fs {
             }
             Err(e) => {
                 let what = match &kind {
-                    Kind::File { name, .. } | Kind::New { name, .. } => name.clone(),
+                    Kind::File { name, .. } | Kind::New { name, .. } | Kind::Content { name, .. } => name.clone(),
                     Kind::Index { dir, .. } => format!("{dir}.md"),
                     _ => path,
                 };
@@ -835,14 +848,20 @@ impl Fs {
     pub fn lookup_name(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
         let pending = {
             let st = self.st.lock().unwrap();
-            // a new file, also one whose object exists already while it is still open
+            // a new file, also one whose object exists already
             st.inodes
                 .iter()
                 .find(|(id, i)| {
                     i.parent == parent
                         && match &i.kind {
                             Kind::New { name: n, .. } => n == name,
-                            Kind::File { name: n, .. } => n == name && st.wbuf.get(id).is_some_and(|b| b.created),
+                            // a new file whose object exists: while it is open, and for the time
+                            // the kernel may cache names after its last send (one inode per name)
+                            Kind::Content { name: n, .. } => {
+                                n == name
+                                    && (st.wbuf.get(id).is_some_and(|b| b.created)
+                                        || i.mtime.elapsed().map(|e| e < self.ttl).unwrap_or(false))
+                            }
                             _ => false,
                         }
                 })

@@ -17,6 +17,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   and its name keeps reading right after the redirection. A refused send fails `fsync`, is tried once more at the last close
   and is logged in `/.i3cm-errors`; `close` does not report it (the kernel releases after `close`
   returns). Unsent buffers are sent when the mount ends.
+- **FUSE mount: writing a new file again right after it was stored** (`echo a > f; echo b > f`,
+  `>>`, or a write after `fsync`) writes the content of the object the first send created,
+  through the object itself; before, the second send went to a name the view need not have and
+  was refused (`aspect.no_file`), and opening the name failed with an I/O error until the
+  listing was read again.
+- **The command-line client repeats a conflict the server asks to repeat** (`order.retry`,
+  `tenant.busy`, `server.busy`, `tenant.syncing` with 409) up to five times, waiting 25 ms to
+  800 ms between tries. Many files copied into one folder at once no longer lose one to
+  `order.retry`.
 
 ## 0.12.9 (2026-12-24)
 

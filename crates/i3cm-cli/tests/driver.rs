@@ -322,6 +322,30 @@ fn a_written_file_is_sent_at_its_last_release() {
     assert_eq!(attachment_ids(&env, mail).len(), before.len() + 1, "a second object");
     assert_eq!(rt().block_on(env.admin.get_content(new)).unwrap(), b"jetzt\n");
 
+    // `echo eins > u.txt; echo zwei > u.txt; echo drei >> u.txt` right after another: the name
+    // still leads to the new object, and the later sends write its content
+    let before = attachment_ids(&env, mail);
+    let (a, fh) = fs.create_file(folder, "u.txt").unwrap();
+    let ino = a.ino.0;
+    fs.write_at(ino, 0, b"eins\n").unwrap();
+    fs.release_file(ino, fh).unwrap();
+    let after = attachment_ids(&env, mail);
+    let new = *after.iter().find(|i| !before.contains(i)).unwrap();
+    assert_eq!(fs.lookup_name(folder, "u.txt").unwrap().ino.0, ino);
+    let fh = fs.open_write(ino, true).unwrap();
+    fs.write_at(ino, 0, b"zwei\n").unwrap();
+    fs.release_file(ino, fh).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_content(new)).unwrap(), b"zwei\n");
+    let fh = fs.open_write(ino, false).unwrap();
+    let end = fs.getattr_of(ino).unwrap().size;
+    assert_eq!(end, 5);
+    fs.write_at(ino, end, b"drei\n").unwrap();
+    fs.release_file(ino, fh).unwrap();
+    assert_eq!(rt().block_on(env.admin.get_content(new)).unwrap(), b"zwei\ndrei\n");
+    assert_eq!(attachment_ids(&env, mail).len(), after.len(), "one object");
+    let obj = rt().block_on(env.admin.get_object(new, None)).unwrap();
+    assert_eq!(obj.content.as_ref().unwrap()["mediaType"], "text/plain", "{:?}", obj.content);
+
     // at unmount, buffers still held are sent
     let fh = fs.open_write(md, true).unwrap();
     fs.write_at(md, 0, b"# Ende\n").unwrap();
