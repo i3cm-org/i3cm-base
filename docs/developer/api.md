@@ -157,10 +157,14 @@ short: an operation holds what it locked until its order ends.
 version, no `_changedAt`, the object does not count as written, and no hook runs. Orders that
 hold or write the same object then run one after another, so a module can serialize imports
 into one channel object it never changes. Holding needs read on the object (otherwise
-`object.not_found`, as for an unknown id); it meets a lock of someone else like a write does
-(409 `lock.held`), works on frozen objects (holding changes nothing) and does nothing for an
-object created earlier in the same order. Written later in the same order, the object gets its
-version as usual.
+`object.not_found`, as for an unknown id, also for a deleted object) and `write` on at least one
+of its types (otherwise `rights.denied`): a mere reader cannot hold writers off. It meets a lock
+of someone else like a write does (409 `lock.held`), works on frozen objects (holding changes
+nothing) and does nothing for an object created earlier in the same order. Written or deleted
+later in the same order, the object changes as usual. Holding locks only the object's own row,
+not its parts or its whole: to keep parts stable, hold each part. Several objects held in
+different orders in different sequences can make one order wait for the other; hold them in a
+fixed order (for example sorted by id).
 
 ### Versions and conflicts
 
