@@ -683,7 +683,7 @@ export function buildCatalog(typesDir, opts = {}) {
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   checkShadowsHost(types, positions, issues);
   checkDefaultViews(types, modules, moduleOf, positions, issues);
-  checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
+  checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));
   modules.sort((a, b) => a.name.localeCompare(b.name));
@@ -1177,7 +1177,7 @@ export function checkGrantsWithoutHuman(catalog) {
 
 // Object protection across types: derived texts name declared text types; `@autoFreeze` and
 // `@noFreeze` fit the type; chains of parts stay within the depth rights reach.
-function checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues) {
+function checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, issues) {
   const byName = new Map(types.map((t) => [t.name, t]));
   const chain = (t) => {
     const out = [];
@@ -1212,13 +1212,21 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
     if (t.movesWithHost && !attachable(t))
       fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
-    if (t.noFreeze && moduleOf.get(t.name) !== "base" && attachable(t))
-      fail("nofreeze.attachable", "@noFreeze on a type that is attached to other objects would keep them from being frozen", { type: t.name }, at(t.name));
   }
-  const noFreeze = (t) => chain(t).some((x) => x.noFreeze);
-  for (const r of references.filter((r) => r.partOf)) {
-    if (noFreeze(r.holder.type) && r.target.type !== "*" && !noFreeze(r.target.type))
-      fail("nofreeze.part", "@noFreeze on a part of a type without it: freezing the whole freezes its parts", { type: r.holder.type, reference: r.name, whole: r.target.type }, refPos.get(r.name));
+  // `@noFreeze` on a facet or a part is allowed: while it hangs at an object (or a part of it),
+  // the object is not frozen, so work still to do keeps it open. A module that attaches such a
+  // facet to its own `@autoFreeze` types would have their creation refused: warn.
+  if (issues) {
+    const autoFrozen = (t) => types.filter((x) => moduleOf.get(x.name) === moduleOf.get(t.name)
+      && chain(x.name).some((y) => y.name === t.name) && chain(x.name).some((y) => y.autoFreeze));
+    for (const t of types.filter((t) => attachable(t) && chain(t.name).some((x) => x.noFreeze) && moduleOf.get(t.name) !== "base")) {
+      const hosts = [...t.requires.types, ...t.imprintsOn].map((h) => byName.get(h)).filter(Boolean);
+      const hit = hosts.flatMap(autoFrozen).map((x) => x.name);
+      if (hit.length)
+        issues.push({ severity: "warning", source: "typecat", error_id: "nofreeze.on_autofreeze",
+          description: "a facet marked @noFreeze can be attached to an @autoFreeze type of its module: creating such an object with the facet is refused, and the facet keeps it from being frozen later",
+          params: { type: t.name, hosts: [...new Set(hit)].sort().join(", ") }, ...(at(t.name) ?? {}) });
+    }
   }
   // chains of parts: rights reach four levels; a longer declared chain is refused (a type that
   // is a part of itself, as subtasks, inherits to the fourth level and stops there)

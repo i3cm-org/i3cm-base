@@ -509,6 +509,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("path.bad_filter", "write the filter in the documented filter language"),
     ("path.bad_room_step", "continue the path from the room to the people, e.g. _room.roomProject.projectMembers = %me"),
     ("path.hidden_in_catalog", "filter on `_hidden` in a query (where=) with the right `hide`; a catalog filter cannot depend on it"),
+    ("path.freezable_in_query", "use `_freezable` in a named filter of the catalog and query with that filter alone (where=@ns:name)"),
     ("path.function_not_allowed", "use only functions allowed in this place"),
     ("path.rights_form", "rights paths take the documented forms only"),
     ("path.syntax", "check the path syntax against the filter language documentation"),
@@ -678,7 +679,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("ends.at_unsupported", "only datum ends keep their state per version; read a lookup end without `at`"),
     ("via.incomplete", "give `at`, `via` and `end` together, as the entry of the frozen object's end names them"),
     ("version.unknown", "take a version from the object's version list or the `at` of an entry of its end"),
-    ("object.no_freeze", "objects of this type cannot be frozen; freeze the objects that hold its data instead"),
+    (
+        "object.no_freeze",
+        "the object or a part (params `id`, `whole`) carries `type`, marked @noFreeze: a facet so marked is work still to do, so finish it and detach the type first; objects of other such types (rooms, accounts, settings) are never frozen, freeze the objects that hold their data instead",
+    ),
     (
         "placement.owned",
         "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule",
