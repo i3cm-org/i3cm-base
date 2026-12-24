@@ -56,14 +56,28 @@ file. Kernel caches hold entries for `--ttl` seconds (default 5).
 
 ## Writing
 
-A file written in the mount is sent when it is closed (or flushed): the content or text behind
-it, or, for an object's index `<name>.md`, the changed values in its front matter. Each send is
-one order on the server, so rights and checks apply as always. A file copied into a folder
-whose view declares `dropType` creates an object. A rejected write fails with an I/O error on
-`fsync` or `close` (many programs ignore errors on close; then only the log shows it),
-the server's message is appended to `/.i3cm-errors` at the root of the mount. Editors that
-save by writing a new file and renaming it are not supported; write in place (`>`, `cp`,
-`sed -i`, `tee`).
+A file written in the mount is sent when the last descriptor that opened it for writing is
+closed, or earlier on `fsync`: the content or text behind it, or, for an object's index
+`<name>.md`, the changed values in its front matter. Closing one of several descriptors (a
+duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing. Opening with
+`O_TRUNC` empties only the buffer (the mount needs the kernel's atomic `O_TRUNC` and does not
+start without it); `truncate` by path with no write handle open is sent at once. Each send is
+one order on the server, so rights and checks apply as always. A file copied into a folder whose
+view declares `dropType` creates an object at its first send; later sends (after an `fsync`, or
+after opening the name again) write that object's content. A call the server refuses with a
+conflict it asks to repeat (409 `order.retry`, `tenant.busy` or `server.busy`) is tried up to five
+times in all, 25 ms to 400 ms apart, before it counts as refused. A tenant that answers 503 with
+`Retry-After` (`tenant.syncing` after a deploy) is waited for, for at most a minute per call.
+
+**`close` reports no error.** The kernel hands the last close to the mount after `close` has
+returned, so the bytes reach the server a moment later (through the mount they read back at
+once) and a refusal cannot reach the program. To wait for the send and see a refusal, call
+`fsync` on the writing descriptor (`dd conv=fsync`, `fsync(2)`); it fails with an I/O error. Every
+refusal, also of a send at the last close, is appended to `/.i3cm-errors` at the root of the
+mount; a send refused on `fsync` is tried once more at the last close. Buffers still unsent when
+the mount ends are sent then. Files of objects cannot be removed through the mount (`rm` fails
+with `EPERM`). Editors that save by writing a new file and renaming it are not supported; write
+in place (`>`, `cp`, `sed -i`, `tee`).
 
 `mv _registry/<m> _installed/<m>` (or `_installed/<m>@<version>`, or moving a version's file)
 installs a module, as `POST /v1/installs` does; the target must be named after the module.

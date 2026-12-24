@@ -101,8 +101,10 @@ read them like any object, and only those of its own module: in an order of the 
 operation the person runs, a hook in the person's order) a handle reads the person's settings of
 its module, never those of other modules, and hooks of a module do not run on other modules'
 settings. Settings lie only in the person's own room (`settings.not_personal` elsewhere), so no
-ordinary object carries them; were one to, only that facet is left out: the hooks of the modules
-of its other types run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+ordinary object gets them (none can be made any more; one from an earlier version keeps them);
+were one to, only that facet would be left out; the hooks of the modules of its other types would
+run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach
+the personal room. A hook on the settings type sees the values of the order it runs in
 (`PUT /v1/settings/{module}` runs the module's hooks).
 
 The configuration lies in a room the module declares under the root (not in its park room, where
@@ -829,12 +831,12 @@ export const filters: Record<string, FilterDef> = {
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
-  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
-  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
-  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
-  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
-  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
-  write.
+  Every write of module code runs the object hooks (`before`, `after`, `commit` (deprecated) and
+  `transaction`) like a write of a client: also what an `after` or filter hook writes, what a
+  handle of a carrier (`impersonate`) writes, and what an operation called with `call` writes,
+  each step one level deeper, up to depth 16. Hooks on `attach` and `detach` (and the `create` and
+  `delete` hooks an attach or detach runs) follow the same rule: in phase `before` they only read
+  and may refuse, in phase `after` they may write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.

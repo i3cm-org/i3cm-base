@@ -215,6 +215,33 @@ test("harden checks links and images of the sanitized fragment once more", () =>
   assert.equal(harden(fakeTree([["a", { href: "#link:a" }, "w"]]), { ...opts, wiki: false }).kids[0].localName, "span");
 });
 
+test("images: \"text\" emits no img element, only the alternative text", () => {
+  const md = "![a drawing](picture.png) and ![remote](https://evil.example/t.png \"t\")";
+  const html = render(md, { images: "text" });
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /a drawing and remote/);
+  assertInert(html, "images text");
+  // reference images, linked images, images in tables and raw HTML give no img either
+  const more = render([
+    "![r][ref]", "", "[![l](pic.png)](https://x.example)", "", "| a |", "|---|", "| ![c](pic.png) |", "",
+    "<img src=pic.png>", "", "[ref]: pic.png",
+  ].join("\n"), { images: "text" });
+  assert.doesNotMatch(more, /<img/);
+  assert.match(more, /<a [^>]*>l<\/a>/);
+  assert.match(more, />c</);
+  assert.match(more, /&lt;img/);
+  // without the option the image on the own origin stays
+  assert.match(render(md), /<img src="\/ui\/picture\.png" alt="a drawing">/);
+  // harden turns any img that got through into text as well, even an allowed one
+  const root = harden(fakeTree([["img", { src: "img/ok.png", alt: "ok" }], ["img", { src: "img/x.png" }]]), { ...opts, images: "text" });
+  assert.deepEqual(root.kids, ["ok", ""]);
+  // any other value fails rather than showing images
+  for (const v of ["Text", "none", false, null]) {
+    assert.throws(() => render(md, { images: v }), TypeError, String(v));
+    assert.throws(() => harden(fakeTree([]), { ...opts, images: v }), TypeError, String(v));
+  }
+});
+
 test("front matter is split off", () => {
   assert.deepEqual(splitFrontMatter("---\ntitle: x\n---\n# H"), { front: "title: x", body: "# H" });
   assert.deepEqual(splitFrontMatter("# H"), { front: "", body: "# H" });

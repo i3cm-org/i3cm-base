@@ -4898,6 +4898,21 @@ fn a_container_keeps_an_earlier_installed_package() {
             let part: i3cm_core::catalog::Catalog = serde_json::from_slice(&bytes).unwrap();
             trust_check(mods, None, trust, &installed)(&p, &bytes, &part)
         };
+        // the start-up check of a signed package logs nothing about unsigned packages, also where
+        // they are allowed
+        for trust in [prod.clone(), Trust { allow_unsigned: true, ..prod.clone() }] {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let sink = log.clone();
+            let sub = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || LogSink(sink.clone()))
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let v = tracing::subscriber::with_default(sub, || check(&mods_a, &trust));
+            assert!(matches!(v, Verdict::Verified(_)));
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("unsigned") && !text.contains("no signature"), "{text}");
+        }
         assert!(matches!(check(&mods_a, &prod), Verdict::Verified(_)), "A keeps its earlier package");
         assert!(matches!(check(&mods_b, &prod), Verdict::Verified(_)), "B its later one");
         // the key no longer trusted: dropped all the same
@@ -8879,4 +8894,17 @@ fn module_transactions_leave_objects_of_the_open_order_alone() {
         let (_, st) = e.tx(json!({"action": "list", "carrier": true})).await;
         assert!(st["items"].as_array().unwrap().iter().any(|x| x["id"] == json!(t) && x["state"] == "open"), "{st}");
     });
+}
+
+/// Collects log output of a test.
+struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

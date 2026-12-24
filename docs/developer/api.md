@@ -1449,7 +1449,11 @@ ends are data.
   something is `order.retry` (see [Orders](#orders)). Repeat it with the same `Idempotency-Key`.
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
-  object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
+  object (`reference.not_found` if there is none). This form needs read on the named object, besides
+  the rights of each link it ends; without read the answer is `object.not_found`, as for a missing
+  object, also for an unknown end name. At an end without links it needs the rights of ending a link
+  there (write at a datum end, read at a lookup end) and changes nothing: the object gets no new
+  version. The form with `reference` and the link `id` stays.
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
@@ -2109,12 +2113,11 @@ Errors: `settings.no_type` (404: the module is unknown, not active or declares n
 `settings.not_person` (409: the caller is an agent or a drone; they have no settings),
 `version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
 not fit the type, a hook refusing). In orders of the person: a second object of the same type in
-the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409),
-settings created or attached anywhere but in the person's own room `settings.not_personal` (409,
-also for the administrator: settings never lie on an ordinary object), an assignment there
-`grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
-room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
-nothing about the room.
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Settings created or attached outside the person's own room
+are refused with `settings.not_personal` (409), also for the administrator. Anyone else writing in
+the personal room gets `rights.denied` and learns nothing about the room.
 
 Nobody else reaches the settings through the kernel: not another person, not the tenant
 administrator or the guardian role, not a right at the root, not the look into park rooms
@@ -2123,8 +2126,8 @@ root take them from the person: unlike park rooms, the personal room is not cove
 code sees a person's settings only of its own module: a handle of module code reads the settings
 of the person whose order it runs in for its own module only, and hooks of a module do not run on
 the settings of other modules (neither type hooks nor filter hooks). That leaves out the settings
-only: an object that carried other types as well (it cannot be made through the API) would still
-run the hooks of their modules.
+only: an object that carried other types as well (none can be made any more; one from an earlier
+version keeps them) would still run the hooks of their modules.
 
 Values follow the limits of any attribute of the type; there is one settings object per person
 and module. The settings end with the account: deleting it (also as a part of another object)
