@@ -72,6 +72,8 @@ enum ExecTask<'a> {
     Batch(&'a str, &'a [Uuid], crate::order::RulesMode),
     /// The assurances of a module for objects.
     Assure(&'a str, &'a [Uuid]),
+    /// Freeze what the order marked (before its transaction hooks).
+    Freeze,
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -127,6 +129,11 @@ pub struct Session {
     frozen_skipped: BTreeMap<String, u64>,
     /// Open guards (see [`Session::frozen_guard`]); `apply` takes no guard of its own inside one.
     guards: u32,
+    /// The explicit transaction this request belongs to, see [`crate::transactions`].
+    tx: Option<crate::transactions::TxCall>,
+    /// What a request of an explicit transaction changed, as the transaction hooks of its end
+    /// need it (kept in `tx_call.changes`).
+    tx_changes: Option<serde_json::Value>,
 }
 
 /// What an operation that may be left out at a frozen object needs to be undone: the state of
@@ -263,6 +270,8 @@ impl Store {
             skip_frozen: false,
             frozen_skipped: BTreeMap::new(),
             guards: 0,
+            tx: None,
+            tx_changes: None,
         };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
@@ -280,6 +289,23 @@ impl Store {
         .await
         .map_err(db)?;
         s.txn = txn;
+        // the lock of a transaction is only usable through the transaction
+        if let Some(l) = ctx.order.locks.iter().find(|l| crate::transactions::of_lease(l).is_some() && **l != ctx.order.tx_lease()) {
+            return Err(i3cm_core::BaseError::invalid(
+                "tx.lock_needs_transaction",
+                "the lock of a transaction is used by joining the transaction",
+            )
+            .with("lock", l.clone())
+            .hint("send the order with \"transaction\": \"<id>\" instead of presenting its lock"));
+        }
+        // a request of an explicit transaction: its pending work becomes visible to it (the end
+        // applies it later, after it has read the state before the transaction)
+        if let Some(t) = ctx.order.transaction {
+            s.tx = Some(crate::transactions::enter(self, s.client(), ctx, t).await?);
+            if !ctx.order.tx_end {
+                s.tx_apply(self).await?;
+            }
+        }
         Ok(s)
     }
 }
@@ -287,6 +313,68 @@ impl Store {
 impl Session {
     pub fn client(&self) -> &tokio_postgres::Client {
         self.client.as_ref().expect("session is open")
+    }
+
+    /// The explicit transaction of this request and whether the request is its end.
+    pub fn tx_call(&self) -> Option<(Uuid, bool)> {
+        self.tx.as_ref().map(|t| (t.id, t.end))
+    }
+
+    /// Make the pending work of the transaction current inside this request; at its end also
+    /// take over what the earlier requests left for the end (see [`crate::transactions`]).
+    pub async fn tx_apply(&mut self, store: &Store) -> Result<()> {
+        let Some(t) = self.tx.clone() else { return Ok(()) };
+        crate::transactions::apply(store, self.client(), &t, self.txn).await?;
+        if t.end {
+            let sets = crate::transactions::sets_of(self.client(), &t).await?;
+            let st = &mut self.state;
+            st.new_objects.extend(sets.created);
+            st.touched.extend(sets.touched);
+            st.ends.extend(sets.ends);
+            st.attached.extend(sets.attached);
+            st.detached.extend(sets.detached);
+            st.searched.extend(sets.searched);
+            st.to_freeze.marked.extend(sets.freeze);
+            st.to_freeze.explicit.extend(sets.freeze_explicit);
+            st.unnamed.extend(sets.unnamed);
+            st.marked = true;
+            st.rules_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Keep what this request changed for the transaction hooks at the end of its transaction.
+    pub fn set_tx_changes(&mut self, v: serde_json::Value) {
+        self.tx_changes = Some(v);
+    }
+
+    /// What the earlier requests of the transaction kept for its transaction hooks, in order.
+    pub async fn tx_kept_changes(&self) -> Result<Vec<serde_json::Value>> {
+        let Some(t) = &self.tx else { return Ok(vec![]) };
+        Ok(self
+            .client()
+            .query("SELECT changes FROM tx_call WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL ORDER BY txn", &[&t.tenant, &t.id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
+    }
+
+    /// What this request wrote, as the end of its transaction needs it.
+    fn tx_sets(&self) -> crate::transactions::TxSets {
+        let st = &self.state;
+        crate::transactions::TxSets {
+            created: st.new_objects.clone(),
+            touched: st.touched.clone(),
+            ends: st.ends.clone(),
+            attached: st.attached.clone(),
+            detached: st.detached.clone(),
+            searched: st.searched.clone(),
+            freeze: st.to_freeze.marked.clone(),
+            freeze_explicit: st.to_freeze.explicit.clone(),
+            unnamed: st.unnamed.clone(),
+        }
     }
 
     /// Objects created or changed so far in this session.
@@ -412,7 +500,12 @@ impl Session {
             | Op::SetContent { id, .. }
             | Op::Text { id, .. }
             | Op::SetText { id, .. } => Some(id.as_str()),
-            Op::Create { same_whole_as: None, .. } | Op::Place { .. } | Op::Remove { .. } | Op::Hide { .. } | Op::Unhide { .. } => {
+            Op::Create { same_whole_as: None, .. }
+            | Op::Place { .. }
+            | Op::Remove { .. }
+            | Op::Hide { .. }
+            | Op::Unhide { .. }
+            | Op::Hold { .. } => {
                 return Ok(FrozenGuard { saved: None });
             }
             _ => None,
@@ -650,6 +743,16 @@ impl Session {
         Ok(())
     }
 
+    /// Freeze what the order marked for freezing now, before its transaction hooks read the end
+    /// state (the end-state check finds it frozen and does nothing more). Placement rules that
+    /// were settled stay settled.
+    pub async fn freeze_marked(&mut self, store: &Store, ctx: &mut Ctx) -> Result<()> {
+        let dirty = self.state.rules_dirty;
+        let res = self.run_exec(store, ctx, ExecTask::Freeze).await;
+        self.state.rules_dirty = dirty;
+        res
+    }
+
     /// Run `f` on an executor of this session's state (outside a single operation).
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
@@ -685,6 +788,7 @@ impl Session {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
+            ExecTask::Freeze => ex.freeze_marked().await,
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
@@ -736,6 +840,10 @@ impl Session {
             return Err(e);
         }
         let movements = self.state.movements;
+        // a request of an explicit transaction (not its end) leaves the end-state checks to the end
+        let tx = self.tx.clone();
+        let tx_step = tx.as_ref().is_some_and(|t| !t.end);
+        let tx_sets = self.tx_sets();
         let st = std::mem::take(&mut self.state);
         let client = self.client.take().expect("session is open");
         let admin_before = st.admin_before;
@@ -807,6 +915,7 @@ impl Session {
                 other => other,
             };
             let res = match admin {
+                Ok(()) if tx_step => Ok(()),
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),
             };
@@ -841,12 +950,37 @@ impl Session {
                     }
                     None => Ok(()),
                 };
+                // an explicit transaction: a request parks its work again (no index, no events, no
+                // `seq`); the end switches it to valid under this order's number first
+                let indexed = match (indexed, &tx) {
+                    (Ok(()), Some(t)) if t.end => crate::transactions::switch(store, &client, t, self.txn).await,
+                    (other, _) => other,
+                };
                 let indexed = match indexed {
+                    Ok(()) if tx_step => Ok(()),
                     Ok(()) => store.index_written(&**client, ctx, &searched, &pruned, self.txn).await,
                     Err(e) => Err(e),
                 };
+                let indexed = match (indexed, &tx) {
+                    (Ok(()), Some(t)) if tx_step => {
+                        crate::transactions::park(store, &client, ctx, t, self.txn, &tx_sets, self.tx_changes.as_ref()).await
+                    }
+                    (other, _) => other,
+                };
                 if let Err(e) = match indexed {
-                    Ok(()) => self.before_commit(&client, ctx, wrote, &result, &freed, &events, answer.as_ref(), &written).await,
+                    Ok(()) => {
+                        self.before_commit(
+                            &client,
+                            ctx,
+                            wrote && !tx_step,
+                            &result,
+                            &freed,
+                            if tx_step { &[] } else { &events },
+                            answer.as_ref(),
+                            &written,
+                        )
+                        .await
+                    }
                     Err(e) => Err(e),
                 } {
                     let _ = client.batch_execute("ROLLBACK").await;

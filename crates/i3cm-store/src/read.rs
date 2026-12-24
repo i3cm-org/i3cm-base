@@ -1106,7 +1106,11 @@ impl Store {
             i3cm_core::Model::module_of(t),
             &ctx.inactive,
         )?;
-        let conds = format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?);
+        let mut conds = format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?);
+        // as a lock by filter: objects whose work failed or waits for its next attempt are left out
+        if let Some(fc) = self.failure_condition(t, &mut params) {
+            conds.push_str(&format!(" AND {fc}"));
+        }
         let from = format!(
             "FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL",
             type_table(def)
@@ -1544,7 +1548,10 @@ impl Store {
         // every type the object ever carried (also detached ones), as far as the catalog knows
         // it and its module is active in the tenant
         let ever: BTreeSet<String> = c
-            .query("SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2", &[&ctx.tenant, &id])
+            .query(
+                "SELECT DISTINCT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
+                &[&ctx.tenant, &id],
+            )
             .await
             .map_err(db)?
             .iter()
@@ -1606,15 +1613,15 @@ impl Store {
             ("SELECT txn FROM object_change WHERE tenant_id=$1 AND object_id=$2 AND kind = 0", ""),
             // the row that froze the object shows as `frozen`, the others as `state`
             (
-                "SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND NOT (frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from))",
+                "SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL AND NOT (frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from))",
                 "state",
             ),
             (
-                "SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from)",
+                "SELECT valid_from FROM object_state s WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL AND frozen AND NOT EXISTS (SELECT 1 FROM object_state e WHERE e.tenant_id=s.tenant_id AND e.object_id=s.object_id AND e.frozen AND e.valid_from < s.valid_from)",
                 "frozen",
             ),
             (
-                "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2",
+                "SELECT valid_from FROM content WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL UNION SELECT valid_to FROM content WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
                 "content",
             ),
         ] {
@@ -1626,11 +1633,11 @@ impl Store {
         }
         for (sql, kind) in [
             (
-                "SELECT valid_from, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2",
+                "SELECT valid_from, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL UNION SELECT valid_to, type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
                 "type",
             ),
             (
-                "SELECT valid_from, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 UNION SELECT valid_to, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2",
+                "SELECT valid_from, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL UNION SELECT valid_to, text_type FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
                 "text",
             ),
         ] {
@@ -1638,8 +1645,10 @@ impl Store {
             add(kind, &rs);
         }
         for t in &tables {
-            let sql =
-                format!("SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?));
+            let sql = format!(
+                "SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
+                type_table(self.model.require_type(t)?)
+            );
             let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
             add("attributes", &rs);
         }
@@ -1654,8 +1663,8 @@ impl Store {
                 .iter()
                 .map(|(t, side)| {
                     format!(
-                        "SELECT valid_from AS t, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text AS o FROM {t} WHERE tenant_id=$1 AND {side} \
-                         UNION ALL SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND {side} AND valid_to IS NOT NULL"
+                        "SELECT valid_from AS t, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text AS o FROM {t} WHERE tenant_id=$1 AND {side} AND pending_tx IS NULL \
+                         UNION ALL SELECT valid_to, (CASE WHEN a_id=$2 THEN b_id ELSE a_id END)::text FROM {t} WHERE tenant_id=$1 AND {side} AND pending_tx IS NULL AND valid_to IS NOT NULL"
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1682,6 +1691,14 @@ impl Store {
         // the rest count as not readable (the change shows as `hidden`)
         let mut other_readable: BTreeMap<Uuid, bool> = BTreeMap::new();
         let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = window.iter().map(|t| (*t, BTreeSet::new())).collect();
+        // a version with nothing of the object's own but its history line: a part of it changed
+        // (a change of a part versions its wholes)
+        let own: BTreeSet<i64> = rows.iter().filter(|(_, k, _)| !k.is_empty()).map(|(t, _, _)| *t).collect();
+        for t in &window {
+            if !own.contains(t) {
+                by_txn.entry(*t).or_default().insert("part");
+            }
+        }
         for (t, kind, detail) in rows {
             if !in_window.contains(&t) {
                 continue;

@@ -497,6 +497,10 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
         .route("/v1/office", get(wopi::office_info))
         .route("/v1/objects/{id}/locks", get(object_locks))
+        .route("/v1/objects/{id}/fail", post(fail_attempt))
+        .route("/v1/failures", get(failures))
+        .route("/v1/failures/{id}/{t}/retry", post(failure_retry))
+        .route("/v1/failures/{id}/{t}/discard", post(failure_discard))
         .route("/v1/objects/{id}/wopi-buffer", get(wopi::get_buffer).delete(wopi::drop_buffer))
         .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
         .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
@@ -510,6 +514,13 @@ fn base_router(store: Store) -> Router {
         .route("/v1/tickets/release", post(files::ticket_release))
         .route("/v1/objects/{id}/texts/{tt}", get(get_text).put(put_text).delete(delete_text))
         .route("/v1/locks", post(take_lock).get(held_locks))
+        .route("/v1/transactions", post(tx_begin).get(tx_list))
+        .route("/v1/transactions/{id}", get(tx_one).delete(tx_break))
+        .route("/v1/transactions/{id}/resume", post(tx_resume))
+        .route("/v1/transactions/{id}/locks", post(tx_locks))
+        .route("/v1/transactions/{id}/objects", get(tx_objects))
+        .route("/v1/transactions/{id}/end", post(tx_end))
+        .route("/v1/transactions/{id}/rollback", post(tx_rollback))
         .route("/v1/drones", post(create_drone).get(drones))
         .route("/v1/drones/me", get(drone_me))
         .route("/v1/drones/{id}", get(drone))
@@ -903,6 +914,11 @@ async fn exec_retry(
         let mut c = ctx.clone();
         c.order.locks = order.locks.clone();
         c.order.release = order.release;
+        c.order.transaction = match &order.transaction {
+            Some(t) => Some(i3cm_store::transactions::parse_id(t)?),
+            None => None,
+        };
+        c.order.tx_entered = Default::default();
         c.order.expect.clear();
         for (k, v) in &order.expect {
             let id = Uuid::parse_str(k)
@@ -915,6 +931,14 @@ async fn exec_retry(
         };
         match res {
             Err(e) if e.error_id == "order.retry" && tries == 0 => tries += 1,
+            // a request of an explicit transaction: an error that is not a temporary conflict
+            // aborts the transaction
+            Err(e) => {
+                if let (Some(t), false) = (c.order.transaction, order.dry_run) {
+                    s.after_tx_error(&c, t, &e).await;
+                }
+                return Err(e);
+            }
             other => return other,
         }
     }
@@ -2000,6 +2024,48 @@ async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
     Ok(Json(json!({"locks": s.object_locks(&r.ctx, id).await?})))
 }
 
+/// A failed attempt of processing work (`base:Failure`): the kernel counts it.
+async fn fail_attempt(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<i3cm_store::failures::FailRequest>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    match s.fail(&r.ctx, id, &b).await {
+        Ok(a) => Ok(Json(serde_json::to_value(a).unwrap_or_default())),
+        Err(e) => {
+            s.note_drone_error(&r.ctx, &e).await;
+            Err(e.into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FailuresQuery {
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(rename = "type", default)]
+    type_name: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn failures(State(s): State<Store>, h: HeaderMap, Query(q): Query<FailuresQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.failures(&r.ctx, q.context.as_deref(), q.type_name.as_deref(), q.limit, lang_of(&h)).await?))
+}
+
+async fn failure_retry(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.resolve_failure(&r.ctx, id, &t, false).await?))
+}
+
+async fn failure_discard(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.resolve_failure(&r.ctx, id, &t, true).await?))
+}
+
 async fn held_locks(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(json!({"locks": s.held_locks(&r.ctx).await?})))
@@ -2027,6 +2093,77 @@ async fn release_lock(State(s): State<Store>, h: HeaderMap, Path(id): Path<Strin
     let r = auth(&s, &h).await?;
     s.release_lock(&r.ctx, &id, q.brk).await?;
     Ok(Json(json!({"lock": id, "released": true})))
+}
+
+async fn tx_begin(State(s): State<Store>, h: HeaderMap, body: Option<Json<i3cm_store::transactions::BeginRequest>>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(s.begin_transaction(&r.ctx, &b).await?))
+}
+
+#[derive(Deserialize)]
+struct TxListQ {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+async fn tx_list(State(s): State<Store>, h: HeaderMap, Query(q): Query<TxListQ>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(json!({"items": s.transactions(&r.ctx, q.all, q.state.as_deref()).await?})))
+}
+
+async fn tx_one(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.transaction_info(&r.ctx, id).await?))
+}
+
+async fn tx_resume(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.resume_transaction(&r.ctx, id).await?))
+}
+
+async fn tx_locks(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<i3cm_store::leases::LockRequest>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(serde_json::to_value(s.lock_for_transaction(&r.ctx, id, &b).await?).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct TxObjectsQ {
+    #[serde(default)]
+    after: Option<Uuid>,
+}
+
+async fn tx_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<TxObjectsQ>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.transaction_objects(&r.ctx, id, q.after, lang_of(&h)).await?))
+}
+
+async fn tx_end(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Option<Json<i3cm_store::transactions::EndRequest>>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(serde_json::to_value(s.end_transaction(&r.ctx, id, &b).await?).unwrap_or_default()))
+}
+
+async fn tx_rollback(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.rollback_transaction(&r.ctx, id).await?))
+}
+
+async fn tx_break(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.break_transaction(&r.ctx, id).await?))
 }
 
 async fn me(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {

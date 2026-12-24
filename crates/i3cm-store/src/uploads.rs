@@ -165,6 +165,9 @@ impl Store {
             fs.clean_tmp();
         }
         drop(c);
+        // before expired locks are dropped: a lock by filter on a processing type that ran out
+        // counts as a failed attempt
+        self.count_expired_locks().await?;
         self.prune_events().await?;
         Ok(n)
     }

@@ -555,6 +555,47 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // phase transaction: once at the end of the order, with the list of the changed
+            // objects of the hook's type and their kinds of change; reads as the module's
+            // carrier, only reads, and may refuse. An object whose title or name (or the name of
+            // a document that is part of it) says "txrefuse" refuses, "txreport" reports what the
+            // hook got, "txwrite" tries to write.
+            "txCheck" => {
+                let changed = args["changed"].as_array().cloned().unwrap_or_default();
+                let label = |v: &Value| {
+                    v["parts"]
+                        .as_array()
+                        .and_then(|ps| ps.iter().find_map(|p| p["attributes"]["title"].as_str().or(p["attributes"]["name"].as_str())))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                for c in &changed {
+                    let id = c["id"].as_str().unwrap_or_default();
+                    let Ok(raw) = conn.get(id) else { continue };
+                    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    let mut marks = vec![label(&v)];
+                    for d in v["references"]["docs"].as_array().cloned().unwrap_or_default() {
+                        if let Ok(raw) = conn.get(d.as_str().unwrap_or_default()) {
+                            marks.push(label(&serde_json::from_str(&raw).map_err(|e| e.to_string())?));
+                        }
+                    }
+                    let has = |m: &str| marks.iter().any(|x| x.contains(m));
+                    if has("txrefuse") {
+                        return Err(json!({ "error_id": "example.tx_refused", "description": "the object refuses the transaction", "params": { "kinds": c["kinds"] } }).to_string());
+                    }
+                    if has("txreport") {
+                        let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"] });
+                        return Err(json!({ "error_id": "example.tx_report", "description": "what the transaction hook got", "params": params }).to_string());
+                    }
+                    if has("txwrite") {
+                        return match conn.order("[]") {
+                            Ok(_) => Err("transaction hook could write".into()),
+                            Err(e) => Err(e),
+                        };
+                    }
+                }
+                Ok("{}".into())
+            }
             // what lies in a room (only what this identity may read), page by page
             "children" => {
                 let out = conn.room_children(args["room"].as_str().unwrap_or_default(), args["limit"].as_u64().unwrap_or(100) as u32, args["cursor"].as_str().unwrap_or(""))?;

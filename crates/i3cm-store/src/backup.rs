@@ -134,6 +134,9 @@ pub const NOT_IN_BACKUP: &[(&str, &str)] = &[
     ("profile_replaced", "upgrade-012: what a module sync of this instance reported"),
     ("upgrade_accept", "upgrade-012: what the operator accepted on this instance"),
     ("lease", "volatile: locks"),
+    ("tx", "volatile: explicit transactions; what they write is in the backup once they end"),
+    ("tx_object", "volatile: what an open transaction wrote, for its end"),
+    ("tx_call", "volatile: the requests of explicit transactions"),
     ("lease_break", "no longer written; breaks are transactions"),
     ("wopi_session", "volatile: office sessions"),
     ("wopi_buffer", "volatile: office autosaves"),
@@ -148,6 +151,10 @@ pub const NOT_IN_BACKUP: &[(&str, &str)] = &[
     ("filter_event_pruned", "volatile: events for drones"),
     ("filter_event_gone", "volatile: events for drones"),
     ("drone_error", "volatile: errors reported by drones"),
+    (
+        "failure_attempt",
+        "volatile: attempts of processing work under the limit; after a restore the work is tried anew (failures that reached the limit are objects)",
+    ),
     ("schedule_run", "volatile: runs of schedules"),
     ("install_request", "volatile: installs waiting for the controller of a host"),
     ("bridge_token", "instance: tokens the bridge issued, per deployment"),
@@ -287,7 +294,8 @@ fn changes_sql(cols: &HashMap<String, Vec<String>>) -> String {
             let has_to = tc.iter().any(|c| c == "valid_to");
             let key = obj("x", &spec.key.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[], &[]);
             // `last_txn` changes after the object's creation: the restore derives it
-            let skip: &[&str] = if table == "object" { &["tenant_id", "last_txn"] } else { &["tenant_id"] };
+            // the marks of explicit transactions are empty on every row a committed `seq` names
+            let skip: &[&str] = if table == "object" { &["tenant_id", "last_txn"] } else { &["tenant_id", "pending_tx", "closing_tx"] };
             let full = obj("x", tc, skip, if has_to { &["valid_to"] } else { &[] });
             let (t, q) = (lit(&table), quote(&table));
             match spec.part {

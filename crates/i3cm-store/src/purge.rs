@@ -331,66 +331,23 @@ impl Store {
         if !gens.is_empty() {
             counts.insert("generator".to_string(), gens.len() as u64);
         }
-        // the room tree and placements in purged rooms (of objects deleted earlier) go with them
-        tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
-        tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
-        for t in tables_with(&*tx, &["tenant_id", "object_id"]).await? {
-            let n = tx
-                .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids])
-                .await
-                .map_err(db)?;
-            if n > 0 {
-                counts.insert(t, n);
-            }
-        }
-        for t in tables_with(&*tx, &["tenant_id", "a_id", "b_id"]).await? {
-            let n = tx
-                .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND (a_id = ANY($2) OR b_id = ANY($2))", quote(&t)), &[&tenant, &ids])
-                .await
-                .map_err(db)?;
-            if n > 0 {
-                counts.insert(t, n);
-            }
-        }
-        // rights derived from assignments of or for the purged objects
-        let n = tx
-            .execute(
-                "DELETE FROM room_grant WHERE tenant_id=$1 AND (holder = ANY($2) OR assignment_id = ANY($2) OR room_id = ANY($2))",
+        // an object an open transaction wrote waits for its end (or its rollback)
+        if let Some(r) = tx
+            .query_opt(
+                "SELECT b.object_id, b.tx FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
+                 WHERE b.tenant_id=$1 AND b.object_id = ANY($2) AND x.state IN ('open', 'ending') LIMIT 1",
                 &[&tenant, &ids],
             )
             .await
-            .map_err(db)?;
-        if n > 0 {
-            counts.insert("room_grant".into(), n);
-        }
-        let n = tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
-        if n > 0 {
-            counts.insert("person_room".into(), n);
-        }
-        // what a purged account still held or left: locks, uploads (files after the commit),
-        // drone errors, idempotent answers
-        let uploads: Vec<String> = tx
-            .query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids])
-            .await
             .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
-        for (t, col) in [
-            ("lease", "holder"),
-            ("upload", "account"),
-            ("drone_error", "account"),
-            ("idempotency", "account"),
-            ("wopi_session", "account"),
-            ("wopi_buffer", "account"),
-        ] {
-            let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
-            if n > 0 {
-                *counts.entry(t.to_string()).or_insert(0) += n;
-            }
+        {
+            let (oid, t): (Uuid, Uuid) = (r.get(0), r.get(1));
+            return Err(BaseError::conflict("purge.in_transaction", "an open transaction has written the object")
+                .with("id", oid.to_string())
+                .with("transaction", t.to_string()));
         }
-        tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+        let (rows, uploads) = purge_rows(&*tx, tenant, &ids).await?;
+        counts.extend(rows);
         let summary = json!({"tenant": tenant_name, "ids": ids, "rows": counts});
         // a transaction of its own, numbered in the tenant (the clock last, after the objects):
         // the backup reads the purge as an event of the tenant
@@ -413,4 +370,79 @@ impl Store {
         // blobs nobody names any more go with the next run of the collector (after its grace period)
         Ok(json!({"purged": summary}))
     }
+}
+
+/// Remove every row of `ids` and every row keyed on them (placements, versions of all tables
+/// with an object id, references, rights derived from them, what they held as accounts) and the
+/// objects themselves. Returns the rows removed per table and the uploads removed (their staging
+/// files go after the commit). Also used to throw away the objects an explicit transaction
+/// created.
+pub(crate) async fn purge_rows<C: tokio_postgres::GenericClient>(
+    tx: &C,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
+    let mut counts = BTreeMap::new();
+    // the room tree and placements in purged rooms (of objects deleted earlier) go with them
+    tx.execute("DELETE FROM room_anc WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    tx.execute("DELETE FROM object_room WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    for t in tables_with(tx, &["tenant_id", "object_id"]).await? {
+        let n = tx
+            .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND object_id = ANY($2)", quote(&t)), &[&tenant, &ids])
+            .await
+            .map_err(db)?;
+        if n > 0 {
+            counts.insert(t, n);
+        }
+    }
+    for t in tables_with(tx, &["tenant_id", "a_id", "b_id"]).await? {
+        let n = tx
+            .execute(&format!("DELETE FROM {} WHERE tenant_id=$1 AND (a_id = ANY($2) OR b_id = ANY($2))", quote(&t)), &[&tenant, &ids])
+            .await
+            .map_err(db)?;
+        if n > 0 {
+            counts.insert(t, n);
+        }
+    }
+    // rights derived from assignments of or for the purged objects
+    let n = tx
+        .execute(
+            "DELETE FROM room_grant WHERE tenant_id=$1 AND (holder = ANY($2) OR assignment_id = ANY($2) OR room_id = ANY($2))",
+            &[&tenant, &ids],
+        )
+        .await
+        .map_err(db)?;
+    if n > 0 {
+        counts.insert("room_grant".into(), n);
+    }
+    let n = tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    if n > 0 {
+        counts.insert("person_room".into(), n);
+    }
+    // what a purged account still held or left: locks, uploads (files after the commit),
+    // drone errors, idempotent answers
+    let uploads: Vec<String> = tx
+        .query("SELECT id FROM upload WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids])
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    tx.execute("DELETE FROM upload_part WHERE upload_id = ANY($1)", &[&uploads]).await.map_err(db)?;
+    for (t, col) in [
+        ("lease", "holder"),
+        ("upload", "account"),
+        ("drone_error", "account"),
+        ("idempotency", "account"),
+        ("wopi_session", "account"),
+        ("wopi_buffer", "account"),
+        ("failure_attempt", "object_id"),
+    ] {
+        let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
+        if n > 0 {
+            *counts.entry(t.to_string()).or_insert(0) += n;
+        }
+    }
+    tx.execute("DELETE FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    Ok((counts, uploads))
 }

@@ -149,7 +149,7 @@ impl Store {
     }
 
     /// Does the object still match the named filter (a catalog expression, paths allowed)?
-    async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
+    pub(crate) async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
         let name = f.trim_start_matches('@');
         let Some(def) = self.model.named_filter(name, "") else { return Ok(false) };
         let filter = i3cm_core::paths::filter_in(
@@ -200,9 +200,10 @@ impl Store {
     ) -> Result<Option<tokio_postgres::Row>> {
         let sql = format!(
             "SELECT id, object_id, holder, {UTC}, mode FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() \
-             AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') LIMIT 1"
+             AND $3 <> 'delete' AND mode <> 'delete' AND ($3 = 'write' OR mode = 'write') AND id <> $4 LIMIT 1"
         );
-        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode]).await.map_err(db)
+        // the lock of the caller's own transaction (when it locks for it) is no one else's
+        c.query_opt(&sql, &[&ctx.tenant, &ids, &mode, &ctx.order.tx_lease()]).await.map_err(db)
     }
 
     /// Take a lock on objects (all or none) or on objects a named filter finds.
@@ -230,6 +231,7 @@ impl Store {
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('lease:' || $1::text, 0))", &[&ctx.tenant.to_string()])
             .await
             .map_err(db)?;
+        let mut work: Option<(String, String, String)> = None;
         let chosen: Vec<Uuid> = match &req.filter {
             Some(f) => {
                 if !req.objects.is_empty() {
@@ -246,6 +248,17 @@ impl Store {
                             .hint("name the filter with its module, e.g. `@dms:needsMd`")
                     })?
                     .clone();
+                // a paused drone fetches no new work: the answer is that of a filter that found
+                // nothing; locks it holds stay
+                if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {
+                    return Ok(LockGrant { lock: None, mode, objects: vec![], expires: None });
+                }
+                // a filter on a processing type leaves out objects whose work failed or waits
+                // for its next attempt, and its lock counts an attempt when it expires
+                work = self
+                    .model
+                    .processing(&def.type_name)
+                    .and_then(|d| d.failure_type.clone().map(|f| (d.name.clone(), f, def.name.clone())));
                 let limit = req.limit.unwrap_or(1).clamp(1, MAX_LOCK_OBJECTS);
                 let mut out = vec![];
                 let mut after = None;
@@ -263,6 +276,11 @@ impl Store {
                         )
                         .await?;
                     for v in page {
+                        if let Some((pt, ft, _)) = &work
+                            && self.failure_blocked(tx, ctx.tenant, v.id, pt, ft).await?
+                        {
+                            continue;
+                        }
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
                         if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock_as(tx, ctx, v.id, &mode).await? {
                             continue;
@@ -316,6 +334,10 @@ impl Store {
             let still = self.may_lock_as(tx, ctx, *id, &mode).await?
                 && match &req.filter {
                     Some(f) => self.matches_named(tx, ctx, f, *id).await?,
+                    None => true,
+                }
+                && match &work {
+                    Some((pt, ft, _)) => !self.failure_blocked(tx, ctx.tenant, *id, pt, ft).await?,
                     None => true,
                 };
             if still {
@@ -401,8 +423,18 @@ impl Store {
         let id = format!("lk_{}", Uuid::new_v4().simple());
         for o in &all {
             tx.execute(
-                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6), $7)",
-                &[&ctx.tenant, &id, o, &mode, &ctx.me(), &(ttl as f64), &!wholes.contains(o)],
+                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part, work_type, work_filter) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6), $7, $8, $9)",
+                &[
+                    &ctx.tenant,
+                    &id,
+                    o,
+                    &mode,
+                    &ctx.me(),
+                    &(ttl as f64),
+                    &!wholes.contains(o),
+                    &work.as_ref().filter(|_| wholes.contains(o)).map(|w| w.0.clone()),
+                    &work.as_ref().filter(|_| wholes.contains(o)).map(|w| w.2.clone()),
+                ],
             )
             .await
             .map_err(db)?;
@@ -464,6 +496,10 @@ impl Store {
     /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than
     /// before).
     pub async fn refresh_lock(&self, ctx: &Ctx, lock: &str, ttl: Option<u64>) -> Result<String> {
+        // the lock of a transaction lasts until its deadline, which nothing moves
+        if crate::transactions::of_lease(lock).is_some() {
+            return Err(BaseError::invalid("tx.unsupported", "the lock of a transaction ends with it; its deadline is not moved"));
+        }
         let ttl = ttl_of(ttl)?;
         let c = self.client().await?;
         let n = c
@@ -496,7 +532,14 @@ impl Store {
         tx.batch_execute("BEGIN").await.map_err(db)?;
         let res = self.release_in(tx, ctx, lock, force, ids).await;
         match &res {
-            Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
+            Ok(_) => {
+                tx.batch_execute("COMMIT").await.map_err(db)?;
+                // a lock of a transaction released or broken (even in part): the transaction can
+                // no longer keep its pending versions apart and is aborted
+                if let Some(t) = crate::transactions::of_lease(lock) {
+                    self.lock_broken(ctx, t).await?;
+                }
+            }
             Err(_) => {
                 let _ = tx.batch_execute("ROLLBACK").await;
             }

@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod defaultview;
 pub mod development;
 pub mod drones;
+pub mod failures;
 pub mod files;
 pub mod fs;
 pub mod generators;
@@ -44,6 +45,7 @@ pub mod sql;
 pub mod sync_gate;
 pub mod tenant;
 pub mod tenant_settings;
+pub mod transactions;
 pub mod upgrade;
 pub mod uploads;
 pub mod wopi;
@@ -84,6 +86,21 @@ pub trait OrderRunner: Send + Sync {
         order: &'a Order,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
         Box::pin(store.execute_plain_in(session, ctx, order))
+    }
+
+    /// End an explicit transaction (`endTransaction`) inside its open session: the session has
+    /// checked the expected versions but not yet applied the pending work, so the runner can take
+    /// the state before the transaction of `objects` (filter transitions), then apply it
+    /// (`Session::tx_apply`), run what an order runs at its end and finish.
+    fn end_transaction<'a>(
+        &'a self,
+        store: &'a Store,
+        session: session::Session,
+        ctx: &'a mut Ctx,
+        objects: Vec<uuid::Uuid>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>> {
+        let _ = objects;
+        Box::pin(transactions::end_plain(store, session, ctx))
     }
 
     fn lifecycle<'a>(
@@ -407,7 +424,7 @@ impl Store {
     }
 
     pub async fn client(&self) -> Result<deadpool_postgres::Object> {
-        self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")))
+        self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))
     }
 
     /// Makes a missing index that keeps one live configuration per tenant; where a tenant holds two

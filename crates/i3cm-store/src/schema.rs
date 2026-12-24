@@ -415,6 +415,107 @@ BEGIN
     END;
   END LOOP;
 END $$;
+-- explicit transactions: one row each; volatile, not an object (see docs/developer/transactions.md)
+CREATE TABLE IF NOT EXISTS tx (tenant_id uuid NOT NULL, id uuid NOT NULL, owner uuid NOT NULL, module text, state text NOT NULL, deadline timestamptz NOT NULL, objects bigint NOT NULL DEFAULT 0, expect jsonb NOT NULL DEFAULT '{}'::jsonb, lease text NOT NULL, cause text, error jsonb, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, txn bigint, PRIMARY KEY (tenant_id, id));
+DROP INDEX IF EXISTS tx_open;
+CREATE INDEX IF NOT EXISTS tx_live ON tx (deadline) WHERE state IN ('open', 'ending');
+CREATE INDEX IF NOT EXISTS tx_owner ON tx (tenant_id, owner, state);
+-- the objects an open transaction wrote: flags for its end, change kinds, the version before it
+CREATE TABLE IF NOT EXISTS tx_object (tenant_id uuid NOT NULL, tx uuid NOT NULL, object_id uuid NOT NULL, flags int NOT NULL DEFAULT 0, kinds smallint[] NOT NULL DEFAULT '{}', before bigint, before_set boolean NOT NULL DEFAULT false, PRIMARY KEY (tenant_id, tx, object_id));
+-- the requests of a transaction (their transaction numbers; their audit lines move to the end)
+CREATE TABLE IF NOT EXISTS tx_call (tenant_id uuid NOT NULL, tx uuid NOT NULL, txn bigint NOT NULL, PRIMARY KEY (tenant_id, tx, txn));
+-- what a request changed, for the transaction hooks at the end
+ALTER TABLE tx_call ADD COLUMN IF NOT EXISTS changes jsonb;
+-- limits of explicit transactions per tenant (NULL: the server's default)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS tx_ttl_max integer;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS tx_objects_max bigint;
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS tx_open_max integer;
+-- rows written while `i3cm.tx` names a transaction: new rows are pending, closed valid rows are
+-- marked to close at its end; what cannot be parked again is refused
+CREATE OR REPLACE FUNCTION i3cm_tx_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE t uuid := nullif(current_setting('i3cm.tx', true), '')::uuid;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.pending_tx := t;
+    NEW.closing_tx := NULL;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    IF OLD.pending_tx IS DISTINCT FROM t THEN
+      RAISE EXCEPTION 'tx.unsupported: deleting a valid version of % in a transaction', TG_TABLE_NAME USING ERRCODE = 'I3T01';
+    END IF;
+    RETURN OLD;
+  END IF;
+  IF OLD.pending_tx = t THEN
+    RETURN NEW;
+  END IF;
+  IF OLD.pending_tx IS NOT NULL OR (to_jsonb(NEW) - 'valid_to' - 'closing_tx') IS DISTINCT FROM (to_jsonb(OLD) - 'valid_to' - 'closing_tx') THEN
+    RAISE EXCEPTION 'tx.unsupported: changing a valid version of % in place in a transaction', TG_TABLE_NAME USING ERRCODE = 'I3T01';
+  END IF;
+  IF OLD.valid_to IS NULL AND NEW.valid_to IS NOT NULL THEN
+    NEW.closing_tx := t;
+  ELSIF NEW.valid_to IS NULL THEN
+    NEW.closing_tx := NULL;
+  END IF;
+  RETURN NEW;
+END $$;
+-- derived tables without versions cannot be parked: refused inside a transaction
+CREATE OR REPLACE FUNCTION i3cm_tx_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'tx.unsupported: % cannot be written in a transaction', TG_TABLE_NAME USING ERRCODE = 'I3T01';
+END $$;
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_anc FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_grant FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON person_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON token_hash FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON object_hidden FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_carrier FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_version FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_active FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+-- the version of an object before the transaction (`last_txn`), kept for parking and the end
+CREATE OR REPLACE FUNCTION i3cm_tx_object() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE t uuid := nullif(current_setting('i3cm.tx', true), '')::uuid;
+BEGIN
+  INSERT INTO tx_object AS o (tenant_id, tx, object_id, before, before_set) VALUES (OLD.tenant_id, t, OLD.id, OLD.last_txn, true)
+    ON CONFLICT (tenant_id, tx, object_id) DO UPDATE SET before = CASE WHEN o.before_set THEN o.before ELSE EXCLUDED.before END, before_set = true;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE UPDATE OF last_txn ON object FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '' AND OLD.last_txn IS DISTINCT FROM NEW.last_txn) EXECUTE FUNCTION i3cm_tx_object();
+-- one step over the versioned tables of transaction `x`: `apply` (pending versions current, ended
+-- ones closed at `n`), `park` (back to the state between requests), `switch` (valid from `n`),
+-- `discard` (rollback)
+CREATE OR REPLACE FUNCTION i3cm_tx_shift(t uuid, x uuid, step text, n bigint, tables text[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE tb text;
+BEGIN
+  PERFORM set_config('i3cm.tx', '', true);
+  FOREACH tb IN ARRAY tables LOOP
+    IF step = 'apply' THEN
+      EXECUTE format('UPDATE %I SET valid_to = $3 WHERE tenant_id = $1 AND closing_tx = $2', tb) USING t, x, n;
+      -- pending versions start at this request's number: no version overlaps the one it ends
+      EXECUTE format('UPDATE %I SET valid_to = NULL, valid_from = $3 WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x, n;
+    ELSIF step = 'park' THEN
+      EXECUTE format('DELETE FROM %I WHERE tenant_id = $1 AND pending_tx = $2 AND valid_to IS NOT NULL', tb) USING t, x;
+      EXECUTE format('UPDATE %I SET valid_to = valid_from WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x;
+      EXECUTE format('UPDATE %I SET valid_to = NULL WHERE tenant_id = $1 AND closing_tx = $2', tb) USING t, x;
+    ELSIF step = 'switch' THEN
+      EXECUTE format('DELETE FROM %I WHERE tenant_id = $1 AND pending_tx = $2 AND valid_to IS NOT NULL', tb) USING t, x;
+      EXECUTE format('UPDATE %I SET valid_to = $3, closing_tx = NULL WHERE tenant_id = $1 AND closing_tx = $2', tb) USING t, x, n;
+      EXECUTE format('UPDATE %I SET valid_from = $3, pending_tx = NULL WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x, n;
+    ELSIF step = 'discard' THEN
+      EXECUTE format('DELETE FROM %I WHERE tenant_id = $1 AND pending_tx = $2', tb) USING t, x;
+      EXECUTE format('UPDATE %I SET closing_tx = NULL WHERE tenant_id = $1 AND closing_tx = $2', tb) USING t, x;
+    ELSE
+      RAISE EXCEPTION 'i3cm_tx_shift: unknown step %', step;
+    END IF;
+  END LOOP;
+END $$;
+-- failed attempts of processing work per object and processing type (`fail`, expired locks)
+CREATE TABLE IF NOT EXISTS failure_attempt (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type_name text NOT NULL, attempts int NOT NULL, retry_after timestamptz, message text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id, type_name));
+-- the processing type a lock by filter took the object for: an expired lock counts an attempt
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_type text;
+-- the named filter of that lock: the expiry counts only while the object still stands in it
+-- (`work_type` '' once the expiry was counted)
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_filter text;
 "#;
 
 /// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling
@@ -514,8 +615,93 @@ fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
     ))
 }
 
+/// The versioned tables of the kernel beside the type and reference tables: with those, the
+/// tables whose rows an explicit transaction marks (`pending_tx`, `closing_tx`).
+pub const VERSIONED: [&str; 5] = ["object_state", "object_type", "object_room", "content", "text_part"];
+
+/// Every table an explicit transaction writes versions in (see `docs/developer/transactions.md`).
+pub fn versioned_tables(m: &Model) -> Vec<String> {
+    let mut out: Vec<String> = VERSIONED.iter().map(|t| t.to_string()).collect();
+    out.extend(m.catalog.types.iter().map(type_table));
+    out.extend(m.catalog.references.iter().map(ref_table));
+    out
+}
+
+/// A name of at most 63 bytes for an object of the table `table`: the prefix and a hash.
+fn hashed_name(prefix: &str, table: &str) -> String {
+    let h = <sha2::Sha256 as sha2::Digest>::digest(table.as_bytes());
+    format!("{prefix}{}", &hex::encode(h)[..24])
+}
+
+/// The marks of explicit transactions on a versioned table: the columns, their indexes and the
+/// row trigger that sets them while `i3cm.tx` names a transaction.
+fn tx_ddl(tb: &str) -> Vec<String> {
+    vec![
+        add_column(tb, "pending_tx", "uuid"),
+        add_column(tb, "closing_tx", "uuid"),
+        format!("CREATE INDEX IF NOT EXISTS {} ON {tb} (tenant_id, pending_tx) WHERE pending_tx IS NOT NULL", hashed_name("txp_", tb)),
+        format!("CREATE INDEX IF NOT EXISTS {} ON {tb} (tenant_id, closing_tx) WHERE closing_tx IS NOT NULL", hashed_name("txc_", tb)),
+        format!(
+            "CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON {tb} FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_row()"
+        ),
+    ]
+}
+
+/// A pending `@unique` value counts as taken: an insert of the same value, or an update to it, by
+/// anyone but the transaction that holds it is refused with `value.reserved` (SQLSTATE `I3R01`,
+/// the holder's deadline in the detail). The index finds the pending rows of the attribute. Only
+/// while a transaction of the tenant is open (or ending) is there anything to check: then writes of
+/// one value run one after the other (an advisory lock on the value in a canonical form that does
+/// not depend on settings of the session), so the later one sees the earlier one's pending row.
+/// Orders of a tenant without open transactions take no lock.
+fn reserve_ddl(tb: &str, attr: &str, sql: &str) -> Vec<String> {
+    let key = format!("{tb}.{attr}");
+    let (f, ix, c) = (hashed_name("i3cm_rsv_", &key), hashed_name("rsv_", &key), col(attr));
+    let kq = key.replace('\'', "");
+    // the value as text the same in every session (no DateStyle, TimeZone, extra_float_digits;
+    // equal numbers with another scale alike)
+    let canon = match sql {
+        "numeric" => format!("trim_scale(NEW.{c})::text"),
+        "date" => format!("(NEW.{c} - DATE '2000-01-01')::text"),
+        "timestamptz" | "time" => format!("trim_scale(extract(epoch FROM NEW.{c}))::text"),
+        "boolean" => format!("CASE WHEN NEW.{c} THEN 't' ELSE 'f' END"),
+        _ => format!("NEW.{c}::text"),
+    };
+    let when = format!("NEW.valid_to IS NULL AND NEW.deleted_at IS NULL AND NEW.{c} IS NOT NULL");
+    vec![
+        format!("CREATE INDEX IF NOT EXISTS {ix} ON {tb} (tenant_id, {c}) WHERE pending_tx IS NOT NULL"),
+        format!(
+            "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE o uuid; d timestamptz;
+BEGIN
+  IF coalesce(current_setting('i3cm.tx', true), '') = ''
+     AND NOT EXISTS (SELECT 1 FROM tx WHERE tenant_id = NEW.tenant_id AND state IN ('open', 'ending')) THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('i3cm.rsv:{kq}:' || NEW.tenant_id::text || ':' || {canon}, 0));
+  SELECT x.pending_tx INTO o FROM {tb} x WHERE x.tenant_id = NEW.tenant_id AND x.{c} = NEW.{c} AND x.pending_tx IS NOT NULL
+    AND x.pending_tx IS DISTINCT FROM nullif(current_setting('i3cm.tx', true), '')::uuid AND x.object_id <> NEW.object_id AND x.deleted_at IS NULL LIMIT 1;
+  IF o IS NOT NULL THEN
+    SELECT deadline INTO d FROM tx WHERE tenant_id = NEW.tenant_id AND id = o;
+    RAISE EXCEPTION 'value.reserved' USING ERRCODE = 'I3R01', DETAIL = coalesce(to_char(d AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ''), HINT = '{}';
+  END IF;
+  RETURN NEW;
+END $$",
+            attr.replace('\'', "")
+        ),
+        format!("CREATE OR REPLACE TRIGGER i3cm_rsv_{} BEFORE INSERT ON {tb} FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION {f}()", ident(attr)),
+        format!(
+            "CREATE OR REPLACE TRIGGER i3cm_rsvu_{} BEFORE UPDATE OF {c} ON {tb} FOR EACH ROW WHEN ({when} AND NEW.{c} IS DISTINCT FROM OLD.{c}) EXECUTE FUNCTION {f}()",
+            ident(attr)
+        ),
+    ]
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
+    for tb in VERSIONED {
+        out.extend(tx_ddl(tb));
+    }
     for t in &m.catalog.types {
         let tb = type_table(t);
         out.push(format!(
@@ -533,6 +719,7 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         if let Some(stmt) = config_index_ddl(m, t) {
             out.push(stmt);
         }
+        out.extend(tx_ddl(&tb));
         for a in &t.attributes {
             let sql = Col::of(&a.vt).sql(a.list);
             out.push(add_column(&tb, &a.name, sql));
@@ -542,6 +729,7 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     ident(&a.name),
                     col(&a.name)
                 ));
+                out.extend(reserve_ddl(&tb, &a.name, sql));
             } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
@@ -562,6 +750,7 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         // links opened and closed by a transaction (backup)
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_from ON {tb} (tenant_id, valid_from)"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
+        out.extend(tx_ddl(&tb));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));

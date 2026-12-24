@@ -198,6 +198,11 @@ impl Order {
         self.ops.push(json!({"op": "unhide", "id": id.id_ref()}));
         self
     }
+    /// Hold the object until the order ends, without writing it (serializes orders on it).
+    pub fn hold(&mut self, id: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "hold", "id": id.id_ref()}));
+        self
+    }
     /// Put the object into one more room.
     pub fn place(&mut self, id: impl IdRef, room: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "place", "id": id.id_ref(), "room": room.id_ref()}));
