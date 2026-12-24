@@ -22,6 +22,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   through the object itself; before, the second send went to a name the view need not have and
   was refused (`aspect.no_file`), and opening the name failed with an I/O error until the
   listing was read again.
+- **No false "package has no signature" warning at start.** The start-up check of an installed
+  module re-read its kept package without the signature it had just verified, and logged it as
+  an unsigned package accepted because the instance allows unsigned packages, also where that
+  switch is off. The package is now unpacked without a second trust check; the warning comes only
+  for a package that really is unsigned on an instance that allows it.
 - **The command-line client repeats a conflict the server asks to repeat** (`order.retry`,
   `tenant.busy`, `server.busy`, `tenant.syncing` with 409) up to five times, waiting 25 ms to
   800 ms between tries. Many files copied into one folder at once no longer lose one to

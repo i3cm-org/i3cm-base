@@ -217,13 +217,15 @@ impl Api {
     }
 
     /// A new file in a folder with `dropType`.
-    /// Returns the id of the object created, as the server names it.
+    /// Returns the id of the object made from the file: `created["drop0"]`, the name the server
+    /// gives the one item of a drop (other objects the order creates, through hooks, stand beside
+    /// it). None if the answer does not name it.
     pub fn drop_file(&self, aspect: &str, folder: &str, name: &str, data: Vec<u8>) -> Result<Option<String>, String> {
         let r = Self::send(
             self.req(reqwest::Method::POST, &format!("/aspects/{aspect}/drop")).query(&[("node", folder), ("name", name)]).body(data),
         )?;
         let v: Value = r.json().unwrap_or_default();
-        Ok(v["created"].as_object().and_then(|m| m.values().next()).and_then(|x| x.as_str()).map(String::from))
+        Ok(v["created"]["drop0"].as_str().map(String::from))
     }
 
     /// Several files at once: items `{"node", "name"}` or `{"node", "index": true, "name"}`.
@@ -292,11 +294,20 @@ mod tests {
     #[test]
     fn a_conflict_the_server_asks_to_repeat_is_repeated() {
         let retry = r#"{"error_id":"order.retry","description":"another order is changing the same objects"}"#;
-        let ok = r#"{"txn":1,"created":{"drop0":"6f1c3c8e-1111-4222-8333-944455556666"}}"#;
+        // a hook's object comes first (in name order, too): the dropped file's is drop0
+        let ok =
+            r#"{"txn":1,"created":{"dms-rr-1":"0a0a0a0a-1111-4222-8333-944455556666","drop0":"6f1c3c8e-1111-4222-8333-944455556666"}}"#;
         let (url, t) = serve(vec![(409, retry), (409, retry), (200, ok)]);
         let id = api(&url).drop_file("a", "f:x:y", "p.txt", b"eins".to_vec()).unwrap();
         assert_eq!(id.as_deref(), Some("6f1c3c8e-1111-4222-8333-944455556666"));
         assert_eq!(t.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_drop_without_drop0_names_no_object() {
+        let (url, t) = serve(vec![(200, r#"{"txn":1,"created":{"dms-rr-1":"0a0a0a0a-1111-4222-8333-944455556666"}}"#)]);
+        assert_eq!(api(&url).drop_file("a", "f:x:y", "p.txt", vec![]).unwrap(), None);
+        assert_eq!(t.join().unwrap(), 1);
     }
 
     #[test]

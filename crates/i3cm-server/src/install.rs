@@ -787,9 +787,11 @@ pub fn trust_check<'a>(
         if !installed.get(&name).is_some_and(|s| s.contains(&hex_sha(&pkg))) {
             return refuse(format!("the kept package of {name} is not one installed on this instance (module_install); install it again"));
         }
-        // the files in use are the package's: catalog part and code
-        let files = match verify_with(&pkg, None, &Trust { allow_unsigned: true, ..Default::default() }) {
-            Ok((f, _)) => f,
+        // the files in use are the package's: catalog part and code (unpacked without a second
+        // trust check: the signature was checked above, and a check without it would log the
+        // package as unsigned)
+        let files = match unpack(&pkg) {
+            Ok(f) => f,
             Err(e) => return refuse(format!("the kept package of {name} cannot be read: {e}")),
         };
         let same_part =
