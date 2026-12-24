@@ -198,6 +198,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("failure.not_found", "list the open failures with GET /v1/failures"),
     ("failure.not_processing", "report the failure with a type that declares @retries"),
     ("failure.open", "wait until an administrator retries or discards the failure"),
+    (
+        "filter.bad_first",
+        "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes or _createdAt, in per also _room or a reference end reaching one object; no %me or _hidden in where",
+    ),
     ("filter.not_bindable", "bind only filters the module declares as bindable"),
     ("filter.too_complex", "split the filter into simpler named filters"),
     ("filter.too_deep", "nest the filter less deeply"),

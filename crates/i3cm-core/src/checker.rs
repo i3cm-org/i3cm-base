@@ -400,6 +400,17 @@ pub fn check(m: &Model) -> Result<()> {
         for f in &module.filters {
             crate::paths::filter_in(m, &f.type_name, &f.filter, crate::paths::Origin::Catalog, &module.name, &BTreeSet::new())
                 .map_err(|e| e.with("filter", f.name.clone()))?;
+            // the window of `first`: its keys and limits
+            if f.first.is_some() {
+                crate::paths::filter_in(
+                    m,
+                    &f.type_name,
+                    &format!("@{}", f.name),
+                    crate::paths::Origin::Catalog,
+                    &module.name,
+                    &BTreeSet::new(),
+                )?;
+            }
         }
     }
     // hooks: on a type (create, update, delete, content, text) or on a named filter (enter,
@@ -545,12 +556,16 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("filter", def.name.clone()));
             }
             let f = crate::paths::filter_in(m, &def.type_name, &def.filter, crate::paths::Origin::Catalog, ns, &BTreeSet::new())?;
-            if let Some(why) = f.not_bindable() {
-                return Err(err("filter.not_bindable", "a filter of a hook may not use %me, now(), today() or paths over references")
-                    .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
-                    .with("module", module)
-                    .with("filter", def.name.clone())
-                    .with("uses", why));
+            // with `first` membership changes when other objects change
+            if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
+                return Err(err(
+                    "filter.not_bindable",
+                    "a filter of a hook may not use %me, now(), today(), paths over references or first",
+                )
+                .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
+                .with("module", module)
+                .with("filter", def.name.clone())
+                .with("uses", why));
             }
         }
         // freezing: `before` at the operation (may still write), `commit` on the end state

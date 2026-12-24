@@ -69,6 +69,7 @@ failure-not_attached = melde den Fehler mit einem Verarbeitungstyp, den das Obje
 failure-not_found = liste die offenen Fehler mit GET /v1/failures
 failure-not_processing = melde den Fehler mit einem Typ, der @retries erklärt
 failure-open = warte, bis ein Admin den Fehler erneut versuchen lässt oder verwirft
+filter-bad_first = gib first ein n von 1 bis 1000 und je höchstens 3 Schlüssel in per und order: Attribute oder _createdAt, in per auch _room oder ein Verweisende zu höchstens einem Objekt; kein %me und kein _hidden in where
 filter-not_bindable = binde nur Filter, die das Modul als bindbar erklärt
 filter-too_complex = teile den Filter in einfachere benannte Filter
 filter-too_deep = verschachtele den Filter weniger tief

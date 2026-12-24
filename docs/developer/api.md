@@ -119,6 +119,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a filter, named filters expanded (`MAX_FILTER_TERMS`) | 32 | SQL plans | `filter.too_complex` (catalog) |
 | reference joins of a filter (`MAX_FILTER_JOINS`) | 6 | SQL plans | `filter.too_complex` (catalog) |
 | named filters referring to named filters (`MAX_FILTER_DEPTH`) | 4 levels | stops cycles | `filter.too_deep` (catalog) |
+| `n` of a named filter's `first` (`MAX_FIRST_N`) | 1 to 1000 | the window is ranked in SQL over all objects of the filter | `filter.bad_first` (catalog) |
+| keys in `per` and in `order` of a named filter's `first` (`MAX_FIRST_KEYS`) | 3 each | SQL plans | `filter.bad_first` (catalog) |
 | token lifetime (`TOKEN_TTL_DAYS`, `TOKEN_TTL_MAX_DAYS`) | default 90 days, at most 365 | | `token.bad_ttl` |
 | start token of `init-tenant` (`INIT_TOKEN_TTL_DAYS`) | 1 day | only for issuing lasting tokens | `auth.expired_token` |
 | unused token | lapses after 90 days | | `auth.unused_token` |
@@ -193,7 +195,10 @@ object may go from 81858 to 81861).
 while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes all objects or none and covers their parts; with `filter` it takes
 up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
 filter and the right are checked again once the objects are held, so an object another order
-changed meanwhile is left out. Locking needs write on the object, or read on it and `derive` (so
+changed meanwhile is left out. With a filter with `first` (see [Filters](#filters)) the lock takes
+members of the window only. `n` bounds the objects held only while their order keys stay as they
+are: an object created later or changed to rank higher overtakes one already locked, and both are
+then held. Locking needs write on the object, or read on it and `derive` (so
 a worker that writes derived texts can lock a frozen object), or read on it and create on a type
 that can be attached to it and is not attached yet. A lock by filter on a processing type leaves
 out objects with an open failure of it or waiting for their next attempt
@@ -298,11 +303,14 @@ back as `integrity.violated` with a list of violations.
 ### Events of a named filter
 
 `GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
-`{"filters": [{"name", "type", "where", "events"}]}` (`events: false` for filters with `%me`, time
-or reference paths, which work in queries and views only).
+`{"filters": [{"name", "type", "where", "events", "first"?}]}` (`events: false` for filters with `%me`, time,
+reference paths or `first`, which work in queries, views and locks only; `first` as the catalog
+declares it).
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
-detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
+detection as filter hooks of modules: only filters without `%me`, time, reference paths or `first`;
+otherwise `400 filter.not_bindable` with `reason`). For a filter with `first`, follow a named filter
+of its condition without `first` and read the window when it reports a change. Each
 event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
@@ -939,6 +947,21 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
   tenant do not exist for its filters.
+* the first `n` per group: a named filter may carry `first: { n, per, order }` (see
+  [modules](modules.md)). Of all objects of its type that match its `where`, only the first `n` of
+  each group count, ranked by `order`, ties by id. The window is formed over all those objects,
+  whether the caller may read them or not; the caller gets only the readable members, so `n` bounds
+  a group for every caller alike (two drones with different rights never hold more than `n` of a
+  group together, as long as the order keys do not change). A caller left out of the window learns
+  that earlier objects exist which it cannot read; do not group or order a filter with `first` by
+  attributes its readers may not see. The window is ranked over every object matching `where`, so
+  keep `where` selective. Objects locked by someone else count as well.
+  Such a filter works wherever a named filter does: views, queries of module code, `where` of the
+  search, locks by filter. It carries no events and no `enter`/`leave` hooks (`filter.not_bindable`
+  with `reason` `first`), because an object enters it when another one leaves. Its `where` may not
+  use `%me` or `_hidden` (the window is the same for every caller); `per` may name a reference end
+  that reaches at most one object and `_room`, `order` only attributes and `_createdAt`;
+  `filter.bad_first` names the problem with `n`, a key, `%me` or `_hidden` when the catalog is loaded.
 
 `%me` is the account or any of its groups. Rights carry no conditions: they come from profiles
 assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or

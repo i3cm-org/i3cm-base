@@ -44,6 +44,31 @@ class CatError extends Error {
   constructor(id, description, params = {}, hint = null) { super(description); this.id = id; this.params = params; if (hint) this.hint = hint; }
 }
 
+// `first: { n, per?, order? }` of a named filter: the shape here, names and kinds of the keys when
+// the kernel loads the catalog. A key is a name; an order key may end in ` asc` or ` desc`. `per`
+// and `order` also take a single string.
+function firstOf(module, filter, f) {
+  const bad = (msg, extra = {}) => new CatError("filter.bad_first", msg, { module, filter, ...extra });
+  if (typeof f !== "object" || f === null || Array.isArray(f)) throw bad("first is { n, per?, order? }");
+  for (const k of Object.keys(f)) if (!["n", "per", "order"].includes(k)) throw bad("first takes only n, per and order", { key: k });
+  if (!Number.isInteger(f.n) || f.n < 1 || f.n > 1000) throw bad("first.n is a whole number from 1 to 1000", { n: JSON.stringify(f.n) });
+  const keys = (v, ordered) => {
+    const list = v === undefined ? [] : typeof v === "string" ? [v] : v;
+    if (!Array.isArray(list) || list.length > 3 || list.some((x) => typeof x !== "string"))
+      throw bad("first.per and first.order are a name or a list of at most 3 names");
+    for (const x of list)
+      if (!(ordered ? /^[A-Za-z_][\w]*(\s+(asc|desc))?$/ : /^[A-Za-z_][\w]*$/).test(x.trim()))
+        throw bad(ordered ? "an order key is a name, optionally followed by asc or desc" : "a group key is a name alone", { key: x });
+    return list.map((x) => x.trim().replace(/\s+/g, " "));
+  };
+  const out = { n: f.n };
+  const per = keys(f.per, false);
+  const order = keys(f.order, true);
+  if (per.length) out.per = per;
+  if (order.length) out.order = order;
+  return out;
+}
+
 // Where a node sits: absolute file, 1-based line and column.
 function posOf(node) {
   if (!node || !node.getSourceFile) return null;
@@ -497,7 +522,7 @@ export function buildCatalog(typesDir, opts = {}) {
     mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));
     // named filters: `{ name: { type, where } }` (or a list with `name`), qualified with the module
     const flist = Array.isArray(mod.filters) ? mod.filters : Object.entries(mod.filters ?? {}).map(([name, f]) => ({ name, ...f }));
-    mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where }));
+    mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where, ...(f.first !== undefined ? { first: firstOf(mod.name, q(f.name), f.first) } : {}) }));
     for (const f of mod.filters)
       if (f.name.split(":")[0] !== mod.name)
         throw new CatError("typecat.foreign_filter_name", "a named filter belongs to the namespace of its module", { module: mod.name, filter: f.name });
@@ -637,6 +662,21 @@ export function buildCatalog(typesDir, opts = {}) {
         m.park = { types: m.park.types };
       });
     }
+  }
+  // a filter with `first` changes membership when other objects change: no enter/leave hooks
+  {
+    const firsts = new Set(modules.flatMap((m) => m.filters).filter((f) => f.first).map((f) => f.name));
+    for (const m of modules)
+      for (const h of m.hooks ?? [])
+        guarded(issues, null, () => {
+          if (!h.filter) return;
+          const n = h.filter.replace(/^@/, "");
+          const name = n.includes(":") ? n : `${m.name}:${n}`;
+          if (firsts.has(name))
+            throw new CatError("filter.not_bindable", "a hook may not bind a filter with first: an object moves into it when another one leaves",
+              { module: m.name, filter: name, uses: "first" },
+              "bind the hook to a named filter for the condition without first");
+        });
   }
   // a module declares at most one subtype of base:PersonSettings and one of base:ModuleConfig
   {
