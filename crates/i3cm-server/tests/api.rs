@@ -6727,3 +6727,103 @@ async fn tokens_sign_in_again_after_token_hash_is_rebuilt() {
     let (st, _, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
     assert_eq!(st, 200, "{v}");
 }
+
+/// A change of a part is a change of its whole, over all levels: updating, deleting, moving a
+/// part to another whole or creating one gives every whole above it a new version, at most one per
+/// order however many parts the order changes.
+#[tokio::test]
+async fn a_change_of_a_part_versions_every_whole_above_it() {
+    let env = env().await;
+    let ver = |id: Uuid| {
+        let a = &env.admin;
+        async move { a.get_object(id, None).await.unwrap().version }
+    };
+    // a page of a scan that is attached to another scan: page -> scan -> outer scan
+    let mut o = Order::new();
+    o.create("outer", None, json!({"t:Scan": {"label": "outer"}}));
+    o.create("inner", None, json!({"t:Scan": {"label": "inner"}}));
+    o.create("other", None, json!({"t:Scan": {"label": "other"}}));
+    o.link("t:Scan.attachedTo", "inner", "outer");
+    o.create("p", None, json!({"t:Page": {"n": 1}}));
+    o.create("q", None, json!({"t:Page": {"n": 2}}));
+    o.link("t:Page.scan", "p", "inner");
+    o.link("t:Page.scan", "q", "inner");
+    let r = env.admin.order(&o).await.unwrap();
+    let (outer, inner, other, p, q) = (r.created["outer"], r.created["inner"], r.created["other"], r.created["p"], r.created["q"]);
+    // the links in the order they were made: attachedTo, then the pages
+    let p_link = r.links[1];
+    let (vo, vi, vx) = (ver(outer).await, ver(inner).await, ver(other).await);
+    let history = env.admin.versions(outer).await.unwrap().len();
+
+    // two parts changed in one order: one new version of each whole
+    let mut o = Order::new();
+    o.update(p, json!({"t:Page": {"n": 3}}));
+    o.update(q, json!({"t:Page": {"n": 4}}));
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn), "both wholes got the order's version");
+    assert!(ver(inner).await > vi && ver(outer).await > vo);
+    assert_eq!(ver(other).await, vx, "an unrelated scan keeps its version");
+    let versions = env.admin.versions(outer).await.unwrap();
+    assert_eq!(versions.len(), history + 1, "one version per order");
+    assert_eq!(versions.last().unwrap().kinds, vec!["part".to_string()], "a version made by a part names it");
+
+    // moving a part to another whole: the old and the new whole and everything above them
+    let mut o = Order::new();
+    o.unlink("t:Page.scan", p_link);
+    o.link("t:Page.scan", p, other);
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!((ver(inner).await, ver(outer).await, ver(other).await), (r.txn, r.txn, r.txn));
+
+    // deleting a part
+    let mut o = Order::new();
+    o.delete(q);
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn));
+    assert!(ver(other).await < r.txn, "the scan the deleted page was no part of keeps its version");
+
+    // a new part of the inner scan (created and linked)
+    let mut o = Order::new();
+    o.create("n", None, json!({"t:Page": {"n": 5}}));
+    o.link("t:Page.scan", "n", inner);
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn));
+
+    // a change of the whole alone versions only the whole and what lies above it
+    let mut o = Order::new();
+    o.update(inner, json!({"t:Scan": {"label": "renamed"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn));
+    assert!(ver(p).await < r.txn, "parts keep their versions when their whole changes");
+}
+
+/// Two orders change two parts of one whole: the later-numbered order waits for the whole, finds
+/// it versioned by the other and goes on (a whole versioned only through a part never makes an
+/// order repeat); the whole takes its version.
+#[tokio::test]
+async fn parts_of_one_whole_change_in_overlapping_orders() {
+    use i3cm_store::order::Op;
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("w", None, json!({"t:Scan": {"label": "whole"}}));
+    o.create("p1", None, json!({"t:Page": {"n": 1}}));
+    o.create("p2", None, json!({"t:Page": {"n": 2}}));
+    o.link("t:Page.scan", "p1", "w");
+    o.link("t:Page.scan", "p2", "w");
+    let r = env.admin.order(&o).await.unwrap();
+    let (w, p1, p2) = (r.created["w"], r.created["p1"], r.created["p2"]);
+    let mut ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    // order b starts first and writes something, so it keeps its older number
+    let mut b = env.store.begin(&ctx, &Default::default()).await.unwrap();
+    let op: Op = serde_json::from_value(json!({"op": "create", "ref": "x", "types": {"t:Page": {"n": 9}}})).unwrap();
+    b.apply(&env.store, &mut ctx, &op).await.unwrap();
+    // order a changes the other part and commits: the whole now has a newer version than b's number
+    let mut o = Order::new();
+    o.update(p1, json!({"t:Page": {"n": 10}}));
+    let a = env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(w, None).await.unwrap().version, a.txn);
+    let op: Op = serde_json::from_value(json!({"op": "update", "id": p2.to_string(), "types": {"t:Page": {"n": 20}}})).unwrap();
+    b.apply(&env.store, &mut ctx, &op).await.expect("a whole versioned through a part does not make the order repeat");
+    let rb = b.finish(&env.store, &mut ctx, true).await.unwrap();
+    assert_eq!(env.admin.get_object(w, None).await.unwrap().version, rb.txn, "the whole takes the order's version");
+    assert_eq!(env.admin.get_object(p2, None).await.unwrap().attr("n"), Some(&json!(20)));
+}

@@ -874,11 +874,26 @@ test("hooks on freeze run before or at commit", () => {
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
 
+test("transaction hooks name a type, kinds of change or none, and need a carrier", () => {
+  const m = (on, carriers = true) => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "r", rights: [] }];\n` +
+    (carriers ? `export const carriers = [{ name: "system", profiles: ["r"] }];\n` : "") +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", phase: "transaction"${on === undefined ? "" : `, on: ${JSON.stringify(on)}`}, op: "check" }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
+  for (const on of [undefined, "part", "freeze", ["create", "part"]]) {
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on), "modules/x/types.ts": types }));
+    const h = cat.modules.find((x) => x.name === "x").hooks[0];
+    assert.equal(h.phase, "transaction");
+    assert.deepEqual(h.on, on);
+  }
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m(["create", "enter"]), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("part", false), "modules/x/types.ts": types })), (e) => e.id === "typecat.transaction_hook_carrier");
+});
+
 test("hooks on hide and unhide name a type, in any phase", () => {
   const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
     `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
   const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
-  for (const on of ["hide", "unhide"])
+  for (const on of ["hide", "unhide", "attach", "detach"])
     for (const phase of ["before", "after", "commit"]) {
       const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
       const h = cat.modules.find((x) => x.name === "x").hooks[0];
