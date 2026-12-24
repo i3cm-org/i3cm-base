@@ -296,7 +296,8 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 `attach` writes the values given and leaves every other attribute of the type empty, also when
 the object carried the type before and it was detached: a detach removes the type's values, and
 attaching it again never brings back those of the earlier attachment (they stay in the object's
-versions).
+versions; required attributes must be given, `value.required`; see
+[types](types.md#when-requires-is-checked)).
 
 **Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
 `"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
@@ -522,12 +523,13 @@ hooks run and may refuse.
   resolved failure no longer keeps the object from being frozen.
 * Both mark the log `resolvedAt` and set the attempts back in the same transaction; no open
   failure of the type is 404 `failure.not_found`.
-* Work that fails finally again after a retry (or after a discard and a new attach of the order
-  subtype) gets a fresh failure: the kernel attaches the failure type with only the values of the
-  new attempt (`tool`, `toolVersion` empty unless reported again, no `resolution`), so it is open,
-  listed, keeps the object from being frozen and is resolved as the first.
+* Work that reaches a final failure again after a retry (or after a discard and a new attach of
+  the order subtype) gets a fresh failure: the kernel attaches the failure type with only the
+  values of the new attempt (`tool` and `toolVersion` are empty unless the new attempt reports
+  them; `resolution`, `resolvedAt`, `resolvedBy` are empty), so it is open, listed, keeps the
+  object from being frozen and is resolved like the first.
 * While the failure hangs, the processing type cannot be detached (409 `integrity.violated` with
-  `type.precondition`: the failure type requires it); `discard` takes both off.
+  `type.precondition`: the failure type requires it); `discard` detaches both.
 
 ### Workers
 

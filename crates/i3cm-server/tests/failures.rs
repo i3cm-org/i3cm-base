@@ -82,8 +82,10 @@ fn model() -> Model {
     doc["attributes"] = title.clone();
     c.types.push(ty(doc));
     let mut note = base("w:Note", "Note");
-    note["attributes"] =
-        json!([{"name": "label", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}]);
+    note["attributes"] = json!([
+        {"name": "label", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false},
+        {"name": "kind", "vt": {"kind": "string"}, "required": true, "list": false, "indexed": false, "unique": false}
+    ]);
     note["requires"] = json!({"mode": "any", "types": ["w:Doc"]});
     c.types.push(ty(note));
     let mut unpack = base("w:Unpack", "Unpack");
@@ -642,14 +644,14 @@ async fn a_facet_attached_anew_starts_empty() {
     let env = env().await;
     let d = env.doc().await;
     let mut o = Order::new();
-    o.attach(d, "w:Note", json!({"label": "first"}));
+    o.attach(d, "w:Note", json!({"label": "first", "kind": "k"}));
     env.admin.order(&o).await.unwrap();
     assert_eq!(env.admin.get_object(d, None).await.unwrap().attr("label").and_then(Value::as_str), Some("first"));
     let mut o = Order::new();
     o.detach(d, "w:Note");
     env.admin.order(&o).await.unwrap();
     let mut o = Order::new();
-    o.attach(d, "w:Note", json!({}));
+    o.attach(d, "w:Note", json!({"kind": "k"}));
     env.admin.order(&o).await.unwrap();
     let v = env.admin.get_object(d, None).await.unwrap();
     assert!(v.has_type("w:Note"));
@@ -657,9 +659,18 @@ async fn a_facet_attached_anew_starts_empty() {
     // and within one order: detach and attach anew with a value
     let mut o = Order::new();
     o.detach(d, "w:Note");
-    o.attach(d, "w:Note", json!({"label": "second"}));
+    o.attach(d, "w:Note", json!({"label": "second", "kind": "k"}));
     env.admin.order(&o).await.unwrap();
     assert_eq!(env.admin.get_object(d, None).await.unwrap().attr("label").and_then(Value::as_str), Some("second"));
+    // a required attribute is not brought back either: attaching anew without it is refused
+    let mut o = Order::new();
+    o.detach(d, "w:Note");
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(d, "w:Note", json!({"label": "third"}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "value.required");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(!v.has_type("w:Note"), "the refused order changed nothing");
 }
 
 /// A failure an earlier version attached anew with the resolution of the failure before it is
