@@ -35,7 +35,8 @@ stable release stays 0.12.9.
   objects refuse the order (409 `partOf.too_many_wholes`).
 - **Freeze when the work is done.** `@noFreeze` on a facet or a part type now marks work still to
   do: while such a type hangs at an object or at one of its parts, `freeze` is refused with 409
-  `object.no_freeze`, whose `params` name the type, the carrying object (`id`) and the `whole`. The
+  `object.no_freeze`, whose `params` name the type, the carrying object (`id`) and, for a part, the
+  `whole` (only the `whole` when the caller cannot read the part). The
   filter term `_freezable` (named filters of the catalog only; elsewhere
   `path.freezable_in_query`) finds objects no such type holds open. typecat drops the rules
   `nofreeze.attachable` and `nofreeze.part` and warns `nofreeze.on_autofreeze`. `move` and `hold`
@@ -69,7 +70,9 @@ stable release stays 0.12.9.
   Limits per tenant: deadline 15 minutes by default, at most 1 hour (`tx.expired`, rolled back by
   the kernel); 100 000 objects (`tx.too_large`); 16 open transactions per account
   (`tx.too_many`). Rooms, assignments, memberships, tokens and hiding are not possible in a
-  transaction yet (`tx.unsupported`). See [transactions.md](docs/developer/transactions.md).
+  transaction yet (`tx.unsupported`). Only orders join a transaction: the single-object routes,
+  uploads, the file system and module operations called by route do not, and module code cannot
+  open one yet. See [transactions.md](docs/developer/transactions.md).
 - **Order operation `hold`.** `{"op": "hold", "id": "<id>"}` locks an object until the order ends
   without writing it: no version, no hook. Orders that hold or write the same object run one after
   another, so a module can serialize imports into one channel object. It needs read on the object
@@ -89,14 +92,21 @@ stable release stays 0.12.9.
   partial indexes and row triggers; no data is rewritten. The four new tables are not in the
   backup (volatile): a restore leaves no open transaction behind, and attempts below the limit
   start anew (failures that reached the limit are objects and are backed up).
+- **Base catalog.** It gains `base:Failure`, `base:FailureLog` and the attribute `paused` of
+  `base:DroneConfig`; their tables and column are created at the first start as well.
 - **Phase `commit` is deprecated.** It keeps working; move such hooks to phase `transaction`.
 - **Behaviour that changes for existing modules:** a write lock someone else holds on a whole now
   refuses writing its parts (`lock.held`), and changing a part gives its wholes a new version, so
   `expectVersions` of a whole see it; hooks on `attach` and `detach` now run for every type of the
   object, not only the type named; `@noFreeze` facets now hold their object open for freezing
-  instead of being refused by typecat.
+  instead of being refused by typecat; an order that changes parts below more than 10 000 wholes is
+  refused (409 `partOf.too_many_wholes`); the version list (`GET /v1/objects/{id}/versions`) has the
+  new kind `part`, so clients that map kinds must accept it; `move` of a frozen object is no longer
+  refused with `object.frozen`.
 - **`minKernel`:** this pre-release counts as 0.13.0, so a module part with `"minKernel": "0.13.0"`
-  loads.
+  loads. The CI of such a module names the image `v0.13.0-alpha.1`, as no `0.13.0` image exists yet.
+- **No way back.** Take a backup before the first start; going back to 0.12.9 on a database this
+  pre-release has started is not supported.
 
 ## 0.12.9 (2026-12-24)
 
