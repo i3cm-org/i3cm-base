@@ -173,7 +173,7 @@ would throw away changes made in the tenant since the last load or save, `save` 
 throw away changes made on disk; `--force` goes on. Hidden files and `node_modules` are not
 copied. `load` uploads the contents of new and changed files first (see [Uploads](api.md#uploads); up
 to 64 MiB per file) and then writes structure, contents and hashes in one order (all or nothing); if
-the server refuses it, the uploads are released. A reverse proxy must pass `/upload/` on beside `/v1/`:
+the server refuses it, the uploads are released. A reverse proxy must pass `/upload/` on as well:
 the uploads go to the configured server. If no answer comes, the order is sent once more with the
 same `Idempotency-Key`; without an answer again the command says that it may have gone through. New files
 are created in the module's room (the first room of its container, for a new module the room
