@@ -229,7 +229,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("get", "/v1/metrics", "Request counter"),
     ("get", "/v1/aspects", "Aspects (views) and built-in views"),
-    ("get", "/v1/aspects/{a}/children", "Children of a node (paging: after= or offset=)"),
+    ("get", "/v1/aspects/{a}/children", "Children of a node (paging: after= or offset=; search slot: q, prefix)"),
     ("get", "/v1/aspects/{a}/node", "Details of a node"),
     ("get", "/v1/aspects/{a}/data", "Data of an object node as raw values (attributes and tabs by key), rights as the view"),
     ("get", "/v1/aspects/{a}/path", "Chain of nodes from the root to a node"),

@@ -684,7 +684,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
-| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
+| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists). `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found. `after` with the last node of a page goes on behind it; `offset` counts the nodes found. A page is read on until it is full or the listing ends, so a slot that finds few nodes in a long listing reads all of it |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
@@ -940,6 +940,7 @@ The lists take the words of a search as a filter: `q` (and `prefix`) on
 * `GET /v1/rooms/{id}/objects`,
 * `GET /v1/objects/{id}/ends/{end}`,
 * `GET /v1/aspects/{aspect}/tab` (a tab of an object and of a group, the exports too).
+* `GET /v1/aspects/{aspect}/children` (object nodes only; groups and files are not found).
 
 The answer is the list as without `q`, cut down to the objects the full-text search finds with
 these words: the same order, the same pages and paging parameters, `total` and `I3cm-Next`

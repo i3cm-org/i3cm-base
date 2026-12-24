@@ -806,6 +806,13 @@ impl Client {
     pub async fn aspect_children(&self, aspect: &str, node: &str) -> Result<Vec<AspectNode>> {
         self.get_q(&format!("/aspects/{aspect}/children"), &[("node", node)]).await
     }
+    /// Children of a node with further parameters (`after`, `limit`, `offset`, the search slot
+    /// `q` and `prefix`).
+    pub async fn aspect_children_query(&self, aspect: &str, node: &str, query: &[(&str, &str)]) -> Result<Vec<AspectNode>> {
+        let mut q = vec![("node", node)];
+        q.extend_from_slice(query);
+        self.get_q(&format!("/aspects/{aspect}/children"), &q).await
+    }
     /// Children of a node, one page (built-in views page their long listings).
     pub async fn aspect_children_page(&self, aspect: &str, node: &str, offset: i64, limit: i64) -> Result<Vec<AspectNode>> {
         self.get_q(

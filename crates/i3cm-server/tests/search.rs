@@ -844,3 +844,43 @@ async fn where_over_several_types() {
     let got = sorted(ids(&e.admin, by("s:Page,s:Note", "title.startsWith('heron n') or title.startsWith('heron f')")).await);
     assert_eq!(got, sorted(vec![fin, note]));
 }
+
+/// The search slot of a tree: the children of a node that it finds, paged with `after` (the last
+/// node of a page) and `limit` as without it, and with `offset` counting what it finds.
+#[tokio::test]
+async fn tree_children_take_a_search_slot() {
+    let e = env().await;
+    let mut kites = vec![];
+    for i in 0..9 {
+        let word = if i % 3 == 0 { "kite" } else { "stone" };
+        let p = e.page(None, json!({"title": format!("{word} {i}")}), None).await;
+        if word == "kite" {
+            kites.push(p);
+        }
+    }
+    let all = e.admin.aspect_children("s:pages", "").await.unwrap();
+    assert_eq!(all.len(), 9);
+    let get = |query: Vec<(&'static str, String)>| {
+        let c = &e.admin;
+        async move {
+            let q: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            c.aspect_children_query("s:pages", "", &q).await.unwrap()
+        }
+    };
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    // in the order of the listing
+    let order: Vec<Uuid> = all.iter().filter_map(|n| n.id).filter(|id| kites.contains(id)).collect();
+    let found = get(vec![("q", "kite".into())]).await;
+    assert_eq!(ids_of(&found), order);
+    let found = get(vec![("q", "ki".into()), ("prefix", "true".into())]).await;
+    assert_eq!(ids_of(&found), order, "prefix");
+    // page by page with `after`
+    let first = get(vec![("q", "kite".into()), ("limit", "2".into())]).await;
+    assert_eq!(ids_of(&first), order[..2].to_vec());
+    let after = first[1].node.clone();
+    let second = get(vec![("q", "kite".into()), ("limit", "2".into()), ("after", after)]).await;
+    assert_eq!(ids_of(&second), order[2..].to_vec());
+    let by_offset = get(vec![("q", "kite".into()), ("limit", "2".into()), ("offset", "1".into())]).await;
+    assert_eq!(ids_of(&by_offset), order[1..3].to_vec());
+    assert!(get(vec![("q", "nothing".into())]).await.is_empty());
+}

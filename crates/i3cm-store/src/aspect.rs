@@ -1067,6 +1067,65 @@ impl Store {
         self.children_page(ctx, aspect, node, lang, page, true).await
     }
 
+    /// [`Store::aspect_children_paged`] with the search slot `q` (and `prefix`): only the object
+    /// nodes whose object the full-text search finds (groups and files are not found), in the
+    /// order of the listing. The listing is read page by page after `after` until the page is
+    /// full or the listing ends, so `after` = the last node of a page goes on behind it; `offset`
+    /// counts the nodes found.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aspect_children_q(
+        &self,
+        ctx: &Ctx,
+        aspect: &str,
+        node: &str,
+        lang: &str,
+        page: Page,
+        q: Option<&str>,
+        prefix: bool,
+    ) -> Result<Vec<NodeOut>> {
+        let text = {
+            let c = self.client().await?;
+            self.text_match(&**c, ctx, q, prefix).await?
+        };
+        let Some(m) = text else { return self.aspect_children_paged(ctx, aspect, node, lang, page).await };
+        let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
+        let mut skip = page.offset.max(0) as usize;
+        // read at least this many nodes at a time: few of them may be found
+        let chunk = limit.max(200) as i64;
+        let mut after = page.after.clone();
+        let mut out: Vec<NodeOut> = vec![];
+        loop {
+            let raw =
+                self.children_page(ctx, aspect, node, lang, Page { offset: 0, limit: Some(chunk), after: after.clone() }, true).await?;
+            let Some(last) = raw.last() else { break };
+            let next = last.node.clone();
+            // a listing that does not move on (an `after` it does not know) ends here
+            if after.as_deref() == Some(next.as_str()) {
+                break;
+            }
+            after = Some(next);
+            let ids: Vec<Uuid> = raw.iter().filter_map(|n| n.id).collect();
+            let found = {
+                let c = self.client().await?;
+                self.text_matching(&**c, ctx, &m, &ids).await?
+            };
+            for n in raw {
+                if n.file || !n.id.is_some_and(|id| found.contains(&id)) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                out.push(n);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Children of a node, one page, with `pathName` only if `path_names` (a caller that lays out
     /// the complete listing itself does without).
     pub(crate) async fn children_page(
