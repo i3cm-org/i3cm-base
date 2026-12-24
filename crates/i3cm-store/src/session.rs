@@ -1183,13 +1183,18 @@ impl Session {
     /// or shared as the end needs it, held until it commits. The end has written nothing yet: an
     /// object committed meanwhile gives it a newer number.
     pub(crate) async fn lock_tx_end(&mut self, store: &Store) -> Result<()> {
-        let Some(t) = self.tx.clone().filter(|t| t.end) else { return Ok(()) };
+        let Some(t) = self.tx.clone().filter(|t| t.end) else {
+            return Err(i3cm_core::BaseError::internal("the locks of an end are taken only in the end of a transaction"));
+        };
         let want = crate::transactions::end_locks(store, self.client(), &t).await?;
         if want.is_empty() {
             return Ok(());
         }
         let (ids, write): (Vec<Uuid>, Vec<bool>) = want.into_iter().unzip();
-        // the lateral subqueries run row by row in the order of the list
+        // the lock order: `want` is sorted by id (the order of `Uuid` is the bytewise order
+        // PostgreSQL compares `uuid` in), `unnest` yields the list in that order, and the lateral
+        // subqueries (which refer to its row) make the plan a nested loop over it: each object is
+        // locked, for update or shared, in id order in this one statement
         let rows = self
             .client()
             .query(

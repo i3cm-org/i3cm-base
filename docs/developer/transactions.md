@@ -76,8 +76,9 @@ The transaction as answered:
 - `objects`: how many objects it has written so far.
 - `state`: `open`, `ending`, `committed`, `rolledBack` or `aborted`. While the end runs the state
   is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
-  only to `committed` or `aborted`. A caller that lost the answer of `end` reads the transaction
-  until it is one of them.
+  to `committed` or `aborted`, or back to `open` when the end ran into a lock (`order.retry`, see
+  [End](#end)). A caller that lost the answer of `end` reads the transaction until it is one of
+  them: `open` again means repeat the end.
 - `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
   `description`, `params`) or `broken`.
 - `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
@@ -219,8 +220,8 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   error like any other and aborts). Nothing of
   the order stays; the transaction stays open and the caller tries again or rolls back. The kernel
   does not wait and does not move the deadline. At `end` these errors abort the transaction like
-  any other, except while the end takes its locks (step 1 of [End](#end)): then nothing of the
-  end has happened, it answers `order.retry` and the transaction stays open.
+  any other, except a lock the end runs into (see [End](#end)): then nothing of the end has
+  happened, the end answers the error (usually `order.retry`) and the transaction stays open.
 - **Any other error of an order of the transaction aborts it**: rights, hooks, integrity,
   uniqueness against a valid value, the limits below, and every error of `end`. The state becomes
   `aborted` with the error as cause, all pending versions go, all its locks end.
@@ -253,6 +254,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `value.reserved` | 409 | another open transaction holds the unique value | `attribute`, `until` | no (at `end`: yes) |
 | `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
 | `version.changed` | 409 | an expected version differs at the end | as for orders | yes |
+| `order.retry` | 409 | an object is busy; at `end`: a lock the end runs into (its locks not free within 5 s, a deadlock, an object committed meanwhile) | `id` (where known) | no (at `end`: no, unless module code made a side request during the end) |
 | `rights.denied` | 404 | `?all=true` or `DELETE` without `grant` in the root room | `art` | no |
 
 ## Data model
@@ -326,15 +328,16 @@ at the end only (see "Open").
 
 `end` is a request of its own, in this order:
 
-1. the end locks the objects it depends on, in id order, until it commits: what the transaction
-   wrote for update, and shared the ends of the links it creates or removes, what it only links to
-   or holds, and the objects of its expected versions. An order or another end that writes one of
-   them, or links to one the end writes, waits for it, and the later of two checks the state the
-   earlier one left. So two transactions that end at the same time cannot both pass their checks
-   against a state the other one changes (one links to an object, the other detaches the type the
-   link needs: one of them is refused with `integrity.violated`). If the locks are not free within
-   the lock wait (5 seconds), the end answers `order.retry` and the transaction stays open: repeat
-   the end;
+1. the end locks the objects it depends on, in id order, until it commits: for update the
+   objects the transaction wrote; shared both ends of the links it creates or removes, the
+   objects it only links to or holds, and the objects of its expected versions. An order or
+   another end that writes one of them, or links to one the end writes, waits for it, and the
+   later of two checks the state the earlier one left. So two transactions that end at the same
+   time cannot both pass their checks against a state the other one changes (one links to an
+   object, the other detaches the type the link needs: one of them is refused with
+   `integrity.violated`). The locks do not cover the ends of links of a written object that were
+   valid before the transaction and that it leaves alone, nor the rooms above an object (the room
+   tree): what an order changes there meanwhile is checked as in any order, not against the end;
 2. the expected versions are compared with the valid versions (`version.changed`);
 3. the transaction is applied; filter hooks and placement rules run on the end state (the filter
    transitions against the state before the transaction);
@@ -348,7 +351,16 @@ at the end only (see "Open").
    state becomes `committed`, and the end gets its `seq` as the last step. The backup lists all of
    it under that `seq`; nothing is rewritten later.
 
-Any failure in 2 to 5 aborts the transaction (in a dry run it only answers).
+Any failure in 2 to 5 aborts the transaction (in a dry run it only answers), with one exception:
+when the end runs into a lock, anywhere before it commits (its locks are not free within the lock
+wait of 5 seconds, two ends wait for each other and the database ends one of them, or an object it
+depends on was committed meanwhile), the end answers `order.retry`, all of it is rolled back and
+the transaction stays `open`. Repeat `POST /v1/transactions/{id}/end` with the same body
+(`expect` is not kept from the refused end); `end` takes no `Idempotency-Key`; the deadline is not
+moved. Only if module code made a side request during the end (a request of another transaction,
+`fail`, which commit on their own) does `order.retry` abort the transaction like any other error.
+The database faults of the first step (a lost connection, a shutdown) answer the same way: the
+error, and the transaction stays open.
 
 ## Deadlines and rollback
 

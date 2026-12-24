@@ -1016,4 +1016,32 @@ async fn ends_at_the_same_time_run_one_after_the_other() {
     h.batch_execute("COMMIT").await.unwrap();
     e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
     assert_eq!(state(&e.admin, b).await["state"], "committed");
+
+    // a lock the end runs into after taking its locks (here the transaction's own bookkeeping rows,
+    // held by the test; in practice a deadlock when two ends share an object and both then write
+    // it): everything of the end is rolled back, the transaction stays open, and the error says
+    // to repeat the end
+    let x = e.item("after the locks").await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![update(x, json!({"title": "pending"}))]).await.unwrap();
+    let h = sql().await;
+    h.batch_execute("BEGIN").await.unwrap();
+    // the end reads them first and deletes them as it switches to valid, after its checks
+    h.execute("SELECT 1 FROM tx_object WHERE tenant_id=$1 AND tx=$2 FOR UPDATE", &[&e.tenant, &b]).await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/transactions/{b}/end", e.base))
+        .bearer_auth(e.admin.token())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], "order.retry", "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| h.contains("repeat the end")), "{v}");
+    assert_eq!(state(&e.admin, b).await["state"], "open");
+    h.batch_execute("COMMIT").await.unwrap();
+    e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
+    assert_eq!(state(&e.admin, b).await["state"], "committed");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("pending"));
 }

@@ -20,13 +20,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   an order) could each check a state the other was changing: transaction A linked to an object
   whose type that link needs while transaction B detached that type, both ended at once, both
   passed, and the link pointed at an object without the required type. The end now locks, before
-  its checks and hooks and in id order until it commits, what the transaction wrote for update
-  and shared the ends of the links it creates or removes, what it only links to and the objects
-  of its expected versions. Orders and other ends on those objects wait for it; the later one
-  checks the state the earlier one left and is refused (`integrity.violated`) where it no longer
-  fits. An end that does not get these locks within the lock wait answers 409 `order.retry` and
-  the transaction stays open, to repeat the end.
-
+  its checks and hooks and in id order until it commits, for update the objects the transaction
+  wrote; shared both ends of the links it creates or removes, the objects it only links to or
+  holds, and the objects of its expected versions. Orders and other ends on those objects wait
+  for it; the later one checks the state the earlier one left and is refused
+  (`integrity.violated`) where it no longer fits. An end that runs into a lock (its locks not free
+  within the lock wait, two ends waiting for each other, an object committed meanwhile) answers
+  409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
+  `order.retry` at an end aborted the transaction; it still does when module code made a side
+  request during the end.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

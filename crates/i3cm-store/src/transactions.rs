@@ -650,6 +650,15 @@ async fn versions_against(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, 
         .with("objects", Value::Array(changed.iter().map(|(o, e, c)| json!({"id": o, "expected": e, "current": c})).collect())))
 }
 
+/// `order.retry` of an end: the end is repeated (it takes no `Idempotency-Key`).
+fn end_hint(e: BaseError) -> BaseError {
+    if e.error_id == "order.retry" {
+        e.hint("repeat the end of the transaction (POST /v1/transactions/{id}/end with the same body); it is still open")
+    } else {
+        e
+    }
+}
+
 /// A tenant administrator: may grant rights in the root room.
 fn is_admin(ctx: &Ctx) -> bool {
     ctx.delegated.is_none() && ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
@@ -939,7 +948,8 @@ impl Store {
     }
 
     /// `POST /v1/transactions/{id}/end`: make the transaction valid (see the module docs). Once
-    /// begun, the end leads only to `committed` or `aborted`: any failure aborts it.
+    /// begun, the end leads to `committed` or `aborted`, or back to `open` when it ran into a lock
+    /// (`order.retry`) before anything of it could stay.
     pub async fn end_transaction(&self, ctx: &Ctx, id: Uuid, req: &EndRequest) -> Result<OrderResult> {
         let mut c = ctx.clone();
         c.order.expect = expect_map(&req.expect)?;
@@ -950,7 +960,7 @@ impl Store {
             c.order.transaction = Some(id);
             c.order.tx_end = true;
             c.order.tx_dry = true;
-            return self.end_in_locked(&mut c, id, &mut false).await;
+            return self.end_in_locked(&mut c, id, &mut false).await.map_err(end_hint);
         }
         {
             let k = self.client().await?;
@@ -965,15 +975,29 @@ impl Store {
         c.order.transaction = Some(id);
         c.order.tx_end = true;
         let mut reopen = false;
-        let res = self.end_in_locked(&mut c, id, &mut reopen).await;
+        let side = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = crate::context::watch_side_requests(side.clone(), self.end_in_locked(&mut c, id, &mut reopen)).await;
+        // a lock the end ran into (a deadlock, the lock wait, an object committed meanwhile) rolled
+        // all of it back: the transaction stays open for the end to be repeated, unless a side
+        // request of module code committed something during the end
+        let reopen =
+            reopen || (res.as_ref().is_err_and(|e| e.error_id == "order.retry") && !side.load(std::sync::atomic::Ordering::SeqCst));
         if res.is_err() && reopen {
-            // the end did not get its locks (another end or order holds them): nothing of it
-            // happened, the transaction stays open for the end to be repeated
-            let k = self.client().await?;
-            k.execute("UPDATE tx SET state='open' WHERE tenant_id=$1 AND id=$2 AND state='ending'", &[&ctx.tenant, &id])
-                .await
-                .map_err(db)?;
-            return res;
+            let back = async {
+                let k = self.client().await?;
+                k.execute("UPDATE tx SET state='open' WHERE tenant_id=$1 AND id=$2 AND state='ending'", &[&ctx.tenant, &id])
+                    .await
+                    .map_err(db)
+            }
+            .await;
+            match back {
+                Ok(1) => return res.map_err(end_hint),
+                // ended meanwhile (committed, or aborted by the deadline): its state answers
+                Ok(_) => return res,
+                Err(x) => {
+                    tracing::warn!(error = %x, tx = %id, "reopening a transaction after its end ran into a lock failed; aborting it");
+                }
+            }
         }
         if let Err(e) = &res {
             let (cause, error) = if e.error_id == "tx.expired" {
@@ -992,7 +1016,8 @@ impl Store {
     /// transaction wrote for update and what it links to (or expects a version of) shared, in id
     /// order, until it commits: two ends, or an end and an order, on the same objects run one
     /// after the other, and the later one checks the state the earlier one left. Not getting
-    /// these locks within the lock wait sets `reopen` (`order.retry`, nothing happened).
+    /// these locks within the lock wait (or a fault of the database meanwhile) sets `reopen`:
+    /// nothing of the end happened.
     async fn end_in_locked(&self, c: &mut Ctx, id: Uuid, reopen: &mut bool) -> Result<OrderResult> {
         let audit = crate::session::Audit { function: Some("endTransaction".into()), ..Default::default() };
         let mut sess = self.begin(c, &audit).await?;
