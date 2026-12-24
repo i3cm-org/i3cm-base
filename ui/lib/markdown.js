@@ -6,7 +6,8 @@
 //                             images (their alternative text), no tables, node targets as text
 //   classifyLink(href, opts)  what a link may become: wiki, external, mailto, api, inert
 // opts: { origin, base } of the page (default: location); description: true for the mode
-// "description" (renderDescription); wiki: true where the frame follows node
+// "description" (renderDescription); images: "text" shows every image as its alternative text, so
+// the browser never requests it; wiki: true where the frame follows node
 // targets (`[[target|label]]`, `#link:` and relative paths; without it they are shown as text);
 // t: translator for the note on links that are not opened.
 import { Marked } from "../vendor/marked-18.2.0/marked.esm.js";
@@ -123,7 +124,7 @@ function parser(opts) {
       // a description has no tables: the source as text
       ...(opts.description ? { table: ({ raw }) => `<p>${esc(raw)}</p>` } : {}),
       image({ href, title, text }) {
-        if (opts.description) return esc(text);
+        if (opts.description || opts.images === "text") return esc(text);
         const src = imageSource(href, opts);
         if (src == null) return esc(text);
         return `<img src="${esc(src)}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ""}>`;
@@ -134,8 +135,14 @@ function parser(opts) {
   return m;
 }
 
+/** The option `images` takes only "text": any other value fails rather than showing images. */
+function checkImages(opts) {
+  if (opts.images !== undefined && opts.images !== "text") throw new TypeError('images: only "text" is supported');
+}
+
 /** The HTML marked makes from the Markdown, links and images already classified (no DOM). */
 export function renderHtml(md, opts = {}) {
+  checkImages(opts);
   return parser(opts).parse(String(md ?? ""));
 }
 
@@ -144,6 +151,7 @@ export function renderHtml(md, opts = {}) {
  * external links open in a new tab without opener and referrer, the rest becomes text.
  */
 export function harden(root, opts = {}) {
+  checkImages(opts);
   const t = opts.t ?? ((s) => s);
   const doc = root.ownerDocument ?? globalThis.document;
   // only the attributes these elements need are kept
@@ -166,6 +174,7 @@ export function harden(root, opts = {}) {
     a.replaceWith(s);
   }
   for (const img of [...root.querySelectorAll("img")]) {
+    if (opts.images === "text") { img.replaceWith(img.getAttribute("alt") ?? ""); continue; }
     keep(img, ["src", "alt", "title"]);
     const src = imageSource(img.getAttribute("src") ?? "", opts);
     if (src == null) img.replaceWith(img.getAttribute("alt") ?? "");
