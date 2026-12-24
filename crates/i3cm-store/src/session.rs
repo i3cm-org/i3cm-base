@@ -412,7 +412,12 @@ impl Session {
             | Op::SetContent { id, .. }
             | Op::Text { id, .. }
             | Op::SetText { id, .. } => Some(id.as_str()),
-            Op::Create { same_whole_as: None, .. } | Op::Place { .. } | Op::Remove { .. } | Op::Hide { .. } | Op::Unhide { .. } => {
+            Op::Create { same_whole_as: None, .. }
+            | Op::Place { .. }
+            | Op::Remove { .. }
+            | Op::Hide { .. }
+            | Op::Unhide { .. }
+            | Op::Hold { .. } => {
                 return Ok(FrozenGuard { saved: None });
             }
             _ => None,

@@ -134,6 +134,11 @@ pub enum Op {
     Unhide {
         id: String,
     },
+    /// Hold the object until the end of the order, without writing it: orders that hold or write
+    /// the same object run one after another. No version, also on a frozen object.
+    Hold {
+        id: String,
+    },
     /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
     /// room of its own, `from` may be left out). For a room: hang it under `room`.
     Move {
@@ -2883,6 +2888,15 @@ impl Exec<'_> {
             Op::Unhide { id } => {
                 let id = self.resolve(id)?;
                 self.unhide(id).await?;
+            }
+            Op::Hold { id } => {
+                let id = self.resolve(id)?;
+                // an object the caller cannot read does not exist for it; one created in this
+                // order is held already
+                if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(not_found(id));
+                }
+                self.lock_placing(&[id]).await?;
             }
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;

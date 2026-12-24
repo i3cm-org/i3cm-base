@@ -6597,3 +6597,89 @@ async fn tokens_sign_in_again_after_token_hash_is_rebuilt() {
     let (st, _, v) = redeem(&env, inv["secret"].as_str().unwrap(), &ip).await;
     assert_eq!(st, 200, "{v}");
 }
+
+/// `hold` locks an object until the order ends without writing it: no version, other orders on
+/// the object wait, unreadable objects do not exist, frozen and new objects can be held.
+#[tokio::test]
+async fn hold_locks_without_a_version() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("x", None, json!({"t:LeaveRequest": {"days": 1, "status": "submitted"}}));
+    let x = env.admin.order(&o).await.unwrap().created["x"];
+    let before = env.admin.get_object(x, None).await.unwrap().version;
+    let versions = env.admin.versions(x).await.unwrap().len();
+
+    // no version, no history entry
+    let mut o = Order::new();
+    o.hold(x);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().version, before, "hold writes no version");
+    assert_eq!(env.admin.versions(x).await.unwrap().len(), versions, "hold adds nothing to the history");
+
+    // held and written later in the same order: one version as usual
+    let mut o = Order::new();
+    o.hold(x);
+    o.update(x, json!({"t:LeaveRequest": {"status": "held-then-written"}}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.versions(x).await.unwrap().len(), versions + 1);
+
+    // created earlier in the same order: nothing to do
+    let mut o = Order::new();
+    o.create("n", None, json!({"t:LeaveRequest": {"days": 2, "status": "submitted"}}));
+    o.hold("n");
+    env.admin.order(&o).await.unwrap();
+
+    // a second order writing the held object waits until the first ends
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let hold: i3cm_store::Op = serde_json::from_value(json!({"op": "hold", "id": x.to_string()})).unwrap();
+    let mut held = env.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+    let mut hctx = ctx.clone();
+    held.apply(&env.store, &mut hctx, &hold).await.unwrap();
+    let upd: i3cm_store::Order =
+        serde_json::from_value(json!({"ops": [{"op": "update", "id": x.to_string(), "types": {"t:LeaveRequest": {"status": "after"}}}]}))
+            .unwrap();
+    let (store, c2) = (env.store.clone(), ctx.clone());
+    let writer = tokio::spawn(async move {
+        let mut c2 = c2;
+        store.execute(&mut c2, &upd).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!writer.is_finished(), "a write of a held object waits");
+    let held_version = env.admin.get_object(x, None).await.unwrap().version;
+    held.finish(&env.store, &mut hctx, true).await.unwrap();
+    writer.await.unwrap().unwrap();
+    let after = env.admin.get_object(x, None).await.unwrap();
+    assert_eq!(after.attr("status"), Some(&json!("after")));
+    assert!(after.version > held_version);
+
+    // a second order holding the same object waits as well
+    let mut held = env.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+    let mut hctx = ctx.clone();
+    held.apply(&env.store, &mut hctx, &hold).await.unwrap();
+    let again: i3cm_store::Order = serde_json::from_value(json!({"ops": [{"op": "hold", "id": x.to_string()}]})).unwrap();
+    let (store, c3) = (env.store.clone(), ctx.clone());
+    let second = tokio::spawn(async move {
+        let mut c3 = c3;
+        store.execute(&mut c3, &again).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!second.is_finished(), "a second hold of the same object waits");
+    held.finish(&env.store, &mut hctx, true).await.unwrap();
+    second.await.unwrap().unwrap();
+
+    // an object the caller cannot read does not exist for it
+    let (_, lea) = env.person("lea-hold", &[]).await;
+    let mut o = Order::new();
+    o.hold(x);
+    assert_eq!(lea.order(&o).await.unwrap_err().error_id(), Some("object.not_found"));
+
+    // a frozen object can be held: holding changes nothing
+    let mut o = Order::new();
+    o.freeze(x);
+    env.admin.order(&o).await.unwrap();
+    let frozen = env.admin.get_object(x, None).await.unwrap().version;
+    let mut o = Order::new();
+    o.hold(x);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().version, frozen);
+}

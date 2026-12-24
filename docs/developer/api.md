@@ -153,6 +153,15 @@ writing transaction gets the next number of its tenant's sequence, taken right b
 the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
 
+`{"op": "hold", "id": "<id>"}` locks an object until the order ends without writing it: no
+version, no `_changedAt`, the object does not count as written, and no hook runs. Orders that
+hold or write the same object then run one after another, so a module can serialize imports
+into one channel object it never changes. Holding needs read on the object (otherwise
+`object.not_found`, as for an unknown id); it meets a lock of someone else like a write does
+(409 `lock.held`), works on frozen objects (holding changes nothing) and does nothing for an
+object created earlier in the same order. Written later in the same order, the object gets its
+version as usual.
+
 ### Versions and conflicts
 
 Every object carries its version: `_version` in `GET /v1/objects/{id}` (also the `ETag` header)
@@ -234,6 +243,7 @@ belongs together goes into one order.
   {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "ticket": "tk_…"},
   {"op": "text", "id": "e", "textType": "dms:mdplain", "content": "..."},
   {"op": "freeze", "id": "e"},
+  {"op": "hold", "id": "<id>"},
   {"op": "delete", "id": "<id>"}
 ]}
 ```
@@ -1280,7 +1290,7 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
   an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
-  frozen object gets no version), `place`, `remove` and locks.
+  frozen object gets no version), `place`, `remove`, `hold` and locks.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
   id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
 * Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and
