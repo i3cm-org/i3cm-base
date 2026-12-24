@@ -6,6 +6,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Fixed: aspect children page by key everywhere.** In the built-in views `after` had no effect
+  for the objects of a type (`_type`, `g:<type>`) and the objects at a reference end
+  (`f:<id>:<end>`): every page started at the beginning, and a search with `q` read only the
+  first 200 nodes and answered as complete. Both now page by key, and `GET
+  /v1/aspects/{aspect}/children` answers `I3cm-Next` also without `q`: objects the caller cannot
+  read are left out after paging, so a short or empty page is not the end. The files of an object
+  all carry the node of the object; `I3cm-Next` names a later one as `<node>#<k>`, so more than
+  200 files before the children no longer stop a search. A listing that is not read page by page
+  (the children of an object, a folder) is built once per request with `q`, not once per block.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

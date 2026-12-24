@@ -93,6 +93,14 @@ fn model() -> Model {
             "target": {"type": "s:Page", "end": "notes", "min": 0, "max": null}, "partOf": true, "ordered": false}))
         .unwrap(),
     );
+    // more files than a block of the search reads, all of one object
+    let many_files: Vec<Value> = (0..250).map(|i| json!({"name": format!("f{i:03}.md"), "path": "_texts.`s:body`"})).collect();
+    // a plain link between pages (not a part: the rights of each page decide)
+    c.references.push(
+        serde_json::from_value(json!({"name": "s:Page.related", "holder": {"type": "s:Page", "end": "related", "min": 0, "max": null},
+            "target": {"type": "s:Page", "end": "relatedBy", "min": 0, "max": null}, "partOf": false, "ordered": false}))
+        .unwrap(),
+    );
     let plus = |art: &[&str], types: &[&str], room: &str| json!({"sign": "+", "art": art, "types": types, "room": room});
     let block = |art: &[&str], types: &[&str]| json!({"sign": "block", "art": art, "types": types, "room": "root"});
     c.modules.push(
@@ -105,7 +113,10 @@ fn model() -> Model {
                     "tabs": [{"label": "notes", "path": "notes", "columns": [{"label": "title", "path": "title"}]}], "functions": [], "filesFirst": true}}},
                 {"name": "s:bystatus", "entry": {"type": "s:Page", "groupBy": ["status"],
                     "groupTabs": [[{"label": "pages", "columns": [{"label": "status", "path": "status"}, {"label": "code", "path": "code"}]}]]},
-                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}}],
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "s:many", "entry": {"type": "s:Page", "groupBy": []},
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [{"label": "notes", "path": "notes"}], "files": many_files,
+                    "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
                 {"name": "s:reader", "rights": [plus(&["read"], &["s:Page", "s:SubPage", "s:Note", "s:Memo"], "root")]},
                 {"name": "s:subpage-reader", "rights": [plus(&["read"], &["s:SubPage"], "root")]},
@@ -912,4 +923,157 @@ async fn tree_children_take_a_search_slot() {
     let by_offset = get(vec![("q", "kite".into()), ("limit", "2".into()), ("offset", "1".into())]).await;
     assert_eq!(ids_of(&by_offset), order[1..3].to_vec());
     assert!(get(vec![("q", "nothing".into())]).await.is_empty());
+}
+
+/// The children of a node read with `q` (or without) page by page: every entry once, in order.
+/// Follows `I3cm-Next` until it is absent; answers the entries and the pages read.
+async fn children_pages(c: &Client, aspect: &str, node: &str, words: Option<&str>, limit: usize) -> (Vec<i3cm_client::AspectNode>, usize) {
+    let mut all = vec![];
+    let mut after: Option<String> = None;
+    for pages in 1..100 {
+        let mut q: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(w) = words {
+            q.push(("q", w.to_string()));
+        }
+        if let Some(a) = &after {
+            q.push(("after", a.clone()));
+        }
+        let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (page, next) = c.aspect_children_query(aspect, node, &q).await.unwrap();
+        assert!(page.len() <= limit);
+        all.extend(page);
+        match next {
+            Some(n) => {
+                assert_ne!(after.as_deref(), Some(n.as_str()), "the cursor moves on");
+                after = Some(n);
+            }
+            None => return (all, pages),
+        }
+    }
+    panic!("the listing of {node} does not end");
+}
+
+/// `count` notes titled `<word> <i>` in `room`, linked to `page` (in that order) when given.
+async fn notes(e: &Env, room: Option<Uuid>, word: &str, count: usize, page: Option<Uuid>) -> Vec<Uuid> {
+    let mut out = vec![];
+    for start in (0..count).step_by(50) {
+        let mut o = Order::new();
+        let names: Vec<String> = (start..(start + 50).min(count)).map(|i| format!("n{i}")).collect();
+        for (i, n) in names.iter().enumerate() {
+            o.create(n, room, json!({"s:Note": {"title": format!("{word} {}", start + i)}}));
+            if let Some(p) = page {
+                o.link("s:Note.page", n.as_str(), p);
+            }
+        }
+        let created = e.admin.order(&o).await.unwrap().created;
+        out.extend(names.iter().map(|n| created[n.as_str()]));
+    }
+    out
+}
+
+/// In the built-in view by type, the objects of a type and the objects at a reference end page by
+/// key: `after` goes on where the last page ended (no repeat, no gap), `I3cm-Next` names it until
+/// the real end, and a search with `q` finds a hit beyond the first 200 nodes.
+#[tokio::test]
+async fn built_in_lists_page_by_key() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder"}), None).await;
+    let ns = notes(&e, None, "pebble", 250, Some(holder)).await;
+    let by_id = sorted(ns.clone());
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    // the objects of a type, by key in id order
+    let (all, pages) = children_pages(&e.admin, "_type", "g:s:Note", None, 100).await;
+    assert_eq!(ids_of(&all), by_id, "every note once, in id order");
+    assert_eq!(pages, 3);
+    // `after` as the last node of the previous page (the client's own cursor) goes on as well
+    let q = [("limit", "100"), ("after", all[99].node.as_str())];
+    let (second, _) = e.admin.aspect_children_query("_type", "g:s:Note", &q).await.unwrap();
+    assert_eq!(ids_of(&second), by_id[100..200].to_vec());
+    // the objects at an end, by key in the order of the end
+    let at_end = sids(&e.admin.ends(holder, "notes", 1000, 0).await.unwrap());
+    assert_eq!(sorted(at_end.clone()), by_id);
+    let node = format!("f:{holder}:notes");
+    let (all, pages) = children_pages(&e.admin, "_type", &node, None, 100).await;
+    assert_eq!(ids_of(&all), at_end, "every note at the end once, in its order");
+    assert_eq!(pages, 3);
+    // a hit beyond the first 200 nodes, in both lists
+    let far = by_id[230];
+    let mut o = Order::new();
+    o.update(far, json!({"s:Note": {"title": "falcon"}}));
+    e.admin.order(&o).await.unwrap();
+    let (found, _) = children_pages(&e.admin, "_type", "g:s:Note", Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![far]);
+    let (found, _) = children_pages(&e.admin, "_type", &node, Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![far]);
+    // full pages of hits go on after the last hit, not from the start
+    let (found, pages) = children_pages(&e.admin, "_type", "g:s:Note", Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), by_id.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
+    assert!(pages >= 3);
+    let (found, _) = children_pages(&e.admin, "_type", &node, Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), at_end.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
+}
+
+/// `count` pages titled `<word> <i>` in `room`, linked from `holder` (in that order).
+async fn related(e: &Env, room: Uuid, word: &str, count: usize, holder: Uuid) -> Vec<Uuid> {
+    let mut out = vec![];
+    for start in (0..count).step_by(50) {
+        let mut o = Order::new();
+        let names: Vec<String> = (start..(start + 50).min(count)).map(|i| format!("p{i}")).collect();
+        for (i, n) in names.iter().enumerate() {
+            o.create(n, Some(room), json!({"s:Page": {"title": format!("{word} {}", start + i)}}));
+            o.link("s:Page.related", holder, n.as_str());
+        }
+        let created = e.admin.order(&o).await.unwrap().created;
+        out.extend(names.iter().map(|n| created[n.as_str()]));
+    }
+    out
+}
+
+/// Objects at an end the caller cannot read are left out after paging: a block of them does not
+/// end the listing, with `q` or without.
+#[tokio::test]
+async fn unreadable_objects_at_an_end_do_not_end_the_listing() {
+    let e = env().await;
+    let (sa, sb) = (e.rooms["sa"], e.rooms["sb"]);
+    let holder = e.page(Some(sa), json!({"title": "holder"}), None).await;
+    let hidden = related(&e, sb, "pebble", 220, holder).await;
+    let seen = related(&e, sa, "pebble", 30, holder).await;
+    let reader = e.user("s:sa-reader", Some(sa)).await;
+    let at_end = sids(&e.admin.ends(holder, "related", 1000, 0).await.unwrap());
+    assert_eq!(at_end.len(), hidden.len() + seen.len());
+    assert_eq!(sids(&reader.ends(holder, "related", 1000, 0).await.unwrap()).len(), seen.len(), "the reader sees only some");
+    let readable: Vec<Uuid> = at_end.iter().copied().filter(|id| seen.contains(id)).collect();
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let node = format!("f:{holder}:related");
+    let (all, pages) = children_pages(&reader, "_type", &node, None, 100).await;
+    assert_eq!(ids_of(&all), readable, "empty pages first, then the readable notes");
+    assert_eq!(pages, 3);
+    let (found, _) = children_pages(&reader, "_type", &node, Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), readable, "the search reads on past a block of unreadable notes");
+    let (found, _) = children_pages(&reader, "_type", &node, Some("pebble"), 10).await;
+    assert_eq!(ids_of(&found), readable, "and pages on after its hits");
+}
+
+/// The 250 files of a page come before its notes, all with the node of the page: the search
+/// reads on past them and finds the notes, and paging without `q` names each file once.
+#[tokio::test]
+async fn many_files_before_the_children() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder"}), Some("body")).await;
+    let ns = notes(&e, None, "pebble", 3, Some(holder)).await;
+    let mut o = Order::new();
+    o.update(ns[1], json!({"s:Note": {"title": "falcon"}}));
+    e.admin.order(&o).await.unwrap();
+    let node = format!("o:{holder}");
+    let (all, _) = children_pages(&e.admin, "s:many", &node, None, 100).await;
+    let files: Vec<&str> = all.iter().filter(|n| n.file).map(|n| n.display_name.as_str()).collect();
+    assert_eq!(files, (0..250).map(|i| format!("f{i:03}.md")).collect::<Vec<_>>(), "every file once, in order");
+    let kids: Vec<Uuid> = all.iter().filter(|n| !n.file).map(|n| n.id.unwrap()).collect();
+    assert_eq!(sorted(kids.clone()), sorted(ns.clone()), "then the notes");
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let (found, _) = children_pages(&e.admin, "s:many", &node, Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![ns[1]]);
+    let (found, pages) = children_pages(&e.admin, "s:many", &node, Some("pebble"), 1).await;
+    assert_eq!(ids_of(&found), kids.iter().copied().filter(|id| *id != ns[1]).collect::<Vec<_>>());
+    assert!(pages >= 2);
 }

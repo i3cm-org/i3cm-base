@@ -812,7 +812,7 @@ impl Client {
         self.get_q(&format!("/aspects/{aspect}/children"), &[("node", node)]).await
     }
     /// Children of a node with further parameters (`after`, `limit`, `offset`, the search slot
-    /// `q` and `prefix`), and with the slot the node to go on after (`I3cm-Next`).
+    /// `q` and `prefix`), and the node to go on after (`I3cm-Next`, `None` at the end).
     pub async fn aspect_children_query(
         &self,
         aspect: &str,

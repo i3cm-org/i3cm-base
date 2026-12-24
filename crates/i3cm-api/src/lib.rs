@@ -2558,7 +2558,7 @@ async fn aspect_children(
             slot.prefix,
         )
         .await?;
-    // with the search slot: the node to go on after, absent at the end of the listing
+    // the node to go on after, absent at the end of the listing
     let mut resp = Json(serde_json::to_value(nodes).unwrap_or_default()).into_response();
     if let Some(n) = next.and_then(|n| axum::http::HeaderValue::from_bytes(n.as_bytes()).ok()) {
         resp.headers_mut().insert("i3cm-next", n);

@@ -57,6 +57,49 @@ pub struct Page {
     pub after: Option<String>,
 }
 
+/// How far a paged read of a level got: the entries it read, also those left out afterwards
+/// (objects the caller cannot read, an object gone in between), and the node to go on after.
+/// Fewer entries read than asked is the end of the level; fewer entries returned is not.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Read {
+    pub n: usize,
+    pub last: Option<String>,
+}
+
+/// One read of a level: its entries and, for a level read page by page, how far it got
+/// (`None`: the complete level, not paged yet).
+type Level = (Vec<NodeOut>, Option<Read>);
+
+/// The object an `after` names in a listing ordered by object (an object node, a pinned object),
+/// `None` without `after` or for another node.
+fn after_object(page: &Page) -> Result<Option<Uuid>> {
+    Ok(match page.after.as_deref().map(parse_node).transpose()? {
+        Some(NodeRef::Object(id)) | Some(NodeRef::Pinned(_, id)) => Some(id),
+        _ => None,
+    })
+}
+
+/// The cursor of entry `i` of a complete level: its node id, with `#<k>` for the k-th later
+/// entry of the same node (the files of an object all carry the node of the object).
+fn cursor_of(all: &[NodeOut], i: usize) -> String {
+    let node = &all[i].node;
+    match all[..i].iter().filter(|n| &n.node == node).count() {
+        0 => node.clone(),
+        k => format!("{node}#{k}"),
+    }
+}
+
+/// Where a complete level goes on after the cursor `after` (see [`cursor_of`]; a bare node id is
+/// its first entry), `None` for a cursor it does not hold.
+fn after_cursor(all: &[NodeOut], after: &str) -> Option<usize> {
+    if let Some(i) = all.iter().position(|n| n.node == after) {
+        return Some(i + 1);
+    }
+    let (node, k) = after.rsplit_once('#')?;
+    let k: usize = k.parse().ok()?;
+    all.iter().enumerate().filter(|(_, n)| n.node == node).nth(k).map(|(i, _)| i + 1)
+}
+
 /// Last change of an object: time and account.
 type Change = (DateTime<Utc>, Option<Uuid>);
 
@@ -892,7 +935,7 @@ impl Store {
         prefix: &[String],
         lang: &str,
         page: Page,
-    ) -> Result<Vec<NodeOut>> {
+    ) -> Result<(Vec<NodeOut>, Read)> {
         let def = self.model.require_type(&a.entry.type_name)?;
         let cols = self.group_cols(a)?;
         let level = prefix.len();
@@ -901,7 +944,7 @@ impl Store {
         }
         let access = self.access(ctx, i3cm_core::Art::Read, &a.entry.type_name)?;
         if access.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], Read::default()));
         }
         let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST);
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
@@ -931,7 +974,7 @@ impl Store {
             };
             let sql = format!("SELECT k, count(*) FROM ({inner}) q WHERE {outer} GROUP BY k ORDER BY k LIMIT {limit} OFFSET {offset}");
             let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
-            Ok(rows
+            let out: Vec<NodeOut> = rows
                 .iter()
                 .map(|r| {
                     let k: String = r.get(0);
@@ -948,7 +991,10 @@ impl Store {
                         ..Default::default()
                     }
                 })
-                .collect())
+                .collect();
+            // group keys are never left out
+            let read = Read { n: out.len(), last: out.last().map(|n| n.node.clone()) };
+            Ok((out, read))
         } else {
             // objects: one branch per part of the access, merged by UNION (no OR)
             let after_id = match &after {
@@ -959,11 +1005,13 @@ impl Store {
             let sql = format!("SELECT object_id FROM ({union}) u ORDER BY object_id LIMIT {limit} OFFSET {offset}");
             let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
             drop(c);
+            // an object gone in between is left out: the ids read decide where the level goes on
+            let read = Read { n: ids.len(), last: ids.last().map(|id| format!("o:{id}")) };
             let mut out = vec![];
             for id in ids {
                 out.extend(self.object_out(nav, a, id, lang).await?);
             }
-            Ok(out)
+            Ok((out, read))
         }
     }
 
@@ -1072,10 +1120,13 @@ impl Store {
 
     /// [`Store::aspect_children_paged`] with the search slot `q` (and `prefix`): only the object
     /// nodes whose object the full-text search finds (groups and files are not found), in the
-    /// order of the listing, without `pathName`. The listing is read page by page after `after`
+    /// order of the listing, without `pathName` (without `q` the page of [`Self::children_block`]
+    /// and its cursor). The listing is read page by page after `after`
     /// until the page is full, the listing ends or [`MAX_CHILDREN_SCAN`] nodes were read; the
     /// second value is the node to go on after (`I3cm-Next`), `None` at the end of the listing.
-    /// `offset` counts the nodes found.
+    /// `offset` counts the nodes found. A level that is not read page by page (the children of
+    /// an object, a folder) is built once per request and searched from the cursor on; its
+    /// cursor names a file as the node of its object with `#<k>` for the k-th later file.
     #[allow(clippy::too_many_arguments)]
     pub async fn aspect_children_q(
         &self,
@@ -1091,51 +1142,114 @@ impl Store {
             let c = self.client().await?;
             self.text_match(&**c, ctx, q, prefix).await?
         };
-        let Some(m) = text else { return Ok((self.aspect_children_paged(ctx, aspect, node, lang, page).await?, None)) };
+        // without words: the page and where the listing goes on
+        let Some(m) = text else { return self.children_block(ctx, aspect, node, lang, page, true).await };
+        Self::visible(ctx, aspect)?;
+        self.group_exists(ctx, aspect, node).await?;
+        let nav = StoreNav::new(self, ctx);
         let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
         let mut skip = page.offset.max(0) as usize;
         // read at least this many nodes at a time: few of them may be found
         let chunk = limit.max(200);
         let mut after = page.after.clone();
-        let mut out: Vec<NodeOut> = vec![];
-        let mut scanned = 0usize;
-        loop {
-            let ask = Page { offset: 0, limit: Some(chunk as i64), after: after.clone() };
-            let raw = self.children_page(ctx, aspect, node, lang, ask, false).await?;
-            let Some(last) = raw.last() else { return Ok((out, None)) };
-            let next = last.node.clone();
-            // a listing that does not move on (an `after` it does not know) ends here
-            if after.as_deref() == Some(next.as_str()) {
-                return Ok((out, None));
-            }
-            let end = raw.len() < chunk;
-            let ids: Vec<Uuid> = raw.iter().filter_map(|n| n.id).collect();
-            let found = {
-                let c = self.client().await?;
-                self.text_matching(&**c, ctx, &m, &ids).await?
-            };
-            for n in raw {
-                if n.file || !n.id.is_some_and(|id| found.contains(&id)) {
-                    continue;
+        let ask = |after: Option<String>| Page { offset: 0, limit: Some(chunk as i64), after };
+        let (mut raw, read) = self.level(ctx, &nav, aspect, node, lang, ask(after.clone())).await?;
+        let (mut out, next) = match read {
+            None => {
+                // the complete level, searched in blocks from the cursor on
+                let start = after.as_deref().and_then(|a| after_cursor(&raw, a)).unwrap_or(0);
+                let stop = (start + MAX_CHILDREN_SCAN).min(raw.len());
+                let mut picked: BTreeSet<usize> = BTreeSet::new();
+                let mut next = (stop < raw.len()).then(|| cursor_of(&raw, stop - 1));
+                let mut i = start;
+                'blocks: while i < stop {
+                    let j = (i + chunk).min(stop);
+                    let ids: Vec<Uuid> = raw[i..j].iter().filter(|n| !n.file).filter_map(|n| n.id).collect();
+                    let found = {
+                        let c = self.client().await?;
+                        self.text_matching(&**c, ctx, &m, &ids).await?
+                    };
+                    for (k, n) in raw.iter().enumerate().take(j).skip(i) {
+                        if n.file || !n.id.is_some_and(|id| found.contains(&id)) {
+                            continue;
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        picked.insert(k);
+                        if picked.len() >= limit {
+                            next = Some(cursor_of(&raw, k));
+                            break 'blocks;
+                        }
+                    }
+                    i = j;
                 }
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
-                }
-                let at = n.node.clone();
-                out.push(n);
-                if out.len() >= limit {
-                    return Ok((out, Some(at)));
-                }
+                let out = raw.into_iter().enumerate().filter(|(k, _)| picked.contains(k)).map(|(_, n)| n).collect();
+                (out, next)
             }
-            if end {
-                return Ok((out, None));
+            Some(mut read) => {
+                let mut out: Vec<NodeOut> = vec![];
+                let mut scanned = 0usize;
+                let next = loop {
+                    let ids: Vec<Uuid> = raw.iter().filter_map(|n| n.id).collect();
+                    let found = {
+                        let c = self.client().await?;
+                        self.text_matching(&**c, ctx, &m, &ids).await?
+                    };
+                    let mut full = None;
+                    for n in raw {
+                        if n.file || !n.id.is_some_and(|id| found.contains(&id)) {
+                            continue;
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        let at = n.node.clone();
+                        out.push(n);
+                        if out.len() >= limit {
+                            full = Some(at);
+                            break;
+                        }
+                    }
+                    if full.is_some() {
+                        break full;
+                    }
+                    // the end of the level: fewer nodes read than asked (not fewer returned:
+                    // objects left out of a block do not end it)
+                    if read.n < chunk {
+                        break None;
+                    }
+                    let Some(last) = read.last.take() else { break None };
+                    // a listing that does not move on (an `after` it does not know) ends here
+                    if after.as_deref() == Some(last.as_str()) {
+                        break None;
+                    }
+                    scanned += read.n;
+                    after = Some(last);
+                    if scanned >= MAX_CHILDREN_SCAN {
+                        break after;
+                    }
+                    let (r, rd) = self.level(ctx, &nav, aspect, node, lang, ask(after.clone())).await?;
+                    let Some(rd) = rd else { break None };
+                    (raw, read) = (r, rd);
+                };
+                (out, next)
             }
-            scanned += chunk;
-            after = Some(next);
-            if scanned >= MAX_CHILDREN_SCAN {
-                return Ok((out, after));
-            }
+        };
+        Self::set_names(&mut out);
+        self.decorate(ctx, &nav, aspect, lang, &mut out).await?;
+        Ok((out, next))
+    }
+
+    /// One read of the children of a node (see [`Level`]), without names, sizes and the
+    /// visibility checks of [`Self::children_page`].
+    async fn level(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str, page: Page) -> Result<Level> {
+        if is_builtin(aspect) {
+            self.builtin_children(ctx, nav, aspect, node, lang, page).await
+        } else {
+            self.children_raw(ctx, nav, aspect, node, lang, page).await
         }
     }
 
@@ -1150,33 +1264,50 @@ impl Store {
         page: Page,
         path_names: bool,
     ) -> Result<Vec<NodeOut>> {
+        Ok(self.children_block(ctx, aspect, node, lang, page, path_names).await?.0)
+    }
+
+    /// [`Self::children_page`] and the cursor to go on after for the next page (`after`), `None`
+    /// at the end of the listing; a page shorter than asked is not the end.
+    pub(crate) async fn children_block(
+        &self,
+        ctx: &Ctx,
+        aspect: &str,
+        node: &str,
+        lang: &str,
+        page: Page,
+        path_names: bool,
+    ) -> Result<(Vec<NodeOut>, Option<String>)> {
         Self::visible(ctx, aspect)?;
         self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
-        let (offset, limit, after) = (page.offset, page.limit, page.after.clone());
-        let (mut out, paged) = if is_builtin(aspect) {
-            self.builtin_children(ctx, &nav, aspect, node, lang, page).await?
-        } else {
-            self.children_raw(ctx, &nav, aspect, node, lang, page).await?
-        };
+        let (offset, after) = (page.offset, page.after.clone());
+        let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
+        let (mut out, read) = self.level(ctx, &nav, aspect, node, lang, page).await?;
         // a short listing is complete before it is cut to the page: its names come from it
         let mut names: Option<Option<HashMap<String, String>>> = None;
-        if !paged {
-            if path_names {
-                Self::set_names(&mut out);
-                names = Some((out.len() <= MAX_PATH_NAMED).then(|| Self::path_names_of(&out)));
+        let next = match read {
+            None => {
+                if path_names {
+                    Self::set_names(&mut out);
+                    names = Some((out.len() <= MAX_PATH_NAMED).then(|| Self::path_names_of(&out)));
+                }
+                // short listings: keyset by position of the given cursor, else offset
+                let skip = after.as_deref().and_then(|a| after_cursor(&out, a)).unwrap_or(offset.max(0) as usize);
+                let end = skip.saturating_add(limit).min(out.len());
+                let next = (end < out.len()).then(|| cursor_of(&out, end - 1));
+                out = out.into_iter().skip(skip).take(limit).collect();
+                next
             }
-            // short listings: keyset by position of the given node, else offset
-            let skip = match after.as_deref().and_then(|a| out.iter().position(|n| n.node == a)) {
-                Some(i) => i + 1,
-                None => offset.max(0) as usize,
-            };
-            out = out.into_iter().skip(skip).take(limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize).collect();
-        } else if path_names && offset <= 0 && after.is_none() && (out.len() as i64) < limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) {
-            // the first page holds the whole listing: no second read for the names
-            Self::set_names(&mut out);
-            names = Some(Some(Self::path_names_of(&out)));
-        }
+            Some(read) => {
+                if path_names && offset <= 0 && after.is_none() && read.n < limit {
+                    // the first page holds the whole listing: no second read for the names
+                    Self::set_names(&mut out);
+                    names = Some(Some(Self::path_names_of(&out)));
+                }
+                if read.n >= limit { read.last } else { None }
+            }
+        };
         Self::set_names(&mut out);
         // an empty page has nothing to name: the listing is not read
         if path_names && !out.is_empty() {
@@ -1191,7 +1322,7 @@ impl Store {
             }
         }
         self.decorate(ctx, &nav, aspect, lang, &mut out).await?;
-        Ok(out)
+        Ok((out, next))
     }
 
     /// `name` and `fallback_name` of entries from their display names.
@@ -1216,23 +1347,22 @@ impl Store {
             .collect()
     }
 
-    /// Children of a module aspect node, and whether `page` was applied already.
-    async fn children_raw(
-        &self,
-        ctx: &Ctx,
-        nav: &StoreNav<'_>,
-        aspect: &str,
-        node: &str,
-        lang: &str,
-        page: Page,
-    ) -> Result<(Vec<NodeOut>, bool)> {
+    /// Children of a module aspect node: one page of a level read page by page, else the
+    /// complete level (see [`Level`]).
+    async fn children_raw(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str, page: Page) -> Result<Level> {
         let a = self.aspect_def(aspect)?;
         Ok(match parse_node(node)? {
-            NodeRef::Root => (self.group_level(ctx, nav, a, &[], lang, page).await?, true),
-            NodeRef::Group(keys) => (self.group_level(ctx, nav, a, &keys, lang, page).await?, true),
+            NodeRef::Root => {
+                let (out, read) = self.group_level(ctx, nav, a, &[], lang, page).await?;
+                (out, Some(read))
+            }
+            NodeRef::Group(keys) => {
+                let (out, read) = self.group_level(ctx, nav, a, &keys, lang, page).await?;
+                (out, Some(read))
+            }
             NodeRef::Object(id) => {
                 let (v, _, n) = self.node_def(nav, a, id).await?;
-                let Some(n) = n else { return Ok((vec![], false)) };
+                let Some(n) = n else { return Ok((vec![], None)) };
                 let attrs = StoreNav::attrs(&v);
                 let mut files = vec![];
                 for (name, it) in self.files_of(nav, id, n, &attrs).await? {
@@ -1269,10 +1399,10 @@ impl Store {
                 // entries in the order of the definition (files block and sub-node block)
                 if n.files_first {
                     files.extend(out);
-                    (files, false)
+                    (files, None)
                 } else {
                     out.extend(files);
-                    (out, false)
+                    (out, None)
                 }
             }
             NodeRef::Folder(id, label) => {
@@ -1281,10 +1411,10 @@ impl Store {
                     .and_then(|n| n.sub_nodes.iter().find(|s| s.label == label))
                     .ok_or_else(|| BaseError::invalid("aspect.bad_node", "unknown folder").with("folder", label.clone()))?;
                 let ids = self.objects_of(nav, id, &s.path).await?;
-                (self.entries_below(nav, ctx, Some(a), &v, ids, lang).await?, false)
+                (self.entries_below(nav, ctx, Some(a), &v, ids, lang).await?, None)
             }
             // an object pinned at a frozen object has no children
-            NodeRef::Pinned(..) => (vec![], false),
+            NodeRef::Pinned(..) => (vec![], None),
         })
     }
 
@@ -1899,18 +2029,13 @@ impl Store {
         Ok(c.query_one(&sql, &refs(&params)).await.map_err(db)?.get(0))
     }
 
-    async fn builtin_children(
-        &self,
-        ctx: &Ctx,
-        nav: &StoreNav<'_>,
-        aspect: &str,
-        node: &str,
-        lang: &str,
-        page: Page,
-    ) -> Result<(Vec<NodeOut>, bool)> {
+    async fn builtin_children(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, node: &str, lang: &str, page: Page) -> Result<Level> {
         let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST);
+        // lists of objects page by key: `after` is the last node of the previous page (an object
+        // left out there still marks the place), `offset` only without it
+        let offset = if page.after.is_some() { 0 } else { page.offset.max(0) };
         Ok(match (aspect, parse_node(node)?) {
-            (VIEW_ID, NodeRef::Root) => (vec![], true),
+            (VIEW_ID, NodeRef::Root) => (vec![], Some(Read::default())),
             (VIEW_TYPE, NodeRef::Root) => {
                 let mut out = vec![];
                 for t in &self.model.catalog.types {
@@ -1919,15 +2044,19 @@ impl Store {
                         out.push(Self::group_out(format!("g:{}", esc(&t.name)), t.name.clone(), Some(n)));
                     }
                 }
-                (out, false)
+                (out, None)
             }
             (VIEW_TYPE, NodeRef::Group(keys)) if keys.len() == 1 => {
-                let q = crate::read::ListQuery { limit: Some(limit), offset: Some(page.offset), ..Default::default() };
+                // ordered by object id; an `after` of another kind starts at the beginning
+                let q =
+                    crate::read::ListQuery { limit: Some(limit), offset: Some(offset), after: after_object(&page)?, ..Default::default() };
+                let list = self.list(ctx, &keys[0], &q, lang).await?;
+                let read = Read { n: list.len(), last: list.last().map(|s| format!("o:{}", s.id)) };
                 let mut out = vec![];
-                for s in self.list(ctx, &keys[0], &q, lang).await? {
+                for s in list {
                     out.extend(self.plain_object_out(nav, s.id, lang).await?);
                 }
-                (out, true)
+                (out, Some(read))
             }
             (_, NodeRef::Object(id)) => {
                 let v = nav.view(id).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
@@ -1957,11 +2086,14 @@ impl Store {
                         ..Default::default()
                     });
                 }
-                (out, false)
+                (out, None)
             }
             (_, NodeRef::Folder(id, end)) => {
+                // by key: after the link to the object of `after`; without it by offset
+                let (list, read) = self.ends_after(ctx, id, &end, limit, offset, after_object(&page)?, lang).await?;
+                let read = Read { n: read.len(), last: read.last().map(|id| format!("o:{id}")) };
                 let mut out = vec![];
-                for s in self.ends(ctx, id, &end, limit, page.offset, lang).await? {
+                for s in list {
                     // at a datum end of a frozen object: in its state then
                     match s.at {
                         Some(fv) => {
@@ -1970,9 +2102,9 @@ impl Store {
                         None => out.extend(self.plain_object_out(nav, s.id, lang).await?),
                     }
                 }
-                (out, true)
+                (out, Some(read))
             }
-            (_, NodeRef::Pinned(..)) => (vec![], false),
+            (_, NodeRef::Pinned(..)) => (vec![], None),
             _ => return Err(BaseError::invalid("aspect.bad_node", "unknown node id").with("node", node)),
         })
     }
@@ -2118,23 +2250,19 @@ impl Store {
             return Ok(Some(Self::path_names_of(&all)));
         }
         let mut all: Vec<NodeOut> = vec![];
-        let mut offset = 0;
+        let mut after: Option<String> = None;
         loop {
-            let page = Page { offset, limit: Some(MAX_LIST), after: all.last().map(|c| c.node.clone()) };
-            let (mut out, paged) = if is_builtin(aspect) {
-                self.builtin_children(ctx, nav, aspect, node, lang, page).await?
-            } else {
-                self.children_raw(ctx, nav, aspect, node, lang, page).await?
-            };
-            let n = out.len() as i64;
+            let page = Page { offset: 0, limit: Some(MAX_LIST), after: after.clone() };
+            let (mut out, read) = self.level(ctx, nav, aspect, node, lang, page).await?;
             all.append(&mut out);
             if all.len() > max {
                 return Ok(None);
             }
-            if !paged || n < MAX_LIST {
-                break;
+            // on while a page read as many entries as asked (some may have been left out)
+            match read {
+                Some(r) if r.n >= MAX_LIST as usize && r.last.is_some() && r.last != after => after = r.last,
+                _ => break,
             }
-            offset += n;
         }
         Self::set_names(&mut all);
         Ok(Some(Self::path_names_of(&all)))
