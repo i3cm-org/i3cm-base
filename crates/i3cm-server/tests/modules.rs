@@ -8171,6 +8171,24 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Module code holds an object through order(): no version, and the operation goes on.
+#[test]
+fn module_code_holds_an_object() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "channel"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (_, before) = e.get(&format!("/v1/objects/{n}")).await;
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": [{"op": "hold", "id": n}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, after) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(after["_version"], before["_version"], "held without a version");
+    });
+}
+
 /// Transaction hooks (phase `transaction`): once at the end of the order, per type, with the list
 /// of the changed objects of the type and their kinds of change; a change of a part reaches the
 /// whole's hook as `part`; they read as the module's carrier, only read, see the end state with
