@@ -49,7 +49,8 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `u`: items with a name unique per tenant, a message id that
 /// is unique and `@identifying`, a code unique per room and a hash unique per room and
 /// `@identifying`; documents (`u:Doc`) whose subtype `u:Scan` makes `h` unique per room among
-/// scans, `@identifying` on the class.
+/// scans, `@identifying` on the class; the module's configuration `u:Config` (one live object per
+/// tenant).
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -86,6 +87,7 @@ fn model() -> Model {
     ));
     c.types.push(ty("u:Doc", None, vec![attr("h", false, false, false)], json!({})));
     c.types.push(ty("u:Scan", Some("u:Doc"), vec![], json!({"uniqueInRoom": ["h"], "identifying": ["h"]})));
+    c.types.push(ty("u:Config", Some("base:ModuleConfig"), vec![attr("greeting", false, false, false)], json!({})));
     c.modules.push(
         serde_json::from_value(json!({"name": "u", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
             .unwrap(),
@@ -251,4 +253,33 @@ async fn rows_of_objects_deleted_earlier_get_the_mark() {
     env.create("u:Item", json!({"name": "old-plain"})).await.expect("free after the mark");
     let e = env.create("u:Item", json!({"msgId": "<old@x>"})).await.unwrap_err();
     assert_eq!((err_id(&e), params(&e)["deleted"].clone()), ("value.not_unique".to_string(), json!(true)), "{e}");
+}
+
+/// The configuration of a module, deleted, comes again: the deleted one no longer counts for the
+/// one live configuration per tenant (`config.exists`), also where an earlier version deleted it
+/// without marking the rows of its types (the schema marks them once).
+#[tokio::test]
+async fn a_deleted_configuration_makes_room_for_a_new_one() {
+    let env = env().await;
+    let first = env.create("u:Config", json!({"greeting": "a"})).await.unwrap();
+    let e = env.create("u:Config", json!({"greeting": "b"})).await.unwrap_err();
+    assert_eq!(err_id(&e), "config.exists", "{e}");
+    env.delete(first).await;
+    let second = env.create("u:Config", json!({"greeting": "b"})).await.expect("a new configuration after the delete");
+
+    // as an earlier version left a deleted one: its rows unmarked, so the index still counts it
+    env.delete(second).await;
+    let c = env.store.client().await.unwrap();
+    let tables = ["t_u_config", "t_base_moduleconfig"];
+    for tb in tables {
+        c.execute(&format!("UPDATE {tb} SET deleted_at=NULL WHERE object_id=$1 AND valid_to IS NULL"), &[&second]).await.unwrap();
+    }
+    assert_eq!(err_id(&env.create("u:Config", json!({"greeting": "c"})).await.unwrap_err()), "config.exists", "the old rows count");
+    // (only now: a test opening the schema meanwhile would run the statement before the check)
+    for tb in tables {
+        let stmt = i3cm_store::schema::deleted_rows_backfill(tb);
+        c.execute("DELETE FROM schema_state WHERE hash=$1", &[&i3cm_store::schema_ensure::hash(&stmt)]).await.unwrap();
+    }
+    Store::connect(&db_url(), model(), 2).await.expect("the schema with the mark");
+    env.create("u:Config", json!({"greeting": "c"})).await.expect("a new configuration once the old rows are marked");
 }
