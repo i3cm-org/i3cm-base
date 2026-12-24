@@ -178,6 +178,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
   outcome is not known (no answer, a gateway or internal error) or the server asks for it
   (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times.
+  A file above 64 MiB stops `load` before the first upload.
+- **`i3cm studio` in a tenant the server still brings to the installed module versions** (after a start
+  or for a new tenant) says so, instead of calling it no development tenant.
 - **`renderMarkdown(md, { images: "text" })`** in the UI library shows every image as its
   alternative text, so no image is requested when the fragment is added to the page; any other
   value of `images` is an error (ui.md).

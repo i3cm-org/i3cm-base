@@ -189,7 +189,9 @@ copied. `load` uploads the contents of new and changed files first (see [Uploads
 to 64 MiB per file; a larger one stops it before the first upload) and then writes structure, contents
 and hashes in one order (all or nothing). A reverse proxy must pass `/upload/` on as well: the uploads
 go to the configured server. An upload is repeated a few times when no answer comes or the error may
-pass. If the server refuses the order, the command gives the uploads up again.
+pass, unless it took longer than about a minute and a half already; an attempt whose answer was lost
+leaves a ticket that expires by itself.
+If the server refuses the order, the command gives the uploads up again.
 
 `load` and `save` send their order again with the same `Idempotency-Key`, for about a minute, when the
 server asks for it (`order.retry`, `tenant.busy`, `server.busy`) or the outcome is not known: no
