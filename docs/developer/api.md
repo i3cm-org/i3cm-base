@@ -176,8 +176,9 @@ of its types (otherwise `rights.denied`): a mere reader cannot hold writers off.
 of someone else like a write does (409 `lock.held`), works on frozen objects (holding changes
 nothing) and does nothing for an object created earlier in the same order. Written or deleted
 later in the same order, the object changes as usual. Holding locks only the object's own row,
-not its parts or its whole. In an [explicit transaction](#explicit-transactions) `hold` holds only
-until that one order ends, not until the transaction ends; to keep an object for the whole
+not its parts or its whole. In an [explicit transaction](#explicit-transactions) `hold` keeps the
+object from changing only until that order ends; until the transaction ends it keeps a delete lock
+on it (see [transactions](transactions.md#locks)). To keep the object unchanged for the whole
 transaction, lock it with `POST /v1/transactions/{id}/locks`. A change of a part versions its wholes and so waits for a held whole
 as well, but placing or hiding a part does not; to keep parts stable, hold each part. Several objects held in
 different orders in different sequences can make one order wait for the other; hold them in a
@@ -245,7 +246,9 @@ names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
-(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts).
+(`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
+appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
+object.
 An account holds at most 1000 locked objects (409 `lock.too_many`). The limit counts the objects
 a lock names or a filter picks, not the parts (`@partOf`) locked with them: a document with many
 pages counts once. The parts are locked and guarded all the same. The locks of an online office
@@ -1703,9 +1706,13 @@ text. Read at an earlier version (`?at=`), an object lists its derived texts as 
 `POST /v1/locks {"objects": [...], "mode": "delete"}` keeps others from deleting the objects and
 their parts. Whoever reads an object may take one; several holders may hold one at once, beside
 read and write locks of others, and an object under a delete lock still counts as free for locks
-by filter. A `delete` of the object, or of a whole it is a part of, by someone else is refused with
-409 `lock.held` (`params.holders`); the holder's own delete releases the holder's delete lock.
-Expiry, refresh, release and breaking work as for every lock.
+by filter. A `delete` of the object, of a whole it is a part of, or of a room, group or account
+whose deletion would end it (a locked group, membership or assignment; an object in the personal
+room of a deleted account), by someone else is refused with 409 `lock.held` (`params.holders`);
+the holder's own delete releases the holder's delete lock. Expiry, refresh, release and breaking
+work as for every lock. An open transaction holds what it only links to with a delete lock of its
+own (see [transactions](transactions.md#locks)); that one also stops the owner outside the
+transaction and detaching a type a pending link needs, and it ends only with the transaction.
 
 ## Writing through views
 

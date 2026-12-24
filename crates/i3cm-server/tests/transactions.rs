@@ -1,8 +1,8 @@
 //! Explicit transactions: pending versions seen only by the transaction (reads, lists,
 //! search, history, backup), the end making all of it valid under one number, rollback, the
 //! deadline, temporary conflicts that refuse only the request, other errors that abort the
-//! transaction, pending unique values (`value.reserved`), expected versions, broken locks and the
-//! limits per tenant.
+//! transaction, pending unique values (`value.reserved`), expected versions, broken locks, the
+//! delete lock on what a transaction only links to, and the limits per tenant.
 
 use i3cm_client::{Client, ClientError, ListQuery, Order};
 use i3cm_core::Model;
@@ -61,11 +61,26 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
         .unwrap(),
     );
+    // a shared object items point to (a lookup), and a second type it carries
+    for local in ["Scheme", "Tag"] {
+        c.types.push(
+            serde_json::from_value(json!({"name": format!("x:{local}"), "ns": "x", "local": local, "abstract": false, "extends": null,
+                "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+                "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+            .unwrap(),
+        );
+    }
+    c.references.push(
+        serde_json::from_value(json!({"name": "x:Item.scheme", "holder": {"type": "x:Item", "end": "scheme", "min": 0, "max": 1},
+            "target": {"type": "x:Scheme", "end": "users", "min": 0, "max": null}, "partOf": false, "ordered": false}))
+        .unwrap(),
+    );
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     c.modules.push(
         serde_json::from_value(json!({"name": "x", "requires": ["base"], "rooms": [], "mandatory": true,
             "i18n": {"en": "x-Item-name = { $title }\n"},
-            "profiles": [{"name": "x:writer", "rights": [plus(&["read", "write", "create", "delete", "history"], &["x:Item"])]}]}))
+            "profiles": [{"name": "x:writer", "rights": [plus(&["read", "write", "create", "delete", "history"], &["x:Item"])]},
+                         {"name": "x:reader", "rights": [plus(&["read"], &["x:Scheme", "x:Tag"])]}]}))
         .unwrap(),
     );
     Model::new(c).unwrap()
@@ -667,4 +682,165 @@ async fn unique_writes_lock_only_with_open_transactions() {
     locks(true).await;
     u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
     locks(false).await;
+}
+
+/// A transaction that links to an object it does not write (a reader picks a shared scheme)
+/// holds that object with a delete lock only: others still write it, but nobody deletes it or
+/// detaches the type the link needs until the transaction ends or rolls back. Once the
+/// transaction writes the object, the lock becomes a write lock. The end checks the targets once
+/// more.
+#[tokio::test]
+async fn link_targets_are_held_against_delete_only() {
+    let e = env().await;
+    let (uid, u) = e.user().await;
+    e.admin.assign("x:reader", uid).await.unwrap();
+    let scheme = |title: &str| {
+        let a = e.admin.clone();
+        let title = title.to_string();
+        async move {
+            let mut o = Order::new();
+            o.create("s", None, json!({"x:Scheme": {"title": title}, "x:Tag": {"title": "t"}}));
+            a.order(&o).await.unwrap().created["s"]
+        }
+    };
+    let link = |item: Uuid, s: Uuid| json!({"op": "link", "reference": "x:Item.scheme", "from": item.to_string(), "to": s.to_string()});
+    let delete = |s: Uuid| json!({"op": "delete", "id": s.to_string()});
+    let detach = |s: Uuid, ty: &str| json!({"op": "detach", "id": s.to_string(), "type": ty});
+    let rename = |s: Uuid, title: &str| json!({"op": "update", "id": s.to_string(), "types": {"x:Scheme": {"title": title}}});
+    let mode = |t: Uuid, id: Uuid| {
+        let tenant = e.tenant;
+        async move {
+            sql()
+                .await
+                .query_opt(
+                    "SELECT mode FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3",
+                    &[&tenant, &format!("tx_{}", t.simple()), &id],
+                )
+                .await
+                .unwrap()
+                .map(|r| r.get::<_, String>(0))
+        }
+    };
+
+    // the end makes the link valid; meanwhile others write the scheme, but neither delete it
+    // nor detach the type the link needs
+    let item = e.item("mine").await;
+    let s = scheme("blue").await;
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![link(item, s)]).await.unwrap();
+    assert_eq!(mode(t, item).await.as_deref(), Some("write"));
+    assert_eq!(mode(t, s).await.as_deref(), Some("delete"));
+    order(&e.admin, None, vec![rename(s, "green")]).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    assert_eq!(err_id(order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap_err()), "lock.held");
+    // a lock for writing is free to take as well (presented by its holder)
+    let g = e.admin.post_value("/locks", &json!({"objects": [s], "mode": "write", "ttl": 10})).await.unwrap();
+    let held = json!({"ops": [rename(s, "teal")], "locks": [g["lock"]], "release": true});
+    e.admin.post_value("/orders", &held).await.unwrap();
+    assert_eq!(state(&u, t).await["state"], "open");
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(mode(t, s).await, None);
+    let valid: i64 = sql()
+        .await
+        .query_one(
+            "SELECT count(*) FROM r_x_item_scheme WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL AND pending_tx IS NULL",
+            &[&e.tenant, &item, &s],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(valid, 1, "the link is valid");
+    order(&e.admin, None, vec![detach(s, "x:Tag")]).await.unwrap();
+
+    // a rollback frees the scheme
+    let item = e.item("mine 2").await;
+    let s = scheme("red").await;
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![link(item, s)]).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
+    order(&e.admin, None, vec![delete(s)]).await.unwrap();
+
+    // what the transaction writes later is locked for writing from then on
+    let item = e.item("mine 3").await;
+    let s = scheme("grey").await;
+    let t = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(t), vec![link(item, s)]).await.unwrap();
+    assert_eq!(mode(t, s).await.as_deref(), Some("delete"));
+    order(&e.admin, Some(t), vec![rename(s, "black")]).await.unwrap();
+    assert_eq!(mode(t, s).await.as_deref(), Some("write"));
+    assert_eq!(err_id(order(&u, None, vec![update(item, json!({"title": "?"}))]).await.unwrap_err()), "lock.held");
+    e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+
+    // the end checks the target once more: gone meanwhile (here: its lock removed by hand), the
+    // end is refused
+    let item = e.item("mine 4").await;
+    let s = scheme("white").await;
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![link(item, s)]).await.unwrap();
+    sql()
+        .await
+        .execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3", &[&e.tenant, &format!("tx_{}", t.simple()), &s])
+        .await
+        .unwrap();
+    order(&e.admin, None, vec![delete(s)]).await.unwrap();
+    let err = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("reference.target_deleted"), "{err}");
+    assert_eq!(err_id(err), "integrity.violated");
+
+    // a transaction that detaches the type its own pending link needs: refused at its end
+    let item = e.item("mine 5").await;
+    let s = scheme("brown").await;
+    let t = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(t), vec![link(item, s)]).await.unwrap();
+    order(&e.admin, Some(t), vec![detach(s, "x:Scheme")]).await.unwrap();
+    let err = e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
+    assert!(err.to_string().contains("reference.type_lost"), "{err}");
+    assert_eq!(err_id(err), "integrity.violated");
+
+    // an object another transaction deletes is not linked to, in a transaction or outside
+    let item = e.item("mine 6").await;
+    let s = scheme("pink").await;
+    let t = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(t), vec![delete(s)]).await.unwrap();
+    assert_eq!(err_id(order(&u, None, vec![link(item, s)]).await.unwrap_err()), "lock.held");
+    let tu = begin(&u, json!({})).await;
+    assert_eq!(err_id(order(&u, Some(tu), vec![link(item, s)]).await.unwrap_err()), "lock.held");
+    assert_eq!(state(&u, tu).await["state"], "open");
+    e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    u.post_value(&format!("/transactions/{tu}/rollback"), &json!({})).await.unwrap();
+
+    // the lock list names a transaction's lock once, with its strongest mode
+    let item = e.item("mine 7").await;
+    let s = scheme("cyan").await;
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![link(item, s)]).await.unwrap();
+    let locks = u.get_q_value("/locks", &[]).await.unwrap();
+    let mine: Vec<&Value> =
+        locks["locks"].as_array().unwrap().iter().filter(|l| l["lock"].as_str() == Some(format!("tx_{}", t.simple()).as_str())).collect();
+    assert_eq!(mine.len(), 1, "{locks}");
+    assert_eq!(mine[0]["mode"], "write", "{locks}");
+    u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+}
+
+/// A delete lock on what ends with an object (here an assignment of an account) stops the
+/// delete of the object as well.
+#[tokio::test]
+async fn delete_locks_on_what_ends_with_an_object() {
+    let e = env().await;
+    let (holder, _) = e.user().await;
+    let (p, _) = e.user().await;
+    let a = e.admin.assign("x:reader", p).await.unwrap();
+    let c = sql().await;
+    c.execute(
+        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) VALUES ($1, 'l_cascade', $2, 'delete', $3, now() + interval '1 hour')",
+        &[&e.tenant, &a, &holder],
+    )
+    .await
+    .unwrap();
+    let del = json!({"op": "delete", "id": p.to_string()});
+    assert_eq!(err_id(order(&e.admin, None, vec![del.clone()]).await.unwrap_err()), "lock.held");
+    c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id='l_cascade'", &[&e.tenant]).await.unwrap();
+    order(&e.admin, None, vec![del]).await.unwrap();
 }

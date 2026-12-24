@@ -361,12 +361,18 @@ pub(crate) async fn park(
     )
     .await
     .map_err(db)?;
-    // everything existing the transaction wrote is locked for it until it ends
+    // everything existing the transaction wrote is locked for it until it ends; what it only
+    // links to (or holds) gets a delete lock: others still write it, but it stays (no delete, no
+    // detaching the type a pending link needs) until the end. A lock it held weaker becomes a
+    // write lock once it writes the object.
     c.execute(
-        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) \
-         SELECT b.tenant_id, x.lease, b.object_id, 'write', x.owner, x.deadline FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
-         WHERE b.tenant_id=$1 AND b.tx=$2 AND b.flags & $3 = 0 ON CONFLICT DO NOTHING",
-        &[&tenant, &t.id, &CREATED],
+        "INSERT INTO lease AS l (tenant_id, id, object_id, mode, holder, expires_at) \
+         SELECT b.tenant_id, x.lease, b.object_id, \
+           CASE WHEN b.flags & ~$4::int = 0 AND b.flags & $5 <> 0 AND b.kinds = '{}' AND NOT b.before_set THEN 'delete' ELSE 'write' END, x.owner, x.deadline \
+         FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
+         WHERE b.tenant_id=$1 AND b.tx=$2 AND b.flags & $3 = 0 \
+         ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = 'write' WHERE EXCLUDED.mode = 'write' AND l.mode <> 'write'",
+        &[&tenant, &t.id, &CREATED, &(END | UNNAMED), &END],
     )
     .await
     .map_err(db)?;
@@ -753,7 +759,7 @@ impl Store {
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \
                  SELECT l.tenant_id, x.lease, l.object_id, l.mode, x.owner, x.deadline, l.part FROM lease l JOIN tx x ON x.tenant_id=l.tenant_id AND x.id=$3 \
                  WHERE l.tenant_id=$1 AND l.id=$2 \
-                 ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = CASE WHEN lease.mode = 'write' OR EXCLUDED.mode = 'write' THEN 'write' ELSE EXCLUDED.mode END",
+                 ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = CASE WHEN 'write' IN (lease.mode, EXCLUDED.mode) THEN 'write' WHEN 'read' IN (lease.mode, EXCLUDED.mode) THEN 'read' ELSE 'delete' END",
                 &[&ctx.tenant, &lk, &id],
             )
             .await

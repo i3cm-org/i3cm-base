@@ -6,6 +6,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A transaction no longer write-locks what it only links to.** The target of a lookup link an
+  open transaction creates or ends (and an object it holds) got the transaction's write lock until
+  the end: a person who may only read a shared object and picked it in a transaction blocked every
+  other writer of that object (409 `lock.held`) for up to the transaction's deadline. Such an
+  object now gets a delete lock of the transaction: others update its attributes, content and
+  links as before, but deleting it, or detaching a type a pending link needs, is refused with
+  `lock.held` until the transaction ends or rolls back. An object the transaction writes keeps
+  the write lock. Linking to an object another open transaction deletes is refused with
+  `lock.held`. The end checks the link targets once more (`integrity.violated` with
+  `reference.target_deleted` or `reference.type_lost`). `GET /v1/locks` lists a transaction's
+  lock once, with its strongest mode.
+- **Behaviour change: delete locks also cover what ends with an object.** Deleting a room, group
+  or account is now refused with 409 `lock.held` while someone else holds a delete lock on a
+  group, membership or assignment that would end with it, or on an object in the personal room of
+  the account. Example: a delete lock on an assignment now stops deleting its account. Before, the
+  cascade went past the lock. Release or break the lock (`grant`) first.
 - **Settings lie only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach

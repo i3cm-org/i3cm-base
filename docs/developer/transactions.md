@@ -134,6 +134,32 @@ and a failure only answers.
 
 Writing an existing object takes the transaction's write lock on it. Nobody else writes it until
 the transaction ends (`lock.held`). New objects need no lock: nobody else sees them.
+
+An existing object the transaction does not write, but links to (the target of a lookup link it
+creates or ends, an object it holds with `hold`), gets a delete lock of the transaction instead
+(mode `delete`, see [Delete locks](api.md#delete-locks)). Others still write it: its attributes,
+its content, its other links, and may take a write lock on it. Until the transaction ends or rolls back,
+nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of
+(`lock.held` with `holders`), or detaches a type that a link pending in the transaction needs
+(`lock.held` with `reference` and `type`); a purge waits as for every object of an open
+transaction (`purge.in_transaction`). A person who may only read a shared object (a color scheme
+picked in their settings) thus blocks nobody's writes to it. Once the transaction writes the
+object as well, the lock becomes a write lock. Conversely, nobody else can link to an object
+that an open transaction deletes until that transaction ends (`lock.held`). The end checks the
+targets of the transaction's links once more: one that is gone or lacks the type its reference
+needs refuses the end (`integrity.violated` with `reference.target_deleted` or
+`reference.type_lost`), and so does a committed link of another object that points at an object
+the transaction deletes (`reference.target_deleted`). An object the transaction only holds, without a link, is protected by its delete lock
+alone; the end does not check it again. `GET /v1/locks` names the transaction's lock once, with
+the strongest mode it holds on any object.
+
+| Object | Lock of the transaction |
+|---|---|
+| created by it | none (nobody else sees it) |
+| written by it (attributes, content, types, placement, freezing, deleting, a link whose end is data of the object) | `write` |
+| only linked to as a lookup target, or held | `delete` |
+| locked with `POST /v1/transactions/{id}/locks` | as asked (`read` or `write`) |
+
 `POST /v1/transactions/{id}/locks` locks what the transaction only reads (or writes later); asking
 for `write` on an object it holds for `read` raises the lock, a write lock stays one, and the
 answer names the mode held. All of its locks end with it; locks the caller held before stay.
@@ -152,11 +178,12 @@ only through the transaction:
 - Releasing it, or breaking it (`DELETE /v1/locks/tx_…?break=true` with `grant`), aborts the
   transaction (`cause` `broken`).
 
-The operation `hold` in an order of the transaction holds the object only until that order ends,
-not until the transaction ends: to keep an object for the transaction, lock it with
-`POST /v1/transactions/{id}/locks`. A lock taken by filter (a work lock of a processing type)
-cannot be taken for or moved into a transaction (`tx.unsupported`): take it with `POST /v1/locks`
-and present it with the orders of the transaction.
+The operation `hold` in an order of the transaction keeps the object from changing only until that
+order ends; until the transaction ends it keeps only the delete lock above: to keep an object
+unchanged for the transaction, lock it with `POST /v1/transactions/{id}/locks`. A lock taken by
+filter (a work lock of a processing type) cannot be taken for or moved into a transaction
+(`tx.unsupported`): take it with `POST /v1/locks` and present it with the orders of the
+transaction.
 
 A lock of the transaction on a whole: whoever writes a part of the whole writes the whole, so a long
 transaction on a busy whole blocks it for everyone. Lock what you will write right after opening.
@@ -180,7 +207,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 ## Failures
 
 - **Temporary conflicts refuse only the order:** `lock.held` (another holds a lock on an object
-  the order writes), `value.reserved` (another open transaction wrote the same unique value),
+  the order writes, deletes or links to), `value.reserved` (another open transaction wrote the same unique value),
   `order.retry` and `tenant.busy`, as well as a lost connection, a serialization failure, too many
   connections or a shutdown of the database (a lack of resources such as SQLSTATE 53200 is an
   error like any other and aborts). Nothing of
@@ -214,6 +241,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `tx.written_in_order` | 409 | a request, lock, end or rollback of module code would use an object the open order wrote | `id` | no (module code may catch it) |
 | `tx.nested_end` | 409 | module code that runs inside the end of a transaction ends a transaction | `transaction` | no (module code may catch it) |
 | `tx.bad_request` | 400 | module code passes a request that is not a JSON object | `function`, `detail` | no |
+| `lock.held` | 409 | another holds a lock on an object the order writes, deletes or links to, or an open transaction holds a type the order detaches | `id`, `holder`, `expires`, `mode`; `holders` (delete locks); `reference`, `type` (detach) | no (at `end`: yes) |
 | `tx.lock_needs_transaction` | 400 | an order presents the transaction's lock without `transaction` | `lock` | no |
 | `value.reserved` | 409 | another open transaction holds the unique value | `attribute`, `until` | no (at `end`: yes) |
 | `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
