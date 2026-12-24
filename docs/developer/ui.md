@@ -766,9 +766,10 @@ Known limits:
   input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
-* The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
-  (0.12), the picker and a search on the main view use it.
+* The filter of the picker looks only at the entries already loaded; a far entry is reached with
+  "Load more". The kernel offers the search on the server for it: `GET /v1/types/{type}/objects`
+  takes the search slot `q` and `prefix` (see [api.md](api.md#search-slot-of-lists)); the picker
+  does not use it yet.
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the

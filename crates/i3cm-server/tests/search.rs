@@ -860,12 +860,16 @@ async fn tree_children_take_a_search_slot() {
     }
     let all = e.admin.aspect_children("s:pages", "").await.unwrap();
     assert_eq!(all.len(), 9);
-    let get = |query: Vec<(&'static str, String)>| {
+    let get_next = |query: Vec<(&'static str, String)>| {
         let c = &e.admin;
         async move {
             let q: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             c.aspect_children_query("s:pages", "", &q).await.unwrap()
         }
+    };
+    let get = |query: Vec<(&'static str, String)>| {
+        let f = get_next(query);
+        async move { f.await.0 }
     };
     let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
     // in the order of the listing
@@ -875,11 +879,12 @@ async fn tree_children_take_a_search_slot() {
     let found = get(vec![("q", "ki".into()), ("prefix", "true".into())]).await;
     assert_eq!(ids_of(&found), order, "prefix");
     // page by page with `after`
-    let first = get(vec![("q", "kite".into()), ("limit", "2".into())]).await;
+    let (first, next) = get_next(vec![("q", "kite".into()), ("limit", "2".into())]).await;
     assert_eq!(ids_of(&first), order[..2].to_vec());
-    let after = first[1].node.clone();
-    let second = get(vec![("q", "kite".into()), ("limit", "2".into()), ("after", after)]).await;
+    assert_eq!(next.as_deref(), Some(first[1].node.as_str()), "a full page names where to go on");
+    let (second, next) = get_next(vec![("q", "kite".into()), ("limit", "2".into()), ("after", first[1].node.clone())]).await;
     assert_eq!(ids_of(&second), order[2..].to_vec());
+    assert_eq!(next, None, "the end of the listing");
     let by_offset = get(vec![("q", "kite".into()), ("limit", "2".into()), ("offset", "1".into())]).await;
     assert_eq!(ids_of(&by_offset), order[1..3].to_vec());
     assert!(get(vec![("q", "nothing".into())]).await.is_empty());

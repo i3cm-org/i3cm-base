@@ -957,11 +957,12 @@ impl Store {
         Ok(Some(TextMatch { q: text.to_string(), prefix, cfgs }))
     }
 
-    /// The objects a search slot finds, as a set for `<id> IN …`: an index row of the object
-    /// matches the words, in a type part the caller may read (any type of an active module,
-    /// with or without a default view), the object is not deleted. With `ids` (a parameter
-    /// index of a `uuid[]`), only among those objects. `$1` is the tenant.
-    pub(crate) fn text_match_sql(&self, ctx: &Ctx, m: &TextMatch, ids: Option<usize>, params: &mut Vec<Param>) -> Result<String> {
+    /// The condition that the search slot finds the object `id` (an SQL expression of the outer
+    /// query, such as `x.object_id`): an index row of that object matches the words, in a type
+    /// part the caller may read (any type of an active module, with or without a default view),
+    /// and the object is not deleted. A correlated `EXISTS`: each candidate of the list is looked
+    /// up by its key, the matches of the whole tenant are never collected. `$1` is the tenant.
+    pub(crate) fn text_match_cond(&self, ctx: &Ctx, m: &TextMatch, id: &str, params: &mut Vec<Param>) -> Result<String> {
         let mut groups: Vec<(crate::rights::Access, Vec<String>)> = vec![];
         for t in self.model.catalog.types.iter().map(|t| &t.name).filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t))) {
             let a = self.access(ctx, Art::Read, t)?;
@@ -974,9 +975,8 @@ impl Store {
             }
         }
         if groups.is_empty() || m.cfgs.is_empty() {
-            return Ok("(SELECT NULL::uuid WHERE false)".to_string());
+            return Ok("false".to_string());
         }
-        let only = ids.map(|i| format!(" AND x.object_id = ANY(${i})")).unwrap_or_default();
         let mut tqs: Vec<(String, String)> = vec![];
         for cfg in &m.cfgs {
             params.push(Box::new(cfg.clone()));
@@ -987,27 +987,35 @@ impl Store {
         for (a, ts) in &groups {
             params.push(Box::new(ts.clone()));
             let tp = params.len();
+            // the rights clauses read the row as `x`: the outer id comes in through `VALUES`,
+            // which (not lateral) sees the outer query, not the `x` of this branch
             let rights = self.rights_clause(a, ctx, params)?;
             for (cfg, tq) in &tqs {
                 branches.push(format!(
-                    "SELECT x.object_id FROM search_doc x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.cfg='{}' AND x.type = ANY(${tp}) AND x.tsv @@ {tq}{only} AND {rights}",
+                    "SELECT 1 FROM (VALUES ({id})) o(oid) JOIN search_doc x ON x.tenant_id=$1 AND x.object_id=o.oid \
+                     JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE x.cfg='{}' AND x.type = ANY(${tp}) AND x.tsv @@ {tq} AND {rights}",
                     cfg.replace('\'', "''")
                 ));
             }
         }
-        Ok(format!("({})", branches.join(" UNION ")))
+        Ok(format!("EXISTS ({})", branches.join(" UNION ALL ")))
     }
 
-    /// Which of `ids` a search slot finds (see [`Store::text_match_sql`]).
+    /// Which of `ids` a search slot finds (see [`Store::text_match_cond`]).
     pub(crate) async fn text_matching<C: GenericClient>(&self, c: &C, ctx: &Ctx, m: &TextMatch, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(ids.to_vec())];
-        let sub = self.text_match_sql(ctx, m, Some(2), &mut params)?;
+        let cond = self.text_match_cond(ctx, m, "u.id", &mut params)?;
         crate::read::trip();
-        Ok(c.query(&format!("SELECT object_id FROM {sub} u"), &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+        Ok(c.query(&format!("SELECT u.id FROM unnest($2::uuid[]) u(id) WHERE {cond}"), &refs(&params))
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
     }
 
     /// As `search`, on a given connection (module code: the open order's; what the order wrote

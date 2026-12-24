@@ -1088,7 +1088,7 @@ impl Store {
             conds.push_str(&format!(" AND x.object_id > ${}", params.len()));
         }
         if let Some(m) = text {
-            conds.push_str(&format!(" AND x.object_id IN {}", self.text_match_sql(ctx, m, None, &mut params)?));
+            conds.push_str(&format!(" AND {}", self.text_match_cond(ctx, m, "x.object_id", &mut params)?));
         }
         let from = format!("FROM {} x", type_table(def));
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");
@@ -1172,7 +1172,7 @@ impl Store {
             params.push(Box::new(v));
         }
         let matched = match text {
-            Some(m) => format!(" AND x.{other} IN {}", self.text_match_sql(ctx, m, None, &mut params)?),
+            Some(m) => format!(" AND {}", self.text_match_cond(ctx, m, &format!("x.{other}"), &mut params)?),
             None => String::new(),
         };
         let sql = format!(
@@ -1988,7 +1988,7 @@ impl Store {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = vec![];
         if let Some(m) = &text {
-            conds.push(format!("x.object_id IN {}", self.text_match_sql(ctx, m, None, &mut params)?));
+            conds.push(self.text_match_cond(ctx, m, "x.object_id", &mut params)?);
         }
         let order_col = match &q.attr {
             Some(a) => {
@@ -2241,7 +2241,7 @@ impl Store {
         let ask = limit + 1;
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(room), Box::new(ask), Box::new(offset)];
         let matched = match &text {
-            Some(m) => format!(" AND p.object_id IN {}", self.text_match_sql(ctx, m, None, &mut params)?),
+            Some(m) => format!(" AND {}", self.text_match_cond(ctx, m, "p.object_id", &mut params)?),
             None => String::new(),
         };
         let rows = c

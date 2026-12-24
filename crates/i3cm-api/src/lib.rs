@@ -2375,23 +2375,25 @@ async fn aspect_children(
     Path(a): Path<String>,
     Query(q): Query<NodeQ>,
     Query(slot): Query<SearchSlot>,
-) -> R<Json<Value>> {
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    Ok(Json(
-        serde_json::to_value(
-            s.aspect_children_q(
-                &r.ctx,
-                &a,
-                &q.node,
-                &r.lang,
-                i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
-                slot.q.as_deref(),
-                slot.prefix,
-            )
-            .await?,
+    let (nodes, next) = s
+        .aspect_children_q(
+            &r.ctx,
+            &a,
+            &q.node,
+            &r.lang,
+            i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
+            slot.q.as_deref(),
+            slot.prefix,
         )
-        .unwrap_or_default(),
-    ))
+        .await?;
+    // with the search slot: the node to go on after, absent at the end of the listing
+    let mut resp = Json(serde_json::to_value(nodes).unwrap_or_default()).into_response();
+    if let Some(n) = next.and_then(|n| axum::http::HeaderValue::from_bytes(n.as_bytes()).ok()) {
+        resp.headers_mut().insert("i3cm-next", n);
+    }
+    Ok(resp)
 }
 
 async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {

@@ -39,6 +39,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | the search slot `q` of a list (`MAX_TERMS`, `MAX_QUERY_BYTES`) | as a search query: 32 words, 1 KiB | the same query as a search | `search.too_many_terms` / `search.query_too_long` |
+| nodes read per request of the children with a search slot (`aspect::MAX_CHILDREN_SCAN`) | 5,000 | bounds a request that finds few nodes in a long listing | a short page with `I3cm-Next` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
 | time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
 | view providers running at once per process (`provider_slots`) | a quarter of the database pool, at least 1 | a call holds a connection beside the request's; lists must not drain the pool | — (`timeout`, `provider.error` `defaultView.provider_busy`) |
@@ -684,7 +685,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
-| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists). `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found. `after` with the last node of a page goes on behind it; `offset` counts the nodes found. A page is read on until it is full or the listing ends, so a slot that finds few nodes in a long listing reads all of it |
+| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists). `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found. `offset` counts the nodes found; with `q` page on with the header `I3cm-Next` (at most 5,000 nodes are read per request, see there) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
@@ -939,25 +940,41 @@ The lists take the words of a search as a filter: `q` (and `prefix`) on
   list a reference picker reads its candidates from, there is no other route for them),
 * `GET /v1/rooms/{id}/objects`,
 * `GET /v1/objects/{id}/ends/{end}`,
-* `GET /v1/aspects/{aspect}/tab` (a tab of an object and of a group, the exports too).
-* `GET /v1/aspects/{aspect}/children` (object nodes only; groups and files are not found).
+* `GET /v1/aspects/{aspect}/tab` (a tab of an object and of a group, the exports too),
+* `GET /v1/aspects/{aspect}/children` (object nodes only; groups and files are not found; see
+  below for its paging).
 
 The answer is the list as without `q`, cut down to the objects the full-text search finds with
 these words: the same order, the same pages and paging parameters, `total` and `I3cm-Next`
 counting what is left. `q` is in web search syntax with the limits of `GET /v1/search` (32
 words, 1 KiB: `search.too_many_terms`, `search.query_too_long`); `prefix=true` lets the last word
-match as the start of a word (search while typing). An absent or blank `q` is the list as
-before; `prefix` alone does nothing.
+match as the start of a word (search while typing); `prefix` takes `true` or `false` only
+(anything else is a `400` of the query string). An absent or blank `q` is the list as before;
+`prefix` alone does nothing.
 
 An object is found when one of its index rows matches, in a type part the caller may read (as
 in the search: a word only in a part the caller cannot read does not find it), with every
-configuration of the tenant, and with `all=true`: the rows of types without a default view count.
+configuration of the tenant. Rows of every type of an active module count, with or without a
+default view, as in a search with `all=true`; the lists take no `all` parameter.
 What the index holds decides what is found: the display name, the attributes marked
 `@searchable` and the texts. A column of a list or tab is found by its words when it is such an
 attribute of the row's object (or part of its display name); other columns are not searched, and
 neither are the names of referenced objects. The index holds the current state: an end read at a
 version (`at`, the datum end of a frozen object) is filtered by what its objects hold now.
 Without `btree_gin` a list with `q` answers `503 search.unavailable`.
+
+A list with `q` keeps the body it has without it, so it carries none of what a search adds to
+its answer: no `complete` or `progress` while the first build of the index runs, no `rebuilding`,
+no `truncated` for an object whose text was too long for its index row, no `warnings` about
+configurations. Objects the index has not reached yet are missing from the list without notice;
+`GET /v1/search` tells.
+
+The children of a node (`GET /v1/aspects/{aspect}/children`) are read with `q` page by page of
+the listing until the page is full, the listing ends or 5,000 nodes were read
+(`MAX_CHILDREN_SCAN`). The header `I3cm-Next` then names the node to go on after (`after=`): the
+last node of a full page, or the last node read when the reading stopped at the limit, so a page
+may be short or empty and still not the end. Without `I3cm-Next` the listing is at its end.
+Nodes listed with `q` carry no `pathName`.
 
 
 ## QR codes

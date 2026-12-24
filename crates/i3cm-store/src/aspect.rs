@@ -24,6 +24,9 @@ pub enum FileSource {
 }
 
 const MAX_LIST: i64 = 1000;
+/// The most nodes one request of the children with a search slot reads; a page cut there carries
+/// the node to go on after.
+pub const MAX_CHILDREN_SCAN: usize = 5000;
 /// Rows of a group tab that are exported at once (CSV, XLSX).
 pub const MAX_GROUP_TAB_ROWS: i64 = 20_000;
 /// Rows of a group tab that may be sorted by a column that is not an attribute of the entry type.
@@ -1069,9 +1072,10 @@ impl Store {
 
     /// [`Store::aspect_children_paged`] with the search slot `q` (and `prefix`): only the object
     /// nodes whose object the full-text search finds (groups and files are not found), in the
-    /// order of the listing. The listing is read page by page after `after` until the page is
-    /// full or the listing ends, so `after` = the last node of a page goes on behind it; `offset`
-    /// counts the nodes found.
+    /// order of the listing, without `pathName`. The listing is read page by page after `after`
+    /// until the page is full, the listing ends or [`MAX_CHILDREN_SCAN`] nodes were read; the
+    /// second value is the node to go on after (`I3cm-Next`), `None` at the end of the listing.
+    /// `offset` counts the nodes found.
     #[allow(clippy::too_many_arguments)]
     pub async fn aspect_children_q(
         &self,
@@ -1082,28 +1086,29 @@ impl Store {
         page: Page,
         q: Option<&str>,
         prefix: bool,
-    ) -> Result<Vec<NodeOut>> {
+    ) -> Result<(Vec<NodeOut>, Option<String>)> {
         let text = {
             let c = self.client().await?;
             self.text_match(&**c, ctx, q, prefix).await?
         };
-        let Some(m) = text else { return self.aspect_children_paged(ctx, aspect, node, lang, page).await };
+        let Some(m) = text else { return Ok((self.aspect_children_paged(ctx, aspect, node, lang, page).await?, None)) };
         let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
         let mut skip = page.offset.max(0) as usize;
         // read at least this many nodes at a time: few of them may be found
-        let chunk = limit.max(200) as i64;
+        let chunk = limit.max(200);
         let mut after = page.after.clone();
         let mut out: Vec<NodeOut> = vec![];
+        let mut scanned = 0usize;
         loop {
-            let raw =
-                self.children_page(ctx, aspect, node, lang, Page { offset: 0, limit: Some(chunk), after: after.clone() }, true).await?;
-            let Some(last) = raw.last() else { break };
+            let ask = Page { offset: 0, limit: Some(chunk as i64), after: after.clone() };
+            let raw = self.children_page(ctx, aspect, node, lang, ask, false).await?;
+            let Some(last) = raw.last() else { return Ok((out, None)) };
             let next = last.node.clone();
             // a listing that does not move on (an `after` it does not know) ends here
             if after.as_deref() == Some(next.as_str()) {
-                break;
+                return Ok((out, None));
             }
-            after = Some(next);
+            let end = raw.len() < chunk;
             let ids: Vec<Uuid> = raw.iter().filter_map(|n| n.id).collect();
             let found = {
                 let c = self.client().await?;
@@ -1117,13 +1122,21 @@ impl Store {
                     skip -= 1;
                     continue;
                 }
+                let at = n.node.clone();
                 out.push(n);
                 if out.len() >= limit {
-                    return Ok(out);
+                    return Ok((out, Some(at)));
                 }
             }
+            if end {
+                return Ok((out, None));
+            }
+            scanned += chunk;
+            after = Some(next);
+            if scanned >= MAX_CHILDREN_SCAN {
+                return Ok((out, after));
+            }
         }
-        Ok(out)
     }
 
     /// Children of a node, one page, with `pathName` only if `path_names` (a caller that lays out
@@ -1580,7 +1593,7 @@ impl Store {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = self.group_conds(ctx, a, &cols, keys, &mut params)?;
         if let Some(m) = text {
-            conds.push_str(&format!(" AND x.object_id IN {}", self.text_match_sql(ctx, m, None, &mut params)?));
+            conds.push_str(&format!(" AND {}", self.text_match_cond(ctx, m, "x.object_id", &mut params)?));
         }
         let from = Self::entry_from(def);
         let branches = self.rights_branches(&access, ctx, &mut params)?;
