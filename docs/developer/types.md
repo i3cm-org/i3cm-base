@@ -451,6 +451,11 @@ carry it without what it requires as `requiresUnmet` (counted after the module's
 frozen objects included); the next order that changes the types of such an object must attach
 the host as well (or detach the type).
 
+**Detaching removes the type's values.** A type attached again after a detach (in a later order
+or in the same one) starts as on its first attach: with the values given in `attach`, every other
+attribute empty (required attributes must be given, `value.required`). The values of the earlier
+attachment stay only in the object's versions (`GET /v1/objects/{id}/versions`).
+
 ## Aspects (views)
 
 An aspect describes how objects are traversed and shown (a view: objects are stored once,
