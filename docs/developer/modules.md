@@ -6,7 +6,7 @@ type compiler `typecat` reads it next to the kernel's own types and produces one
 ## Limits
 
 For module code: an order of module code (operation, hook, schedule) has 10 s (`ORDER_TIMEOUT`,
-`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
+`module.timeout`; at the end of an explicit transaction each hook has 10 s from its own start), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
 most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
 `upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
 most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
@@ -438,7 +438,10 @@ directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the m
 `get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload`,
 `put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data`. One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
-10 s. Everything a handle reads or writes is checked against the rights of its identity.
+10 s for its module code, also a hook that runs into it answers `module.timeout` (400). At the
+end of an explicit transaction each hook gets the 10 s from its own start: applying the
+transaction is the kernel's work and does not count against them. Everything a handle reads or
+writes is checked against the rights of its identity.
 
 `i3cm scaffold ops --lang rust` writes a frame for `ops/` with one branch per operation declared
 in `i3cm/module.ts` (see tools.md, Scaffolds).

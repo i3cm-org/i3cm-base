@@ -8704,3 +8704,53 @@ fn module_error_after_a_failed_order() {
         assert_eq!((code, v["error_id"].as_str()), (kcode, kv["error_id"].as_str()), "{v} {kv}");
     });
 }
+
+/// The end of a large transaction: applying it is the kernel's work and does not count against
+/// the deadline of module code; each hook of the end gets the whole deadline from its own start.
+/// With a deadline far below the time the end needs, the transaction hook still runs and the end
+/// succeeds.
+#[test]
+fn applying_a_large_transaction_leaves_the_hooks_their_deadline() {
+    rt().block_on(async {
+        let cat = catalog_variant("txhooks-large", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Template", "phase": "transaction", "op": "greet"}));
+        });
+        let e = Env::with_catalog(&cat, &db_url()).await;
+        e.activate().await;
+        let deadline = std::time::Duration::from_millis(300);
+        e.rt.set_order_timeout(deadline);
+        let (_, t) = e.post("/v1/transactions", json!({"ttl": 1800})).await;
+        let t = t["id"].as_str().unwrap().to_string();
+        for batch in 0..4 {
+            let ops: Vec<Value> = (0..200)
+                .map(|i| json!({"op": "create", "types": {"example:Template": {"purpose": format!("big-{batch}-{i}"), "title": "t"}}}))
+                .collect();
+            let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let started = std::time::Instant::now();
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        let took = started.elapsed();
+        assert_eq!(code, 200, "the end took {took:?} with a deadline of {deadline:?}: {v}");
+        let (_, st) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!(st["state"], "committed", "{st}");
+        eprintln!("end of 800 objects: {took:?} (module deadline {deadline:?})");
+    });
+}
+
+/// A hook that runs into the deadline is reported as `module.timeout` (400), as an operation is,
+/// not as a trap.
+#[test]
+fn a_hook_past_the_deadline_is_a_timeout() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let id = e.note_in_room("calm", json!({})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "spin hook"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "{v}");
+        assert_eq!(v["params"]["hook"].as_str(), Some("example:onUpdate"), "{v}");
+    });
+}

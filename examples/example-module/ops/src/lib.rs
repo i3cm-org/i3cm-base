@@ -425,6 +425,11 @@ impl Guest for Example {
                 let part = note["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).cloned().unwrap_or(Value::Null);
                 let attrs = &part["attributes"];
                 let title = attrs["title"].as_str().unwrap_or("");
+                // titles with "spin hook" run into the order's deadline inside the hook
+                #[allow(clippy::empty_loop)]
+                if title.contains("spin hook") {
+                    loop {}
+                }
                 if title.contains("fail") {
                     return Err(json!({ "error_id": "example.after_failed", "description": "after hook failed", "params": {} }).to_string());
                 }

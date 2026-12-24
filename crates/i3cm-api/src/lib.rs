@@ -260,7 +260,9 @@ struct Mods {
 /// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
 /// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
 /// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
-/// controller's long poll `GET /v1/operator/hosts/me/events`), `host-trust-audit` (changed trusted
+/// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
+/// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
+/// list), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
@@ -281,6 +283,7 @@ pub const FEATURES: &[&str] = &[
     "cli-out",
     "db-url-file",
     "events",
+    "failures",
     "host-objects",
     "host-trust-audit",
     "install-objects",
@@ -2053,20 +2056,22 @@ async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
 }
 
 /// A failed attempt of processing work (`base:Failure`): the kernel counts it.
+/// An `Idempotency-Key` makes a repeat (a lost answer) get the first answer instead of counting
+/// again.
 async fn fail_attempt(
     State(s): State<Store>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
     Json(b): Json<i3cm_store::failures::FailRequest>,
-) -> R<Json<Value>> {
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    match s.fail(&r.ctx, id, &b).await {
-        Ok(a) => Ok(Json(serde_json::to_value(a).unwrap_or_default())),
-        Err(e) => {
-            s.note_drone_error(&r.ctx, &e).await;
-            Err(e.into())
-        }
-    }
+    let idem = files::idem_start(&s, &r.ctx, &h, &format!("fail:{id}"), &serde_json::to_vec(&b).unwrap_or_default()).await?;
+    let (store, ctx) = (s.clone(), r.ctx.clone());
+    // drone errors are noted by the run, as for orders
+    files::idem_run(s.clone(), r.ctx, idem, async move {
+        store.fail(&ctx, id, &b).await.map(|a| serde_json::to_value(a).unwrap_or_default()).map_err(ApiError::from)
+    })
+    .await
 }
 
 #[derive(Deserialize)]

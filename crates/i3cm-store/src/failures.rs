@@ -49,7 +49,7 @@ pub const MAX_FAILURES_PAGE: i64 = 500;
 pub const LOCK_EXPIRED_MESSAGE: &str = "the lock expired before the work was done";
 
 /// `POST /v1/objects/{id}/fail`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct FailRequest {
     /// The processing type whose work failed.
     #[serde(rename = "type")]
@@ -173,7 +173,7 @@ impl Store {
         if !ctx.subject.kernel() && !ctx.subject.may(Art::Write, &def.name, &places) {
             let leased: bool = c
                 .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4 AND expires_at > now())",
+                    "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type IN ($4, '!' || $4) AND expires_at > now())",
                     &[&ctx.tenant, &id, &ctx.me(), &def.name],
                 )
                 .await
@@ -266,24 +266,27 @@ impl Store {
                 Claim::Fail { holder } => {
                     let n = c
                         .execute(
-                            "UPDATE lease SET work_type = NULL WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4",
+                            "UPDATE lease SET work_type = '!' || work_type WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4",
                             &[&tenant, &id, holder, &def.name],
                         )
                         .await
                         .map_err(db)?;
                     if n == 0 {
                         // the sweep counted the expiry of the reporter's lock already, and the
-                        // reporter holds no lock on the object any more: the same attempt
+                        // reporter holds no lock on the object any more: the same attempt; or a
+                        // report of the reporter claimed its valid lock already (a repeat of
+                        // a report whose answer got lost): the same attempt as well
                         let row = c
                             .query_one(
                                 "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND work_type = ''), \
-                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND expires_at > now())",
-                                &[&tenant, &id, holder],
+                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND expires_at > now()), \
+                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND work_type = '!' || $4 AND expires_at > now())",
+                                &[&tenant, &id, holder, &def.name],
                             )
                             .await
                             .map_err(db)?;
-                        let (swept, live): (bool, bool) = (row.get(0), row.get(1));
-                        counted = !(swept && !live);
+                        let (swept, live, claimed): (bool, bool, bool) = (row.get(0), row.get(1), row.get(2));
+                        counted = !(swept && !live) && !claimed;
                     }
                 }
             }
@@ -503,7 +506,7 @@ impl Store {
         let rows = c
             .query(
                 "SELECT tenant_id, id, object_id, work_type, work_filter FROM lease \
-                 WHERE work_type IS NOT NULL AND work_type <> '' AND NOT part AND expires_at <= now() LIMIT 1000",
+                 WHERE work_type IS NOT NULL AND work_type <> '' AND work_type NOT LIKE '!%' AND NOT part AND expires_at <= now() LIMIT 1000",
                 &[],
             )
             .await

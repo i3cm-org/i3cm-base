@@ -57,7 +57,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | label of a token (`MAX_LABEL_CHARS`), command line and `POST /v1/tokens` | 200 characters, no control characters | it is copied into every transaction written with the token | `token.bad_label` (400; exit code 2) |
 | host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
-| order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
+| order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s; at the end of an explicit transaction 10 s per hook from its start (applying the transaction does not count) | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
 | deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour (a tenant's column allows 1 s to 24 hours; not settable through the API yet) | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
 | objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000 = `MAX_OBJECTS_CAP`) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
@@ -454,8 +454,10 @@ object at the same time, one per processing type.
   and `write` on the processing type at it, or instead a valid lock by filter the caller holds on
   the object for that processing type (a drone that found the work through a filter on the type,
   with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
-  about the object's state. Once the report has counted the attempt, that lock no longer stands for
-  the right (its work is claimed). A valid write lock of someone else refuses it (409 `lock.held`); the object
+  about the object's state. The report claims the work of the caller's lock by filter: a repeat of
+  the report while that lock is valid (an answer that got lost) is the same attempt and answers
+  `"counted": false` with the attempts as they are. With an `Idempotency-Key` a repeat gets the
+  first answer itself. A valid write lock of someone else refuses it (409 `lock.held`); the object
   carries the type (409 `failure.not_attached`),
   has no open failure of it (409 `failure.open`); `message` is 1 to 1000 characters without
   content of the object (`failure.bad_message`), `log` at most 64 KiB of technical details
@@ -761,7 +763,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
 
 ## Idempotent requests
 
-`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
+`POST /v1/orders`, `POST /v1/modules/{name}/ops/{op}`, `POST /v1/objects/{id}/fail`, `POST /v1/aspects/{aspect}/function` and `POST /v1/agents/{a}/pane/keys` take a header `Idempotency-Key` (1 to 255 visible ASCII characters, `!` to `~`, after spaces around
 it are trimmed; no spaces inside; e.g. a UUID; otherwise 400 `idempotency.bad_key`). Keys belong to the account. The first request with a key runs; a repeat with the same key on
 the same endpoint and the same body returns the stored answer with `Idempotent-Replay: true` and
 writes nothing. For orders and module operations the answer is stored in the same transaction as
@@ -817,7 +819,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |

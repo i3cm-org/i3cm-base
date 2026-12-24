@@ -519,8 +519,9 @@ async fn fail_with_an_own_lock_by_filter() {
     assert!(locked(&l).contains(&d.to_string()), "{l}");
     let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
     assert_eq!((a["counted"].clone(), a["attempts"].clone()), (json!(true), json!(1)), "{a}");
-    // the report claimed the lock's work: a second report needs a lock again
-    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "rights.denied");
+    // the report claimed the lock's work: a repeat with the same lock is the same attempt
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    assert_eq!((a["counted"].clone(), a["attempts"].clone()), (json!(false), json!(1)), "{a}");
     // an expired lock by filter is no longer a right
     env.sql("UPDATE failure_attempt SET retry_after = NULL WHERE object_id=$1", d).await;
     env.sql("DELETE FROM lease WHERE object_id=$1", d).await;
@@ -535,4 +536,38 @@ async fn fail_with_an_own_lock_by_filter() {
     assert!(locked(&l).contains(&d.to_string()), "{l}");
     let err = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err();
     assert_eq!(err_id(err), "rights.denied");
+}
+
+/// A report repeated with the same `Idempotency-Key` (its answer got lost) gets the first answer
+/// and counts once, also without a lock.
+#[tokio::test]
+async fn fail_with_an_idempotency_key_counts_once() {
+    let env = env().await;
+    let d = env.doc().await;
+    let mut o = Order::new();
+    o.create(
+        "p",
+        None,
+        json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+    );
+    let id = env.admin.order(&o).await.unwrap().created["p"];
+    env.admin.assign("w:drone", id).await.unwrap();
+    let tok = env.admin.create_token(id).await.unwrap();
+    let http = reqwest::Client::new();
+    let send = || {
+        http.post(format!("{}/v1/objects/{d}/fail", env.base))
+            .bearer_auth(&tok)
+            .header("Idempotency-Key", "fail-once")
+            .json(&json!({"type": "w:Unpack", "message": "x"}))
+            .send()
+    };
+    let first = send().await.unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    let a: Value = first.json().await.unwrap();
+    let again = send().await.unwrap();
+    assert_eq!(again.headers().get("idempotent-replay").and_then(|v| v.to_str().ok()), Some("true"));
+    let b: Value = again.json().await.unwrap();
+    assert_eq!((a["attempts"].clone(), b["attempts"].clone()), (json!(1), json!(1)), "{a} {b}");
+    let list = env.admin.get_q_value("/failures", &[]).await.unwrap();
+    assert!(list["failures"].as_array().unwrap().is_empty(), "one attempt of two allowed: {list}");
 }

@@ -170,7 +170,14 @@ pub struct Asked {
 struct Shared {
     store: Store,
     session: Mutex<Option<Session>>,
-    deadline_tick: u64,
+    /// The tick at which module code of the order is interrupted (`module.timeout`); the end of
+    /// an explicit transaction sets it anew for each hook (see [`Shared::fresh_deadline`]).
+    deadline_tick: Arc<AtomicU64>,
+    /// The budget of module code in ticks.
+    budget_ticks: u64,
+    /// Each hook gets the whole budget, counted from its start: the end of an explicit
+    /// transaction, where applying the transaction is the kernel's work and must not eat it.
+    per_hook: std::sync::atomic::AtomicBool,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
     trans: std::sync::Mutex<BTreeMap<Uuid, BTreeSet<usize>>>,
@@ -198,6 +205,12 @@ struct Shared {
 type CommitHook = (String, String, Option<Uuid>, Value);
 
 impl Shared {
+    /// Module code gets its whole budget again from now on (the end of an explicit transaction:
+    /// the kernel's work before a hook does not count against the hook).
+    fn fresh_deadline(&self, rt: &Inner) {
+        self.deadline_tick.store(rt.ticks.load(Ordering::SeqCst) + self.budget_ticks, Ordering::SeqCst);
+    }
+
     /// Remember the first failed `order` or `call` of module code (see `failed`).
     fn fail(&self, e: &BaseError) {
         let mut g = self.failed.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,6 +277,9 @@ struct Inner {
     workers: Arc<worker::Workers>,
     /// Modules whose code was compiled at the start (the others came from the precompile cache).
     compiled: u64,
+    /// The deadline of module code in an order, in milliseconds ([`ORDER_TIMEOUT`]; tests set
+    /// a shorter one with [`Runtime::set_order_timeout`]).
+    order_timeout_ms: AtomicU64,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -539,6 +555,7 @@ impl Runtime {
             bound,
             synced: Default::default(),
             workers: workers.clone(),
+            order_timeout_ms: AtomicU64::new(ORDER_TIMEOUT.as_millis() as u64),
         });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
@@ -547,6 +564,11 @@ impl Runtime {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The deadline of module code in an order (10 s, [`ORDER_TIMEOUT`]); tests shorten it.
+    pub fn set_order_timeout(&self, d: Duration) {
+        self.inner.order_timeout_ms.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
     }
 
     /// The installed workers.
@@ -900,7 +922,7 @@ async fn run_open(
 }
 
 fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
-    shared_within(inner, store, session, ORDER_TIMEOUT, None)
+    shared_within(inner, store, session, Duration::from_millis(inner.order_timeout_ms.load(Ordering::SeqCst)), None)
 }
 
 /// The shared state of an order whose module code has `budget` (the order deadline, or the
@@ -910,7 +932,9 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
     Arc::new(Shared {
         store: store.clone(),
         session: Mutex::new(Some(session)),
-        deadline_tick: now + (budget.as_millis() as u64 / TICK_MS).max(1),
+        deadline_tick: Arc::new(AtomicU64::new(now + (budget.as_millis() as u64 / TICK_MS).max(1))),
+        budget_ticks: (budget.as_millis() as u64 / TICK_MS).max(1),
+        per_hook: std::sync::atomic::AtomicBool::new(false),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
         worker_running: std::sync::atomic::AtomicBool::new(false),
@@ -983,6 +1007,9 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 /// hooks, and the kernel's end checks in `finish`.
 async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
+    // applying a large transaction takes the kernel a while: each hook of the end gets the whole
+    // budget of module code from its own start
+    shared.per_hook.store(true, Ordering::SeqCst);
     let res = async {
         let first = |e: BaseError| shared.failure().unwrap_or(e);
         if !inner.bound.is_empty() {
@@ -2060,6 +2087,9 @@ async fn hook_frame(
     // requester anew as well)
     let mut hctx = ctx.clone();
     hctx.order.requester = None;
+    if shared.per_hook.load(Ordering::SeqCst) {
+        shared.fresh_deadline(rt);
+    }
     match Box::pin(run_frame(
         rt.clone(),
         shared.clone(),
@@ -2076,9 +2106,12 @@ async fn hook_frame(
     {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
-        Err(trap) => Err(BaseError::invalid("module.trap", "hook failed, order aborted")
-            .with("hook", format!("{module}:{op}"))
-            .with("detail", format!("{trap:#}"))),
+        // the deadline ran out inside the hook: a timeout, as for an operation
+        Err(trap) => {
+            Err(BaseError::invalid(if is_timeout(&trap) { "module.timeout" } else { "module.trap" }, "hook failed, order aborted")
+                .with("hook", format!("{module}:{op}"))
+                .with("detail", format!("{trap:#}")))
+        }
     }
 }
 
@@ -2110,10 +2143,14 @@ async fn run_frame(
     }
     // every tick the code gives the thread back to the other requests, until the order's deadline
     // ends it (a loop without host calls must not hold a thread that serves requests)
-    let (ticks, end) = (rt.ticks.clone(), order.deadline_tick);
+    let (ticks, end) = (rt.ticks.clone(), order.deadline_tick.clone());
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(move |_| {
-        Ok(if ticks.load(Ordering::SeqCst) >= end { wasmtime::UpdateDeadline::Interrupt } else { wasmtime::UpdateDeadline::Yield(1) })
+        Ok(if ticks.load(Ordering::SeqCst) >= end.load(Ordering::SeqCst) {
+            wasmtime::UpdateDeadline::Interrupt
+        } else {
+            wasmtime::UpdateDeadline::Yield(1)
+        })
     });
     let inst = pre.instantiate_async(&mut store).await?;
     {
@@ -2598,7 +2635,7 @@ impl HostState {
         // before any input is read: the worker exists and needs no tools
         let roles = rt.workers.check_previewable(name)?;
         let ins = Self::worker_inputs(&order, &c.ctx, &roles, inputs).await?;
-        let left_ms = order.deadline_tick.saturating_sub(rt.ticks.load(Ordering::SeqCst)) * TICK_MS;
+        let left_ms = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)) * TICK_MS;
         let out = rt.workers.run_for_module(name, task, ins, Duration::from_millis(left_ms)).await?;
         // each file becomes a ticket, attached like one from `put-upload`
         let mut files = vec![];

@@ -32,6 +32,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **`may-with(id, art, options)` (WIT 0.13.0)**: `may` with options; `exceptOwn` leaves the calling
   module's own explicit types out of `write`, `delete` and `freeze` on the whole object, so a module
   with a facet on a foreign object asks whether the caller may change that object.
+- **The end of a large explicit transaction no longer runs its hooks out of time.** Applying the
+  transaction is the kernel's work; each hook of the end (filter hooks, transaction hooks) gets the
+  whole 10 s of module code from its own start. Before, applying a few thousand objects could use
+  up the deadline and the transaction hook failed, which aborted the transaction.
+- **A hook that runs into the deadline answers `module.timeout`** (400), as an operation does,
+  instead of `module.trap`.
+- **`POST /v1/objects/{id}/fail` honours `Idempotency-Key`**, and a repeat of a report whose lock by
+  filter it already claimed is the same attempt (`"counted": false`): a lost answer no longer counts
+  an attempt twice.
+- **Features `failures` and `module-transactions`** in `GET /v1/version` and the image label.
 - The example module has a processing type `example:Review` and a profile `example:failures` that
   names the generated failure type `example:ReviewFailure` at the room `root`.
 

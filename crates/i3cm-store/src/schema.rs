@@ -514,7 +514,8 @@ CREATE TABLE IF NOT EXISTS failure_attempt (tenant_id uuid NOT NULL, object_id u
 -- the processing type a lock by filter took the object for: an expired lock counts an attempt
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_type text;
 -- the named filter of that lock: the expiry counts only while the object still stands in it
--- (`work_type` '' once the expiry was counted)
+-- (`work_type` '' once the expiry was counted, '!' before the type once `fail` of its holder
+-- counted the attempt: a repeat of that report is the same attempt)
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_filter text;
 "#;
 
