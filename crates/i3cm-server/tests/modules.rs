@@ -8647,6 +8647,55 @@ fn module_operation_joins_the_callers_transaction() {
     });
 }
 
+/// `expectVersions` of `order` in module code that runs inside the caller's transaction
+/// (`?transaction=`) join the transaction's expected versions: not checked when the order runs,
+/// but at the end against the valid versions, the first one per object counting. An object
+/// another order changed meanwhile refuses the end, and the transaction is rolled back.
+#[test]
+fn module_orders_in_the_callers_transaction_expect_versions_at_its_end() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let w = e.note_in_room("exp-write", json!({})).await;
+        let r = e.note_in_room("exp-read", json!({})).await;
+        let version = |id: String| {
+            let e = &e;
+            async move { e.get(&format!("/v1/objects/{id}")).await.1["_version"].as_i64().unwrap() }
+        };
+        let upd = |t: &str| json!([{"op": "update", "id": w, "types": {"example:Note": {"title": t}}}]);
+        let in_tx = |t: String, title: &str, expect: Value| {
+            let e = &e;
+            let body = json!({"order": {"ops": upd(title), "expectVersions": expect}});
+            async move { e.post(&format!("/v1/modules/example/ops/orderRaw?transaction={t}"), body).await }
+        };
+        // the current version: the end commits
+        let (_, t) = e.post("/v1/transactions", json!({})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let (code, v) = in_tx(id.clone(), "exp-1", json!({r.clone(): version(r.clone()).await})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{id}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&"exp-1".to_string()));
+
+        // another order changes the object the transaction expects; a current version given later
+        // for the same object does not replace the first
+        let (_, t) = e.post("/v1/transactions", json!({})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let (code, v) = in_tx(id.clone(), "exp-2", json!({r.clone(): version(r.clone()).await})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": r, "types": {"example:Note": {"title": "exp-changed"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = in_tx(id.clone(), "exp-3", json!({r.clone(): version(r.clone()).await})).await;
+        assert_eq!(code, 200, "not checked when the order runs: {v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{id}/end"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["id"].as_str()), (409, Some("version.changed"), Some(r.as_str())), "{v}");
+        let (_, info) = e.get(&format!("/v1/transactions/{id}")).await;
+        assert_eq!(info["state"], "aborted", "{info}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"exp-1".to_string()) && !notes.iter().any(|n| n == "exp-2" || n == "exp-3"), "{notes:?}");
+    });
+}
+
 /// A transaction is a unit of its own: module code that loops over three objects with one
 /// transaction each catches the failed end of the second (a stale expected version) and goes on;
 /// the first and the third are committed and the operation succeeds.

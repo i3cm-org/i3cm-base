@@ -513,15 +513,16 @@ hooks they set off (filter and transaction hooks at the end, as for any request 
 transaction). What they write stays pending until `end-transaction` makes it valid or
 `rollback-transaction` (or the deadline) throws it away; the open order does not see it. The
 answer is `{local name: id, "conflicts": []}`: unique values of a transaction are checked at its
-end. `expectVersions` of such an order are checked at the end, as in `POST /v1/orders`.
+end. `expectVersions` of such an order join the transaction's expected versions and are checked
+at its end, as in `POST /v1/orders` (the first one given per object counts).
 
 A transaction is a **unit of its own**. Unlike an `order` or `call` in the open order, a failure of
 `begin-transaction`, of an `order` naming a transaction, of `end-transaction`, of
 `rollback-transaction`, of `transaction-lock`, of `transactions` or of `fail` comes back to module
 code as an error it may catch, and does not abort the open order: the operation goes on, and an operation (or a schedule run) that returns normally
 succeeds with what it did itself. The error still has its effect on the transaction: an error of a
-request that is not a temporary conflict aborts the transaction, a failed end aborts it
-(see [transactions.md](transactions.md#failures)). So a schedule that works through several
+request that is not a temporary conflict aborts the transaction, a failed end aborts it, unless
+it answers `order.retry` (repeat `end-transaction`; see [transactions.md](transactions.md#failures)). So a schedule that works through several
 objects with one transaction each catches the failed end of one and goes on with the next; the
 others are committed. Conversely, the transaction does not follow the open order: what `begin`,
 a request, a lock or the end did stays when the operation fails afterwards (a transaction that
@@ -559,9 +560,17 @@ runs as a request of that transaction of the caller (who opened it through `POST
 the whole operation, with every `order` its code makes in the open order (naming that id or none)
 and the hooks it sets off, is pending until the caller ends the transaction. So a drone can let
 module operations work inside its transaction. An operation that fails inside it aborts the
-transaction, unless the error is a temporary conflict. Module code cannot end, roll back or lock
-for the transaction it runs in (`tx.in_use`, an error it may catch); an `order` naming another transaction runs beside it as
-above.
+transaction, unless the error is a temporary conflict. `expectVersions` of every `order` the
+operation makes there join the transaction's expected versions and are checked at its end
+against the valid versions (the first one given per object counts), not when the order runs.
+Module code cannot end, roll back or lock for the transaction it runs in (`tx.in_use`, an error
+it may catch); an `order` naming another transaction runs beside it as above.
+
+A hook that runs in the end of a transaction and makes a side request (an `order` naming another
+transaction, `fail`) on an object the end holds locked (see
+[transactions.md](transactions.md#end)) waits for it up to 5 seconds, holding a slot for side
+requests, and then gets `order.retry`. A side request during the end also means that the end,
+should it then run into a lock itself, aborts the transaction instead of leaving it open.
 
 ### Errors of module code
 

@@ -428,6 +428,13 @@ impl Session {
         Ok(())
     }
 
+    /// Expected versions an order brings inside the explicit transaction of this request (see
+    /// [`crate::transactions::record_expected`]); outside one nothing.
+    pub async fn tx_expect(&self, store: &Store, ctx: &Ctx, expect: &BTreeMap<Uuid, i64>) -> Result<()> {
+        let Some(t) = &self.tx else { return Ok(()) };
+        crate::transactions::record_expected(store, self.client(), ctx, t, expect).await
+    }
+
     /// The object an id of an operation names: a UUID or the local name of an object created
     /// earlier in this order.
     /// Expected versions of objects this order has already locked (they are not checked again
@@ -1144,23 +1151,62 @@ impl Session {
             if skip_locked && rows.len() < want.len() {
                 return Ok(None);
             }
-            let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
-            if newest > self.txn && self.unwritten() {
-                let old = self.txn;
-                let c = self.client();
-                let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-                c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
-                c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
-                self.txn = new;
-            }
-            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > self.txn) {
-                return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
-                    .with("id", r.get::<_, Uuid>(0).to_string())
-                    .hint("repeat the order (with the same Idempotency-Key)"));
-            }
+            let versions: Vec<(Uuid, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            self.not_newer(tenant, &versions).await?;
         }
         self.kernel_wrote(ids);
         Ok(Some(self.txn))
+    }
+
+    /// Objects a later order committed while this one waited for them: an order that has written
+    /// nothing yet takes a newer number and goes on, otherwise `order.retry`.
+    async fn not_newer(&mut self, tenant: Uuid, versions: &[(Uuid, i64)]) -> Result<()> {
+        let newest = versions.iter().map(|v| v.1).max().unwrap_or(0);
+        if newest > self.txn && self.unwritten() {
+            let old = self.txn;
+            let c = self.client();
+            let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.txn = new;
+        }
+        if let Some((id, _)) = versions.iter().find(|v| v.1 > self.txn) {
+            return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
+                .with("id", id.to_string())
+                .hint("repeat the order (with the same Idempotency-Key)"));
+        }
+        Ok(())
+    }
+
+    /// The end of the explicit transaction, before its checks and hooks (see
+    /// [`crate::transactions::end_locks`]): one pass in id order, each object locked for update
+    /// or shared as the end needs it, held until it commits. The end has written nothing yet: an
+    /// object committed meanwhile gives it a newer number.
+    pub(crate) async fn lock_tx_end(&mut self, store: &Store) -> Result<()> {
+        let Some(t) = self.tx.clone().filter(|t| t.end) else {
+            return Err(i3cm_core::BaseError::internal("the locks of an end are taken only in the end of a transaction"));
+        };
+        let want = crate::transactions::end_locks(store, self.client(), &t).await?;
+        if want.is_empty() {
+            return Ok(());
+        }
+        let (ids, write): (Vec<Uuid>, Vec<bool>) = want.into_iter().unzip();
+        // the lock order: `want` is sorted by id (the order of `Uuid` is the bytewise order
+        // PostgreSQL compares `uuid` in), `unnest` yields the list in that order, and the lateral
+        // subqueries (which refer to its row) make the plan a nested loop over it: each object is
+        // locked, for update or shared, in id order in this one statement
+        let rows = self
+            .client()
+            .query(
+                "SELECT u.id, coalesce(w.v, s.v) FROM unnest($2::uuid[], $3::bool[]) AS u(id, w) \
+                 LEFT JOIN LATERAL (SELECT coalesce(o.last_txn, o.created_txn) AS v FROM object o WHERE u.w AND o.tenant_id=$1 AND o.id=u.id FOR UPDATE) w ON true \
+                 LEFT JOIN LATERAL (SELECT coalesce(o.last_txn, o.created_txn) AS v FROM object o WHERE NOT u.w AND o.tenant_id=$1 AND o.id=u.id FOR SHARE) s ON true",
+                &[&t.tenant, &ids, &write],
+            )
+            .await
+            .map_err(db)?;
+        let versions: Vec<(Uuid, i64)> = rows.iter().filter_map(|r| Some((r.get(0), r.get::<_, Option<i64>>(1)?))).collect();
+        self.not_newer(t.tenant, &versions).await
     }
 
     /// Objects the kernel wrote (or created) in this order under its transaction: the order gets a

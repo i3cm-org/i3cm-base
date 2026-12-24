@@ -212,7 +212,8 @@ An order with `"transaction": "<id>"` belongs to an explicit transaction opened 
 `POST /v1/transactions/{id}/end` makes all of it valid at once (one version per object, under the
 end's `txn`) or `rollback` throws it away. Only such orders join a transaction; the single-object
 shortcuts, uploads and FUSE do not. `lock.held`, `value.reserved`, `order.retry` and `tenant.busy`
-refuse only the one order; at `end` they abort the transaction like any other error, and any other
+refuse only the one order; at `end` they abort the transaction like any other error, except
+`order.retry` when the end runs into a lock: the transaction stays open, repeat the end. Any other
 error of an order aborts it as well. Transaction hooks run once, at the end. Inside a
 transaction `expectVersions` are checked against the valid versions at the end, also for objects
 it does not write. Several orders of one transaction on the same object leave one version (the last

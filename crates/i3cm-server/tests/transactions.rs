@@ -1067,3 +1067,204 @@ async fn tickets_come_back_after_a_rollback() {
     order(&u, None, vec![content(&ds, &tk)]).await.unwrap();
     assert_eq!(e.admin.get_content(d).await.unwrap(), b"plain");
 }
+
+/// Whether `n` sessions wait for a row lock `holder` holds (within three seconds), directly or
+/// behind another waiter (the second waiter for a row waits for the first).
+async fn waiting_for(holder: &tokio_postgres::Client, n: i64) -> bool {
+    for _ in 0..150 {
+        let k: i64 = holder
+            .query_one(
+                "WITH RECURSIVE w(pid) AS (SELECT pid FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)) \
+                 UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid = ANY(pg_blocking_pids(a.pid))) SELECT count(*) FROM w",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if k >= n {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Two ends at the same time, and an end beside an order, on one object: the end locks what it
+/// depends on before its checks, so they run one after the other and the later one checks what
+/// the earlier one left. Transaction A links an item to a scheme, transaction B detaches the type
+/// the link needs from it: never both commit. A row lock held by the test lines them up (the
+/// first to wait goes first), so the outcome does not depend on timing.
+#[tokio::test]
+async fn ends_at_the_same_time_run_one_after_the_other() {
+    let e = env().await;
+    let (uid, u) = e.user().await;
+    e.admin.assign("x:reader", uid).await.unwrap();
+    let scheme = || {
+        let a = e.admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create("s", None, json!({"x:Scheme": {"title": "s"}, "x:Tag": {"title": "t"}}));
+            a.order(&o).await.unwrap().created["s"]
+        }
+    };
+    let link = |item: Uuid, s: Uuid| json!({"op": "link", "reference": "x:Item.scheme", "from": item.to_string(), "to": s.to_string()});
+    let detach = |s: Uuid| json!({"op": "detach", "id": s.to_string(), "type": "x:Scheme"});
+    let has_scheme = |s: Uuid| {
+        let a = e.admin.clone();
+        async move { a.get_object(s, None).await.unwrap().types.iter().any(|t| t.type_name == "x:Scheme") }
+    };
+    let valid_links = |s: Uuid| {
+        let tenant = e.tenant;
+        async move {
+            sql()
+                .await
+                .query_one(
+                    "SELECT count(*) FROM r_x_item_scheme WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL AND pending_tx IS NULL",
+                    &[&tenant, &s],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    let hold = |s: Uuid| {
+        let tenant = e.tenant;
+        async move {
+            let h = sql().await;
+            h.batch_execute("BEGIN").await.unwrap();
+            h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&tenant, &s]).await.unwrap();
+            h
+        }
+    };
+    let end = |c: &Client, t: Uuid| {
+        let c = c.clone();
+        tokio::spawn(async move { c.post_value(&format!("/transactions/{t}/end"), &json!({})).await })
+    };
+
+    // two ends: B detached the type first (pending), A links afterwards; both end at once
+    let item = e.item("a").await;
+    let s = scheme().await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![detach(s)]).await.unwrap();
+    let a = begin(&u, json!({})).await;
+    order(&u, Some(a), vec![link(item, s)]).await.unwrap();
+    let h = hold(s).await;
+    let end_a = end(&u, a);
+    assert!(waiting_for(&h, 1).await, "the end of A waits for the scheme before its checks");
+    let end_b = end(&e.admin, b);
+    assert!(waiting_for(&h, 2).await, "the end of B waits for the scheme");
+    h.batch_execute("COMMIT").await.unwrap();
+    let (ra, rb) = (end_a.await.unwrap(), end_b.await.unwrap());
+    assert!(ra.is_ok(), "A went first: {ra:?}");
+    let err = rb.unwrap_err();
+    assert!(err.to_string().contains("reference.type_lost"), "{err}");
+    assert_eq!(err_id(err), "integrity.violated");
+    assert_eq!(state(&e.admin, b).await["state"], "aborted");
+    assert!(has_scheme(s).await);
+    assert_eq!(valid_links(s).await, 1);
+
+    // the other way round: B waits first and commits, A then sees the type gone
+    let item = e.item("b").await;
+    let s = scheme().await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![detach(s)]).await.unwrap();
+    let a = begin(&u, json!({})).await;
+    order(&u, Some(a), vec![link(item, s)]).await.unwrap();
+    let h = hold(s).await;
+    let end_b = end(&e.admin, b);
+    assert!(waiting_for(&h, 1).await);
+    let end_a = end(&u, a);
+    assert!(waiting_for(&h, 2).await);
+    h.batch_execute("COMMIT").await.unwrap();
+    let (ra, rb) = (end_a.await.unwrap(), end_b.await.unwrap());
+    assert!(rb.is_ok(), "B went first: {rb:?}");
+    let err = ra.unwrap_err();
+    assert!(err.to_string().contains("reference.type_lost"), "{err}");
+    assert_eq!(err_id(err), "integrity.violated");
+    assert!(!has_scheme(s).await);
+    assert_eq!(valid_links(s).await, 0);
+
+    // an order beside an end: the order links first, the end of B waits and then counts the link
+    let item = e.item("c").await;
+    let s = scheme().await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![detach(s)]).await.unwrap();
+    let h = hold(s).await;
+    let plain = {
+        let u = u.clone();
+        let op = link(item, s);
+        tokio::spawn(async move { order(&u, None, vec![op]).await })
+    };
+    assert!(waiting_for(&h, 1).await);
+    let end_b = end(&e.admin, b);
+    assert!(waiting_for(&h, 2).await);
+    h.batch_execute("COMMIT").await.unwrap();
+    let (rp, rb) = (plain.await.unwrap(), end_b.await.unwrap());
+    assert!(rp.is_ok(), "the order went first: {rp:?}");
+    let err = rb.unwrap_err();
+    assert!(err.to_string().contains("reference.type_lost"), "{err}");
+    assert!(has_scheme(s).await);
+    assert_eq!(valid_links(s).await, 1);
+
+    // and the end first: the order waits for it and does not link to the detached scheme
+    let item = e.item("d").await;
+    let s = scheme().await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![detach(s)]).await.unwrap();
+    let h = hold(s).await;
+    let end_b = end(&e.admin, b);
+    assert!(waiting_for(&h, 1).await);
+    let plain = {
+        let u = u.clone();
+        let op = link(item, s);
+        tokio::spawn(async move { order(&u, None, vec![op]).await })
+    };
+    assert!(waiting_for(&h, 2).await);
+    h.batch_execute("COMMIT").await.unwrap();
+    let (rp, rb) = (plain.await.unwrap(), end_b.await.unwrap());
+    assert!(rb.is_ok(), "the end went first: {rb:?}");
+    assert!(rp.is_err(), "{rp:?}");
+    assert!(!has_scheme(s).await);
+    assert_eq!(valid_links(s).await, 0);
+
+    // an end that does not get its locks within the lock wait: order.retry, the transaction stays
+    // open and ends once the object is free
+    let s = scheme().await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![json!({"op": "update", "id": s.to_string(), "types": {"x:Scheme": {"title": "z"}}})]).await.unwrap();
+    let h = hold(s).await;
+    let err = e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap_err();
+    assert_eq!(err_id(err), "order.retry");
+    assert_eq!(state(&e.admin, b).await["state"], "open");
+    h.batch_execute("COMMIT").await.unwrap();
+    e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
+    assert_eq!(state(&e.admin, b).await["state"], "committed");
+
+    // a lock the end runs into after taking its locks (here the transaction's own bookkeeping rows,
+    // held by the test; in practice a deadlock when two ends share an object and both then write
+    // it): everything of the end is rolled back, the transaction stays open, and the error says
+    // to repeat the end
+    let x = e.item("after the locks").await;
+    let b = begin(&e.admin, json!({})).await;
+    order(&e.admin, Some(b), vec![update(x, json!({"title": "pending"}))]).await.unwrap();
+    let h = sql().await;
+    h.batch_execute("BEGIN").await.unwrap();
+    // the end reads them first and deletes them as it switches to valid, after its checks
+    h.execute("SELECT 1 FROM tx_object WHERE tenant_id=$1 AND tx=$2 FOR UPDATE", &[&e.tenant, &b]).await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/transactions/{b}/end", e.base))
+        .bearer_auth(e.admin.token())
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], "order.retry", "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| h.contains("repeat the end")), "{v}");
+    assert_eq!(state(&e.admin, b).await["state"], "open");
+    h.batch_execute("COMMIT").await.unwrap();
+    e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
+    assert_eq!(state(&e.admin, b).await["state"], "committed");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("pending"));
+}

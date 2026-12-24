@@ -71,6 +71,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
   ends rights makes every write of an invited agent that fires it fail: keep such work out of
   hooks on types agents write.
+- **Fix: expected versions of module code inside a transaction were never checked.** An `order`
+  of module code with `expectVersions` that ran inside the caller's transaction (an operation
+  called with `?transaction=<id>`) put them only on that one order, which does not check them
+  inside a transaction; the end never saw them either. They now join the transaction's expected
+  versions and are checked at its end against the valid versions, like those of `begin`, of an
+  order of the transaction and of `end`: an object another order changed meanwhile refuses the end
+  with 409 `version.changed` and aborts the transaction. The first expected version per object
+  counts. An `order` naming another transaction brings only its own expected versions to it. In
+  module code running inside the end (transaction hooks) they are checked right away.
+- **Fix: two transactions ending at the same time no longer both pass their checks.** The end
+  locked only the transaction's own row before its checks and hooks, so two ends (or an end and
+  an order) could each check a state the other was changing: transaction A linked to an object
+  whose type that link needs while transaction B detached that type, both ended at once, both
+  passed, and the link pointed at an object without the required type. The end now locks, before
+  its checks and hooks and in id order until it commits, for update the objects the transaction
+  wrote; shared both ends of the links it creates or removes, the objects it only links to or
+  holds, and the objects of its expected versions. Orders and other ends on those objects wait
+  for it; the later one checks the state the earlier one left and is refused
+  (`integrity.violated`) where it no longer fits. An end that runs into a lock (its locks not free
+  within the lock wait, two ends waiting for each other, an object committed meanwhile) answers
+  409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
+  `order.retry` at an end aborted the transaction; it still does when module code made a side
+  request during the end.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every
