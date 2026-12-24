@@ -36,6 +36,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
+| wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
