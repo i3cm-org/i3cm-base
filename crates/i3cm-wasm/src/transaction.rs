@@ -46,26 +46,10 @@ pub(crate) type Changes = BTreeMap<Uuid, Changed>;
 /// declaration).
 pub(crate) fn hooks<'a>(model: &'a Model, inactive: &BTreeSet<String>) -> Vec<(&'a str, &'a HookDef)> {
     let mods: Vec<&i3cm_core::catalog::Module> = model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).collect();
-    // the depth of a module in its requirements: base modules first
-    let depth = |name: &str| -> usize {
-        let mut d = 0;
-        let mut level: Vec<&str> = vec![name];
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        while !level.is_empty() && d < 64 {
-            let next: Vec<&str> = level
-                .iter()
-                .filter_map(|n| model.catalog.modules.iter().find(|m| m.name == *n))
-                .flat_map(|m| m.requires.iter().map(String::as_str))
-                .filter(|r| seen.insert(r))
-                .collect();
-            if next.is_empty() {
-                break;
-            }
-            d += 1;
-            level = next;
-        }
-        d
-    };
+    let req: BTreeMap<&str, Vec<&str>> =
+        model.catalog.modules.iter().map(|m| (m.name.as_str(), m.requires.iter().map(String::as_str).collect())).collect();
+    let depth = module_depths(&req);
+    let depth = |name: &str| depth.get(name).copied().unwrap_or(0);
     let mut out: Vec<(usize, &str, usize, &HookDef)> = vec![];
     for m in mods {
         for (i, h) in m.hooks.iter().enumerate().filter(|(_, h)| h.phase == TRANSACTION_PHASE) {
@@ -74,6 +58,38 @@ pub(crate) fn hooks<'a>(model: &'a Model, inactive: &BTreeSet<String>) -> Vec<(&
     }
     out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)).then(a.3.type_name.cmp(&b.3.type_name)).then(a.2.cmp(&b.2)));
     out.into_iter().map(|(_, m, _, h)| (m, h)).collect()
+}
+
+/// The depth of each module in its requirements: the longest chain of `requires` below it (0
+/// for a module that requires nothing known). A cycle counts its modules once.
+pub(crate) fn module_depths<'a>(req: &BTreeMap<&'a str, Vec<&'a str>>) -> BTreeMap<&'a str, usize> {
+    fn visit<'a>(
+        m: &'a str,
+        req: &BTreeMap<&'a str, Vec<&'a str>>,
+        on_path: &mut BTreeSet<&'a str>,
+        memo: &mut BTreeMap<&'a str, usize>,
+    ) -> usize {
+        if let Some(d) = memo.get(m) {
+            return *d;
+        }
+        if !on_path.insert(m) {
+            return 0;
+        }
+        let mut d = 0;
+        for r in req.get(m).into_iter().flatten() {
+            if req.contains_key(r) {
+                d = d.max(visit(r, req, on_path, memo) + 1);
+            }
+        }
+        on_path.remove(m);
+        memo.insert(m, d);
+        d
+    }
+    let mut memo = BTreeMap::new();
+    for m in req.keys() {
+        visit(m, req, &mut BTreeSet::new(), &mut memo);
+    }
+    memo
 }
 
 /// What an order has to record for transaction hooks: nothing, the objects, or the objects and
@@ -144,7 +160,13 @@ async fn wholes(shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<Vec<Uuid>> 
     }
     let g = shared.session.lock().await;
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
-    shared.store.wholes_deep(s.client(), ctx.tenant, ids).await
+    // per object: the holder of a link to its whole names the whole even when the whole is one
+    // of `ids` itself (both ends of a part link are data)
+    let mut out = BTreeSet::new();
+    for id in ids {
+        out.extend(shared.store.wholes_deep(s.client(), ctx.tenant, &[*id]).await?);
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// The object an operation names, resolved (objects created earlier in the order count).
@@ -263,6 +285,7 @@ async fn carrier_ctx(rt: &Inner, shared: &Shared, ctx: &Ctx, module: &str) -> IR
     let carrier = rt.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.carriers.first()).ok_or_else(|| {
         BaseError::invalid("module.no_carrier", "a transaction hook runs as a carrier of its module, and the module has none")
             .with("module", module)
+            .hint("declare a carrier in the module (`carriers`): a transaction hook reads with its rights")
     })?;
     let g = shared.session.lock().await;
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -336,4 +359,26 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::module_depths;
+    use std::collections::BTreeMap;
+
+    /// R requires A, A requires B, B requires C; M requires all four directly: the longest chain
+    /// decides, so M runs last, after R, although it names C directly.
+    #[test]
+    fn modules_run_after_everything_they_require() {
+        let req: BTreeMap<&str, Vec<&str>> =
+            [("R", vec!["A"]), ("A", vec!["B"]), ("B", vec!["C"]), ("C", vec![]), ("M", vec!["R", "A", "B", "C"])].into_iter().collect();
+        let d = module_depths(&req);
+        let mut order: Vec<&str> = req.keys().copied().collect();
+        order.sort_by(|a, b| d[a].cmp(&d[b]).then(a.cmp(b)));
+        assert_eq!(order, vec!["C", "B", "A", "R", "M"]);
+        // a cycle ends without looping; unknown modules count nothing
+        let req: BTreeMap<&str, Vec<&str>> = [("X", vec!["Y", "base"]), ("Y", vec!["X"])].into_iter().collect();
+        let d = module_depths(&req);
+        assert!(d["X"] <= 2 && d["Y"] <= 2, "{d:?}");
+    }
 }

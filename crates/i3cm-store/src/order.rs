@@ -961,39 +961,57 @@ impl Exec<'_> {
         self.lock_as(ids, false).await
     }
 
-    async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
-        let versioned = self.lock_now(ids, bump).await?;
-        // a part versions its wholes, over all levels, once per order each
-        if !versioned.is_empty() {
-            // boxed: the future of `lock` is part of every operation's (debug builds run tight
-            // on stack)
-            Box::pin(self.version_wholes(&versioned)).await?;
-        }
-        Ok(())
+    /// Like `lock`, without versioning the wholes above them: freezing is no change of a whole.
+    pub(crate) async fn lock_freezing(&mut self, ids: &[Uuid]) -> Result<()> {
+        Box::pin(self.lock_now(ids, true, &BTreeSet::new(), None)).await.map(|_| ())
     }
 
-    /// A change of a part is a change of its whole: the live wholes of `ids` (not frozen), over
-    /// all levels, are locked and get a new version, each at most once per order. The wholes
-    /// are locked after the parts (a whole in an order that writes it first and a part later
-    /// may meet a part's order the other way round: one of them repeats, `order.retry`).
-    async fn version_wholes(&mut self, ids: &[Uuid]) -> Result<()> {
-        let tenant = self.tenant();
-        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
-        let mut level: Vec<Uuid> = ids.to_vec();
-        while !level.is_empty() && seen.len() < 10_000 {
-            let up: Vec<Uuid> = self.store.wholes_of(self.tx, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
-            let fresh: Vec<Uuid> = up.iter().copied().filter(|w| !self.bumped.contains(w) && !self.new_objects.contains(w)).collect();
-            if !fresh.is_empty() {
-                Box::pin(self.lock_now(&fresh, true)).await?;
-            }
-            level = up;
+    async fn lock_as(&mut self, ids: &[Uuid], bump: bool) -> Result<()> {
+        // a part versions its wholes, over all levels, once per order each: the wholes of what
+        // gets a new version now are found first and locked in the same sorted batch (no order
+        // locks a part and then waits for a whole that another order holds while it waits for
+        // the part)
+        let fresh: Vec<Uuid> = if bump && self.m.catalog.references.iter().any(|r| r.part_of) {
+            ids.iter().copied().filter(|i| !self.bumped.contains(i) && !self.new_objects.contains(i)).collect()
+        } else {
+            vec![]
+        };
+        if fresh.is_empty() {
+            // boxed: the future of `lock` is part of every operation's (debug builds run tight
+            // on stack)
+            return Box::pin(self.lock_now(ids, bump, &BTreeSet::new(), None)).await.map(|_| ());
         }
-        Ok(())
+        let mut done: BTreeSet<Uuid> = BTreeSet::new();
+        let mut parts: Vec<Uuid> = ids.to_vec();
+        loop {
+            let wholes = self.wholes_above(&fresh).await?;
+            let todo: BTreeSet<Uuid> =
+                wholes.difference(&done).copied().filter(|w| !self.bumped.contains(w) && !self.new_objects.contains(w)).collect();
+            if todo.is_empty() && parts.is_empty() {
+                return Ok(());
+            }
+            let mut all = parts.clone();
+            all.extend(todo.iter().copied());
+            let only: BTreeSet<Uuid> = todo.iter().copied().filter(|w| !ids.contains(w)).collect();
+            Box::pin(self.lock_now(&all, true, &only, fresh.first().copied())).await?;
+            done.extend(todo);
+            // the parts are locked; a whole linked meanwhile is locked in the next round
+            parts.clear();
+        }
+    }
+
+    /// The live, not frozen wholes of `ids` over all levels (`partOf.too_many_wholes` beyond
+    /// 10 000).
+    async fn wholes_above(&self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>> {
+        Ok(self.store.wholes_deep(self.tx, self.tenant(), ids).await?.into_iter().collect())
     }
 
     /// Lock `ids` (see `lock`); with `bump` they get a new version. Answers the objects that got
-    /// their new version in this call.
-    async fn lock_now(&mut self, ids: &[Uuid], bump: bool) -> Result<Vec<Uuid>> {
+    /// their new version in this call. `wholes`: objects locked only because a part of them
+    /// changes (`part` names one such part): a newer version of theirs never makes the order
+    /// repeat (they take this order's version), and the park rights are not checked on them; a
+    /// lock of someone else on one still refuses the order.
+    async fn lock_now(&mut self, ids: &[Uuid], bump: bool, wholes: &BTreeSet<Uuid>, part: Option<Uuid>) -> Result<Vec<Uuid>> {
         let mut versioned = vec![];
         // locked earlier without a new version: the version follows now
         if bump {
@@ -1043,7 +1061,7 @@ impl Exec<'_> {
         let mut changed = vec![];
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
-            if version > self.txn {
+            if version > self.txn && !wholes.contains(&id) {
                 return Err(BaseError::conflict("order.retry", "a later order changed this object first")
                     .with("id", id.to_string())
                     .hint("repeat the order (with the same Idempotency-Key)"));
@@ -1072,7 +1090,8 @@ impl Exec<'_> {
                 .with("objects", Value::Array(objects)));
         }
         if !self.ctx.subject.kernel() {
-            let parks = self.parks_of_objects(&want).await?;
+            let own: Vec<Uuid> = want.iter().copied().filter(|i| !wholes.contains(i)).collect();
+            let parks = self.parks_of_objects(&own).await?;
             self.check_park_write(&parks).await?;
         }
         if let Some(r) = self
@@ -1086,6 +1105,19 @@ impl Exec<'_> {
             .map_err(db)?
         {
             let (oid, holder, until, mode): (Uuid, Uuid, String, String) = (r.get(1), r.get(2), r.get(3), r.get(4));
+            // a whole of a changed part: named, with its lock, only to who may read it
+            if wholes.contains(&oid) {
+                let mut e = BaseError::conflict("lock.held", "a whole of this part is locked by someone else");
+                if let Some(p) = part
+                    && self.store.readable_on(self.tx, self.ctx, p).await?
+                {
+                    e = e.with("part", p.to_string());
+                }
+                if self.store.readable_on(self.tx, self.ctx, oid).await? {
+                    e = e.with("id", oid.to_string()).with("holder", holder.to_string()).with("expires", until).with("mode", mode);
+                }
+                return Err(e.hint("writing a part changes its whole: wait until the lock on the whole expires or is released, or ask its holder"));
+            }
             // only a caller who may read the object learns who holds it
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
                 return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
@@ -1177,6 +1209,11 @@ impl Exec<'_> {
     /// Lock objects with their parts (and, if asked, everything their references end at), until
     /// nothing new turns up: an order that committed while this one waited may have added parts.
     async fn lock_parts(&mut self, ids: &[Uuid], neighbours: bool) -> Result<()> {
+        self.lock_parts_as(ids, neighbours, false).await
+    }
+
+    /// `lock_parts`; `freezing`: without versioning the wholes above (freezing changes none).
+    async fn lock_parts_as(&mut self, ids: &[Uuid], neighbours: bool, freezing: bool) -> Result<()> {
         loop {
             let mut all = vec![];
             for id in ids {
@@ -1195,7 +1232,11 @@ impl Exec<'_> {
                 self.hold(&lookups, true).await?;
                 return Ok(());
             }
-            self.lock(&all).await?;
+            if freezing {
+                self.lock_freezing(&all).await?;
+            } else {
+                self.lock(&all).await?;
+            }
         }
     }
 
@@ -1664,7 +1705,7 @@ impl Exec<'_> {
                 }
             }
         }
-        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
+        self.lock_freezing(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
         for (x, explicit) in all {
             if self.is_frozen(x).await? {
                 continue;
@@ -2885,7 +2926,7 @@ impl Exec<'_> {
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(not_found(id));
                 }
-                self.lock_parts(&[id], false).await?;
+                self.lock_parts_as(&[id], false, true).await?;
                 let (_, path) = self.live(id).await?;
                 // freeze on all types, or on each type the object carries (explicit ones); the
                 // right on the whole covers its parts; a block on a part stops it

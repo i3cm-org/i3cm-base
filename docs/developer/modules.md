@@ -766,14 +766,22 @@ export const filters: Record<string, FilterDef> = {
   `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted"}], "page", "pages"}`.
   `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
   `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
-  and `detached`), `link`, `unlink` (a link at one of its
+  and `detached`, sets without an order), `link`, `unlink` (a link at one of its
   ends made or ended), `content`, `text`, `freeze` (frozen by the order, also an `@autoFreeze`
-  type created) and `part`: a part of the object (`@partOf`, at any level below it) was created,
-  changed, deleted or moved to another whole. `on` narrows the hook to some kinds, one or a list
+  type created; only the object frozen is listed, not the parts frozen with it, and freezing
+  is no change of a whole above it) and `part`: a part of the object (`@partOf`, at any level
+  below it) was created, changed, deleted, linked to it or moved to another whole (the old and
+  the new whole get `part`). An object created and deleted in the same order is listed with
+  `["create", "delete"]` and `"deleted": true`. What is deleted along with an object (its parts,
+  see [Deleting](api.md#references-rights-and-deletion)) runs no hooks of its own: `delete` stands
+  only at the object the order deletes, and its wholes get `part`. `on` narrows the hook to some kinds, one or a list
   (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
   objects fit together: it reads the end state of the whole order, including what the order
   freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
-  reads as the module's first carrier, not as the caller, so it sees what the carrier may read;
+  reads as the module's first carrier, not as the caller, with the carrier's rights. The list
+  `changed` itself is not filtered by rights: it names every changed object of the type, also one
+  the carrier cannot read (`get` then fails); a message of the hook should name only what the
+  caller may read;
   a module with a transaction hook declares a carrier (`hook.no_carrier` when the catalog is loaded,
   `typecat.transaction_hook_carrier` in typecat). An object deleted in the order has `"deleted":
   true` and cannot be read any more. The hooks run after the filter hooks, the placement rules and
@@ -785,7 +793,8 @@ export const filters: Record<string, FilterDef> = {
 * A change of a part is a change of its whole, over all levels: creating, changing, deleting a
   part or moving it to another whole gives every whole above it a new `_version` (once per order,
   however many of its parts the order changes) and reaches the wholes' transaction hooks as
-  `part`. Phases `before`, `after` and `commit` of the whole do not run for it.
+  `part`. Phases `before`, `after` and `commit` of the whole do not run for it. Freezing is no
+  change of a whole: freezing a part (or a whole with its parts) versions nothing above it.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook

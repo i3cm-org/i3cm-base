@@ -8170,6 +8170,14 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         let name = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Doc").map(|p| p["attributes"]["name"].clone());
         assert_eq!(name, Some(json!("part")), "the refused order left the part as it was: {o}");
 
+        // linking a document as a part: the whole itself gets `part` (and `link`)
+        let (code, v) = order(json!([{"op": "create", "ref": "d3", "types": {"example:Doc": {"name": "txreport linked"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let d3 = v["created"]["d3"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "link", "reference": "example:Doc.note", "from": d3, "to": w}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["link", "part"], "deleted": false}]), "{v}");
+
         // the kinds of change of one object, each once; a refusal names them
         let (code, v) = order(json!([
             {"op": "create", "ref": "n", "types": {"example:Note": {"title": "new"}}},

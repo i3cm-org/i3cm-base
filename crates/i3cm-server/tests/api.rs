@@ -6633,7 +6633,9 @@ async fn a_change_of_a_part_versions_every_whole_above_it() {
     assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn), "both wholes got the order's version");
     assert!(ver(inner).await > vi && ver(outer).await > vo);
     assert_eq!(ver(other).await, vx, "an unrelated scan keeps its version");
-    assert_eq!(env.admin.versions(outer).await.unwrap().len(), history + 1, "one version per order");
+    let versions = env.admin.versions(outer).await.unwrap();
+    assert_eq!(versions.len(), history + 1, "one version per order");
+    assert_eq!(versions.last().unwrap().kinds, vec!["part".to_string()], "a version made by a part names it");
 
     // moving a part to another whole: the old and the new whole and everything above them
     let mut o = Order::new();
@@ -6662,4 +6664,36 @@ async fn a_change_of_a_part_versions_every_whole_above_it() {
     let r = env.admin.order(&o).await.unwrap();
     assert_eq!((ver(inner).await, ver(outer).await), (r.txn, r.txn));
     assert!(ver(p).await < r.txn, "parts keep their versions when their whole changes");
+}
+
+/// Two orders change two parts of one whole: the later-numbered order waits for the whole, finds
+/// it versioned by the other and goes on (a whole versioned only through a part never makes an
+/// order repeat); the whole takes its version.
+#[tokio::test]
+async fn parts_of_one_whole_change_in_overlapping_orders() {
+    use i3cm_store::order::Op;
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("w", None, json!({"t:Scan": {"label": "whole"}}));
+    o.create("p1", None, json!({"t:Page": {"n": 1}}));
+    o.create("p2", None, json!({"t:Page": {"n": 2}}));
+    o.link("t:Page.scan", "p1", "w");
+    o.link("t:Page.scan", "p2", "w");
+    let r = env.admin.order(&o).await.unwrap();
+    let (w, p1, p2) = (r.created["w"], r.created["p1"], r.created["p2"]);
+    let mut ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    // order b starts first and writes something, so it keeps its older number
+    let mut b = env.store.begin(&ctx, &Default::default()).await.unwrap();
+    let op: Op = serde_json::from_value(json!({"op": "create", "ref": "x", "types": {"t:Page": {"n": 9}}})).unwrap();
+    b.apply(&env.store, &mut ctx, &op).await.unwrap();
+    // order a changes the other part and commits: the whole now has a newer version than b's number
+    let mut o = Order::new();
+    o.update(p1, json!({"t:Page": {"n": 10}}));
+    let a = env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(w, None).await.unwrap().version, a.txn);
+    let op: Op = serde_json::from_value(json!({"op": "update", "id": p2.to_string(), "types": {"t:Page": {"n": 20}}})).unwrap();
+    b.apply(&env.store, &mut ctx, &op).await.expect("a whole versioned through a part does not make the order repeat");
+    let rb = b.finish(&env.store, &mut ctx, true).await.unwrap();
+    assert_eq!(env.admin.get_object(w, None).await.unwrap().version, rb.txn, "the whole takes the order's version");
+    assert_eq!(env.admin.get_object(p2, None).await.unwrap().attr("n"), Some(&json!(20)));
 }

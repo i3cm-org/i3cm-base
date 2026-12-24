@@ -1364,12 +1364,22 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
 /// of another module attached to an object that carries its own type, and may refuse it.
 type TypingEvent = (&'static str, Vec<String>, Uuid, String);
 
-async fn typing_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<TypingEvent>> {
+async fn typing_event(model: &Model, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<TypingEvent>> {
     let (on, id, t) = match op {
         Op::Attach { id, type_name, .. } => ("attach", id, type_name),
         Op::Detach { id, type_name } => ("detach", id, type_name),
         _ => return Ok(None),
     };
+    // nothing to read while no active module hooks attach or detach (object hooks)
+    let hooked = model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !ctx.inactive.contains(&m.name))
+        .any(|m| m.hooks.iter().any(|h| h.on == on && h.phase != i3cm_core::catalog::TRANSACTION_PHASE));
+    if !hooked {
+        return Ok(None);
+    }
     let g = shared.session.lock().await;
     let Some(s) = g.as_ref() else { return Ok(None) };
     let Some(uid) = s.resolve_id(id) else { return Ok(None) };
@@ -1752,7 +1762,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
-    let typed = Box::pin(typing_event(shared, ctx, op)).await?;
+    let typed = Box::pin(typing_event(&rt.model, shared, ctx, op)).await?;
     if let Some((on, types, id, t)) = &typed {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, None) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
