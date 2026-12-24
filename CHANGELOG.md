@@ -101,6 +101,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   role list and clear the failures of its processing type (types.md).
 - The example module has a processing type `example:Review` and a profile `example:failures` that
   names the generated failure type `example:ReviewFailure` at the room `root`.
+- **`i3cm studio load` uploads the contents** of new and changed files (`/upload/{tenant}`) and
+  attaches them with pickup tickets in its one order, instead of sending them inside the order. The
+  limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. `load` and `save`
+  send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
+  outcome is not known (no answer, a gateway or internal error) or the server asks for it
+  (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times.
 
 ### Upgrade notes
 
@@ -116,6 +122,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   upgrade, instances of the earlier version can still create such rows until they are restarted;
   the next start of an instance of this version reopens them. The operator has nothing to do; an
   administrator retries or discards the reopened failures as usual.
+- **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
+  on; check a proxy of your own.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a
   personal room keep them; the server does not repair them. The operator lists them with this
   query (tenant and object; a module or the tenant administrator then detaches the settings type
