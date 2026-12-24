@@ -965,7 +965,9 @@ impl Exec<'_> {
         let versioned = self.lock_now(ids, bump).await?;
         // a part versions its wholes, over all levels, once per order each
         if !versioned.is_empty() {
-            self.version_wholes(&versioned).await?;
+            // boxed: the future of `lock` is part of every operation's (debug builds run tight
+            // on stack)
+            Box::pin(self.version_wholes(&versioned)).await?;
         }
         Ok(())
     }
@@ -982,7 +984,7 @@ impl Exec<'_> {
             let up: Vec<Uuid> = self.store.wholes_of(self.tx, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
             let fresh: Vec<Uuid> = up.iter().copied().filter(|w| !self.bumped.contains(w) && !self.new_objects.contains(w)).collect();
             if !fresh.is_empty() {
-                self.lock_now(&fresh, true).await?;
+                Box::pin(self.lock_now(&fresh, true)).await?;
             }
             level = up;
         }

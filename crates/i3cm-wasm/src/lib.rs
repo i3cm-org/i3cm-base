@@ -1752,7 +1752,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
-    let typed = typing_event(shared, ctx, op).await?;
+    let typed = Box::pin(typing_event(shared, ctx, op)).await?;
     if let Some((on, types, id, t)) = &typed {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, None) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
@@ -1774,7 +1774,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     }
     note_before(rt, shared, ctx, op).await?;
     // for transaction hooks: the types and wholes before the operation
-    let pre = transaction::before(rt, shared, ctx, op, &links).await?;
+    let pre = Box::pin(transaction::before(rt, shared, ctx, op, &links)).await?;
     // showing an object again: which objects were hidden before (for the events afterwards)
     let was_hidden = match op {
         Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
@@ -1795,7 +1795,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && created.is_some() && rt.model.auto_freezes(types.iter())),
         None => false,
     };
-    transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes).await?;
+    Box::pin(transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes)).await?;
     if !was_hidden.is_empty() {
         shown_again(rt, shared, ctx, &was_hidden).await?;
     }
