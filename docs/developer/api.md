@@ -1694,8 +1694,10 @@ text. Read at an earlier version (`?at=`), an object lists its derived texts as 
 `POST /v1/locks {"objects": [...], "mode": "delete"}` keeps others from deleting the objects and
 their parts. Whoever reads an object may take one; several holders may hold one at once, beside
 read and write locks of others, and an object under a delete lock still counts as free for locks
-by filter. A `delete` of the object, or of a whole it is a part of, by someone else is refused with
-409 `lock.held` (`params.holders`); the holder's own delete releases the holder's delete lock.
+by filter. A `delete` of the object, or of a whole it is a part of, or of an object it ends with
+(a group, membership or assignment that ends with a room, group or account, and what lies in the
+personal room of a deleted account), by someone else is refused with 409 `lock.held`
+(`params.holders`); the holder's own delete releases the holder's delete lock.
 An open transaction holds what it only links to with a delete lock of its own (see
 [transactions](transactions.md#locks)); that one also stops its owner outside the transaction and
 detaching a type a pending link needs, and it ends only with the transaction.

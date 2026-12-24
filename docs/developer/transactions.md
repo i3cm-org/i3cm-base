@@ -124,9 +124,14 @@ nobody else (the owner outside the transaction included) deletes it, or a whole 
 (`lock.held` with `reference` and `type`); a purge waits as for every object of an open
 transaction (`purge.in_transaction`). A person who may only read a shared object (a color scheme
 picked in their settings) thus blocks nobody's writes to it. Once the transaction writes the
-object as well, the lock becomes a write lock. The end checks the targets of the transaction's
-links once more: one that is gone or lacks the type its reference needs refuses the end
-(`integrity.violated` with `reference.target_deleted` or `reference.type_lost`).
+object as well, the lock becomes a write lock. The other way round, an object an open
+transaction deletes is not linked to by anyone else until it ends (`lock.held`). The end checks
+the targets of the transaction's links once more: one that is gone or lacks the type its reference
+needs refuses the end (`integrity.violated` with `reference.target_deleted` or
+`reference.type_lost`), and so does a valid link that points at an object the transaction
+deletes. An object the transaction only holds, without a link, is protected by its delete lock
+alone; the end does not check it again. `GET /v1/locks` names the transaction's lock once, with
+the strongest mode it holds on any object.
 
 | Object | Lock of the transaction |
 |---|---|

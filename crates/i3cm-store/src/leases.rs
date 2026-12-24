@@ -456,7 +456,7 @@ impl Store {
         let c = self.client().await?;
         let rows = c
             .query(
-                &format!("SELECT id, mode, array_agg(object_id ORDER BY object_id), min({UTC}), scope FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, mode, scope ORDER BY min(expires_at), id"),
+                &format!("SELECT id, CASE WHEN bool_or(mode = 'write') THEN 'write' WHEN bool_or(mode = 'read') THEN 'read' ELSE min(mode) END, array_agg(object_id ORDER BY object_id), min({UTC}), scope FROM lease WHERE tenant_id=$1 AND holder=$2 AND expires_at > now() GROUP BY id, scope ORDER BY min(expires_at), id"),
                 &[&ctx.tenant, &ctx.me()],
             )
             .await
