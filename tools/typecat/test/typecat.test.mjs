@@ -994,6 +994,10 @@ test("settings, configuration, color start and profile assign", () => {
   fails(head(), "settings.multiple", types + `@ns("x") export class More extends Settings { more?: string; }\n`);
   fails(head(), "settings.multiple", types + `@ns("x") export class Other extends PersonSettings { other?: string; }\n`);
   fails(head(), "config.multiple", types + `@ns("x") export class Config2 extends ModuleConfig { other?: string; }\n`);
+  // settings are neither brought by nor imprinted on another type
+  const imp = `import { ns, brings, imprintsOn } from "../../lib";\nimport { PersonSettings } from "../../base";\n`;
+  fails(head(), "type.settings_implied", imp + `@ns("x") export class Settings extends PersonSettings { notify?: boolean; }\n@ns("x") @brings(Settings) export class Doc { t?: string; }\n`);
+  fails(head(), "type.settings_implied", imp + `@ns("x") export class Doc { t?: string; }\n@ns("x") @imprintsOn(Doc) export class Settings extends PersonSettings { notify?: boolean; }\n`);
 });
 
 test("placement rules and assurances: data ends on rooms, one step, a fallback", async () => {
