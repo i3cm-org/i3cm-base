@@ -44,7 +44,7 @@ const DEFAULT_TIMER = { set: (f, ms) => setTimeout(f, ms), clear: (h) => clearTi
 /**
  * Search as you type. `input(text)` on every change: after `delay` ms without a further change the
  * controller calls `fetch(text, signal)` with the trimmed text, if it is `queryable` (`min`); a
- * shorter text cancels what is running and reports `onclear()`. A new request aborts the previous
+ * shorter text (also a first character) cancels what is running and reports `onclear()` each time. A new request aborts the previous
  * one (AbortController) and an answer that arrives after a newer request started is dropped
  * (sequence number), also from a `fetch` that ignores the signal. The same text as the request
  * running or answered last is not asked again (`run` asks it all the same). Callbacks: `onstart(text)`, `onresult(result, text)`,
@@ -60,9 +60,8 @@ export function searchAsYouType({ fetch, onstart, onresult, onerror, onclear, mi
       if (pending != null) { timer.clear(pending); pending = null; }
       const q = String(text ?? "").trim();
       if (!queryable(q, c.min)) {
-        const had = last != null || ctl != null;
         c.cancel();
-        if (had || !q) onclear?.();
+        onclear?.();
         return;
       }
       if (q === last) return;
@@ -76,19 +75,20 @@ export function searchAsYouType({ fetch, onstart, onresult, onerror, onclear, mi
       const mine = ++seq;
       const own = ctl = typeof AbortController === "function" ? new AbortController() : null;
       last = q;
-      onstart?.(q);
+      // an exception of a callback is reported, never left as an unhandled rejection
+      const report = (e) => (globalThis.reportError ?? console.error)(e);
+      try { onstart?.(q); } catch (e) { report(e); }
       return Promise.resolve()
         .then(() => fetch(q, own?.signal))
         .then((result) => ({ ok: true, result }), (error) => ({ ok: false, error }))
         .then(({ ok, result, error }) => {
           if (mine !== seq) return;
           ctl = null;
-          // an exception of a callback is reported, never left as an unhandled rejection
           try {
             if (ok) { onresult?.(result, q); return; }
             last = null;
             if (error?.name !== "AbortError") onerror?.(error, q);
-          } catch (e) { globalThis.reportError?.(e); }
+          } catch (e) { report(e); }
         });
     },
     /** Stop: no request waits or runs any more, a late answer is dropped. */

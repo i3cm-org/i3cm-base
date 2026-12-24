@@ -47,7 +47,12 @@ export class BaseSearchSlot extends HTMLElement {
   set delay(ms) { this.#ctl.delay = Math.max(0, Number(ms) || 0); }
   connectedCallback() { if (!this.input) this.render(); }
   disconnectedCallback() { this.#ctl.cancel(); }
-  attributeChangedCallback() { if (this.input) this.render(); }
+  /** A new label or placeholder changes the field in place (the focus stays). */
+  attributeChangedCallback() {
+    if (!this.input) return;
+    this.input.setAttribute("placeholder", this.#t(this.getAttribute?.("placeholder") || "Search…"));
+    this.label.replaceChildren(this.#t(this.getAttribute?.("label") || "Search"));
+  }
   render() {
     const T = this.#t, value = this.input?.value ?? "";
     const id = this.input?.id ?? `search-slot-${++slots}`;
@@ -61,14 +66,14 @@ export class BaseSearchSlot extends HTMLElement {
     this.input.value = value;
     // the live region stays for the element's life, so that a screen reader announces its changes
     this.count ??= el("p", { class: "ss-count", role: "status", "aria-live": "polite" });
-    this.replaceChildren(el("label", { for: id, class: "sr-only" }, T(this.getAttribute?.("label") || "Search")), this.input, this.count);
+    this.label = el("label", { for: id, class: "sr-only" }, T(this.getAttribute?.("label") || "Search"));
+    this.replaceChildren(this.label, this.input, this.count);
   }
   get value() { return this.input?.value ?? ""; }
   /** Set the text (from an attribute of the module, say) and search it at once. */
   set value(v) {
     if (!this.input) this.render();
     this.input.value = v ?? "";
-    this.#ctl.cancel();
     if (queryable(this.input.value, this.#ctl.min)) this.#ctl.run(this.input.value);
     else this.#ctl.input(this.input.value);
   }
@@ -83,8 +88,9 @@ export class BaseSearchSlot extends HTMLElement {
       return;
     }
     if (ev.key !== "Escape") return;
-    ev.preventDefault?.();
+    // only the first Escape is the slot's: the second one is left to a surrounding dialog
     if (escapeAction(this.input.value) === "clear") {
+      ev.preventDefault?.();
       ev.stopPropagation?.();
       this.input.value = "";
       this.#ctl.input("");

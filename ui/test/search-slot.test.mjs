@@ -116,18 +116,18 @@ test("a text too short or empty cancels and clears; cancel drops what is running
   let cleared = 0, started = [];
   const c = searchAsYouType({ timer, fetch, onstart: (t) => started.push(t), onresult: (r) => got.push(r), onclear: () => cleared++ });
   c.input("a");
-  assert.equal(cleared, 0, "a first character clears nothing");
+  assert.equal(cleared, 1, "a text too short always shows everything");
   assert.deepEqual(timer.waiting, []);
   c.input("ab"); timer.run();
   await settle();
   c.input("a");
-  assert.equal(cleared, 1);
+  assert.equal(cleared, 2);
   assert.equal(held.get("ab").signal.aborted, true);
   held.get("ab").answer("late");
   await settle();
   assert.deepEqual(got, [], "the answer of a cleared text is dropped");
   c.input("");
-  assert.equal(cleared, 2, "an empty slot always shows everything again");
+  assert.equal(cleared, 3, "an empty slot always shows everything again");
   c.input("xy");
   c.cancel();
   timer.run();
@@ -165,7 +165,7 @@ test("a callback that throws is reported, the promise does not reject", async ()
 
 // ---- <base-search-slot> ----
 installDom();
-await import("../components/search-slot.js");
+const { BaseSearchSlot } = await import("../components/search-slot.js");
 const slot = (search) => {
   const s = document.connect(document.createElement("base-search-slot"));
   Object.assign(s, { t: (x) => x, delay: 0 });
@@ -203,7 +203,7 @@ test("the slot asks its search while typing and says how many hits there are", a
   type(s, "zu");
   await wait();
   assert.deepEqual(asked, [["zu", true]]);
-  assert.deepEqual(events, [["query", "zu"], ["results", { text: "zu", items: [1, 2, 3], more: true }]]);
+  assert.deepEqual(events, [["clear", null], ["query", "zu"], ["results", { text: "zu", items: [1, 2, 3], more: true }]]);
   assert.equal(s.count.textContent, "More than 3 hits");
   type(s, "zux");
   await wait();
@@ -259,11 +259,11 @@ test("the slot: Enter asks at once and submits no form; Escape clears without cl
   await settle();
   assert.deepEqual(asked, ["ab"], "keys of an input method are its own");
   assert.equal(s.value, "abc");
-  let stopped = 0;
-  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {}, stopPropagation: () => stopped++ });
-  assert.equal(stopped, 1, "the first Escape goes no further");
-  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {}, stopPropagation: () => stopped++ });
-  assert.equal(stopped, 1, "the second one may close the dialog");
+  let stopped = 0, prevented2 = 0;
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: () => prevented2++, stopPropagation: () => stopped++ });
+  assert.deepEqual([stopped, prevented2], [1, 1], "the first Escape goes no further");
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: () => prevented2++, stopPropagation: () => stopped++ });
+  assert.deepEqual([stopped, prevented2], [1, 1], "the second one is left to a dialog (its own close)");
 });
 
 test("the slot: an error event, report() for a holder that loads itself, min, removal aborts", async () => {
@@ -314,6 +314,25 @@ test("the slot: value= asks at once; the live line and the id stay across a new 
   s.attributeChangedCallback("placeholder");
   assert.equal(s.input.getAttribute("placeholder"), "Find a device…");
   assert.equal(s.count, line);
+});
+
+test("the slot: a value too short clears; label and placeholder change in place", async () => {
+  const s = slot(async () => ({ items: [1, 2] }));
+  const events = [];
+  s.addEventListener("clear", () => events.push("clear"));
+  s.value = "garden";
+  await settle();
+  assert.equal(s.count.textContent, "2 hits");
+  s.value = "g";
+  assert.deepEqual(events, ["clear"]);
+  assert.equal(s.count.textContent, "");
+  assert.deepEqual(BaseSearchSlot.observedAttributes, ["label", "placeholder"]);
+  const input = s.input, label = s.label;
+  s.setAttribute("label", "Search devices");
+  s.attributeChangedCallback("label");
+  assert.equal(s.input, input, "the same field, so the focus stays");
+  assert.equal(s.label, label);
+  assert.equal(label.textContent, "Search devices");
 });
 
 test("every text of the slot has a German entry in the frame", () => {

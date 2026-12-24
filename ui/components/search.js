@@ -46,12 +46,16 @@ export class BaseSearch extends HTMLElement {
   set t(fn) { this.#t = fn ?? T0; this.render(); }
   get t() { return this.#t; }
   /** The frame's api; without it the field makes no suggestions and is no combobox. */
-  set api(fn) { this.#api = typeof fn === "function" ? fn : null; this.combo(); }
+  set api(fn) {
+    this.#api = typeof fn === "function" ? fn : null;
+    if (!this.#api) { this.#suggest.cancel(); this.close(); }
+    this.combo();
+  }
   get api() { return this.#api; }
   /** Milliseconds after the last key press before the suggestions are asked. */
   get delay() { return this.#suggest.delay; }
   set delay(ms) { this.#suggest.delay = Math.max(0, Number(ms) || 0); }
-  get #inputId() { return this.#n === 1 ? "search-q" : `search-q-${this.#n}`; }
+  get #inputId() { return `search-q-${this.#n}`; }
   get #listId() { return `search-suggest-${this.#n}`; }
   connectedCallback() { if (!this.input) this.render(); }
   disconnectedCallback() { this.#suggest.cancel(); this.close(); }
@@ -125,7 +129,8 @@ export class BaseSearch extends HTMLElement {
    *  opens once the field has lost the focus. */
   show({ hits, n, more }, q) {
     const T = this.#t;
-    if (typeof document !== "undefined" && "activeElement" in document && document.activeElement !== this.input) { this.close(); return; }
+    // `:focus` also holds inside a shadow root, where document.activeElement is the host
+    if (this.input.matches && !this.input.matches(":focus")) { this.close(); return; }
     this.#hits = hits; this.#active = -1;
     this.list.replaceChildren(...hits.map((v, i) => el("li", {
       id: `${this.#listId}-${i}`, role: "option", class: "sb-option", "aria-selected": "false",

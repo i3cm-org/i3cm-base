@@ -2103,7 +2103,8 @@ Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
 `{text, items, more}`), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
 too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
 Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
-the slot. Keys of an input method that is still composing are left to it. The logic without the
+the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
+`clear` each time. Keys of an input method that is still composing are left to it. The logic without the
 DOM (when a text is asked, the debounce, the hit count, what Escape does) is in
 `ui/lib/search-slot.js`.
 

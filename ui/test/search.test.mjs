@@ -224,7 +224,8 @@ test("the field: a labelled search form, Enter searches, Escape clears", async (
   const form = f.querySelector("form");
   assert.equal(form.getAttribute("role"), "search");
   const label = f.querySelector("label");
-  assert.equal(label.getAttribute("for"), "search-q");
+  assert.match(f.input.getAttribute("id"), /^search-q-\d+$/);
+  assert.equal(label.getAttribute("for"), f.input.getAttribute("id"));
   assert.equal(label.textContent, "Objekte durchsuchen");
   const asked = [];
   f.addEventListener("query", (ev) => asked.push(ev.detail));
@@ -517,15 +518,15 @@ test("suggestions: leaving the field closes them and cancels the request; they s
   await settle();
   assert.equal(f.pop.hidden, true, "a late answer opens nothing");
   // an answer that arrives while the focus is elsewhere opens nothing either
-  const other = {};
-  globalThis.document.activeElement = other;
-  try {
+  let focused = false;
+  f.input.matches = (sel) => sel === ":focus" && focused;
+  {
     typeIn(f, "garden");
     await pause();
     held.get("garden").answer({ hits: [HIT], total: 1 });
     await settle();
     assert.equal(f.pop.hidden, true);
-    globalThis.document.activeElement = f.input;
+    focused = true;
     typeIn(f, "gard");
     await pause();
     held.get("gard").answer({ hits: [HIT], total: 1 });
@@ -535,7 +536,41 @@ test("suggestions: leaving the field closes them and cancels the request; they s
     assert.equal(f.pop.hidden, true);
     assert.equal(press(f, "ArrowDown"), true, "back in the field, the arrow keys show them again");
     assert.equal(f.pop.hidden, false);
-  } finally { delete globalThis.document.activeElement; }
+  }
+  // back in the field, a text too short forgets them: nothing stale to open
+  const asked = [];
+  f.addEventListener("query", (ev) => asked.push(ev.detail));
+  typeIn(f, "ga");
+  assert.equal(f.pop.hidden, true);
+  assert.equal(press(f, "ArrowDown"), false, "nothing to highlight");
+  assert.equal(f.input.getAttribute("aria-activedescendant"), null);
+  assert.equal(press(f, "Enter"), false);
+  f.form.dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.deepEqual(asked, ["ga"], "Enter searches");
+});
+
+test("suggestions: leaving the field during the delay asks nothing; removing the api stops them", async () => {
+  const api = fakeApi({ [SUGGEST]: { body: TWO } });
+  const f = field(api);
+  f.delay = 60000;
+  typeIn(f, "gar");
+  f.input.dispatchEvent({ type: "blur" });
+  await pause();
+  assert.equal(api.calls.length, 0, "the waiting request is dropped");
+  f.delay = 0;
+  typeIn(f, "garx"); typeIn(f, "gar");
+  await pause();
+  assert.equal(f.pop.hidden, false);
+  f.api = null;
+  assert.equal(f.pop.hidden, true, "closed first");
+  assert.equal(press(f, "ArrowDown"), false, "and forgotten");
+  for (const k of ["role", "aria-expanded", "aria-controls", "aria-autocomplete", "aria-activedescendant"]) assert.equal(f.input.getAttribute(k), null, k);
+  const { api: slow, held } = heldApi();
+  const g = field(slow);
+  typeIn(g, "gar");
+  await pause();
+  g.api = null;
+  assert.equal(held.get("gar").signal?.aborted, true, "the running request is cancelled");
 });
 
 test("suggestions: an error is quiet, many hits read as more than n, removing the field aborts", async () => {
