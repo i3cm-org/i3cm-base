@@ -1727,15 +1727,52 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Delete locks (`mode = delete`) on objects about to be deleted: one of someone else
-    /// refuses (`lock.held` with its `holders`); the caller's own end with the delete.
+    /// A link another open transaction creates to `id` (pending until it ends) that needs a type
+    /// the object would no longer have with `types`: the transaction holds the object for that
+    /// link, so detaching the type is refused (`lock.held`, mode `delete`) until it ends.
+    async fn check_pending_targets(&self, id: Uuid, types: &BTreeSet<String>) -> Result<()> {
+        let tenant = self.tenant();
+        for r in &self.m.catalog.references {
+            let need = &r.target.type_name;
+            if need == ANY || self.m.set_is_a(types, need) {
+                continue;
+            }
+            let sql = format!(
+                "SELECT x.owner, to_char(x.deadline AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {} r \
+                 JOIN tx x ON x.tenant_id=r.tenant_id AND x.id=r.pending_tx \
+                 WHERE r.tenant_id=$1 AND r.b_id=$2 AND r.pending_tx IS NOT NULL AND r.pending_tx IS DISTINCT FROM $3 \
+                 AND x.state IN ('open', 'ending') AND x.deadline > now() LIMIT 1",
+                ref_table(r)
+            );
+            if let Some(row) = self.tx.query_opt(&sql, &[&tenant, &id, &self.ctx.order.transaction]).await.map_err(db)? {
+                let (holder, until): (Uuid, String) = (row.get(0), row.get(1));
+                return Err(BaseError::conflict(
+                    "lock.held",
+                    "an open transaction links to the object with a reference that needs this type",
+                )
+                .with("id", id.to_string())
+                .with("holder", holder.to_string())
+                .with("expires", until)
+                .with("mode", "delete")
+                .with("reference", r.name.clone())
+                .with("type", need.clone())
+                .hint("wait until the transaction ends or is rolled back, or ask its holder"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete locks (`mode = delete`) on objects about to be deleted: one of someone else, or
+    /// one of another open transaction (it links to the object), refuses (`lock.held` with its
+    /// `holders`); the caller's own end with the delete.
     async fn check_delete_locks(&self, ids: &[Uuid]) -> Result<()> {
         let me = self.ctx.order.holder.unwrap_or(self.ctx.me());
         let holders: Vec<String> = self
             .tx
             .query(
-                "SELECT DISTINCT holder FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND expires_at > now() AND holder <> $3 ORDER BY holder",
-                &[&self.tenant(), &ids, &me],
+                "SELECT DISTINCT holder FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND expires_at > now() \
+                 AND (holder <> $3 OR id LIKE 'tx\\_%') AND id <> $4 ORDER BY holder",
+                &[&self.tenant(), &ids, &me, &self.ctx.order.tx_lease()],
             )
             .await
             .map_err(db)?
@@ -1746,11 +1783,11 @@ impl Exec<'_> {
             return Err(BaseError::conflict("lock.held", "the object or a part of it is under a delete lock of someone else")
                 .with("holders", holders)
                 .with("mode", "delete")
-                .hint("ask the holders to release their delete locks, or wait until they expire"));
+                .hint("ask the holders to release their delete locks, or wait until they expire; an open transaction that links to the object holds it until it ends"));
         }
         self.tx
             .execute(
-                "DELETE FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND holder=$3",
+                "DELETE FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND holder=$3 AND id NOT LIKE 'tx\\_%'",
                 &[&self.tenant(), &ids, &me],
             )
             .await
@@ -2814,6 +2851,7 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                self.check_pending_targets(id, &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
@@ -3840,6 +3878,41 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The targets of the links transaction `t` creates, at its end: each one still exists
+    /// (`reference.target_deleted`) and has the type its reference needs (`reference.type_lost`).
+    async fn check_pending_targets_at_end(&self, t: Uuid, violations: &mut Vec<Value>) -> Result<()> {
+        let tenant = self.tenant();
+        for r in &self.m.catalog.references {
+            let sql = format!(
+                "SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND pending_tx=$2 AND valid_to IS NULL ORDER BY b_id",
+                ref_table(r)
+            );
+            for row in self.tx.query(&sql, &[&tenant, &t]).await.map_err(db)? {
+                let b: Uuid = row.get(0);
+                match state_of(self.tx, tenant, b, None).await? {
+                    Some(st) if st.deleted.is_none() => {}
+                    _ => {
+                        violations
+                            .push(json!({"error_id": "reference.target_deleted", "object": b, "reference": r.name, "end": r.target.end}));
+                        continue;
+                    }
+                }
+                let need = &r.target.type_name;
+                // a type the transaction detached itself is reported with its detach
+                if need == ANY || self.detached.contains(&b) {
+                    continue;
+                }
+                let set: BTreeSet<String> = types_of(self.tx, tenant, b, None).await?.into_keys().collect();
+                if !self.m.set_is_a(&set, need) {
+                    violations.push(
+                        json!({"error_id": "reference.type_lost", "object": b, "reference": r.name, "end": r.target.end, "type": need}),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
         self.restore_parent_links().await?;
         self.settle_room_grant().await?;
@@ -3906,6 +3979,11 @@ impl Exec<'_> {
                     }
                 }
             }
+        }
+        // the end of an explicit transaction: what its links point to stayed (a delete lock of
+        // the transaction kept it), checked once more here
+        if let Some(t) = self.ctx.order.transaction.filter(|_| self.ctx.order.tx_end) {
+            self.check_pending_targets_at_end(t, &mut violations).await?;
         }
         if violations.is_empty() {
             Ok(())

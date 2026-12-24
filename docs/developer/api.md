@@ -1696,6 +1696,9 @@ their parts. Whoever reads an object may take one; several holders may hold one 
 read and write locks of others, and an object under a delete lock still counts as free for locks
 by filter. A `delete` of the object, or of a whole it is a part of, by someone else is refused with
 409 `lock.held` (`params.holders`); the holder's own delete releases the holder's delete lock.
+An open transaction holds what it only links to with a delete lock of its own (see
+[transactions](transactions.md#locks)); that one also stops its owner outside the transaction and
+detaching a type a pending link needs, and it ends only with the transaction.
 Expiry, refresh, release and breaking work as for every lock.
 
 ## Writing through views
