@@ -59,8 +59,9 @@ file. Kernel caches hold entries for `--ttl` seconds (default 5).
 A file written in the mount is sent when the last descriptor that opened it for writing is
 closed, or earlier on `fsync`: the content or text behind it, or, for an object's index
 `<name>.md`, the changed values in its front matter. Closing one of several descriptors (a
-duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing, and `O_TRUNC`
-is not sent on its own. Each send is one order on the server, so rights and checks apply as
+duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing. Opening with
+`O_TRUNC` empties only the buffer (the mount needs the kernel's atomic `O_TRUNC` and does not
+start without it); `truncate` by path with no write handle open is sent at once. Each send is one order on the server, so rights and checks apply as
 always. A file copied into a folder whose view declares `dropType` creates an object at its
 first send; later sends (after an `fsync`, or after opening the name again) write that object.
 

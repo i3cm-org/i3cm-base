@@ -277,6 +277,10 @@ fn a_written_file_is_sent_at_its_last_release() {
     assert_eq!(fs.getattr_of(ino).unwrap().size, 6);
     // writing needs a write handle
     assert!(fs.write_at(ino, 0, b"x").is_err());
+    // once the kernel forgets the new file's own inode, it goes; the listing's entry stays
+    fs.forget_ino(ino);
+    assert!(fs.content(ino).is_err());
+    assert!(fs.lookup_name(folder, "sh.txt").is_ok());
 
     // an existing text: open with O_TRUNC (one request with atomic O_TRUNC), dup2, close, write, close
     let m = fs.lookup_name(day, &mails[0]).unwrap().ino.0;

@@ -7,12 +7,13 @@
 //! Writing: a written file is buffered and sent when the last handle that opened it for writing
 //! is released, or earlier on `fsync`. A `flush` (every `close`, also of a duplicated descriptor)
 //! sends nothing: a shell's `echo x > f` closes a duplicate before it writes. `O_TRUNC` comes with
-//! the open (atomic `O_TRUNC`), so a truncation is never sent on its own. Each send is one order on
-//! the server, so rights and checks apply as always. A rejected send returns `EIO` to `fsync` (the
-//! kernel does not pass the answer to `release` on to the program, so `close` reports nothing),
-//! and the server's message is kept in `/.i3cm-errors`. A new file in a folder whose view declares
-//! `dropType` creates an object at its first send; later sends write that object's file. Buffers
-//! still unsent at unmount are sent then.
+//! the open (atomic `O_TRUNC`, required at mount), so opening with it never sends an empty file
+//! on its own; only `truncate` by path with no write handle open is sent at once. Each send is
+//! one order on the server, so rights and checks apply as always. A rejected send returns `EIO`
+//! to `fsync` (the kernel does not pass the answer to `release` on to the program, so `close`
+//! reports nothing), and the server's message is kept in `/.i3cm-errors`. A new file in a folder
+//! whose view declares `dropType` creates an object at its first send; later sends write that
+//! object's file. Buffers still unsent at unmount are sent then.
 //!
 //! Installing: `/_registry/<name>/` lists what the operator offers, a file per version and
 //! `latest`; `/_installed/<name>` is an install of the tenant. `mv _registry/<m> _installed/<m>`
@@ -588,6 +589,10 @@ impl Fs {
     /// again. A new file's first send creates its object; the node then stands for that object's
     /// file, so later sends write it instead of creating another one.
     fn commit(&self, ino: u64, last: bool) -> Result<(), Errno> {
+        // nothing to send: no lock entry either (it would outlive the buffer)
+        if !self.st.lock().unwrap().wbuf.get(&ino).is_some_and(|b| b.dirty) {
+            return Ok(());
+        }
         let lock = self.sending.lock().unwrap().entry(ino).or_default().clone();
         let _one = lock.lock().unwrap();
         let (kind, data, path, seen) = {
@@ -635,8 +640,8 @@ impl Fs {
                         b.created = true;
                     }
                     if let (Some(id), Some(i)) = (created, st.inodes.get_mut(&ino)) {
+                        // its own inode, not the one the listing gives the object's file: one link
                         i.kind = Kind::File { aspect, node: format!("o:{id}"), name };
-                        i.nlink = 2;
                     }
                 }
                 // a file holds what was sent (an index is rendered anew by the server); the
@@ -957,9 +962,7 @@ impl Fs {
             b.opens == 0
         };
         if unheld {
-            let res = self.commit(ino, true);
-            self.drop_unheld(ino);
-            res?;
+            self.finish(ino)?;
         }
         Ok(())
     }
@@ -1000,25 +1003,55 @@ impl Fs {
         if !last {
             return Ok(());
         }
-        let res = self.commit(ino, true);
+        self.finish(ino)
+    }
+
+    /// The last send of a buffer no handle holds: send until it is clean (a change made while a
+    /// send ran is sent too), then drop it. Returns the first error.
+    fn finish(&self, ino: u64) -> Result<(), Errno> {
+        let mut res = Ok(());
+        loop {
+            let r = self.commit(ino, true);
+            if res.is_ok() {
+                res = r;
+            }
+            // without a handle nothing changes it any more, so this ends
+            if !self.st.lock().unwrap().wbuf.get(&ino).is_some_and(|b| b.dirty && b.opens == 0) {
+                break;
+            }
+        }
         self.drop_unheld(ino);
         res
     }
 
-    /// Send every buffer not yet sent (at unmount). Failures are logged and printed; returns
-    /// how many failed.
+    /// Send every buffer not yet sent (at unmount). Each failure is a line in `/.i3cm-errors`
+    /// (written by the send) and is printed; returns how many failed.
     pub fn send_all(&self) -> usize {
         let dirty: Vec<u64> = self.st.lock().unwrap().wbuf.iter().filter(|(_, b)| b.dirty).map(|(id, _)| *id).collect();
         let mut failed = 0;
         for ino in dirty {
             if self.commit(ino, true).is_err() {
                 failed += 1;
-                if let Some(line) = self.st.lock().unwrap().errors.last() {
-                    eprintln!("i3cm-mount: not stored: {line}");
-                }
+                let mut st = self.st.lock().unwrap();
+                let line = st.errors.last().cloned().unwrap_or_default();
+                eprintln!("i3cm-mount: not stored at unmount: {line}");
+                Self::log_error(&mut st, format!("{} the line before: not stored at unmount", chrono_now()));
             }
         }
         failed
+    }
+
+    /// The kernel forgot `ino`: a new file's own inode, kept for names the kernel still cached
+    /// after its object was created, goes now.
+    pub fn forget_ino(&self, ino: u64) {
+        if !(NEW_BASE..DIR_BASE).contains(&ino) {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        if !st.wbuf.contains_key(&ino) {
+            st.inodes.remove(&ino);
+            st.data.remove(&ino);
+        }
     }
 
     /// Drop a buffer no handle holds any more and that has nothing left to send (it may have
@@ -1042,15 +1075,21 @@ impl Fs {
 impl fuser::Filesystem for Fs {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
         // `open(O_TRUNC)` arrives as one open with the flag, not as an open followed by a
-        // truncation that would have to be sent on its own
+        // truncation that would be sent on its own (an empty file on the server). Without it the
+        // mount does not start.
         if let Err(e) = config.add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC) {
-            eprintln!("i3cm-mount: the kernel refused capabilities {e:?}");
+            eprintln!("i3cm-mount: the kernel does not offer atomic O_TRUNC ({e:?}); not mounting");
+            return Err(std::io::Error::from_raw_os_error(libc::EPROTO));
         }
         Ok(())
     }
 
     fn destroy(&mut self) {
         self.send_all();
+    }
+
+    fn forget(&self, _req: &Request, ino: INodeNo, _nlookup: u64) {
+        self.forget_ino(ino.0);
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -1069,8 +1108,13 @@ impl fuser::Filesystem for Fs {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+        let trunc = flags.0 & libc::O_TRUNC != 0;
+        if flags.acc_mode() == fuser::OpenAccMode::O_RDONLY && trunc {
+            // unspecified by POSIX; truncating needs write access
+            return reply.error(Errno::EINVAL);
+        }
         if flags.acc_mode() != fuser::OpenAccMode::O_RDONLY {
-            return match self.open_write(ino.0, flags.0 & libc::O_TRUNC != 0) {
+            return match self.open_write(ino.0, trunc) {
                 Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
                 Err(e) => reply.error(e),
             };

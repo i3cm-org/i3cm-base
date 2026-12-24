@@ -10,10 +10,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   closes a duplicate of the descriptor before it writes; the mount sent the file on that first
   close, stored it empty and dropped the new file, so the write failed with `ENOENT` (a document
   with 0 bytes remained). The mount now sends a written file at the release of its last write
-  handle (or on `fsync`), never on a `flush`. `O_TRUNC` arrives with the open (atomic `O_TRUNC`),
-  so an existing file is no longer stored empty in between. A new file's object, once created,
-  is written again by later sends instead of being created twice, and its name keeps reading
-  right after the redirection. A refused send fails `fsync`, is tried once more at the last close
+  handle (or on `fsync`), never on a `flush`. `O_TRUNC` arrives with the open (atomic `O_TRUNC`;
+  the mount does not start on a kernel without it), so an existing file is no longer stored
+  empty in between; only `truncate` by path with no write handle open is sent at once. A new
+  file's object, once created, is written again by later sends instead of being created twice,
+  and its name keeps reading right after the redirection. A refused send fails `fsync`, is tried once more at the last close
   and is logged in `/.i3cm-errors`; `close` does not report it (the kernel releases after `close`
   returns). Unsent buffers are sent when the mount ends.
 
