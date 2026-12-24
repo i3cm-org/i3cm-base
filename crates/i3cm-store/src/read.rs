@@ -1651,8 +1651,14 @@ impl Store {
             add(kind, &rs);
         }
         for t in &tables {
-            let sql =
-                format!("SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2", type_table(self.model.require_type(t)?));
+            // a row that only carries the deletion mark of the object (its version is the delete,
+            // the same `now()` as the state's mark) is no change of attributes
+            let sql = format!(
+                "SELECT x.valid_from, $3::text FROM {} x WHERE x.tenant_id=$1 AND x.object_id=$2 \
+                 AND NOT (x.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id \
+                 AND s.valid_from=x.valid_from AND s.deleted_at = x.deleted_at))",
+                type_table(self.model.require_type(t)?)
+            );
             let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
             add("attributes", &rs);
         }

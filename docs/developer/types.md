@@ -74,7 +74,7 @@ export class JournalLine {
   recognises what it has seen, such as a message id or a content hash; it stays taken while an
   object holding it is deleted, until the object is removed for good, so the next fetch does not
   bring a deleted mail in again; a new object with it gets `409 value.not_unique` with
-  `deleted: true`), `@searchable` (the value goes into the full-text search with weight
+  `deleted: true`; a restore of deleted objects, once there is one, checks it anew), `@searchable` (the value goes into the full-text search with weight
   B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
   text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
   `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;

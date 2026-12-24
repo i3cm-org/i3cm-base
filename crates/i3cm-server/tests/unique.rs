@@ -203,3 +203,52 @@ async fn identifying_values_stay_taken_while_deleted() {
     env.store.purge_object(&name, item, Some(&name), "test").await.unwrap();
     env.create("u:Item", json!({"msgId": "<m1@x>", "hash": "h1"})).await.expect("free after the removal for good");
 }
+
+/// A type taken off before the object was deleted does not hold its `@identifying` value; one
+/// still attached when it was deleted does.
+#[tokio::test]
+async fn a_type_taken_off_before_the_delete_holds_nothing() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("x", None, json!({"u:Doc": {"h": "-"}, "u:Item": {"msgId": "<off@x>", "hash": "off"}}));
+    let x = env.admin.order(&o).await.unwrap().created["x"];
+    let mut o = Order::new();
+    o.detach(x, "u:Item");
+    env.admin.order(&o).await.unwrap();
+    env.delete(x).await;
+    env.create("u:Item", json!({"msgId": "<off@x>", "hash": "off"})).await.expect("the detached type held nothing");
+}
+
+/// Objects deleted before deleting marked the rows of their types: the schema gives those rows
+/// the object's mark once, so the plain unique values are free and `@identifying` ones held;
+/// running it again changes nothing.
+#[tokio::test]
+async fn rows_of_objects_deleted_earlier_get_the_mark() {
+    let env = env().await;
+    let plain = env.create("u:Item", json!({"name": "old-plain"})).await.unwrap();
+    let ident = env.create("u:Item", json!({"msgId": "<old@x>"})).await.unwrap();
+    env.delete(plain).await;
+    env.delete(ident).await;
+    // as an earlier version left them
+    let c = env.store.client().await.unwrap();
+    c.execute("UPDATE t_u_item SET deleted_at=NULL WHERE object_id = ANY($1) AND valid_to IS NULL", &[&vec![plain, ident]]).await.unwrap();
+    assert_eq!(err_id(&env.create("u:Item", json!({"name": "old-plain"})).await.unwrap_err()), "value.not_unique", "held by the old row");
+    let stmt = i3cm_store::schema::deleted_rows_backfill("t_u_item");
+    c.execute("DELETE FROM schema_state WHERE hash=$1", &[&i3cm_store::schema_ensure::hash(&stmt)]).await.unwrap();
+    for _ in 0..2 {
+        Store::connect(&db_url(), model(), 2).await.expect("the schema with the mark");
+        let marked: i64 = c
+            .query_one(
+                "SELECT count(*) FROM t_u_item x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL \
+                 WHERE x.object_id = ANY($1) AND x.valid_to IS NULL AND x.deleted_at = s.deleted_at",
+                &[&vec![plain, ident]],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(marked, 2);
+    }
+    env.create("u:Item", json!({"name": "old-plain"})).await.expect("free after the mark");
+    let e = env.create("u:Item", json!({"msgId": "<old@x>"})).await.unwrap_err();
+    assert_eq!((err_id(&e), params(&e)["deleted"].clone()), ("value.not_unique".to_string(), json!(true)), "{e}");
+}

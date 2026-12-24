@@ -408,8 +408,8 @@ export function buildCatalog(typesDir, opts = {}) {
               throw new CatError("typecat.bad_unique_in", "@uniqueIn takes the scope \"room\"", { type: full, attribute: name });
             if (uIn && list)
               throw new CatError("typecat.bad_unique_in", "@uniqueIn applies to single values", { type: full, attribute: name });
-            if (has("identifying") && (list || !(has("unique") || uIn)))
-              throw new CatError("typecat.bad_identifying", "@identifying needs @unique or @uniqueIn(\"room\") on a single value", { type: full, attribute: name });
+            if (has("identifying") && (list || !(has("unique") || uIn) || ["text", "money", "struct"].includes(vt.kind)))
+              throw new CatError("typecat.bad_identifying", "@identifying needs @unique or @uniqueIn(\"room\") on a single value that is not structured (no text, money or struct)", { type: full, attribute: name });
             const sDeco = decos.find((d) => d.name === "searchable");
             let weight;
             if (sDeco) {

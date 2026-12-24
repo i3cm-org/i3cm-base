@@ -329,6 +329,14 @@ async fn deleted_detached_attached_and_purged() {
     e.admin.order(&o).await.unwrap();
     assert_eq!(ids(&e.admin, q("badger")).await, Vec::<Uuid>::new());
     assert!(rows("s:Page").await > 0);
+    // the rows of its types carry the mark of the delete as well (not the detached memo's own)
+    c.batch_execute(&format!(
+        "DO $$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 't\\_%' LOOP \
+         EXECUTE format('UPDATE %I x SET deleted_at = NULL FROM object_state s WHERE s.tenant_id = x.tenant_id AND s.object_id = x.object_id \
+         AND s.valid_to IS NULL AND x.valid_to IS NULL AND x.deleted_at = s.deleted_at AND x.object_id = %L', r.tablename, '{p}'); END LOOP; END $$"
+    ))
+    .await
+    .unwrap();
     c.execute("UPDATE object_state SET deleted_at=NULL WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &p])
         .await
         .unwrap();

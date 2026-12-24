@@ -83,6 +83,7 @@ fn model() -> Model {
         .unwrap()
     };
     c.references.push(r("p:Att.mail", "p:Att", "mail", "p:Mail", "atts", true, false));
+    c.references.push(r("p:Att.topic", "p:Att", "topic", "p:Topic", "atts", true, false));
     c.references.push(r("p:Task.mail", "p:Task", "mail", "p:Mail", "tasks", false, false));
     c.references.push(r("p:Task.peer", "p:Task", "peer", "p:Mail", "peers", false, true));
     c.references.push(r("p:Mail.concerns", "p:Mail", "concerns", "p:Topic", "mails", false, false));
@@ -1320,6 +1321,26 @@ async fn deleting_frozen_wholes_and_their_parts() {
         .await,
         "object.frozen"
     );
+
+    // a part shared with a frozen whole stays: deleting its other whole (not frozen) is refused,
+    // naming the frozen one
+    let open = env.mail(None, "open").await;
+    let topic = env.make("p:Topic", None, "t").await;
+    let mut o = Order::new();
+    o.create("s", None, json!({"p:Att": {"title": "shared"}}));
+    o.link("p:Att.mail", "s", open);
+    o.link("p:Att.topic", "s", topic);
+    let shared = env.admin.order(&o).await.unwrap().created["s"];
+    env.freeze(&env.admin, topic).await.unwrap();
+    let e = env
+        .admin
+        .order(&one(|o| {
+            o.delete(open);
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!((params(&e)["id"].clone(), err_id(e)), (json!(topic.to_string()), "object.frozen".to_string()));
+    assert!(env.admin.get_object(shared, None).await.is_ok() && env.admin.get_object(open, None).await.is_ok());
 
     // the whole goes, frozen, with its parts
     let (_, u) = env.user("p:whole").await;

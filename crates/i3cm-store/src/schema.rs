@@ -514,6 +514,18 @@ fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
     ))
 }
 
+/// The statement that gives the current rows of a type table the deletion mark of their object
+/// where the object is deleted and the row is not marked (objects deleted before deleting marked
+/// the rows of their types). It changes the rows in place, without a version, and finds nothing
+/// to do once it ran: the schema runs it once per table.
+pub fn deleted_rows_backfill(tb: &str) -> String {
+    format!(
+        "UPDATE {tb} x SET deleted_at = s.deleted_at FROM object_state s \
+         WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NOT NULL \
+         AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+    )
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
     // `@identifying` values (defining type, attribute): deleted objects still hold them, found
@@ -537,6 +549,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS {tb} (tenant_id uuid NOT NULL, object_id uuid NOT NULL, valid_from bigint NOT NULL, valid_to bigint, deleted_at timestamptz, PRIMARY KEY (tenant_id, object_id, valid_from))"
         ));
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
+        // once, before the indexes below: rows of objects deleted by an earlier version (which
+        // left the rows of the types unmarked) get the mark of the object
+        out.push(deleted_rows_backfill(&tb));
         // default order of lists (and keyset paging over it)
         out.push(format!(
             "CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"

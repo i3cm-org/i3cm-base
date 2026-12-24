@@ -971,7 +971,7 @@ impl Exec<'_> {
                         .query_opt(
                             &format!(
                                 "SELECT 1 FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NOT NULL AND x.object_id<>$2 \
-                                 AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NOT NULL) \
+                                 AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at = x.deleted_at) \
                                  AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
                             ),
                             &[&tenant, id],
@@ -1602,13 +1602,16 @@ impl Exec<'_> {
     }
 
     /// A part of a frozen whole is not deleted on its own (`object.frozen`): only the whole goes
-    /// as one, frozen or not. The whole (at any level above `x`) is named only to a caller who
-    /// reads it. A frozen object deleted as a whole, its parts with it, and the targets of
-    /// references held by frozen objects may be deleted: the mark is a state, not content, and
+    /// as one, frozen or not. `all` is what the delete takes (the object and its parts); a whole
+    /// of any of them (at any level above it) that the delete does not take along and that is
+    /// frozen refuses it, so a part shared with a frozen whole stays. The whole is named only to a
+    /// caller who reads it. A frozen object deleted as a whole, its parts with it, and the targets
+    /// of references held by frozen objects may be deleted: the mark is a state, not content, and
     /// the frozen version stays readable.
-    async fn delete_hits_frozen(&self, x: Uuid) -> Result<()> {
+    async fn delete_hits_frozen(&self, all: &[Uuid]) -> Result<()> {
         let tenant = self.tenant();
-        let mut todo = vec![x];
+        let taken: BTreeSet<Uuid> = all.iter().copied().collect();
+        let mut todo: Vec<Uuid> = all.to_vec();
         let mut seen = BTreeSet::new();
         while let Some(p) = todo.pop() {
             if !seen.insert(p) || seen.len() > 10_000 {
@@ -1618,6 +1621,9 @@ impl Exec<'_> {
                 let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
                 for row in self.tx.query(&sql, &[&tenant, &p]).await.map_err(db)? {
                     let w: Uuid = row.get(0);
+                    if taken.contains(&w) {
+                        continue;
+                    }
                     if self.is_frozen(w).await? {
                         let mut e = BaseError::conflict("object.frozen", "a part of a frozen whole is deleted only with its whole");
                         if self.store.readable_on(self.tx, self.ctx, w).await? {
@@ -2879,8 +2885,8 @@ impl Exec<'_> {
                 }
                 // a part of a frozen whole goes only with its whole; a frozen object as a whole
                 // and the targets of frozen references may be deleted
-                self.delete_hits_frozen(id).await?;
                 let all = self.with_parts(id).await?;
+                self.delete_hits_frozen(&all).await?;
                 // a delete lock of someone else on the object or a part stops it; the caller's own
                 // go with the delete
                 self.check_delete_locks(&all).await?;
@@ -3862,10 +3868,15 @@ pub(crate) async fn unique_checks<C: GenericClient>(
 async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<(Uuid, bool)>> {
     let tb = type_table(m.require_type(&u.t)?);
     let c = crate::schema::col(&u.attr);
-    // the rows of a deleted object carry the mark as well; a type taken off a live object does not
-    // hold the value
+    // the rows of a deleted object carry the mark as well, set in the same transaction as the
+    // object's (the same `now()`); a type taken off earlier, from a live object or before the
+    // object was deleted, does not hold the value
     let live_row = |a: &str| {
-        if u.keep { format!(" AND ({a}.deleted_at IS NULL OR s.deleted_at IS NOT NULL)") } else { format!(" AND {a}.deleted_at IS NULL") }
+        if u.keep {
+            format!(" AND ({a}.deleted_at IS NULL OR {a}.deleted_at = s.deleted_at)")
+        } else {
+            format!(" AND {a}.deleted_at IS NULL")
+        }
     };
     // with a carrier type: only the other objects that carry it count
     let only = match &u.carrier {
