@@ -106,8 +106,14 @@ step.
 
 Expected versions given at `begin`, with an order of the transaction (`expectVersions`) and at
 `end` are collected and checked at the end against the valid versions, also for objects the
-transaction does not write. For each object the first expected version given counts; a later one
-for the same object does not replace it.
+transaction does not write. This includes the `expectVersions` of `order` in module code that runs
+inside the transaction: an operation called with `?transaction=`, or an order naming the
+transaction with `"transaction"`. Inside the transaction they are not checked when the order runs,
+only at the end (an object that another order changes in the meantime refuses the end with
+`version.changed`, and the transaction is aborted). For each object the first expected version
+given counts; a later one for the same object does not replace it. Module code running inside the
+end itself (transaction hooks) has its expected versions checked right away against the valid
+versions.
 
 ### Dry runs
 
@@ -213,7 +219,8 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   error like any other and aborts). Nothing of
   the order stays; the transaction stays open and the caller tries again or rolls back. The kernel
   does not wait and does not move the deadline. At `end` these errors abort the transaction like
-  any other.
+  any other, except while the end takes its locks (step 1 of [End](#end)): then nothing of the
+  end has happened, it answers `order.retry` and the transaction stays open.
 - **Any other error of an order of the transaction aborts it**: rights, hooks, integrity,
   uniqueness against a valid value, the limits below, and every error of `end`. The state becomes
   `aborted` with the error as cause, all pending versions go, all its locks end.
@@ -319,20 +326,29 @@ at the end only (see "Open").
 
 `end` is a request of its own, in this order:
 
-1. the expected versions are compared with the valid versions (`version.changed`);
-2. the transaction is applied; filter hooks and placement rules run on the end state (the filter
+1. the end locks the objects it depends on, in id order, until it commits: what the transaction
+   wrote for update, and shared the ends of the links it creates or removes, what it only links to
+   or holds, and the objects of its expected versions. An order or another end that writes one of
+   them, or links to one the end writes, waits for it, and the later of two checks the state the
+   earlier one left. So two transactions that end at the same time cannot both pass their checks
+   against a state the other one changes (one links to an object, the other detaches the type the
+   link needs: one of them is refused with `integrity.violated`). If the locks are not free within
+   the lock wait (5 seconds), the end answers `order.retry` and the transaction stays open: repeat
+   the end;
+2. the expected versions are compared with the valid versions (`version.changed`);
+3. the transaction is applied; filter hooks and placement rules run on the end state (the filter
    transitions against the state before the transaction);
-3. the hooks of the phase `commit` for what the end itself changed; then the objects the
+4. the hooks of the phase `commit` for what the end itself changed; then the objects the
    transaction marked are frozen, and the **transaction hooks** run once over all orders of the
    transaction, on the end state with those objects frozen;
-4. the kernel's checks of the end state (integrity, `@requires`, cardinalities, `@uniqueIn`);
-5. switching to valid: in one database transaction all pending versions get `valid_from` and all
+5. the kernel's checks of the end state (integrity, `@requires`, cardinalities, `@uniqueIn`);
+6. switching to valid: in one database transaction all pending versions get `valid_from` and all
    ended versions `valid_to` = the number of the end, the marks go, change rows, `created_txn` and
    `last_txn` are written with that number, the full-text index is written, the locks end, the
    state becomes `committed`, and the end gets its `seq` as the last step. The backup lists all of
    it under that `seq`; nothing is rewritten later.
 
-Any failure in 1 to 4 aborts the transaction (in a dry run it only answers).
+Any failure in 2 to 5 aborts the transaction (in a dry run it only answers).
 
 ## Deadlines and rollback
 

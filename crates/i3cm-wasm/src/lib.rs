@@ -2423,11 +2423,21 @@ impl HostState {
                 }
             }
         }
-        if !expected.is_empty() && outside.is_none() {
-            // objects this order locked before are not checked again when the operations lock them
+        if outside.is_some() {
+            // a request of that transaction: it brings only the versions this order expects
+            ctx.order.expect = expected.clone();
+        } else if !expected.is_empty() {
             let g = self.order.session.lock().await;
             let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-            if let Err(e) = sess.check_expected_locked(&self.order.store, &ctx, &expected).await {
+            let res = if joined.is_some() {
+                // part of the caller's transaction: checked at its end against the valid versions,
+                // like those of its requests
+                sess.tx_expect(&self.order.store, &ctx, &expected).await
+            } else {
+                // objects this order locked before are not checked again when the operations lock them
+                sess.check_expected_locked(&self.order.store, &ctx, &expected).await
+            };
+            if let Err(e) = res {
                 return Ok(Err(err(e)));
             }
         }

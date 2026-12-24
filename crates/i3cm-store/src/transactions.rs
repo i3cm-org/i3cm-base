@@ -544,11 +544,88 @@ async fn check_expected(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t:
     if expect.is_empty() {
         return Ok(());
     }
+    versions_against(store, c, ctx, t, &expect).await
+}
+
+/// Expected versions an order of transaction `t` brings while it runs (module code's `order` with
+/// `expectVersions`): in a request they join those of the transaction, checked at its end (the
+/// first one per object counts); in the end itself they are checked at once against the valid
+/// versions, and the objects stay share-locked until it commits.
+pub(crate) async fn record_expected(
+    store: &Store,
+    c: &tokio_postgres::Client,
+    ctx: &Ctx,
+    t: &TxCall,
+    expect: &BTreeMap<Uuid, i64>,
+) -> Result<()> {
+    if expect.is_empty() {
+        return Ok(());
+    }
+    if !t.end {
+        c.execute("UPDATE tx SET expect = $3::jsonb || expect WHERE tenant_id=$1 AND id=$2", &[&t.tenant, &t.id, &expect_json(expect)])
+            .await
+            .map_err(db)?;
+        return Ok(());
+    }
+    versions_against(store, c, ctx, t.id, expect).await
+}
+
+/// The objects the end of `t` locks before its checks and hooks, in id order, with whether it
+/// locks them for update (`true`: what the transaction wrote) or shares them (`false`: the ends
+/// of the links it makes or removes, what it only links to, the objects of its expected versions).
+/// Objects it created are left out: nobody else can reach them.
+pub(crate) async fn end_locks(store: &Store, c: &tokio_postgres::Client, t: &TxCall) -> Result<Vec<(Uuid, bool)>> {
+    let mut want: BTreeMap<Uuid, bool> = BTreeMap::new();
+    let mut created = BTreeSet::new();
+    // as `park` gives its locks: what it only links to (or holds) is shared, the rest written
+    for r in c
+        .query(
+            "SELECT object_id, flags & $3 <> 0, NOT (flags & ~$4::int = 0 AND flags & $5 <> 0 AND kinds = '{}' AND NOT before_set) \
+             FROM tx_object WHERE tenant_id=$1 AND tx=$2",
+            &[&t.tenant, &t.id, &CREATED, &(END | UNNAMED), &END],
+        )
+        .await
+        .map_err(db)?
+    {
+        let (id, new, write): (Uuid, bool, bool) = (r.get(0), r.get(1), r.get(2));
+        if new {
+            created.insert(id);
+        } else {
+            want.insert(id, write);
+        }
+    }
+    for r in &store.model.catalog.references {
+        let tb = crate::schema::ref_table(r);
+        let sql = format!(
+            "SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND pending_tx=$2 UNION SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND closing_tx=$2"
+        );
+        for row in c.query(&sql, &[&t.tenant, &t.id]).await.map_err(db)? {
+            for id in [row.get::<_, Uuid>(0), row.get::<_, Uuid>(1)] {
+                if !created.contains(&id) {
+                    want.entry(id).or_insert(false);
+                }
+            }
+        }
+    }
+    let v: Value = c.query_one("SELECT expect FROM tx WHERE tenant_id=$1 AND id=$2", &[&t.tenant, &t.id]).await.map_err(db)?.get(0);
+    for id in v.as_object().into_iter().flatten().filter_map(|(k, _)| Uuid::parse_str(k).ok()) {
+        if !created.contains(&id) {
+            want.entry(id).or_insert(false);
+        }
+    }
+    Ok(want.into_iter().collect())
+}
+
+/// Expected versions against the valid ones of transaction `t`'s objects (for an object it wrote,
+/// the version before it), share-locking them; any difference refuses with `version.changed`.
+async fn versions_against(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t: Uuid, expect: &BTreeMap<Uuid, i64>) -> Result<()> {
     let ids: Vec<Uuid> = expect.keys().copied().collect();
     let rows = c
         .query(
-            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE",
-            &[&ctx.tenant, &ids],
+            "SELECT o.id, CASE WHEN b.before_set THEN coalesce(b.before, o.created_txn) ELSE coalesce(o.last_txn, o.created_txn) END \
+             FROM object o LEFT JOIN tx_object b ON b.tenant_id=o.tenant_id AND b.tx=$3 AND b.object_id=o.id \
+             WHERE o.tenant_id=$1 AND o.id = ANY($2) ORDER BY o.id FOR SHARE OF o",
+            &[&ctx.tenant, &ids, &t],
         )
         .await
         .map_err(db)?;
@@ -873,7 +950,7 @@ impl Store {
             c.order.transaction = Some(id);
             c.order.tx_end = true;
             c.order.tx_dry = true;
-            return self.end_in(&mut c, id).await;
+            return self.end_in_locked(&mut c, id, &mut false).await;
         }
         {
             let k = self.client().await?;
@@ -887,7 +964,17 @@ impl Store {
         }
         c.order.transaction = Some(id);
         c.order.tx_end = true;
-        let res = self.end_in(&mut c, id).await;
+        let mut reopen = false;
+        let res = self.end_in_locked(&mut c, id, &mut reopen).await;
+        if res.is_err() && reopen {
+            // the end did not get its locks (another end or order holds them): nothing of it
+            // happened, the transaction stays open for the end to be repeated
+            let k = self.client().await?;
+            k.execute("UPDATE tx SET state='open' WHERE tenant_id=$1 AND id=$2 AND state='ending'", &[&ctx.tenant, &id])
+                .await
+                .map_err(db)?;
+            return res;
+        }
         if let Err(e) = &res {
             let (cause, error) = if e.error_id == "tx.expired" {
                 ("expired", None)
@@ -901,9 +988,19 @@ impl Store {
         res
     }
 
-    async fn end_in(&self, c: &mut Ctx, id: Uuid) -> Result<OrderResult> {
+    /// The end in its database transaction. Before its checks and hooks it locks what the
+    /// transaction wrote for update and what it links to (or expects a version of) shared, in id
+    /// order, until it commits: two ends, or an end and an order, on the same objects run one
+    /// after the other, and the later one checks the state the earlier one left. Not getting
+    /// these locks within the lock wait sets `reopen` (`order.retry`, nothing happened).
+    async fn end_in_locked(&self, c: &mut Ctx, id: Uuid, reopen: &mut bool) -> Result<OrderResult> {
         let audit = crate::session::Audit { function: Some("endTransaction".into()), ..Default::default() };
-        let sess = self.begin(c, &audit).await?;
+        let mut sess = self.begin(c, &audit).await?;
+        if let Err(e) = sess.lock_tx_end(self).await {
+            *reopen = is_transient(&e) || db_fault(&e);
+            sess.abort().await;
+            return Err(e);
+        }
         if let Err(e) = check_expected(self, sess.client(), c, id).await {
             sess.abort().await;
             return Err(e);
