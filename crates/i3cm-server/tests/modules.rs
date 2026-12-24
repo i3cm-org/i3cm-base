@@ -8186,6 +8186,7 @@ fn module_code_holds_an_object() {
         assert_eq!(code, 200, "{v}");
         let (_, after) = e.get(&format!("/v1/objects/{n}")).await;
         assert_eq!(after["_version"], before["_version"], "held without a version");
+    });
 }
 
 /// Transaction hooks (phase `transaction`): once at the end of the order, per type, with the list
