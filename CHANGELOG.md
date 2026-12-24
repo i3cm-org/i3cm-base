@@ -11,14 +11,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
   existing objects and even for the same bytes. One order with two `content` (or `text`)
   operations on one object failed the same way without a transaction. The later write now
-  replaces the version the order or transaction wrote: the end makes one version with the last
-  content and text, as for attributes.
+  replaces the version the order or transaction wrote: the order or the end makes one version
+  with the last content and text, as for attributes.
 - **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
   transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
   The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
-  While held it is not attachable elsewhere, not releasable and no longer counts against the
-  account's limits of uploaded bytes and tickets.
-
+  While held it attaches nowhere else (`ticket.invalid`) and a release answers
+  `released: false`; it no longer counts against the limits of uploaded bytes (account and
+  tenant) and of tickets.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every
@@ -120,6 +120,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`"counted": false`); to report another attempt, take the lock anew.
 - Transactions module code opens on a person's handle count against that person's open
   transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
+- During a rolling upgrade an instance of the previous version still uses up a ticket a
+  transaction holds when an order hands it in there. This is harmless: the transaction commits
+  normally.
 
 ## 0.13.0-alpha.1 (2026-12-24)
 

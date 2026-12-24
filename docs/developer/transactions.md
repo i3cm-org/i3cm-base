@@ -103,15 +103,21 @@ never readable; `GET /v1/objects/{id}/versions` lists the transaction once. A tr
 step. This holds for attributes, the content and texts alike, for objects the transaction
 created and existing ones, also when the same bytes are written again. Within one order (with or
 without a transaction) a second `content` or `text` operation on the same object replaces the
-first: the order makes one version with the last content and text.
+first: the order makes one version with the last content and text. A `text` operation with
+`"content": null` after one that set the text in the same order or transaction removes the
+pending text: a text that did not exist before is not there afterwards, and no error.
 
 ### Tickets
 
 A pickup ticket an order of the transaction attaches (`content` with `ticket`) is held by the
-transaction: no other order attaches it, nor a later order of the same transaction, and
-`POST /v1/tickets/release` answers `released: false`. The end uses it up; a rollback or abort
-makes it valid again (until it expires). A held ticket no longer counts against the limits of
-uploaded bytes and tickets of its account.
+transaction. Until its end any other use is 409 `ticket.invalid`: another order, module code
+reading it (`upload`), a worker input, and a later order of the same transaction, which aborts
+the transaction like any other error. Writing the content again in the transaction therefore
+needs a fresh ticket. `POST /v1/tickets/release` answers `released: false` for a held ticket.
+A committed end uses it up; a rollback or abort makes it valid again (unless it expired
+meanwhile; the 24 hours run on while it is held). A held ticket does not count against
+`upload.staging_full` (account and tenant) or `ticket.too_many`; after a rollback or abort it
+counts again.
 
 ### Expected versions
 
@@ -355,8 +361,8 @@ whose end is still running is left to the next round.
 
 Rollback and abort delete the pending versions, clear `closing_tx`, remove the objects the
 transaction created with everything keyed on them (as a purge does), end its locks and give
-back the tickets it held, in one database transaction. Uploaded contents stay in the blob store until the cleanup finds them
-without a reference.
+back the tickets it held, in one database transaction. Uploaded contents stay in the blob store
+until the cleanup finds them without a reference.
 
 ## Limits
 
