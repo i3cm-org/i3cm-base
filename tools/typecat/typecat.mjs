@@ -508,10 +508,10 @@ export function buildCatalog(typesDir, opts = {}) {
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
         const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
         const onFreeze = h.on === "freeze" && h.type && !h.filter && !h.end && !h.textType && ["before", "commit"].includes(h.phase);
-        const onHide = ["hide", "unhide"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
+        const onHide = ["hide", "unhide", "attach", "detach"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
         if (!(onType || onLink || onFilter || onLife || onFreeze || onHide) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier), or type in phase transaction",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide|attach|detach, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier), or type in phase transaction",
             { module: mod.name, op: h.op });
       }
       // lifecycle hooks run when the version changes: the kernel orders versions by semantic

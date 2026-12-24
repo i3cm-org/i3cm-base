@@ -685,6 +685,12 @@ export const filters: Record<string, FilterDef> = {
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
+  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
+  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
+  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
+  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
+  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
+  write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
@@ -703,6 +709,16 @@ export const filters: Record<string, FilterDef> = {
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
+* Hooks on `attach` and `detach` (`type` only, no `end` or `textType`, any phase, default `after`)
+  run when a type is attached to or detached from an object, for every type of the object: the
+  types it carries before the operation and the type named. A module thus sees a type of another
+  module attached to its objects and may refuse it in phase `before`: a hook on
+  `massmail:Recipient` runs when `mail:SendOrder` is attached to a mail that carries the
+  recipient. Parameters `{"phase", "on", "type", "id", "typeName", "op"}`: `type` the hooked type,
+  `typeName` the type attached or detached. The `create` and `delete` hooks of the attached or
+  detached type itself run as before (below). In phase `transaction` the kinds `attach` and
+  `detach` likewise count for every type of the object, and the entry lists the types in
+  `attached` and `detached`.
 * Hooks on `hide` and `unhide` (`type` only, no `end` or `textType`) run in any phase (default
   `after`) for the object the operation names, not for its parts hidden with it, also when the
   object was hidden already (or visible already, for `unhide`). They get `{"phase", "on", "type",
@@ -749,7 +765,8 @@ export const filters: Record<string, FilterDef> = {
   order that changed objects of the type (or of a subtype), with the list of those objects:
   `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted"}], "page", "pages"}`.
   `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
-  `delete`, `attach`, `detach` (a type attached or detached), `link`, `unlink` (a link at one of its
+  `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
+  and `detached`), `link`, `unlink` (a link at one of its
   ends made or ended), `content`, `text`, `freeze` (frozen by the order, also an `@autoFreeze`
   type created) and `part`: a part of the object (`@partOf`, at any level below it) was created,
   changed, deleted or moved to another whole. `on` narrows the hook to some kinds, one or a list

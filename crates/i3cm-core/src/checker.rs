@@ -526,6 +526,17 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                 return Err(bad("hooks on freeze run in phase before or commit"));
             }
         }
+        // attaching and detaching a type, on every type of the object: in any phase, with a type only
+        ("attach" | "detach", None) => {
+            if m.type_def(&h.type_name).is_none() {
+                return Err(err("hook.unknown_type", "a hook names an unknown type")
+                    .with("module", module)
+                    .with("type", h.type_name.clone()));
+            }
+            if h.text_type.is_some() || h.end.is_some() {
+                return Err(bad("a hook on attach or detach names a type only"));
+            }
+        }
         // hiding and showing again: like an update, in any phase, with a type only
         ("hide" | "unhide", None) => {
             if m.type_def(&h.type_name).is_none() {
@@ -570,7 +581,7 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
         }
         _ => {
             return Err(bad(
-                "a hook has on: create, update, delete, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter",
+                "a hook has on: create, update, delete, attach, detach, content, text, freeze, hide, unhide or link/unlink (with `end`) with a type, or on: enter or leave with a filter",
             ));
         }
     }

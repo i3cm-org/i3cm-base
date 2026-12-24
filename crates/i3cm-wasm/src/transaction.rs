@@ -33,6 +33,9 @@ pub(crate) struct Changed {
     kinds: BTreeSet<&'static str>,
     /// Deleted in the transaction (and not created again).
     deleted: bool,
+    /// Types attached and detached in the transaction (`attach`, `detach`).
+    attached: BTreeSet<String>,
+    detached: BTreeSet<String>,
 }
 
 /// The changes of a transaction, per object.
@@ -227,7 +230,20 @@ pub(crate) async fn note_op(
     for w in parts {
         notes.push((w, types_of(shared, ctx, w).await?, "part", false));
     }
+    let typed = match op {
+        Op::Attach { type_name, .. } => Some((type_name.clone(), true)),
+        Op::Detach { type_name, .. } => Some((type_name.clone(), false)),
+        _ => None,
+    };
     let mut g = shared.changes.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(id), Some((t, on))) = (t, typed) {
+        let e = g.entry(id).or_default();
+        if on {
+            e.attached.insert(t);
+        } else {
+            e.detached.insert(t);
+        }
+    }
     for (id, types, kind, deleted) in notes {
         let e = g.entry(id).or_default();
         e.types.extend(types);
@@ -291,7 +307,16 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
                     && !foreign_settings(&rt.model, &types, module)
                     && h.wants_any(c.kinds.iter().copied())
             })
-            .map(|(id, c)| json!({ "id": id, "kinds": c.kinds.iter().collect::<Vec<_>>(), "deleted": c.deleted }))
+            .map(|(id, c)| {
+                let mut v = json!({ "id": id, "kinds": c.kinds.iter().collect::<Vec<_>>(), "deleted": c.deleted });
+                if !c.attached.is_empty() {
+                    v["attached"] = json!(c.attached);
+                }
+                if !c.detached.is_empty() {
+                    v["detached"] = json!(c.detached);
+                }
+                v
+            })
             .collect();
         if list.is_empty() {
             continue;

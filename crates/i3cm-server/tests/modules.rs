@@ -8141,6 +8141,8 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
             let hooks = ex["hooks"].as_array_mut().unwrap();
             hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
             hooks.push(json!({"type": "example:Doc", "phase": "transaction", "on": ["freeze"], "op": "txCheck"}));
+            // a hook on attach runs for every type of the object, not only the attached one
+            hooks.push(json!({"type": "example:Label", "on": "attach", "phase": "before", "op": "refuse"}));
         });
         let e = Env::with_catalog(&cat, &db_url()).await;
         e.activate().await;
@@ -8208,5 +8210,18 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
         assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["part", "update"], "deleted": false}]), "{v}");
+
+        // attaching another type to an object that carries example:Label runs the label's attach
+        // hook, which may refuse; an object without the label is not concerned
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "l", "types": {"example:Label": {"code": "attach-me"}}},
+            {"op": "attach", "id": "l", "type": "example:Note", "values": {"title": "on a label"}}]))
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.refused")), "{v}");
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "x", "types": {"example:Doc": {"name": "plain doc"}}},
+            {"op": "attach", "id": "x", "type": "example:Note", "values": {"title": "on a doc"}}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
     });
 }

@@ -178,6 +178,10 @@ export type HookDef =
   /** Freezing an object of `type`: `before` at the operation (the hook may still write the object
    *  and its parts), `commit` on the frozen end state. Also for `@autoFreeze` types at creation. */
   | { type: string; on: "freeze"; phase: "before" | "commit"; op: string }
+  /** A type attached to or detached from an object that carries `type` (or the type itself):
+   *  runs for every type of the object, so a module sees another module's type attached to its
+   *  objects. `before` reads only and may refuse, `after` may write. Params carry `typeName`. */
+  | { type: string; on: "attach" | "detach"; phase?: "before" | "after" | "commit"; op: string }
   /** Hiding an object of `type` or showing it again (`before` reads only and may refuse). */
   | { type: string; on: "hide" | "unhide"; phase?: "before" | "after" | "commit"; op: string }
   /** Lifecycle: once per tenant, as the module's (first) carrier, in the order that activates the

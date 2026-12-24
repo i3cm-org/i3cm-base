@@ -1358,6 +1358,28 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
+/// Attaching or detaching a type as the object's own hooks see it (`on: "attach" | "detach"`):
+/// event, every type of the object (those it carries before the operation and the type named),
+/// object, the type attached or detached. Hooks on any of these types run, so a module sees a type
+/// of another module attached to an object that carries its own type, and may refuse it.
+type TypingEvent = (&'static str, Vec<String>, Uuid, String);
+
+async fn typing_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<TypingEvent>> {
+    let (on, id, t) = match op {
+        Op::Attach { id, type_name, .. } => ("attach", id, type_name),
+        Op::Detach { id, type_name } => ("detach", id, type_name),
+        _ => return Ok(None),
+    };
+    let g = shared.session.lock().await;
+    let Some(s) = g.as_ref() else { return Ok(None) };
+    let Some(uid) = s.resolve_id(id) else { return Ok(None) };
+    let mut types = shared.store.types_in(s.client(), ctx.tenant, uid).await?;
+    if !types.contains(t) {
+        types.push(t.clone());
+    }
+    Ok(Some((on, types, uid, t.clone())))
+}
+
 /// A link or unlink as hooks see it: event, types of the object at the end, that object, the
 /// end's name, the object at the other end, the reference.
 type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
@@ -1730,6 +1752,13 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;
     let op_json = hook_op_json(op);
+    let typed = typing_event(shared, ctx, op).await?;
+    if let Some((on, types, id, t)) = &typed {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, None) {
+            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
+            hook_frame(rt, shared, ctx, module, &h.op, depth, false, params).await?;
+        }
+    }
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
             let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
@@ -1802,6 +1831,21 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
                 noted.push((module, &h.op, p.clone()));
                 shared.note_commit(module, &h.op, id, p);
             }
+        }
+    }
+    if let Some((on, types, id, t)) = &typed {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, None) {
+            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "typeName": t, "op": op_json });
+            hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
+        }
+        let mut noted: Vec<(&str, &str, Value)> = vec![];
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, None) {
+            let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "typeName": t });
+            if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
+                continue;
+            }
+            noted.push((module, &h.op, p.clone()));
+            shared.note_commit(module, &h.op, Some(*id), p);
         }
     }
     for le in &links {

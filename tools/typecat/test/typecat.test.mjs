@@ -866,7 +866,7 @@ test("hooks on hide and unhide name a type, in any phase", () => {
   const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
     `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
   const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
-  for (const on of ["hide", "unhide"])
+  for (const on of ["hide", "unhide", "attach", "detach"])
     for (const phase of ["before", "after", "commit"]) {
       const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
       const h = cat.modules.find((x) => x.name === "x").hooks[0];
