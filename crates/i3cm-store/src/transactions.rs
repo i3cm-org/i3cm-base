@@ -118,11 +118,13 @@ fn db_fault(e: &BaseError) -> bool {
     if e.error_id != "internal" {
         return false;
     }
-    match e.params.get("sqlstate").and_then(Value::as_str) {
-        Some(s) => s.starts_with("08") || s.starts_with("40") || s.starts_with("53") || s.starts_with("57") || s.starts_with("58"),
-        // no SQLSTATE: the connection itself failed
-        None => e.description.starts_with("database:") || e.description.contains("pool"),
+    // no connection from the pool, or the connection failed without an answer
+    if matches!(e.params.get("fault").and_then(Value::as_str), Some("pool" | "connection")) {
+        return true;
     }
+    // lost connection (08…), serialization failure, too many connections, shutdown; not a lack of
+    // resources a repeat would meet again (53200 out of shared memory, 53100 disk full)
+    matches!(e.params.get("sqlstate").and_then(Value::as_str), Some(s) if s.starts_with("08") || s == "40001" || s == "53300" || s.starts_with("57P"))
 }
 
 /// Errors about the transaction itself (not of the work in it): nothing to abort.
@@ -435,6 +437,9 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
     .map_err(db)?;
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t.id)]).await.map_err(db)?;
     c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
+    c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t.id])
+        .await
+        .map_err(db)?;
     c.execute("UPDATE tx SET state='committed', ended_at=now(), txn=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &t.id, &txn])
         .await
         .map_err(db)?;
@@ -489,6 +494,9 @@ async fn discard_in(
         }
         c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t)]).await.map_err(db)?;
         c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t]).await.map_err(db)?;
+        c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t])
+            .await
+            .map_err(db)?;
         c.execute(
             "UPDATE tx SET state=$3, cause=$4, error=$5, ended_at=now() WHERE tenant_id=$1 AND id=$2",
             &[&tenant, &t, &state, &cause, &error],
@@ -708,6 +716,13 @@ impl Store {
     /// decision, or will write later); the lock ends with it.
     pub async fn lock_for_transaction(&self, ctx: &Ctx, id: Uuid, req: &crate::leases::LockRequest) -> Result<crate::leases::LockGrant> {
         self.owned_open(ctx, id).await?;
+        // a lock by filter is a work lock: its expiry counts an attempt of the work, which a
+        // transaction's deadline must not do
+        if req.filter.is_some() {
+            return Err(BaseError::invalid("tx.unsupported", "a lock by filter cannot be taken for a transaction")
+                .with("detail", "lock by filter")
+                .hint("take the work lock with POST /v1/locks and present it with the orders of the transaction; lock objects by id for the transaction"));
+        }
         let mut tc = ctx.clone();
         tc.order.transaction = Some(id);
         let mut g = self.lock_objects(&tc, req).await?;
@@ -726,6 +741,15 @@ impl Store {
             .map_err(db)?;
             // what the transaction holds now on these objects (a read lock it had becomes a
             // write lock when asked for; a write lock stays one)
+            // a work lock (taken by filter for a processing type) stays what it is
+            let work: bool = c
+                .query_one("SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND work_type IS NOT NULL)", &[&ctx.tenant, &lk])
+                .await
+                .map_err(db)?
+                .get(0);
+            if work {
+                return Err(BaseError::invalid("tx.unsupported", "a work lock cannot be moved into a transaction").with("detail", "work lock"));
+            }
             let modes: Vec<String> = c
                 .query("SELECT DISTINCT b.mode FROM lease b JOIN lease l ON l.tenant_id=b.tenant_id AND l.object_id=b.object_id AND l.id=$2 WHERE b.tenant_id=$1 AND b.id=$3", &[&ctx.tenant, &lk, &lease_id(id)])
                 .await
@@ -749,6 +773,8 @@ impl Store {
             }
             Err(e) => {
                 let _ = c.batch_execute("ROLLBACK").await;
+                // the lock just taken does not outlive the refusal
+                let _ = c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &lk]).await;
                 Err(e)
             }
         }

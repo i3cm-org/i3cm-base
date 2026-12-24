@@ -208,7 +208,8 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         // the SQLSTATE tells a fault of the database or connection from one of the statement
         return BaseError::internal(format!("database: {}", dbe.message())).with("sqlstate", dbe.code().code());
     }
-    BaseError::internal(format!("database: {e}"))
+    // no answer of the database: the connection failed or was closed
+    BaseError::internal(format!("database: {e}")).with("fault", "connection")
 }
 
 impl Store {
