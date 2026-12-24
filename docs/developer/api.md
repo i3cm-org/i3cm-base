@@ -30,7 +30,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active | a leaked token is useless soon | `upload.token_expired` |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
-| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired | protects the storage | 409 `upload.staging_full` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired (a ticket given back by a rollback counts again) | protects the storage | 409 `upload.staging_full` |
 | tickets for existing content not yet attached per account: those from `POST /v1/objects/{id}/content/ticket` and those module code hands out for stored content; tickets of uploads do not count here (they count in bytes, above) | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
@@ -708,7 +708,8 @@ Bytes go to the server first and are attached afterwards. An account asks for an
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
-assignment. If the order fails, the ticket stays valid.
+assignment. If the order fails, the ticket stays valid; an order of an explicit transaction holds
+it until the end, and a rollback or abort of the transaction makes it valid again.
 
 ```sh
 T=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/upload-tokens)
@@ -733,7 +734,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
   tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
   rights on the object decide (409 `ticket.invalid` for an unknown, used, released or expired
-  ticket, also one of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+  ticket, one an open transaction holds, also one of another tenant). Only a hash of the ticket
+  is stored. A checksum alone attaches nothing.
 * A file in one request (`?single=1`) is at most 64 MiB (`upload.part_too_large` above that);
   larger files go through a session.
 * `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
@@ -768,8 +770,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
     from an upload (the account that asked for the upload token) or from `content/ticket`. It then
     counts no longer against `upload.staging_full` or `ticket.too_many`. The answer is
     `{"released": true}`. A ticket that is gone already answers `{"released": false}` and touches
-    nothing: attached by an order, released before, expired, unknown or of another tenant. Releasing
-    a ticket an order attached never touches the stored content. A ticket issued to another account
+    nothing: attached by an order (also one of a transaction still open), released before,
+    expired, unknown or of another tenant. Releasing a ticket an order attached never touches the
+    stored content. A ticket issued to another account
     is 404 `rights.denied`; a body without a `tk_…` ticket is 400 `request.invalid`. A released
     ticket attaches nothing (409 `ticket.invalid`). Its bytes are removed by the collector when
     nothing else names them.

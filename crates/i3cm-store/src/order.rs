@@ -2309,17 +2309,32 @@ impl Exec<'_> {
     ) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
-        self.tx
-            .execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn])
-            .await
-            .map_err(db)?;
-        self.tx
+        // a version this order (or an earlier request of its transaction) wrote is replaced in
+        // place: the object keeps one version per order, with the last content
+        let replaced = self
+            .tx
             .execute(
-                "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[&tenant, &id, &sha256, &media_type, &size, filename, &self.txn],
+                "UPDATE content SET sha256=$4, media_type=$5, size=$6, filename=$7 WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3 AND valid_to IS NULL",
+                &[&tenant, &id, &self.txn, &sha256, &media_type, &size, filename],
             )
             .await
             .map_err(db)?;
+        if replaced == 0 {
+            self.tx
+                .execute(
+                    "UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                    &[&tenant, &id, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+            self.tx
+                .execute(
+                    "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&tenant, &id, &sha256, &media_type, &size, filename, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+        }
         let src = match (staged, self.store.files_opt()) {
             (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
             _ => None,
@@ -3323,14 +3338,25 @@ impl Exec<'_> {
                     }
                     self.not_frozen(id, Some(text_type)).await?;
                 }
-                let ended = self
+                // a version this order (or an earlier request of its transaction) wrote goes: the
+                // object keeps one version of the text per order, with the last content
+                let dropped = self
                     .tx
                     .execute(
-                        "UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL",
+                        "DELETE FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_from=$4 AND valid_to IS NULL",
                         &[&tenant, &id, text_type, &self.txn],
                     )
                     .await
                     .map_err(db)?;
+                let ended = dropped
+                    + self
+                        .tx
+                        .execute(
+                            "UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL",
+                            &[&tenant, &id, text_type, &self.txn],
+                        )
+                        .await
+                        .map_err(db)?;
                 let Some(content) = content else {
                     // `content: null` ends the text; ending a text that is not there is an error
                     if ended == 0 {
