@@ -423,12 +423,14 @@ object at the same time, one per processing type.
   409 `failure.kernel_only`; `base:FailureLog` is `base.managed`.
 
 **The failure list.** `GET /v1/failures?context=dms:unpack&type=dms:Unpack&limit=100` lists the
-open failures, newest first: `{"failures": [{"id", "room", "mainType", "processingType",
+open failures, newest first: `{"failures": [{"id", "rooms", "mainType", "processingType",
 "failureType", "context", "message", "tool", "toolVersion", "failedAt", "attempts", "final",
 "log": {"id", "log"}, "readable", "types"}], "more": false}`. It shows the failures of a
 processing type to whoever holds `read` on its failure type at the root room, whatever room the
-object lies in; `types` (the object's types with display names) only when the caller may read the
-object, which otherwise stays unreadable. A drone sees no failures.
+object lies in; `readable` and `types` (the object's types with display names, failure types left
+out) only when the caller reads a type of the object beyond its failure types. The right on a
+failure type opens nothing else of the object: reading it by id shows only the failure part. A
+drone sees no failures.
 
 **Resolving** needs `delete` on the failure type at the root room; the kernel writes, the module's
 hooks run and may refuse.

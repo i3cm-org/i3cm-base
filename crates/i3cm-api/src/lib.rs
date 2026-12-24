@@ -2005,7 +2005,12 @@ async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
 }
 
 /// A failed attempt of processing work (`base:Failure`): the kernel counts it.
-async fn fail_attempt(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<i3cm_store::failures::FailRequest>) -> R<Json<Value>> {
+async fn fail_attempt(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<i3cm_store::failures::FailRequest>,
+) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     match s.fail(&r.ctx, id, &b).await {
         Ok(a) => Ok(Json(serde_json::to_value(a).unwrap_or_default())),

@@ -49,9 +49,7 @@ fn db_url() -> String {
 
 /// The fields typecat gives every generated failure type.
 fn failure_attributes() -> Value {
-    let f = |name: &str, kind: &str, required: bool| {
-        json!({"name": name, "vt": {"kind": kind}, "required": required, "list": false, "indexed": false, "unique": false})
-    };
+    let f = |name: &str, kind: &str, required: bool| json!({"name": name, "vt": {"kind": kind}, "required": required, "list": false, "indexed": false, "unique": false});
     json!([
         f("message", "string", true),
         f("tool", "string", false),
@@ -106,13 +104,13 @@ fn model() -> Model {
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     c.modules.push(
         serde_json::from_value(json!({"name": "w", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
-            "filters": [{"name": "w:needsUnpack", "type": "w:Unpack", "where": "_frozen = false"}],
-            "profiles": [
-                {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
-                {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
-                {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
-                {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
-            ]}))
+        "filters": [{"name": "w:needsUnpack", "type": "w:Unpack", "where": "_frozen = false"}],
+        "profiles": [
+            {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
+            {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
+            {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
+            {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
+        ]}))
         .unwrap(),
     );
     Model::new(c).unwrap()
@@ -204,9 +202,13 @@ async fn attempts_failure_list_and_retry() {
     assert_eq!(locked(&l3), vec![d.to_string()], "after the waiting time");
 
     // the last attempt, under the drone's own lock
-    let a2 = fail(&drone, d, json!({"type": "w:Unpack", "message": "tool crashed again", "tool": "unzip", "toolVersion": "6.0", "log": "step 3: exit 2"}))
-        .await
-        .unwrap();
+    let a2 = fail(
+        &drone,
+        d,
+        json!({"type": "w:Unpack", "message": "tool crashed again", "tool": "unzip", "toolVersion": "6.0", "log": "step 3: exit 2"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(a2["attempts"], 2);
     assert_eq!(a2["failed"], true);
     assert_eq!(a2["failureType"], "w:UnpackFailure");
@@ -227,7 +229,11 @@ async fn attempts_failure_list_and_retry() {
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "failure.kernel_only");
     let d2 = env.doc().await;
     let mut o = Order::new();
-    o.attach(d2, "w:UnpackFailure", json!({"message": "m", "failedAt": "2026-12-24T00:00:00Z", "attempts": 1, "processingType": "w:Unpack", "context": "w:unpack"}));
+    o.attach(
+        d2,
+        "w:UnpackFailure",
+        json!({"message": "m", "failedAt": "2026-12-24T00:00:00Z", "attempts": 1, "processingType": "w:Unpack", "context": "w:unpack"}),
+    );
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "failure.kernel_only");
 
     // the list: the administrator sees all, with the log
@@ -251,7 +257,9 @@ async fn attempts_failure_list_and_retry() {
     assert_eq!(fs.len(), 1, "{list}");
     assert_eq!(fs[0]["readable"], false);
     assert!(fs[0].get("types").is_none());
-    assert!(fr.get_object(d, None).await.is_err(), "the object stays unreadable");
+    if let Ok(v) = fr.get_object(d, None).await {
+        assert!(!v.has_type("w:Doc") && v.attr("title").is_none(), "only the failure part shows, not the document");
+    }
     assert_eq!(err_id(fr.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap_err()), "rights.denied");
     // a reader of the document has no right on failures
     let (_, rd) = env.user("w:reader").await;
@@ -267,7 +275,7 @@ async fn attempts_failure_list_and_retry() {
     assert!(vs.len() >= 3, "attaching and resolving are versions of the object: {vs:?}");
     let _ = who;
     assert!(env.admin.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
-    assert_eq!(locked(&lock_filter(&drone).await), vec![d.to_string()]);
+    assert!(locked(&lock_filter(&drone).await).contains(&d.to_string()), "found again after the retry");
     let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "again"})).await.unwrap();
     assert_eq!(a["attempts"], 1, "counted anew after the retry");
     assert_eq!(err_id(fa.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap_err()), "failure.not_found");

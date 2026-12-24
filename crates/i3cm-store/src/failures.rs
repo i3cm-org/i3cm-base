@@ -171,7 +171,15 @@ impl Store {
 
     /// Count one attempt; at the limit (or final) attach the failure type as the kernel. `holder`:
     /// the account whose locks the kernel presents (the reporting drone still holds its lock).
-    async fn count_attempt(&self, ctx: &Ctx, id: Uuid, def: &TypeDef, ft: &str, a: &Attempt<'_>, holder: Option<Uuid>) -> Result<FailAnswer> {
+    async fn count_attempt(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        def: &TypeDef,
+        ft: &str,
+        a: &Attempt<'_>,
+        holder: Option<Uuid>,
+    ) -> Result<FailAnswer> {
         let retries = def.retries.unwrap_or(DEFAULT_RETRIES);
         let c = self.client().await?;
         let attempts: i32 = c
@@ -202,16 +210,28 @@ impl Store {
                 .get(0);
             return Ok(FailAnswer { attempts, retries, failed: false, failure_type: ft.to_string(), retry_after: Some(until) });
         }
-        c.execute("UPDATE failure_attempt SET retry_after = NULL WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3", &[&ctx.tenant, &id, &def.name])
-            .await
-            .map_err(db)?;
+        c.execute(
+            "UPDATE failure_attempt SET retry_after = NULL WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3",
+            &[&ctx.tenant, &id, &def.name],
+        )
+        .await
+        .map_err(db)?;
         drop(c);
         self.attach_failure(ctx, id, def, ft, attempts, a, holder).await?;
         Ok(FailAnswer { attempts, retries, failed: true, failure_type: ft.to_string(), retry_after: None })
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn attach_failure(&self, ctx: &Ctx, id: Uuid, def: &TypeDef, ft: &str, attempts: i32, a: &Attempt<'_>, holder: Option<Uuid>) -> Result<()> {
+    async fn attach_failure(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        def: &TypeDef,
+        ft: &str,
+        attempts: i32,
+        a: &Attempt<'_>,
+        holder: Option<Uuid>,
+    ) -> Result<()> {
         let context = def.failure_context.clone().unwrap_or_else(|| def.name.clone());
         let c = self.client().await?;
         let park: Uuid = c
@@ -312,7 +332,14 @@ impl Store {
 
     /// Whether a lock by filter on processing type `pt` leaves object `id` out: it carries the
     /// failure type `ft` or waits for its next attempt.
-    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, pt: &str, ft: &str) -> Result<bool> {
+    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+        pt: &str,
+        ft: &str,
+    ) -> Result<bool> {
         Ok(c.query_one(
             "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$4 AND valid_to IS NULL AND deleted_at IS NULL) \
              OR EXISTS (SELECT 1 FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND retry_after > now())",
@@ -375,7 +402,14 @@ impl Store {
 
     /// `GET /v1/failures`: the open failures the caller may see, newest first, optionally of one
     /// failure context or processing type.
-    pub async fn failures(&self, ctx: &Ctx, context: Option<&str>, type_name: Option<&str>, limit: Option<i64>, lang: &str) -> Result<Value> {
+    pub async fn failures(
+        &self,
+        ctx: &Ctx,
+        context: Option<&str>,
+        type_name: Option<&str>,
+        limit: Option<i64>,
+        lang: &str,
+    ) -> Result<Value> {
         let limit = limit.unwrap_or(100).clamp(1, MAX_FAILURES_PAGE);
         let c = self.client().await?;
         let mut out: Vec<(String, Value)> = vec![];
@@ -393,7 +427,7 @@ impl Store {
             let rows = c
                 .query(
                     &format!(
-                        "SELECT f.object_id, to_jsonb(f), s.room_id FROM {} f \
+                        "SELECT f.object_id, to_jsonb(f) FROM {} f \
                          JOIN object_type ot ON ot.tenant_id=f.tenant_id AND ot.object_id=f.object_id AND ot.type_name=$2 AND ot.valid_to IS NULL AND ot.deleted_at IS NULL \
                          JOIN object_state s ON s.tenant_id=f.tenant_id AND s.object_id=f.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
                          WHERE f.tenant_id=$1 AND f.valid_to IS NULL AND f.deleted_at IS NULL AND f.\"resolution\" IS NULL \
@@ -405,10 +439,20 @@ impl Store {
                 .await
                 .map_err(db)?;
             for r in rows {
-                let (id, row, room): (Uuid, Value, Uuid) = (r.get(0), r.get(1), r.get(2));
+                let (id, row): (Uuid, Value) = (r.get(0), r.get(1));
+                let rooms: Vec<Uuid> = c
+                    .query(
+                        "SELECT DISTINCT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id",
+                        &[&ctx.tenant, &id],
+                    )
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect();
                 let mut e = Map::new();
                 e.insert("id".into(), Value::String(id.to_string()));
-                e.insert("room".into(), Value::String(room.to_string()));
+                e.insert("rooms".into(), json!(rooms));
                 e.insert("processingType".into(), Value::String(def.name.clone()));
                 e.insert("failureType".into(), Value::String(ft.to_string()));
                 e.insert("context".into(), Value::String(cx.clone()));
@@ -430,11 +474,16 @@ impl Store {
                 if let Some(log) = row.get("log").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) {
                     e.insert("log".into(), self.failure_log(&**c, ctx.tenant, log).await?);
                 }
-                let readable = self.readable_on(&**c, ctx, id).await?;
-                e.insert("readable".into(), Value::Bool(readable));
-                if readable {
+                // readable: the caller reads a type of the object beyond the failure types (the
+                // right on a failure type shows the failure part, nothing else)
+                let mut shown = vec![];
+                if self.readable_on(&**c, ctx, id).await? {
                     let view = self.view(&**c, ctx, id, None, lang).await?;
-                    e.insert("types".into(), serde_json::to_value(&view.types).unwrap_or_default());
+                    shown = view.types.into_iter().filter(|t| !self.model.is_failure_type(&t.type_name)).collect();
+                }
+                e.insert("readable".into(), Value::Bool(!shown.is_empty()));
+                if !shown.is_empty() {
+                    e.insert("types".into(), serde_json::to_value(&shown).unwrap_or_default());
                 }
                 let at = row.get("failedAt").and_then(Value::as_str).unwrap_or_default().to_string();
                 out.push((at, Value::Object(e)));
@@ -460,7 +509,13 @@ impl Store {
         Ok(match row {
             Some(r) => {
                 let v: Value = r.get(0);
-                json!({"id": log, "log": v.get("log").cloned().unwrap_or(Value::Null)})
+                // a text value is stored with its format: the list gives the text
+                let text = match v.get("log") {
+                    Some(Value::Object(t)) => t.get("content").cloned().unwrap_or(Value::Null),
+                    Some(x) => x.clone(),
+                    None => Value::Null,
+                };
+                json!({"id": log, "log": text})
             }
             None => json!({"id": log, "log": null}),
         })
@@ -481,7 +536,10 @@ impl Store {
         let fdef = self.model.require_type(&ft)?;
         let row = c
             .query_opt(
-                &format!("SELECT to_jsonb(f) FROM {} f WHERE f.tenant_id=$1 AND f.object_id=$2 AND f.valid_to IS NULL AND f.deleted_at IS NULL", type_table(fdef)),
+                &format!(
+                    "SELECT to_jsonb(f) FROM {} f WHERE f.tenant_id=$1 AND f.object_id=$2 AND f.valid_to IS NULL AND f.deleted_at IS NULL",
+                    type_table(fdef)
+                ),
                 &[&ctx.tenant, &id],
             )
             .await

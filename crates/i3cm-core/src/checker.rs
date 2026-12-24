@@ -23,7 +23,9 @@ fn check_failure_type(m: &Model, t: &crate::catalog::TypeDef) -> Result<()> {
         return Err(bad("a processing type names its failure type and context, and only a processing type does"));
     }
     if let Some(f) = &t.failure_type {
-        let ok = m.type_def(f).is_some_and(|d| d.failure_of.as_deref() == Some(t.name.as_str()) && Model::module_of(f) == Model::module_of(&t.name));
+        let ok = m
+            .type_def(f)
+            .is_some_and(|d| d.failure_of.as_deref() == Some(t.name.as_str()) && Model::module_of(f) == Model::module_of(&t.name));
         if !ok {
             return Err(bad("the failure type of a processing type is generated for it in the same module").with("failureType", f.clone()));
         }
@@ -35,11 +37,13 @@ fn check_failure_type(m: &Model, t: &crate::catalog::TypeDef) -> Result<()> {
                 && t.extends.as_deref() == Some(crate::catalog::FAILURE)
                 && m.type_def(p).is_some_and(|d| d.failure_type.as_deref() == Some(t.name.as_str()));
             if !ok {
-                return Err(bad("a failure type extends base:Failure and belongs to a processing type that names it").with("processingType", p.clone()));
+                return Err(bad("a failure type extends base:Failure and belongs to a processing type that names it")
+                    .with("processingType", p.clone()));
             }
         }
         None if derived => {
-            return Err(bad("failure types are generated from @retries; a type does not extend base:Failure").hint("declare @retries on the processing type"));
+            return Err(bad("failure types are generated from @retries; a type does not extend base:Failure")
+                .hint("declare @retries on the processing type"));
         }
         None => {}
     }
