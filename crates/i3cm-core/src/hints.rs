@@ -18,6 +18,7 @@ pub const OPERATOR: &[&str] = &[
     "purge.not_confirmed",
     "purge.room_in_use",
     "purge.carrier_in_use",
+    "purge.in_transaction",
     "module.not_installed",
     "module.no_sources",
     "module.development_only",
@@ -620,6 +621,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("upgrade.modules_not_ready", "install a version of the module that loads (see modules.notLoaded), or run with --allow-not-loaded"),
     ("purge.not_confirmed", "repeat with --confirm <tenant name> (operator surface: \"confirm\")"),
     ("purge.room_in_use", "purge the objects inside the room, not the root room or a module room"),
+    ("purge.in_transaction", "repeat the purge once the open transaction that wrote the object has ended or was aborted"),
     ("purge.carrier_in_use", "carriers belong to their module; remove the module from the tenant instead"),
     (
         "redact.bad_input",

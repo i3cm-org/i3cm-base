@@ -6,17 +6,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
-- **Transaction hooks (phase `transaction`):** a hook declared per type runs once at the end of an
-  order with the list of the objects of that type the order changed and the kinds of change
-  (`create`, `update`, `delete`, `attach`, `detach`, `link`, `unlink`, `content`, `text`, `freeze`,
-  `part`); `on` narrows it to some kinds, one or a list. It reads the end state, with what the order
-  freezes already frozen, as the module's first carrier, only reads, and may refuse the order.
-  Lists longer than 100 objects come in pages. Phase `commit` is deprecated and keeps working.
-- **A change of a part versions its whole, over all levels:** changing, deleting or moving a part
-  to another whole (not only creating one) gives each whole above it one new version per order,
-  locks it (a write lock of someone else on a whole now refuses writing its parts) and reaches the
-  wholes' transaction hooks as `part`.
-
 - **Settings lie only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
@@ -44,6 +33,113 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
     AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
                     WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
   ```
+
+## 0.13.0-alpha.1 (2026-12-24)
+
+Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
+stable release stays 0.12.9.
+
+- **Transaction hooks (phase `transaction`).** A hook declared per type runs once at the end of an
+  order that changed objects of the type, with `{"phase": "transaction", "type", "changed": [{"id",
+  "kinds", "deleted", "by"}], "page", "pages"}`. `kinds` names what happened to each object
+  (`create`, `update`, `delete`, `attach`, `detach`, `link`, `unlink`, `content`, `text`, `freeze`,
+  `part`), each once; `on` narrows the hook to one kind or a list. `by` is the account that wrote
+  the change (a carrier acting through `impersonate`, not the person who called the operation), one
+  id or a list. The hook reads the end state, with what the order freezes already frozen, as the
+  module's first carrier, only reads (`module.read_only`) and may refuse the order; more than 100
+  objects come in pages of 100. A module with such a hook declares a carrier (`hook.no_carrier`,
+  typecat `typecat.transaction_hook_carrier`). Phase `commit` is deprecated and keeps working.
+- **Transaction hooks run in the order of module requirements.** Modules are ranked by the longest
+  chain of `requires` below them, so a required module's hooks run before those of the modules
+  that build on it; within a depth by module name, within a module by type name.
+- **Hooks on `attach` and `detach` run for every type of the object:** the types it carries before
+  the operation and the type named, so a module sees a type of another module attached to its
+  objects and may refuse it in phase `before` (`typeName` names the type attached or detached).
+  In phase `transaction` the entry lists them in `attached` and `detached`.
+- **A change of a part versions its wholes, over all levels.** Creating, changing or deleting a
+  part, or moving it to another whole, gives each whole above it (`@partOf`, not frozen ones) one
+  new version per order, kind `part` in the version list, and reaches the wholes' transaction hooks
+  as `part`. The order locks those wholes together with the parts: a write lock someone else holds
+  on a whole now refuses writing its parts (409 `lock.held`). Freezing and derived texts
+  (`@derivedTexts`: OCR, renderings) version no whole. More than 10 000 wholes above the changed
+  objects refuse the order (409 `partOf.too_many_wholes`).
+- **Freeze when the work is done.** `@noFreeze` on a facet or a part type now marks work still to
+  do: while such a type hangs at an object or at one of its parts, `freeze` is refused with 409
+  `object.no_freeze`, whose `params` name the type, the carrying object (`id`) and, for a part, the
+  `whole` (only the `whole` when the caller cannot read the part). The
+  filter term `_freezable` (named filters of the catalog only; elsewhere
+  `path.freezable_in_query`) finds objects no such type holds open. typecat drops the rules
+  `nofreeze.attachable` and `nofreeze.part` and warns `nofreeze.on_autofreeze`. `move` and `hold`
+  join the operations that stay free on a frozen object.
+- **Paused drones.** `paused: true` in `base:DroneConfig` makes a lock by filter answer as one that
+  found nothing; reading, events and locks on named ids go on, and held locks stay until released
+  or expired. To stop a drone, deactivate it.
+- **Named filters with the first `n` per group.** A named filter may carry `first: { n, per, order
+  }`: of the objects matching its `where`, only the first `n` of each group count, ranked by
+  `order`, ties by id, formed over all matching objects whatever the caller may read. It works in
+  views, queries, search and locks by filter, but carries no events and no `enter`/`leave` hooks
+  (`filter.not_bindable`, `reason` `first`). `n` is 1 to 1000, `per` and `order` take up to 3 keys;
+  problems are `filter.bad_first` when the catalog is loaded.
+- **Failures of processing work.** A type with `@retries(n)` (1 to 20, `@retries()` 3) is a
+  processing type; `@failureContext("name")` groups the failures of several in the failure list.
+  typecat generates for each a failure type `<Type>Failure` (a `base:Failure`, `@noFreeze`) with
+  `message`, `tool`, `toolVersion`, `failedAt`, `attempts`, `final` and the resolution fields. A
+  drone reports a failed attempt with `POST /v1/objects/{id}/fail` after its order rolled back; an
+  expired lock by filter on the processing type counts one attempt as well. Only the kernel counts:
+  each attempt below the limit sets a waiting time (60 s, doubled per attempt, at most 1 hour); at
+  the limit or for `"final": true` it attaches the failure type and writes a `base:FailureLog`. Such
+  objects leave locks by filter and drone queues and cannot be frozen. `GET /v1/failures` lists the
+  open failures; `POST /v1/failures/{id}/{type}/retry` and `…/discard` resolve one. Failure types
+  are written by the kernel alone (`failure.kernel_only`).
+- **Explicit transactions.** `POST /v1/transactions` opens a transaction that spans several
+  requests; orders with `"transaction": "<id>"` join it, and what they write is pending, invisible
+  to everyone else, until `POST /v1/transactions/{id}/end` makes all of it valid at once (one
+  version per object, under the end's `txn`, in commit order by `seq`) or `rollback` throws it
+  away. Writing an object takes the transaction's write lock on it; a pending `@unique` value is
+  reserved at once (`value.reserved` for anyone else). Transaction hooks run once, at the end.
+  Limits per tenant: deadline 15 minutes by default, at most 1 hour (`tx.expired`, rolled back by
+  the kernel); 100 000 objects (`tx.too_large`); 16 open transactions per account
+  (`tx.too_many`). Rooms, assignments, memberships, tokens and hiding are not possible in a
+  transaction yet (`tx.unsupported`). Only orders join a transaction: the single-object routes,
+  uploads, the file system and module operations called by route do not, and module code cannot
+  open one yet. An object a live transaction wrote cannot be purged (409 `purge.in_transaction`).
+  See [transactions.md](docs/developer/transactions.md).
+- **Order operation `hold`.** `{"op": "hold", "id": "<id>"}` locks an object until the order ends
+  without writing it: no version, no hook. Orders that hold or write the same object run one after
+  another, so a module can serialize imports into one channel object. It needs read on the object
+  and `write` on one of its types, and meets someone else's lock like a write (409 `lock.held`).
+  Inside a transaction it holds only until that one order ends; to keep an object for the whole
+  transaction, use `POST /v1/transactions/{id}/locks`.
+- **Embedded PostgreSQL waits up to 120 s for its start** (development and tests only), instead of
+  the 5 s default that many test binaries starting at once on a loaded host overran;
+  `I3CM_PG_START_TIMEOUT` (seconds) overrides it.
+- Docs: hooks run in the identity of the frame whose write fired them; `by` and `me()` in a
+  transaction hook.
+
+### Upgrade notes
+
+- **New tables and columns.** The first start creates the tables `tx`, `tx_object`, `tx_call`
+  (explicit transactions) and `failure_attempt` (attempts below the limit), the columns
+  `tx_ttl_max`, `tx_objects_max`, `tx_open_max` on `tenant`, `work_type` and `work_filter` on
+  `lease`, and `pending_tx` and `closing_tx` (NULL by default) on every versioned table, with
+  partial indexes and row triggers; no data is rewritten. The four new tables are not in the
+  backup (volatile): a restore leaves no open transaction behind, and attempts below the limit
+  start anew (failures that reached the limit are objects and are backed up).
+- **Base catalog.** It gains `base:Failure`, `base:FailureLog` and the attribute `paused` of
+  `base:DroneConfig`; their tables and column are created at the first start as well.
+- **Phase `commit` is deprecated.** It keeps working; move such hooks to phase `transaction`.
+- **Behaviour that changes for existing modules:** a write lock someone else holds on a whole now
+  refuses writing its parts (`lock.held`), and changing a part gives its wholes a new version, so
+  `expectVersions` of a whole see it; hooks on `attach` and `detach` now run for every type of the
+  object, not only the type named; `@noFreeze` facets now hold their object open for freezing
+  instead of being refused by typecat; an order that changes parts below more than 10 000 wholes is
+  refused (409 `partOf.too_many_wholes`); the version list (`GET /v1/objects/{id}/versions`) has the
+  new kind `part`, so clients that map kinds must accept it; `move` of a frozen object is no longer
+  refused with `object.frozen`.
+- **`minKernel`:** this pre-release counts as 0.13.0, so a module part with `"minKernel": "0.13.0"`
+  loads. The CI of such a module names the image `v0.13.0-alpha.1`, as no `0.13.0` image exists yet.
+- **No way back.** Take a backup before the first start; going back to 0.12.9 on a database this
+  pre-release has started is not supported.
 
 ## 0.12.9 (2026-12-24)
 

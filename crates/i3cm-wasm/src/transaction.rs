@@ -341,7 +341,14 @@ fn merge_changes(into: &mut Changes, v: &Value) {
 /// what it changed with its pending work.
 pub(crate) async fn step_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     super::run_commit_hooks(rt, shared, ctx).await?;
+    // kept only when an active module declares a transaction hook (one entry per object)
+    if hooks(&rt.model, &ctx.inactive).is_empty() {
+        return Ok(());
+    }
     let changes = changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()));
+    if changes.as_object().is_some_and(|m| m.is_empty()) {
+        return Ok(());
+    }
     let mut g = shared.session.lock().await;
     let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
     s.set_tx_changes(changes);

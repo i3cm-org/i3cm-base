@@ -231,6 +231,7 @@ profile-foreign_room = nenne nur Räume von Modulen, die das Modul verlangt
 profile-unknown = ordne ein Profil eines aktiven Moduls zu; GET /v1/catalog listet sie
 purge-carrier_in_use = Träger gehören ihrem Modul; nimm stattdessen das Modul aus dem Mandanten
 purge-not_confirmed = wiederhole mit --confirm <Mandantenname> (Betreiberoberfläche: "confirm")
+purge-in_transaction = wiederhole das Tilgen, sobald die offene Transaktion, die das Objekt geschrieben hat, beendet oder abgebrochen ist
 purge-room_in_use = tilge die Objekte im Raum, nicht den Wurzelraum oder einen Modulraum
 qr-bad_amount = gib den Betrag in Euro als Dezimalzahl mit Punkt und höchstens zwei Nachkommastellen an, 0.01 bis 999999999.99
 qr-bad_bic = gib die BIC mit 8 oder 11 Buchstaben und Ziffern an, oder lass sie weg

@@ -173,7 +173,9 @@ of its types (otherwise `rights.denied`): a mere reader cannot hold writers off.
 of someone else like a write does (409 `lock.held`), works on frozen objects (holding changes
 nothing) and does nothing for an object created earlier in the same order. Written or deleted
 later in the same order, the object changes as usual. Holding locks only the object's own row,
-not its parts or its whole. A change of a part versions its wholes and so waits for a held whole
+not its parts or its whole. In an [explicit transaction](#explicit-transactions) `hold` holds only
+until that one order ends, not until the transaction ends; to keep an object for the whole
+transaction, lock it with `POST /v1/transactions/{id}/locks`. A change of a part versions its wholes and so waits for a held whole
 as well, but placing or hiding a part does not; to keep parts stable, hold each part. Several objects held in
 different orders in different sequences can make one order wait for the other; hold them in a
 fixed order (for example sorted by id).

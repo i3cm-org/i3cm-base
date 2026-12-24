@@ -424,7 +424,7 @@ impl Store {
     }
 
     pub async fn client(&self) -> Result<deadpool_postgres::Object> {
-        self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")))
+        self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))
     }
 
     /// Makes a missing index that keeps one live configuration per tenant; where a tenant holds two

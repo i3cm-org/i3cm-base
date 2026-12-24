@@ -349,7 +349,7 @@ impl Store {
             let locks: Vec<String> = match &claim {
                 Claim::Fail { holder } => c
                     .query(
-                        "SELECT DISTINCT id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND mode='write' AND expires_at > now()",
+                        "SELECT DISTINCT id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND mode='write' AND expires_at > now() AND id NOT LIKE 'tx\\_%'",
                         &[&tenant, &id, holder],
                     )
                     .await

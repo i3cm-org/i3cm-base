@@ -132,6 +132,12 @@ only through the transaction:
 - Releasing it, or breaking it (`DELETE /v1/locks/tx_…?break=true` with `grant`), aborts the
   transaction (`cause` `broken`).
 
+The operation `hold` in an order of the transaction holds the object only until that order ends,
+not until the transaction ends: to keep an object for the transaction, lock it with
+`POST /v1/transactions/{id}/locks`. A lock taken by filter (a work lock of a processing type)
+cannot be taken for or moved into a transaction (`tx.unsupported`): take it with `POST /v1/locks`
+and present it with the orders of the transaction.
+
 A lock of the transaction on a whole: whoever writes a part of the whole writes the whole, so a long
 transaction on a busy whole blocks it for everyone. Lock what you will write right after opening.
 
@@ -154,7 +160,9 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 
 - **Temporary conflicts refuse only the order:** `lock.held` (another holds a lock on an object
   the order writes), `value.reserved` (another open transaction wrote the same unique value),
-  `order.retry` and `tenant.busy`, as well as faults of the database or the connection. Nothing of
+  `order.retry` and `tenant.busy`, as well as a lost connection, a serialization failure, too many
+  connections or a shutdown of the database (a lack of resources such as SQLSTATE 53200 is an
+  error like any other and aborts). Nothing of
   the order stays; the transaction stays open and the caller tries again or rolls back. The kernel
   does not wait and does not move the deadline. At `end` these errors abort the transaction like
   any other.
@@ -189,8 +197,9 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 - Table `tx_object`: per transaction the objects it wrote, with what the end needs: the kinds of
   change rows, flags (created, changed, link end, type attached or detached, search index,
   freeze), and the version the object had before the transaction.
-- Table `tx_call`: the numbers of the orders of a transaction and what each changed for the
-  transaction hooks. At the end the audit lines of these orders move to the end's number.
+- Table `tx_call`: the numbers of the orders of a transaction and, only while an active module
+  declares a transaction hook, what each changed (one entry per object), cleared at the end or the
+  rollback. At the end the audit lines of these orders move to the end's number.
 - Columns `pending_tx` and `closing_tx` (uuid, NULL by default) on every versioned table: the
   type tables `t_*`, the reference tables `r_*`, `object_state`, `object_type`, `object_room`,
   `content`, `text_part`. Without a mark a row is what it always was; no data is rewritten.
@@ -240,8 +249,9 @@ The rest of what an order writes beside versions is held back as well:
 
 A pending value counts as taken at once: a write of the same `@unique` value by anyone else (an
 order or another transaction) is refused with `value.reserved` (with the deadline of the holding
-transaction). Writes of one value run one after the other, so two transactions cannot both take
-it. If the transaction rolls back, the value is free again. A pending value that meets an already
+transaction); a change of a valid value to a pending one's value counts as well. While a
+transaction of the tenant is open, writes of one unique value run one after the other, so two
+transactions cannot both take it; while none is open, writes take no extra lock. If the transaction rolls back, the value is free again. A pending value that meets an already
 valid one fails as before (`value.not_unique`) and aborts the transaction. `@uniqueIn` is checked
 at the end only (see "Open").
 
