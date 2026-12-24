@@ -100,7 +100,18 @@ not in commit order across transactions; it orders the versions of one object on
 Orders of one transaction that write the same object one after the other leave one version: the
 state after the last of them, under the end's `txn`. The states in between are never valid and
 never readable; `GET /v1/objects/{id}/versions` lists the transaction once. A transaction is one
-step.
+step. This holds for attributes, the content and texts alike, for objects the transaction
+created and existing ones, also when the same bytes are written again. Within one order (with or
+without a transaction) a second `content` or `text` operation on the same object replaces the
+first: the order makes one version with the last content and text.
+
+### Tickets
+
+A pickup ticket an order of the transaction attaches (`content` with `ticket`) is held by the
+transaction: no other order attaches it, nor a later order of the same transaction, and
+`POST /v1/tickets/release` answers `released: false`. The end uses it up; a rollback or abort
+makes it valid again (until it expires). A held ticket no longer counts against the limits of
+uploaded bytes and tickets of its account.
 
 ### Expected versions
 
@@ -343,8 +354,8 @@ that runs every minute aborts the others, so a transaction past its deadline may
 whose end is still running is left to the next round.
 
 Rollback and abort delete the pending versions, clear `closing_tx`, remove the objects the
-transaction created with everything keyed on them (as a purge does) and end its locks, in one
-database transaction. Uploaded contents stay in the blob store until the cleanup finds them
+transaction created with everything keyed on them (as a purge does), end its locks and give
+back the tickets it held, in one database transaction. Uploaded contents stay in the blob store until the cleanup finds them
 without a reference.
 
 ## Limits

@@ -6,6 +6,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Fix: writing the content or a text of one object twice in a transaction.** Two orders of one
+  explicit transaction that set the content (or the same text) of the same object failed with 409
+  `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
+  existing objects and even for the same bytes. One order with two `content` (or `text`)
+  operations on one object failed the same way without a transaction. The later write now
+  replaces the version the order or transaction wrote: the end makes one version with the last
+  content and text, as for attributes.
+- **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
+  transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
+  The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
+  While held it is not attachable elsewhere, not releasable and no longer counts against the
+  account's limits of uploaded bytes and tickets.
+
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

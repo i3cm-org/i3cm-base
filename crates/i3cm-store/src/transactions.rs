@@ -442,6 +442,8 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
     .await
     .map_err(db)?;
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t.id)]).await.map_err(db)?;
+    // the tickets its requests attached are used now
+    c.execute("DELETE FROM pickup WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
     c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
     c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t.id])
         .await
@@ -499,6 +501,8 @@ async fn discard_in(
             crate::purge::purge_rows(&**c, tenant, &created).await?;
         }
         c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t)]).await.map_err(db)?;
+        // the tickets its requests attached are valid again (as far as they have not expired)
+        c.execute("UPDATE pickup SET held_tx = NULL WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t]).await.map_err(db)?;
         c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t]).await.map_err(db)?;
         c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t])
             .await

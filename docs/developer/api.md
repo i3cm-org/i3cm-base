@@ -674,7 +674,8 @@ Bytes go to the server first and are attached afterwards. An account asks for an
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
-assignment. If the order fails, the ticket stays valid.
+assignment. If the order fails, the ticket stays valid; an order of an explicit transaction holds
+it until the end, and a rollback or abort of the transaction makes it valid again.
 
 ```sh
 T=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/upload-tokens)

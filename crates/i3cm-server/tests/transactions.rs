@@ -2,7 +2,8 @@
 //! search, history, backup), the end making all of it valid under one number, rollback, the
 //! deadline, temporary conflicts that refuse only the request, other errors that abort the
 //! transaction, pending unique values (`value.reserved`), expected versions, broken locks, the
-//! delete lock on what a transaction only links to, and the limits per tenant.
+//! delete lock on what a transaction only links to, the limits per tenant, several writes of the
+//! content or a text of one object, and the tickets a transaction attaches.
 
 use i3cm_client::{Client, ClientError, ListQuery, Order};
 use i3cm_core::Model;
@@ -70,6 +71,17 @@ fn model() -> Model {
             .unwrap(),
         );
     }
+    // a document with content and a text
+    c.types.push(
+        serde_json::from_value(json!({"name": "x:Doc", "ns": "x", "local": "Doc", "abstract": false, "extends": null,
+            "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": ["x:body"]}))
+        .unwrap(),
+    );
+    c.text_types.push(
+        serde_json::from_value(json!({"name": "x:body", "mediaType": "text/plain", "owner": "x:Doc", "grep": true, "derived": false}))
+            .unwrap(),
+    );
     c.references.push(
         serde_json::from_value(json!({"name": "x:Item.scheme", "holder": {"type": "x:Item", "end": "scheme", "min": 0, "max": 1},
             "target": {"type": "x:Scheme", "end": "users", "min": 0, "max": null}, "partOf": false, "ordered": false}))
@@ -79,7 +91,7 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "x", "requires": ["base"], "rooms": [], "mandatory": true,
             "i18n": {"en": "x-Item-name = { $title }\n"},
-            "profiles": [{"name": "x:writer", "rights": [plus(&["read", "write", "create", "delete", "history"], &["x:Item"])]},
+            "profiles": [{"name": "x:writer", "rights": [plus(&["read", "write", "create", "delete", "history"], &["x:Item", "x:Doc"])]},
                          {"name": "x:reader", "rights": [plus(&["read"], &["x:Scheme", "x:Tag"])]}]}))
         .unwrap(),
     );
@@ -843,4 +855,215 @@ async fn delete_locks_on_what_ends_with_an_object() {
     assert_eq!(err_id(order(&e.admin, None, vec![del.clone()]).await.unwrap_err()), "lock.held");
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id='l_cascade'", &[&e.tenant]).await.unwrap();
     order(&e.admin, None, vec![del]).await.unwrap();
+}
+
+async fn doc(e: &Env) -> Uuid {
+    let mut o = Order::new();
+    o.create("d", None, json!({"x:Doc": {"title": "d"}}));
+    e.admin.order(&o).await.unwrap().created["d"]
+}
+
+fn content(id: &str, ticket: &str) -> Value {
+    json!({"op": "content", "id": id, "ticket": ticket, "mediaType": "text/plain"})
+}
+
+fn text(id: &str, body: Option<&str>) -> Value {
+    json!({"op": "text", "id": id, "textType": "x:body", "content": body})
+}
+
+async fn rows(e: &Env, table: &str, id: Uuid) -> i64 {
+    sql()
+        .await
+        .query_one(&format!("SELECT count(*) FROM {table} WHERE tenant_id=$1 AND object_id=$2"), &[&e.tenant, &id])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// The counters of the tenant's blobs that differ from a recount over the rows that name them.
+async fn refs_off(e: &Env) -> Vec<String> {
+    sql()
+        .await
+        .query(
+            "SELECT b.sha256 || ': ' || b.refs || ' vs ' || ( \
+               (SELECT count(*) FROM content x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
+             + (SELECT count(*) FROM wopi_buffer x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
+             + (SELECT count(*) FROM pickup x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size)) \
+             FROM tenant_blob b WHERE b.tenant_id=$1 AND b.refs <> ( \
+               (SELECT count(*) FROM content x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
+             + (SELECT count(*) FROM wopi_buffer x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size) \
+             + (SELECT count(*) FROM pickup x WHERE x.tenant_id=b.tenant_id AND x.sha256=b.sha256 AND x.size=b.size))",
+            &[&e.tenant],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+/// Several orders of one transaction write the content of the same object (created in it or
+/// existing, also the same bytes again): the end makes one version with the last content.
+#[tokio::test]
+async fn content_written_twice_in_a_transaction() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let d = doc(&e).await;
+    let mut o = Order::new();
+    o.content_ticket(d, &e.admin.upload(b"d0").await.unwrap(), "text/plain", None);
+    e.admin.order(&o).await.unwrap();
+    let n0 = e.admin.get_q_value(&format!("/objects/{d}/versions"), &[]).await.unwrap().as_array().unwrap().len();
+    let ds = d.to_string();
+    let t = begin(&u, json!({})).await;
+    let r = order(
+        &u,
+        Some(t),
+        vec![
+            json!({"op": "create", "ref": "n", "types": {"x:Doc": {"title": "n"}}}),
+            content("n", &u.upload(b"n1").await.unwrap()),
+            content(&ds, &u.upload(b"d1").await.unwrap()),
+        ],
+    )
+    .await
+    .unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    let ns = n.to_string();
+    order(&u, Some(t), vec![content(&ns, &u.upload(b"n2").await.unwrap()), content(&ds, &u.upload(b"d2").await.unwrap())]).await.unwrap();
+    // the same bytes again
+    order(&u, Some(t), vec![content(&ns, &u.upload(b"n2").await.unwrap()), content(&ds, &u.upload(b"d2").await.unwrap())]).await.unwrap();
+    let end = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert!(end["txn"].as_i64().is_some(), "{end}");
+    assert_eq!(e.admin.get_content(n).await.unwrap(), b"n2");
+    assert_eq!(e.admin.get_content(d).await.unwrap(), b"d2");
+    let vs = e.admin.get_q_value(&format!("/objects/{d}/versions"), &[]).await.unwrap();
+    assert_eq!(vs.as_array().unwrap().len(), n0 + 1, "{vs}");
+    assert_eq!((rows(&e, "content", d).await, rows(&e, "content", n).await), (2, 1), "the first content and the end's");
+    assert_eq!(refs_off(&e).await, Vec::<String>::new());
+}
+
+/// The same with a text: several orders of one transaction set it (and end it in between) on a
+/// new and an existing object; the end makes one version with the last text.
+#[tokio::test]
+async fn text_written_twice_in_a_transaction() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let d = doc(&e).await;
+    let ds = d.to_string();
+    order(&e.admin, None, vec![text(&ds, Some("d0"))]).await.unwrap();
+    let t = begin(&u, json!({})).await;
+    let r = order(
+        &u,
+        Some(t),
+        vec![json!({"op": "create", "ref": "n", "types": {"x:Doc": {"title": "n"}}}), text("n", Some("n1")), text(&ds, Some("d1"))],
+    )
+    .await
+    .unwrap();
+    let ns = r["created"]["n"].as_str().unwrap().to_string();
+    let n: Uuid = ns.parse().unwrap();
+    order(&u, Some(t), vec![text(&ns, Some("n2")), text(&ds, Some("d2"))]).await.unwrap();
+    order(&u, Some(t), vec![text(&ns, Some("n2")), text(&ds, None)]).await.unwrap();
+    order(&u, Some(t), vec![text(&ds, Some("d3"))]).await.unwrap();
+    let end = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert!(end["txn"].as_i64().is_some(), "{end}");
+    assert_eq!(e.admin.get_text(n, "x:body").await.unwrap(), "n2");
+    assert_eq!(e.admin.get_text(d, "x:body").await.unwrap(), "d3");
+    assert_eq!((rows(&e, "text_part", d).await, rows(&e, "text_part", n).await), (2, 1), "the first text and the end's");
+}
+
+/// Without a transaction: one order writes the content and a text of one object twice; the
+/// object gets one version with the last of each. A text set and ended in one order is gone.
+#[tokio::test]
+async fn content_written_twice_in_one_order() {
+    let e = env().await;
+    let d = doc(&e).await;
+    let ds = d.to_string();
+    let a = &e.admin;
+    order(a, None, vec![content(&ds, &a.upload(b"v0").await.unwrap()), text(&ds, Some("t0"))]).await.unwrap();
+    let n0 = a.get_q_value(&format!("/objects/{d}/versions"), &[]).await.unwrap().as_array().unwrap().len();
+    order(
+        a,
+        None,
+        vec![
+            content(&ds, &a.upload(b"v1").await.unwrap()),
+            text(&ds, Some("t1")),
+            content(&ds, &a.upload(b"v2").await.unwrap()),
+            text(&ds, Some("t2")),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.get_content(d).await.unwrap(), b"v2");
+    assert_eq!(a.get_text(d, "x:body").await.unwrap(), "t2");
+    assert_eq!(a.get_q_value(&format!("/objects/{d}/versions"), &[]).await.unwrap().as_array().unwrap().len(), n0 + 1);
+    assert_eq!((rows(&e, "content", d).await, rows(&e, "text_part", d).await), (2, 2));
+    assert_eq!(refs_off(&e).await, Vec::<String>::new());
+    // a new object, its text set and ended in one order
+    let r = order(
+        a,
+        None,
+        vec![
+            json!({"op": "create", "ref": "n", "types": {"x:Doc": {"title": "n"}}}),
+            content("n", &a.upload(b"n1").await.unwrap()),
+            content("n", &a.upload(b"n1").await.unwrap()),
+            text("n", Some("x")),
+            text("n", None),
+        ],
+    )
+    .await
+    .unwrap();
+    let n: Uuid = r["created"]["n"].as_str().unwrap().parse().unwrap();
+    assert_eq!(a.get_content(n).await.unwrap(), b"n1");
+    assert!(a.get_text(n, "x:body").await.is_err());
+    assert_eq!((rows(&e, "content", n).await, rows(&e, "text_part", n).await), (1, 0));
+}
+
+/// A ticket an order of a transaction attaches is held by it: nobody else (nor the
+/// transaction again) attaches it; a rollback or an abort (by an error, at the deadline) gives it
+/// back, the end uses it up.
+#[tokio::test]
+async fn tickets_come_back_after_a_rollback() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let d = doc(&e).await;
+    let ds = d.to_string();
+    let tk = u.upload(b"held").await.unwrap();
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    // another object (the transaction holds `d`), by the uploader and by someone else
+    let d2 = doc(&e).await.to_string();
+    assert_eq!(err_id(order(&u, None, vec![content(&d2, &tk)]).await.unwrap_err()), "ticket.invalid");
+    assert_eq!(err_id(order(&e.admin, None, vec![content(&d2, &tk)]).await.unwrap_err()), "ticket.invalid");
+    let v = u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    assert_eq!(v["state"], "rolledBack");
+    assert!(e.admin.get_content(d).await.is_err(), "no content after the rollback");
+    assert_eq!(refs_off(&e).await, Vec::<String>::new());
+    // nor again in the transaction: that error aborts it, which gives the ticket back too
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    assert_eq!(err_id(order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap_err()), "ticket.invalid");
+    assert_eq!(state(&u, t).await["state"], "aborted");
+    // aborted at its deadline (by the next request; the sweep takes the same way, and it is left
+    // to `deadline_rolls_back`, which counts what it aborts)
+    let t = begin(&u, json!({"ttl": 1})).await;
+    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(err_id(order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap_err()), "tx.expired");
+    assert_eq!(state(&u, t).await["state"], "aborted");
+    // the end uses it
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(e.admin.get_content(d).await.unwrap(), b"held");
+    assert_eq!(err_id(order(&u, None, vec![content(&ds, &tk)]).await.unwrap_err()), "ticket.invalid");
+    let held: i64 =
+        sql().await.query_one("SELECT count(*) FROM pickup WHERE tenant_id=$1 AND held_tx IS NOT NULL", &[&e.tenant]).await.unwrap().get(0);
+    assert_eq!(held, 0);
+    assert_eq!(refs_off(&e).await, Vec::<String>::new());
+    // a plain order after a rollback attaches it as before
+    let tk = u.upload(b"plain").await.unwrap();
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    order(&u, None, vec![content(&ds, &tk)]).await.unwrap();
+    assert_eq!(e.admin.get_content(d).await.unwrap(), b"plain");
 }
