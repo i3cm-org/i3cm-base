@@ -3354,6 +3354,12 @@ impl Exec<'_> {
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
+                // an object the caller cannot read is not found, whatever the end, before anything
+                // else is checked or locked: no answer (managed, a lock, a retry) may tell an
+                // existing object from a missing one, and such a caller takes no row lock
+                if set.is_empty() || (!self.new_objects.contains(&obj) && !self.store.readable_on(self.tx, self.ctx, obj).await?) {
+                    return Err(not_found(obj));
+                }
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
@@ -3386,9 +3392,11 @@ impl Exec<'_> {
                     hold.extend(others)
                 }
                 let strict = def.target.min > 0 || def.target.max.is_some();
-                self.lock(&lock).await?;
+                // locked without a version: each link ended below gives the versions it changes,
+                // an empty end none
+                self.lock_placing(&lock).await?;
                 self.hold(&hold, strict).await?;
-                let (_, _) = self.live(obj).await?;
+                let (_, places) = self.live(obj).await?;
                 let rows = self
                     .tx
                     .query(
@@ -3397,13 +3405,27 @@ impl Exec<'_> {
                     )
                     .await
                     .map_err(db)?;
-                if rows.is_empty() && want.is_some() {
-                    return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
+                if rows.is_empty() {
+                    // the rights of ending a link at this end, so that an empty end answers as a
+                    // populated one would: write where the object's end is a datum, read at a
+                    // lookup end (where ending a link needs nothing of the object itself)
+                    let (need, write) =
+                        if st.from_holder { (&def.holder.type_name, true) } else { (&def.target.type_name, def.is_datum(Side::Target)) };
+                    let end3: End3<'_> = (obj, &places, &set);
+                    let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
+                    let art = if write { Art::Write } else { Art::Read };
+                    let r = if ok { Ok(()) } else { Err(denied(art, need)) };
+                    self.hidden(obj, r).await?;
+                    if want.is_some() {
+                        return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
+                    }
+                    // nothing to end: no change, no new version
+                    return Ok(());
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
                 let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
                 if others_datum {
-                    self.lock(&late).await?
+                    self.lock_placing(&late).await?
                 } else {
                     self.hold(&late, strict).await?
                 }

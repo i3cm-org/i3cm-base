@@ -201,7 +201,7 @@ A module may bring its own web components and further code for the browser:
   entry) does not. With `a` and `n` the page's components get the node as `context` (see
   "Addresses" under Pages). Example: `pageHref("tasks", "main", { a: "_id", n: "o:" + id })` is
   `#p=tasks/main&a=_id&n=o%3A<id>`; the frame reads it as it reads `n=o:<id>`.
-* **Markdown:** `renderMarkdown(md, { wiki?, t?, origin?, base? })` returns a sanitized
+* **Markdown:** `renderMarkdown(md, { wiki?, images?, t?, origin?, base? })` returns a sanitized
   `DocumentFragment` as the frame shows Markdown files (raw HTML as text, links and images checked
   before they get an address); `splitFrontMatter(md)` returns `{ front, body }` (the `---` block at
   the start, and the rest). `origin` and `base` are the page's origin and address against which
@@ -210,7 +210,10 @@ A module may bring its own web components and further code for the browser:
   `#link:<target>`, which the module has to handle itself (the frame follows them only in its own
   Index view); without it they are shown as text. `t` translates the frame's note on links that are
   not opened ("This link is not opened here."); without it, or with a module's `t` that lacks that
-  text, the note stays English. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+  text, the note stays English. With `images: "text"`, every image is shown as its alternative
+  text, so no image is requested when the fragment is added to the page; an image without
+  alternative text leaves nothing, and any other value of `images` is an error. Without it, images
+  on the page's own origin outside the API are shown. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
   [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
   code; links show their label, images their alternative text, tables their source, `[[target]]`

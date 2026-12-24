@@ -167,6 +167,62 @@ async fn datum_and_lookup_ends() {
     bw.order(&mu).await.unwrap();
 }
 
+/// Ending the links at an empty end: someone who may not read the object learns nothing and
+/// changes nothing (the same answer as for a missing object, no new version); for someone who may
+/// end links there it is a no-op without a new version.
+#[tokio::test]
+async fn unlinking_an_empty_end_needs_the_rights_and_changes_nothing() {
+    let env = env().await;
+    let doc = env.make("r:Doc", "d").await;
+    let topic = env.make("r:Topic", "t").await;
+    let version = |id: Uuid| {
+        let admin = env.admin.clone();
+        async move { admin.get_object(id, None).await.unwrap().version }
+    };
+    let (doc_v, topic_v) = (version(doc).await, version(topic).await);
+    let unlink_end = |id: Uuid, end: &str| Order { ops: vec![json!({"op": "unlink", "id": id, "end": end})], ..Default::default() };
+
+    // an account without assignments
+    let mut o = Order::new();
+    o.create(
+        "p",
+        None,
+        json!({"base:Person": {"lastName": "nobody"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+    );
+    let p = env.admin.order(&o).await.unwrap().created["p"];
+    let nobody = Client::new(&env.base, &env.admin.create_token(p).await.unwrap());
+    for (id, end) in [(doc, "topic"), (topic, "docs"), (doc, "no-such-end"), (Uuid::new_v4(), "topic")] {
+        let e = err_id(nobody.order(&unlink_end(id, end)).await.unwrap_err());
+        assert_eq!(e, "object.not_found", "{id} {end}");
+    }
+    assert_eq!((version(doc).await, version(topic).await), (doc_v, topic_v), "no new version");
+
+    // a reader without write: the datum end needs write, as for a populated end
+    let tw = env.user("r:topic-writer").await;
+    assert_eq!(err_id(tw.order(&unlink_end(doc, "topic")).await.unwrap_err()), "rights.denied");
+
+    // who may end links there: a no-op, no new version
+    let dw = env.user("r:doc-writer").await;
+    dw.order(&unlink_end(doc, "topic")).await.unwrap();
+    dw.order(&unlink_end(topic, "docs")).await.unwrap();
+    assert_eq!((version(doc).await, version(topic).await), (doc_v, topic_v), "an empty end changes nothing");
+
+    // a populated end still ends its links, with a new version of the datum end
+    let mut l = Order::new();
+    l.link("r:Doc.topic", doc, topic);
+    dw.order(&l).await.unwrap();
+    let linked = version(doc).await;
+    dw.order(&unlink_end(doc, "topic")).await.unwrap();
+    assert!(version(doc).await > linked, "ending a link gives the datum end a version");
+    assert!(env.admin.ends(doc, "topic", 10, 0).await.unwrap().is_empty());
+
+    // someone else's write lock on the doc does not show through to who cannot read it
+    let lock: Value = dw.post_value("/locks", &json!({"objects": [doc], "ttl": 60})).await.unwrap();
+    assert!(lock["lock"].is_string(), "lock taken: {lock}");
+    assert_eq!(err_id(nobody.order(&unlink_end(doc, "topic")).await.unwrap_err()), "object.not_found", "a lock shows through");
+    assert_eq!(err_id(tw.order(&unlink_end(doc, "topic")).await.unwrap_err()), "lock.held", "a reader sees the lock");
+}
+
 /// 106: an incoming link at a lookup end does not change the target's version, is not stopped by
 /// a write lock of someone else on it, and does not show in its versions; the cardinality of the
 /// lookup end is still checked on the end state.
