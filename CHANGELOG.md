@@ -6,17 +6,25 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
-- **Security, behaviour change: an invited agent's order ends no rights either.** Module code
+- **Security, behaviour change: an invited agent's order can no longer end rights.** Module code
   acting for an agent a person invited (a delegated account) could already create no assignment,
   membership or token, but it could end them: an `after` hook fired by the agent's write could,
   through a carrier with `grant`, delete an assignment, for example lift a block the agent could
-  never have set. Now an order of a delegated account, in every hook it fires and every carrier
-  handle reached from there, refuses to end an assignment (blocks included), group, membership
-  or token: `delete`, `detach` and `unlink` of one, a delete whose cascade would end one, and
-  `revoke-tokens`. Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming
-  what), the agent's own request 404 `rights.denied` (`reason: delegated`), and the whole order
-  is rolled back. The same order of the person, and the kernel's own work (an administrator
-  deleting an account, expiry, sweeps), are not affected.
+  never have set. Now an order started by an invited agent, in every hook it fires and every
+  carrier handle reached from there, refuses to end an assignment (blocks included), group or
+  membership: `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end
+  tokens: `revoke-tokens`, and a delete of an account that still has a valid token
+  (`type: token`); and to move a room (`move`, or ending or linking the parent of a room that
+  exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
+  Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
+  own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
+  cannot read the object it deletes; the whole order is rolled back, a detach that fired the hook
+  included. The same order of the person, and the kernel's own work (an administrator deleting
+  an account, expiry, sweeps), are not affected. For module authors: an operation that ends
+  assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
+  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
+  ends rights makes every write of an invited agent that fires it fail: keep such work out of
+  hooks on types agents write.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

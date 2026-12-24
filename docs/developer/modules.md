@@ -474,7 +474,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module, switched-off ones included and deleted ones not (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
 | `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
 | `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
-| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
+| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid; refused in an order of an invited agent (404 `grant.reserved`, `reason: delegated`, `type: token`) |
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
@@ -806,9 +806,13 @@ export const filters: Record<string, FilterDef> = {
   carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
   or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
   (`base` and the bundled modules have no such operation today); this includes the operations that make agent
-  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
-  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`), and to end
-  them as well (see the next point). An invited
+  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses to let such an operation create
+  or end assignments, memberships or tokens for an invited agent anyway (`grant.reserved`, see the
+  hook point below). Operations that end assignments, memberships or tokens through a carrier
+  fail for an invited agent: mark them `humanOnly` (409 `operation.human_only` instead of a
+  rolled-back order). `operation.grants_without_human` warns only about carriers whose profiles
+  carry `grant`, not about `revoke-tokens`. An `after` hook that ends rights makes every write of
+  an invited agent that fires it fail; keep such work out of hooks on types agents write. An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
   [agents a person invites](api.md#agents-a-person-invites).
 * An operation marked `secretResult: true` answers a secret (a redemption code from
@@ -825,13 +829,19 @@ export const filters: Record<string, FilterDef> = {
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
   rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
-  an order an agent a person invited started stays such an order in every hook it fires and in
-  every carrier handle reached from there, at any depth. In it, nothing ends an assignment (a
-  block too), a group, a membership or a token: a `delete`, `detach` or `unlink` of one, and a
-  delete whose cascade would end one, are refused with 404 `grant.reserved` (`reason: delegated`,
-  `type` naming what), whatever the carrier's own `grant`, and the whole order is rolled back.
-  Example: the agent detaches a facet, and an `after` hook lifts a block through the carrier: the
-  agent's order is refused. The same order of the person goes through. The kernel's own work
+  an order started by an invited agent stays such an order in every hook it fires and in every
+  carrier handle reached from there, at any depth. In it, nothing ends an assignment (blocks
+  included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
+  cascade would end one; nothing ends tokens: `revoke-tokens`, or a delete of an account with a
+  valid token (`type: token`); and no room moves (`type: base:Room`). Each is refused with 404
+  `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one), whatever the carrier's own `grant`, and the
+  whole order is rolled back. Example: the agent detaches a facet, and an `after` hook lifts a
+  block through the carrier: the agent's order answers 404 `grant.reserved` and its detach is
+  undone. The same order of the person goes through. Still allowed: `deactivate-account` (it only
+  reduces access, and the sponsor can reverse it). Schedules, generators and workers run as the
+  carrier without this mark, also when an agent's order queued their work: what they end is the
+  module's responsibility, so a module must not let an agent's input decide which rights a
+  schedule ends. The kernel's own work
   (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
@@ -1141,6 +1151,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
+| `grant.reserved` | 404 | `revoke-tokens` in an order of an invited agent (`reason: delegated`, `type: token`) |
 | `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |

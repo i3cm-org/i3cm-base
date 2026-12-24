@@ -1333,18 +1333,40 @@ impl Exec<'_> {
     }
 
     /// In an order of a delegated account: refused when any of `ids` is an assignment (a block
-    /// as well), a group or a membership (`grant.reserved`, see [`Self::delegated_refusal`]).
+    /// as well), a group or a membership, or an account with a valid token (`type` `token`)
+    /// (`grant.reserved`, see [`Self::delegated_refusal`]).
     /// Objects this order created are left out (it cannot have created such objects). The error
     /// names the type only: an object of a cascade may be one the actor cannot read.
     async fn check_delegated_ending(&self, ids: &[Uuid]) -> Result<()> {
         if self.ctx.delegated.is_none() || self.ctx.subject.kernel() {
             return Ok(());
         }
+        let mut accounts = vec![];
         for id in ids.iter().filter(|i| !self.new_objects.contains(i)) {
             let types = types_of(self.tx, self.tenant(), *id, None).await?;
             if let Some(t) = GRANT_TYPES.iter().find(|g| self.m.set_is_a(types.keys(), g)) {
                 return Err(self.delegated_refusal(t));
             }
+            if self.m.set_is_a(types.keys(), "base:Account") {
+                accounts.push(*id);
+            }
+        }
+        // an account that goes takes its valid tokens with it: ending them is refused alike
+        if !accounts.is_empty()
+            && self
+                .tx
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM {} t WHERE t.tenant_id=$1 AND t.account = ANY($2) AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) LIMIT 1",
+                        crate::credentials::TOKENS
+                    ),
+                    &[&self.tenant(), &accounts],
+                )
+                .await
+                .map_err(db)?
+                .is_some()
+        {
+            return Err(self.delegated_refusal("token"));
         }
         Ok(())
     }
@@ -1353,7 +1375,8 @@ impl Exec<'_> {
     /// - an order of one creates no assignment, group or membership, and ends none either
     ///   (delete, detach, unlink, also through the cascade of a delete): `rights.denied` for its
     ///   own request, `grant.reserved` where module code acts for it as a carrier
-    ///   (`impersonate`), also in a hook its write fired;
+    ///   (`impersonate`), also in a hook its write fired; an account with a valid token does
+    ///   not end either, and no room moves (it would leave the blocks of its old ancestors);
     /// - an assignment for a delegated account is made by the kernel or a tenant administrator only
     ///   (`rights.denied` for anyone else), never of an excluded profile or at a park room or a
     ///   person's own room (`grant.reserved`), and for an agent invited read only with the mask
@@ -1446,6 +1469,28 @@ impl Exec<'_> {
             }
             Op::Attach { type_name, .. } | Op::Detach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => {
                 return Err(refused(type_name));
+            }
+            // a room that moves leaves the assignments and blocks of its old ancestors behind: an
+            // order of a delegated account moves no room (by `move`, or by ending or linking the
+            // parent of a room that exists); other objects move as before
+            Op::Move { id, .. } if self.ctx.delegated.is_some() && !kernel => {
+                if let Ok(obj) = self.resolve(id)
+                    && !self.new_objects.contains(&obj)
+                    && types_of(self.tx, self.tenant(), obj, None).await?.contains_key(ROOM)
+                {
+                    return Err(refused(ROOM));
+                }
+            }
+            Op::Unlink { reference: Some(reference), .. } if self.ctx.delegated.is_some() && !kernel && reference == ROOM_PARENT => {
+                return Err(refused(ROOM));
+            }
+            Op::Link { reference, from, .. }
+                if self.ctx.delegated.is_some()
+                    && !kernel
+                    && reference == ROOM_PARENT
+                    && self.resolve(from).is_ok_and(|f| !self.new_objects.contains(&f)) =>
+            {
+                return Err(refused(ROOM));
             }
             // ending a link of an assignment or membership (an unlink by an end comes back here
             // with each link it ends)
@@ -3104,6 +3149,12 @@ impl Exec<'_> {
                 self.check_delete_locks(&ending).await?;
                 if !cascade.is_empty() {
                     self.lock(&cascade).await?;
+                }
+                // once more on what really ends, read under all locks (the early check above ran
+                // on the set before the parts and own rooms were locked)
+                let r = self.check_delegated_ending(&ending).await;
+                self.hidden(id, r).await?;
+                if !cascade.is_empty() {
                     self.check_cascade(&cascade).await?;
                 }
                 let mut todo = vec![id];

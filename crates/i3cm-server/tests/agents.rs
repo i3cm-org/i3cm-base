@@ -675,6 +675,61 @@ fn a_delegated_account_ends_no_rights() {
             assert!(live(id).await, "{id} stays");
         }
 
+        // nor by detaching the membership type, unlinking the holder (by the link's id or by the
+        // end) or in a request of an explicit transaction
+        let carrier = |ops: Value| {
+            let e = &e;
+            let at = at.clone();
+            async move { e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": ops}))).await }
+        };
+        let holder_link: Uuid = e
+            .sql_one(
+                "SELECT id FROM r_base_assignment_holder WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &block],
+            )
+            .await;
+        for (what, ops) in [
+            ("detach", json!([{"op": "detach", "id": m, "type": "base:GroupMembership"}])),
+            ("unlink", json!([{"op": "unlink", "reference": "base:Assignment.holder", "id": holder_link}])),
+            ("unlink by end", json!([{"op": "unlink", "id": block, "end": "holder"}])),
+        ] {
+            let (_, v) = carrier(ops).await;
+            assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{what}: {v}");
+        }
+        let (code, t) = e.call("POST", &at, "/v1/transactions", Some(json!({}))).await;
+        assert_eq!(code, 200, "{t}");
+        let (_, v) = e
+            .call("POST", &at, &format!("/v1/modules/agents/ops/orderAsSystem?transaction={}", t["id"].as_str().unwrap()), Some(end(block)))
+            .await;
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "in a transaction: {v}");
+        assert!(live(block).await && live(m).await, "the block and the membership stay");
+
+        // nor through the cascade of a delete: a room with a block in it, an account with a token
+        let shelf = e.room("shelf").await;
+        let shelf_block = e.assign("agents:keeper", other, Some(shelf), false).await;
+        let (_, v) = carrier(json!([{"op": "delete", "id": shelf}])).await;
+        assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("base:Assignment")), "{v}");
+        assert!(live(shelf).await && live(shelf_block).await, "the room and its block stay");
+        let (bot, _) = e.agent("bot").await;
+        let (_, v) = carrier(json!([{"op": "delete", "id": bot}])).await;
+        assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("token")), "{v}");
+        assert!(live(bot).await, "the account and its token stay");
+
+        // no room moves (it would leave the blocks of its old ancestors); a document moves
+        for ops in [
+            json!([{"op": "move", "id": shelf, "room": mroom}]),
+            json!([{"op": "unlink", "id": shelf, "end": "parent"}, {"op": "link", "reference": "base:Room.parent", "from": shelf, "to": mroom}]),
+        ] {
+            let (_, v) = carrier(ops.clone()).await;
+            assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("base:Room")), "{ops}: {v}");
+            let (code, v) = e.order(&at, ops).await;
+            assert_eq!(code, 404, "the agent's own request: {v}");
+        }
+        let (code, v) = e.doc(&at, None, "moving").await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(&at, json!([{"op": "move", "id": id_of(&v), "room": shelf}])).await;
+        assert_eq!(code, 200, "a document moves: {v}");
+
         // (b) detaching `agents:Archived` fires a hook whose carrier lifts the block: refused, and
         // the detach is undone with it
         let (code, v) = e
