@@ -3086,20 +3086,13 @@ impl Exec<'_> {
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
-                // an object the caller cannot read is not found, whatever the end: the answer
-                // must not tell an existing object from a missing one
-                if set.is_empty() {
+                // an object the caller cannot read is not found, whatever the end, before anything
+                // else is checked or locked: no answer (managed, a lock, a retry) may tell an
+                // existing object from a missing one, and such a caller takes no row lock
+                if set.is_empty() || (!self.new_objects.contains(&obj) && !self.store.readable_on(self.tx, self.ctx, obj).await?) {
                     return Err(not_found(obj));
                 }
-                let st = match crate::read::end_step(self.m, set.keys(), end, reference.as_deref()) {
-                    Ok(st) => st,
-                    Err(e) => {
-                        if !self.new_objects.contains(&obj) && !self.store.readable_on(self.tx, self.ctx, obj).await? {
-                            return Err(not_found(obj));
-                        }
-                        return Err(e);
-                    }
-                };
+                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };

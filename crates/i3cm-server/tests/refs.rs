@@ -215,6 +215,12 @@ async fn unlinking_an_empty_end_needs_the_rights_and_changes_nothing() {
     dw.order(&unlink_end(doc, "topic")).await.unwrap();
     assert!(version(doc).await > linked, "ending a link gives the datum end a version");
     assert!(env.admin.ends(doc, "topic", 10, 0).await.unwrap().is_empty());
+
+    // someone else's write lock on the doc does not show through to who cannot read it
+    let lock: Value = dw.post_value("/locks", &json!({"objects": [doc], "ttl": 60})).await.unwrap();
+    assert!(lock["lock"].is_string(), "lock taken: {lock}");
+    assert_eq!(err_id(nobody.order(&unlink_end(doc, "topic")).await.unwrap_err()), "object.not_found", "a lock shows through");
+    assert_eq!(err_id(tw.order(&unlink_end(doc, "topic")).await.unwrap_err()), "lock.held", "a reader sees the lock");
 }
 
 /// 106: an incoming link at a lookup end does not change the target's version, is not stopped by
