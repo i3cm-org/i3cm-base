@@ -133,6 +133,9 @@ pub struct OrderCtx {
     pub transaction: Option<Uuid>,
     /// The request is the end of [`Self::transaction`] (`endTransaction`).
     pub tx_end: bool,
+    /// The end is a dry run: everything runs and is checked, then rolled back; the transaction
+    /// stays open.
+    pub tx_dry: bool,
 }
 
 impl OrderCtx {

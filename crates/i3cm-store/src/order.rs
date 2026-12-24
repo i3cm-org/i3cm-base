@@ -590,7 +590,7 @@ impl Store {
             Some(r) => r.run(self, ctx, order).await,
             None => self.execute_plain(ctx, order).await,
         };
-        if let (Err(e), Some(t)) = (&res, ctx.order.transaction) {
+        if let (Err(e), Some(t), false) = (&res, ctx.order.transaction, order.dry_run) {
             self.after_tx_error(ctx, t, e).await;
         }
         res

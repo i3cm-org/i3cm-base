@@ -185,7 +185,10 @@ An order with `"transaction": "<id>"` belongs to an explicit transaction opened 
 end's `txn`) or `rollback` throws it away. `lock.held`, `value.reserved`, `order.retry` and
 `tenant.busy` refuse only the request; any other error aborts the transaction. Inside a
 transaction `expectVersions` are checked against the valid versions at the end, also for objects
-it does not write. Routes, states, locks and limits: [Explicit transactions](transactions.md).
+it does not write. Several orders of one transaction on the same object leave one version (the last
+state). The order in which transactions became valid is their `seq` (given at the end, in commit
+order), not their `txn`. A `dry_run` in a transaction checks against its pending state and
+changes nothing; `end` takes `dry_run` as well. Routes, states, locks and limits: [Explicit transactions](transactions.md).
 
 ### Locks
 

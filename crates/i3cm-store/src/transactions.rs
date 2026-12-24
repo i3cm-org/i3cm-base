@@ -97,6 +97,10 @@ pub struct BeginRequest {
 pub struct EndRequest {
     #[serde(default)]
     pub expect: BTreeMap<String, i64>,
+    /// Run the end with its hooks and checks against the pending state, then roll it back: the
+    /// transaction stays open and unchanged.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Errors that refuse only the one request: the transaction stays open.
@@ -147,7 +151,7 @@ fn utc(col: &str) -> String {
 /// The columns of a transaction as answered.
 fn info_sql() -> String {
     format!(
-        "SELECT id, state, owner, module, {}, objects, {}, {}, cause, error, txn FROM tx",
+        "SELECT id, state, owner, module, {}, objects, {}, {}, cause, error, txn, (SELECT k.seq FROM txn k WHERE k.tenant_id = tx.tenant_id AND k.id = tx.txn) FROM tx",
         utc("deadline"),
         utc("created_at"),
         utc("ended_at")
@@ -165,6 +169,7 @@ fn info_of(r: &tokio_postgres::Row) -> Value {
         "ended": r.get::<_, Option<String>>(7),
         "cause": r.get::<_, Option<String>>(8),
         "txn": r.get::<_, Option<i64>>(10),
+        "seq": r.get::<_, Option<i64>>(11),
     });
     if let Some(m) = r.get::<_, Option<String>>(3) {
         v["module"] = json!(m);
@@ -205,8 +210,8 @@ pub(crate) async fn enter(_store: &Store, c: &tokio_postgres::Client, ctx: &Ctx,
     if !owns(ctx, owner, module.as_deref()) {
         return Err(not_found());
     }
-    // the end marks the transaction `ending` before it begins
-    let want = if ctx.order.tx_end { "ending" } else { "open" };
+    // the end marks the transaction `ending` before it begins; its dry run leaves it open
+    let want = if ctx.order.tx_end && !ctx.order.tx_dry { "ending" } else { "open" };
     if state != want {
         return Err(not_open(&state));
     }
@@ -453,7 +458,8 @@ pub async fn end_plain(store: &Store, mut session: crate::session::Session, ctx:
         return Err(e);
     }
     // the hook phase `transaction` runs here: on the end state, before the kernel's checks
-    session.finish(store, ctx, true).await
+    let commit = !ctx.order.tx_dry;
+    session.finish(store, ctx, commit).await
 }
 
 /// Step 0 of the end: the expected versions against the valid ones (objects the transaction did
@@ -699,6 +705,14 @@ impl Store {
         let mut c = ctx.clone();
         c.order.expect = expect_map(&req.expect)?;
         self.owned_open(&c, id).await?;
+        // a dry run: the end runs against the pending state and is rolled back; a failure only
+        // answers, the transaction stays open
+        if req.dry_run {
+            c.order.transaction = Some(id);
+            c.order.tx_end = true;
+            c.order.tx_dry = true;
+            return self.end_in(&mut c, id).await;
+        }
         {
             let k = self.client().await?;
             let n = k

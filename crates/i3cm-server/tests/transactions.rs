@@ -450,3 +450,90 @@ async fn limits_per_tenant() {
 fn err_id_store(e: i3cm_core::BaseError) -> String {
     e.error_id
 }
+
+/// The order of the ends: a transaction begun first and ended last has the larger `seq`; the
+/// `seq` is given at the end, strictly growing, and is the number a reader of the changes takes
+/// (`txn` comes from the begin of the end's request and does not follow the order of ends).
+#[tokio::test]
+async fn seq_follows_the_order_of_ends() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let (x, y) = (e.item("x").await, e.item("y").await);
+    let long = begin(&u, json!({})).await;
+    order(&u, Some(long), vec![update(x, json!({"title": "x1"}))]).await.unwrap();
+    let short = begin(&u, json!({})).await;
+    order(&u, Some(short), vec![update(y, json!({"title": "y1"}))]).await.unwrap();
+    assert!(state(&u, long).await["seq"].is_null(), "no seq before the end");
+    u.post_value(&format!("/transactions/{short}/end"), &json!({})).await.unwrap();
+    let plain = order(&e.admin, None, vec![create("p", json!({"title": "p"}))]).await.unwrap();
+    u.post_value(&format!("/transactions/{long}/end"), &json!({})).await.unwrap();
+    let (s1, s2) = (state(&u, short).await, state(&u, long).await);
+    let seq_of = |txn: i64| async move {
+        sql().await.query_one("SELECT seq FROM txn WHERE tenant_id=$1 AND id=$2", &[&e.tenant, &txn]).await.unwrap().get::<_, i64>(0)
+    };
+    let sp = seq_of(plain["txn"].as_i64().unwrap()).await;
+    let (a, b) = (s1["seq"].as_i64().unwrap(), s2["seq"].as_i64().unwrap());
+    assert!(a < sp && sp < b, "{a} {sp} {b}");
+    assert_eq!(b, seq_of(s2["txn"].as_i64().unwrap()).await);
+}
+
+/// Two requests of one transaction write the same object: after the end only the last state is a
+/// version; the transaction is one step.
+#[tokio::test]
+async fn one_version_per_transaction() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("x").await;
+    let n0 = e.admin.get_q_value(&format!("/objects/{x}/versions"), &[]).await.unwrap().as_array().unwrap().len();
+    let t = begin(&u, json!({})).await;
+    order(&u, Some(t), vec![update(x, json!({"title": "1"}))]).await.unwrap();
+    order(&u, Some(t), vec![update(x, json!({"title": "2"}))]).await.unwrap();
+    order(&u, Some(t), vec![update(x, json!({"title": "3"}))]).await.unwrap();
+    let end = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    let vs = e.admin.get_q_value(&format!("/objects/{x}/versions"), &[]).await.unwrap();
+    let vs = vs.as_array().unwrap();
+    assert_eq!(vs.len(), n0 + 1, "{vs:?}");
+    assert_eq!(vs.last().unwrap()["version"], end["txn"]);
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("3"));
+    let rows: i64 =
+        sql().await.query_one("SELECT count(*) FROM t_x_item WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &x]).await.unwrap().get(0);
+    assert_eq!(rows, 2, "the first state and the end's");
+}
+
+/// A dry run in a transaction checks the order against its pending state and changes nothing, a
+/// failing one does not abort it; a dry run of the end runs the end and its checks, rolls back
+/// and leaves the transaction open.
+#[tokio::test]
+async fn dry_runs_change_nothing() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let x = e.item("x").await;
+    let t = begin(&u, json!({})).await;
+    let r = order(&u, Some(t), vec![create("n", json!({"title": "n"}))]).await.unwrap();
+    let n = r["created"]["n"].as_str().unwrap().to_string();
+    // sees the pending object
+    let mut body =
+        json!({"ops": [{"op": "update", "id": n, "types": {"x:Item": {"title": "dry"}}}], "transaction": t.to_string(), "dry_run": true});
+    let d = u.post_value("/orders", &body).await.unwrap();
+    assert_eq!(d["dry_run"], true, "{d}");
+    // failing: answers, stays open
+    body["ops"] = json!([update(Uuid::new_v4(), json!({"title": "?"}))]);
+    assert_eq!(err_id(u.post_value("/orders", &body).await.unwrap_err()), "object.not_found");
+    let st = state(&u, t).await;
+    assert_eq!((st["state"].as_str(), st["objects"].as_i64()), (Some("open"), Some(1)), "{st}");
+    // a dry run of the end
+    order(&u, Some(t), vec![update(x, json!({"title": "x1"}))]).await.unwrap();
+    let d = u.post_value(&format!("/transactions/{t}/end"), &json!({"dry_run": true})).await.unwrap();
+    assert_eq!(d["dry_run"], true, "{d}");
+    assert_eq!(state(&u, t).await["state"], "open");
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("x"));
+    // a failing dry run of the end answers and leaves it open
+    let vx = e.admin.get_object(x, None).await.unwrap().version;
+    let err =
+        u.post_value(&format!("/transactions/{t}/end"), &json!({"dry_run": true, "expect": {x.to_string(): vx - 1}})).await.unwrap_err();
+    assert_eq!(err_id(err), "version.changed");
+    assert_eq!(state(&u, t).await["state"], "open");
+    u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(title(&e.admin, x).await.as_deref(), Some("x1"));
+    assert!(title(&e.admin, n.parse().unwrap()).await.is_some());
+}

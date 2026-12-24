@@ -21,7 +21,7 @@ the work item stays as it was.
 | `POST /v1/transactions/{id}/resume` | Check that it is still open and the caller's (no change); answers the transaction. |
 | `POST /v1/transactions/{id}/locks` | Lock objects for the transaction: `{"objects": [...], "mode": "read"\|"write"}`; the lock ends with it. |
 | `GET /v1/transactions/{id}/objects` | The objects the transaction wrote, as it sees them (pending state, `null` for one it deleted), with `created`; pages of 200 (`?after=<id>`, answer `next`). Only its owner. |
-| `POST /v1/transactions/{id}/end` | Make it valid: `{"expect": {id: version}}` (optional). Answer: the order result of the end (`txn`, `_written`). |
+| `POST /v1/transactions/{id}/end` | Make it valid: `{"expect": {id: version}, "dry_run": false}` (both optional). Answer: the order result of the end (`txn`, `_written`). With `dry_run` the end runs with its hooks and checks against the pending state and is rolled back: the transaction stays open, a failure only answers. |
 | `POST /v1/transactions/{id}/rollback` | Throw it away (state `rolledBack`). |
 | `DELETE /v1/transactions/{id}` | An administrator aborts someone else's transaction (state `aborted`, cause `broken`). |
 
@@ -33,13 +33,39 @@ The transaction as answered:
 
 ```json
 {"id": "…", "state": "open", "owner": "…", "deadline": "2026-12-24T10:00:00Z",
- "objects": 12, "created": "…", "ended": null, "cause": null, "txn": null}
+ "objects": 12, "created": "…", "ended": null, "cause": null, "txn": null, "seq": null}
 ```
 
 `state` is one of `open`, `ending`, `committed`, `rolledBack`, `aborted`. `ending`: the end runs
 (it takes no further requests and keeps its locks); it leads only to `committed` or `aborted`. `txn` is the transaction number
 of the end (versions written by it carry it). `cause` of an aborted one: `expired`, `rejected`
-(with the error in `error`), `broken`.
+(with the error in `error`), `broken`. `seq`: the place of the end in the tenant's order of
+commits (below), set when it is `committed`.
+
+### Order of ends
+
+A long transaction may become valid after one begun later. The number that follows the order in
+which transactions became valid is `seq`: every committed writing order and every end takes the
+next `seq` of its tenant right before its commit (gap-free, strictly growing, in commit order).
+The requests of a transaction take none; only its end does. A reader that follows the changes in
+order (backup, a git export) takes `seq`: `GET /v1/transactions/{id}` answers it, the backup lists
+the rows under it. `txn` (the version of the objects) comes from the begin of the end's request
+and is not in commit order across transactions; it orders the versions of one object only.
+
+### Several writes of one object
+
+Orders of one transaction that write the same object one after the other leave one version: the
+state after the last of them, under the end's `txn`. The states in between are never valid and
+never readable; `GET /v1/objects/{id}/versions` lists the transaction once. A transaction is one
+step.
+
+### Dry runs
+
+An order with `dry_run` in an open transaction runs against its pending state (it sees what the
+transaction wrote) and changes nothing: neither the transaction nor its objects, counters or
+locks. A failing dry run only answers; it does not abort the transaction. `end` with `dry_run`
+runs steps 0 to 4 below with all hooks (filter, placement, transaction hooks once there are any)
+and the kernel's checks, then rolls back: the transaction stays open.
 
 ## Answers to the module builders
 
@@ -171,7 +197,7 @@ checked at the end only (see "Open").
    state becomes `committed`, and the end gets its `seq` as the last step. The backup lists all of
    it under that `seq`; nothing is rewritten later.
 
-Any failure in 0 to 4 aborts the transaction.
+Any failure in 0 to 4 aborts the transaction (not in a dry run, see above).
 
 ## Deadlines and rollback
 

@@ -977,7 +977,10 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
     .await;
     let session = shared.session.lock().await.take().ok_or_else(|| BaseError::internal("order lost its session"))?;
     match res {
-        Ok(()) => session.finish(store, ctx, true).await,
+        Ok(()) => {
+            let commit = !ctx.order.tx_dry;
+            session.finish(store, ctx, commit).await
+        }
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;

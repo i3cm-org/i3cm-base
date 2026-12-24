@@ -929,7 +929,7 @@ async fn exec_retry(
             // a request of an explicit transaction: an error that is not a temporary conflict
             // aborts the transaction
             Err(e) => {
-                if let Some(t) = c.order.transaction {
+                if let (Some(t), false) = (c.order.transaction, order.dry_run) {
                     s.after_tx_error(&c, t, &e).await;
                 }
                 return Err(e);
