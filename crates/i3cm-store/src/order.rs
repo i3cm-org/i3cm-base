@@ -1655,8 +1655,8 @@ impl Exec<'_> {
                 continue;
             }
             // checked again on the end state: types attached, parts linked or created after the
-            // `freeze` (or before it, in any order) count as well
-            let set = types_of(self.tx, self.tenant(), x, None).await?;
+            // `freeze` (or before it, in any order) count as well; a resolved failure does not
+            let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
                 return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
                     .with("id", x.to_string())
@@ -1876,6 +1876,10 @@ impl Exec<'_> {
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
         let fz = if freeze { "true" } else { "frozen" };
+        // a deleted object's work is not tried again: its attempts go
+        if delete {
+            self.tx.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&t, &id]).await.map_err(db)?;
+        }
         if cur == self.txn {
             self.tx
                 .execute(
@@ -2694,6 +2698,12 @@ impl Exec<'_> {
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
+                // the attempts of work that is no longer attached go with it
+                let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
+                self.tx
+                    .execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)", &[&tenant, &id, &dropped])
+                    .await
+                    .map_err(db)?;
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
@@ -2891,7 +2901,7 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
                         return Err(denied(Art::Freeze, &t));
                     }
-                    let set = types_of(self.tx, tenant, x, None).await?;
+                    let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
                         return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
                             .with("id", x.to_string())

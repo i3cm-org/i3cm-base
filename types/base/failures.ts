@@ -8,9 +8,9 @@ import { ns, abstractType, noFreeze, indexed, DateTime, Text } from "../lib";
  * resolved (retry or discard, `POST /v1/failures/{id}/{type}/retry|discard`). Each failure type
  * carries the same fields itself (so failures of several processing types can hang on one
  * object): `message` (required), `tool`, `toolVersion`, `failedAt`, `attempts`, `final`,
- * `processingType`, `context`, `log`, `resolution`, `resolvedAt`, `resolvedBy`. `message` is a short
+ * `processingType`, `context`, `resolution`, `resolvedAt`, `resolvedBy`. `message` is a short
  * text without content of the object; `processingType` the type whose work failed; `context` its
- * failure context; `log` the id of the `base:FailureLog`. `resolution` (`discarded`) with
+ * failure context; its log is the `base:FailureLog` with the same `object` and `processingType`. `resolution` (`discarded`) with
  * `resolvedAt` and `resolvedBy` stays on a result object whose work was discarded. */
 @ns("base") @abstractType @noFreeze
 export abstract class Failure {}

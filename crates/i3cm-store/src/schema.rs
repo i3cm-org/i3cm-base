@@ -419,6 +419,9 @@ END $$;
 CREATE TABLE IF NOT EXISTS failure_attempt (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type_name text NOT NULL, attempts int NOT NULL, retry_after timestamptz, message text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id, type_name));
 -- the processing type a lock by filter took the object for: an expired lock counts an attempt
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_type text;
+-- the named filter of that lock: the expiry counts only while the object still stands in it
+-- (`work_type` '' once the expiry was counted)
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_filter text;
 "#;
 
 /// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling

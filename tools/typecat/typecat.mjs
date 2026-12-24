@@ -1470,7 +1470,7 @@ function aspectOf(name, def) {
 const FAILURE_FIELDS = [
   ["message", "string", true], ["tool", "string", false], ["toolVersion", "string", false], ["failedAt", "datetime", true],
   ["attempts", "int", true], ["final", "boolean", false], ["processingType", "string", true], ["context", "string", true],
-  ["log", "string", false], ["resolution", "string", false], ["resolvedAt", "datetime", false], ["resolvedBy", "string", false],
+  ["resolution", "string", false], ["resolvedAt", "datetime", false], ["resolvedBy", "string", false],
 ];
 function failureAttributes() {
   return FAILURE_FIELDS.map(([name, kind, required]) => ({ name, vt: { kind }, required, list: false, indexed: false, unique: false }));

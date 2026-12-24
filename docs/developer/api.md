@@ -392,7 +392,7 @@ object (the drone creates the result object at the first failed attempt). It dec
 `@failureContext("unpack")` (`dms:unpack`; without it the context is the processing type).
 typecat generates for each one a **failure type** `<Type>Failure` (`dms:UnpackFailure`), a
 `base:Failure` (`@noFreeze`) with the fields `message`, `tool`, `toolVersion`, `failedAt`,
-`attempts`, `final`, `processingType`, `context`, `log` (id of the `base:FailureLog`),
+`attempts`, `final`, `processingType`, `context`,
 `resolution`, `resolvedAt`, `resolvedBy`. A module never declares one (typecat `failure.declared`,
 the catalog check `failure.bad_type`); failures of several processing types can hang on one
 object at the same time, one per processing type.
@@ -401,24 +401,33 @@ object at the same time, one per processing type.
 
 * `POST /v1/objects/{id}/fail {"type": "dms:Unpack", "message": "…", "final": false, "tool":
   "unzip", "toolVersion": "6.0", "log": "step 3: exit 2"}` reports a failed attempt, outside the
-  order that did the work (after its rollback). It needs `write` on the processing type at the
-  object (otherwise 404 `rights.denied`); the object carries the type (409 `failure.not_attached`),
+  order that did the work (after its rollback), with or without a lock. It needs read on the object
+  and `write` on the processing type at it (otherwise 404 `rights.denied`, before anything about
+  the object's state); a valid write lock of someone else refuses it (409 `lock.held`); the object
+  carries the type (409 `failure.not_attached`),
   has no open failure of it (409 `failure.open`); `message` is 1 to 1000 characters without
   content of the object (`failure.bad_message`), `log` at most 64 KiB of technical details
   (`failure.log_too_large`). A type without `@retries` is `failure.not_processing`. The answer:
-  `{"attempts": 1, "retries": 3, "failed": false, "failureType": "dms:UnpackFailure",
-  "retryAfter": "…"}`.
+  `{"attempts": 1, "retries": 3, "failed": false, "counted": true, "failureType":
+  "dms:UnpackFailure", "retryAfter": "…"}`. NUL characters in message, tool and log are dropped.
+  When the reporter's lock on the object already expired and its expiry was counted, the report
+  is the same attempt: `counted: false`, the counter stays.
 * A lock a filter on the processing type took (`POST /v1/locks {"filter": …}` with a filter whose
   `type` is the processing type) that **expires** while the type still hangs on the object counts
-  one attempt (message `the lock expired before the work was done`), once; a released lock or a
-  lock whose attempt was reported with `fail` counts nothing. The server counts them every minute.
+  one attempt (message `the lock expired before the work was done`), once, and only while the
+  object still stands in the lock's filter; a released lock or a lock whose attempt was reported
+  with `fail` counts nothing. The server counts them every minute, each in one transaction with
+  what it attaches; a count that fails leaves the lock for the next run.
 * Below the limit each attempt sets a waiting time (60 s, doubled per attempt, at most 1 hour); in
   it a lock by filter on the processing type leaves the object out. The attempt that reaches
   `@retries`, or one with `"final": true` (a damaged archive, a package above the unpacker's
   limits), makes the kernel create a `base:FailureLog` in the park room of `base` and attach the
   failure type (`"failed": true`); the drone's own write lock on the object is presented for it.
-  From then on a lock by filter leaves the object out, the object cannot be frozen
-  (`object.no_freeze`), and the work (the order subtype) stays attached.
+  Counting, the log and the failure type are one transaction: when attaching fails, the counter
+  stays where it was. From then on a lock by filter leaves the object out, the object cannot be
+  frozen (`object.no_freeze`), and the work (the order subtype) stays attached. The queue of a
+  drone (`GET /v1/drones/{id}`) leaves out such objects and those in their waiting time as well.
+* The attempts of work go when the processing type is detached or the object deleted.
 * Failure types are attached, changed and detached by the kernel alone: every other order gets
   409 `failure.kernel_only`; `base:FailureLog` is `base.managed`.
 
@@ -427,8 +436,9 @@ open failures, newest first: `{"failures": [{"id", "rooms", "mainType", "process
 "failureType", "context", "message", "tool", "toolVersion", "failedAt", "attempts", "final",
 "log": {"id", "log"}, "readable", "types"}], "more": false}`. It shows the failures of a
 processing type to whoever holds `read` on its failure type at the root room, whatever room the
-object lies in; `readable` and `types` (the object's types with display names, failure types left
-out) only when the caller reads a type of the object beyond its failure types. The right on a
+object lies in; `types` (the object's types with display names, failure types left out),
+`rooms` and `mainType` only when the caller reads a type of the object beyond its failure types
+(`readable`). The right on a
 failure type opens nothing else of the object: reading it by id shows only the failure part. A
 drone sees no failures.
 
@@ -437,11 +447,15 @@ hooks run and may refuse.
 
 * `POST /v1/failures/{id}/{type}/retry` (`type`: the processing type) notes `resolution: "retried"`,
   `resolvedAt` and `resolvedBy` in the failure (kept in the object's versions), detaches it and
-  sets the attempts back: the drone finds the work again.
+  sets the attempts back: the drone finds the work again. On a result object the failure goes as
+  well; the drone finds the work again only when its filter does not leave out the existing
+  result.
 * `POST /v1/failures/{id}/{type}/discard` detaches the failure and the order subtype. On a result
   object (whose own type is the processing type) the failure stays with `resolution:
-  "discarded"`, so a filter "no result" does not find the work again; it leaves the list.
-* Both mark the log `resolvedAt`; no open failure of the type is 404 `failure.not_found`.
+  "discarded"`, so a filter "no result" does not find the work again; it leaves the list, and a
+  resolved failure no longer keeps the object from being frozen.
+* Both mark the log `resolvedAt` and set the attempts back in the same transaction; no open
+  failure of the type is 404 `failure.not_found`.
 
 ### Workers
 

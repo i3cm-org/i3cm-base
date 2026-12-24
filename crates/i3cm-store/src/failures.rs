@@ -20,6 +20,7 @@
 use crate::Store;
 use crate::agents::kernel_of;
 use crate::context::{Ctx, db};
+use crate::session::Audit;
 use crate::order::{Op, Order};
 use crate::read::types_of;
 use crate::schema::type_table;
@@ -75,6 +76,8 @@ pub struct FailAnswer {
     pub retries: u32,
     /// The failure type is attached now: no further attempt until the failure is resolved.
     pub failed: bool,
+    /// The attempt was counted (`false`: the expiry of the reporter's lock counted it already).
+    pub counted: bool,
     #[serde(rename = "failureType")]
     pub failure_type: String,
     /// Until then a lock by filter on the processing type leaves the object out.
@@ -110,6 +113,18 @@ struct Attempt<'a> {
     log: Option<&'a str>,
 }
 
+/// Who counts an attempt: the reporter of `fail` (its own locks are claimed and presented), or
+/// the sweep for one expired lock by filter.
+enum Claim {
+    Fail { holder: Uuid },
+    Expired { lease: String, filter: Option<String> },
+}
+
+/// Text PostgreSQL stores: without NUL characters.
+fn no_nul(s: &str) -> String {
+    s.replace('\0', "")
+}
+
 impl Store {
     fn processing_def(&self, ctx: &Ctx, t: &str) -> Result<(TypeDef, String)> {
         let d = self
@@ -122,10 +137,12 @@ impl Store {
     }
 
     /// Report a failed attempt of the work of processing type `req.type_name` on object `id`.
-    /// Needs `write` on the processing type at the object (the right a drone works with).
+    /// Needs read on the object and `write` on the processing type at it (the right a drone works
+    /// with); a valid write lock of someone else refuses it (`lock.held`).
     pub async fn fail(&self, ctx: &Ctx, id: Uuid, req: &FailRequest) -> Result<FailAnswer> {
         let (def, ft) = self.processing_def(ctx, &req.type_name)?;
-        let message = req.message.trim();
+        let message = no_nul(req.message.trim());
+        let message = message.trim();
         if message.is_empty() || message.chars().count() > MAX_FAILURE_MESSAGE {
             return Err(BaseError::invalid("failure.bad_message", "a failed attempt needs a message of 1 to 1000 characters")
                 .with("max", MAX_FAILURE_MESSAGE as u64)
@@ -141,10 +158,32 @@ impl Store {
                 .with("max", MAX_FAILURE_LOG as u64)
                 .hint("keep only technical details (step, error code, ids) in the log, never content of the object"));
         }
+        let (tool, tool_version, log) = (req.tool.as_deref().map(no_nul), req.tool_version.as_deref().map(no_nul), req.log.as_deref().map(no_nul));
         let c = self.client().await?;
-        let places = Self::live_places(&**c, ctx.tenant, id).await?.ok_or_else(|| denied().with("id", id.to_string()))?;
+        let gone = || denied().with("id", id.to_string());
+        let places = Self::live_places(&**c, ctx.tenant, id).await?.ok_or_else(gone)?;
+        // who cannot read the object learns nothing about its state (hidden objects included)
+        if !self.readable_on(&**c, ctx, id).await? {
+            return Err(gone());
+        }
         if !ctx.subject.kernel() && !ctx.subject.may(Art::Write, &def.name, &places) {
             return Err(denied().with("art", "write").with("type", def.name.clone()).with("id", id.to_string()));
+        }
+        if let Some(r) = c
+            .query_opt(
+                "SELECT holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM lease \
+                 WHERE tenant_id=$1 AND object_id=$2 AND expires_at > now() AND mode='write' AND scope='all' AND holder <> $3 LIMIT 1",
+                &[&ctx.tenant, &id, &ctx.me()],
+            )
+            .await
+            .map_err(db)?
+        {
+            let (holder, until): (Uuid, String) = (r.get(0), r.get(1));
+            return Err(BaseError::conflict("lock.held", "the object is locked by someone else")
+                .with("id", id.to_string())
+                .with("holder", holder.to_string())
+                .with("expires", until)
+                .hint("the holder of the lock reports the failure, or wait until the lock expires"));
         }
         let types = types_of(&**c, ctx.tenant, id, None).await?;
         if !types.contains_key(&def.name) {
@@ -159,102 +198,168 @@ impl Store {
                 .hint("an administrator retries or discards it (POST /v1/failures/{id}/{type}/retry or /discard)"));
         }
         drop(c);
-        let attempt = Attempt {
-            message,
-            is_final: req.is_final,
-            tool: req.tool.as_deref(),
-            tool_version: req.tool_version.as_deref(),
-            log: req.log.as_deref(),
-        };
-        self.count_attempt(ctx, id, &def, &ft, &attempt, Some(ctx.me())).await
+        let attempt =
+            Attempt { message, is_final: req.is_final, tool: tool.as_deref(), tool_version: tool_version.as_deref(), log: log.as_deref() };
+        let answer = self.count_attempt(ctx, id, &def, &ft, &attempt, Claim::Fail { holder: ctx.me() }).await?;
+        answer.ok_or_else(|| BaseError::internal("a reported attempt is always answered"))
     }
 
-    /// Count one attempt; at the limit (or final) attach the failure type as the kernel. `holder`:
-    /// the account whose locks the kernel presents (the reporting drone still holds its lock).
-    async fn count_attempt(
-        &self,
-        ctx: &Ctx,
-        id: Uuid,
-        def: &TypeDef,
-        ft: &str,
-        a: &Attempt<'_>,
-        holder: Option<Uuid>,
-    ) -> Result<FailAnswer> {
+    /// Count one attempt in one transaction: claim the lock it stems from, raise the counter
+    /// (under a row lock) with its waiting time, and at the limit (or final) create the log and
+    /// attach the failure type as the kernel. When attaching fails, the counter and the claim
+    /// roll back with it. `None`: the sweep found nothing to count (the lock was claimed
+    /// meanwhile, or the object no longer stands in the lock's filter).
+    async fn count_attempt(&self, ctx: &Ctx, id: Uuid, def: &TypeDef, ft: &str, a: &Attempt<'_>, claim: Claim) -> Result<Option<FailAnswer>> {
         let retries = def.retries.unwrap_or(DEFAULT_RETRIES);
-        let c = self.client().await?;
-        let attempts: i32 = c
-            .query_one(
-                "INSERT INTO failure_attempt (tenant_id, object_id, type_name, attempts, message) VALUES ($1,$2,$3,1,$4) \
-                 ON CONFLICT (tenant_id, object_id, type_name) DO UPDATE SET attempts = failure_attempt.attempts + 1, message = excluded.message, at = now() \
-                 RETURNING attempts",
-                &[&ctx.tenant, &id, &def.name, &a.message],
+        let mut k = kernel_of(ctx);
+        let sess = self.begin(&k, &Audit { module: None, function: Some("fail".into()), tool: None }).await?;
+        let step = async {
+            let c = sess.client();
+            let tenant = ctx.tenant;
+            let mut counted = true;
+            match &claim {
+                Claim::Expired { lease, filter } => {
+                    let n = c
+                        .execute(
+                            "UPDATE lease SET work_type = '' WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND work_type=$4 AND NOT part AND expires_at <= now()",
+                            &[&tenant, lease, &id, &def.name],
+                        )
+                        .await
+                        .map_err(db)?;
+                    if n == 0 {
+                        return Ok::<_, BaseError>((None, false));
+                    }
+                    // still the work the lock was taken for: live, the type attached, no open
+                    // failure, and in the lock's filter
+                    let live = Self::live_places(c, tenant, id).await?.is_some();
+                    let types = if live { types_of(c, tenant, id, None).await? } else { Default::default() };
+                    let mut stands = live && types.get(&def.name) == Some(&false) && !types.contains_key(ft);
+                    if stands && let Some(f) = filter {
+                        stands = self.matches_named(c, ctx, f, id).await?;
+                    }
+                    if !stands {
+                        return Ok((None, true));
+                    }
+                }
+                Claim::Fail { holder } => {
+                    let n = c
+                        .execute(
+                            "UPDATE lease SET work_type = NULL WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4",
+                            &[&tenant, &id, holder, &def.name],
+                        )
+                        .await
+                        .map_err(db)?;
+                    if n == 0 {
+                        // the sweep counted the expiry of the reporter's lock already, and the
+                        // reporter holds no lock on the object any more: the same attempt
+                        let row = c
+                            .query_one(
+                                "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND NOT part AND work_type = ''), \
+                                        EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND expires_at > now())",
+                                &[&tenant, &id, holder],
+                            )
+                            .await
+                            .map_err(db)?;
+                        let (swept, live): (bool, bool) = (row.get(0), row.get(1));
+                        counted = !(swept && !live);
+                    }
+                }
+            }
+            c.execute(
+                "INSERT INTO failure_attempt (tenant_id, object_id, type_name, attempts, message) VALUES ($1,$2,$3,0,'') ON CONFLICT DO NOTHING",
+                &[&tenant, &id, &def.name],
             )
             .await
-            .map_err(db)?
-            .get(0);
-        // the attempt is counted: an expiry of the same lock must not count it again
-        c.execute("UPDATE lease SET work_type = NULL WHERE tenant_id=$1 AND object_id=$2 AND work_type=$3", &[&ctx.tenant, &id, &def.name])
-            .await
             .map_err(db)?;
-        let failed = a.is_final || attempts as u32 >= retries;
-        if !failed {
-            let wait = (RETRY_BASE_SECS << (attempts - 1).clamp(0, 16)).min(RETRY_MAX_SECS);
-            let until: String = c
+            let row = c
                 .query_one(
-                    "UPDATE failure_attempt SET retry_after = now() + make_interval(secs => $4) WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 \
-                     RETURNING to_char(retry_after AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
-                    &[&ctx.tenant, &id, &def.name, &(wait as f64)],
+                    "SELECT attempts, to_char(retry_after AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM failure_attempt \
+                     WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 FOR UPDATE",
+                    &[&tenant, &id, &def.name],
                 )
                 .await
-                .map_err(db)?
-                .get(0);
-            return Ok(FailAnswer { attempts, retries, failed: false, failure_type: ft.to_string(), retry_after: Some(until) });
+                .map_err(db)?;
+            if !counted {
+                let attempts: i32 = row.get(0);
+                return Ok((
+                    Some(FailAnswer {
+                        attempts,
+                        retries,
+                        failed: false,
+                        counted: false,
+                        failure_type: ft.to_string(),
+                        retry_after: row.get(1),
+                    }),
+                    false,
+                ));
+            }
+            // the counter and its waiting time in one statement (the right side reads the old row)
+            let row = c
+                .query_one(
+                    "UPDATE failure_attempt SET attempts = attempts + 1, message = $4, at = now(), \
+                     retry_after = CASE WHEN $5 OR attempts + 1 >= $6 THEN NULL \
+                       ELSE now() + make_interval(secs => least($7::float8 * power(2::float8, attempts::float8), $8::float8)) END \
+                     WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 \
+                     RETURNING attempts, to_char(retry_after AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                    &[&tenant, &id, &def.name, &a.message, &a.is_final, &(retries as i32), &(RETRY_BASE_SECS as f64), &(RETRY_MAX_SECS as f64)],
+                )
+                .await
+                .map_err(db)?;
+            let attempts: i32 = row.get(0);
+            let failed = a.is_final || attempts as u32 >= retries;
+            let answer = FailAnswer { attempts, retries, failed, counted: true, failure_type: ft.to_string(), retry_after: row.get(1) };
+            Ok((Some(answer), true))
         }
-        c.execute(
-            "UPDATE failure_attempt SET retry_after = NULL WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3",
-            &[&ctx.tenant, &id, &def.name],
-        )
-        .await
-        .map_err(db)?;
-        drop(c);
-        self.attach_failure(ctx, id, def, ft, attempts, a, holder).await?;
-        Ok(FailAnswer { attempts, retries, failed: true, failure_type: ft.to_string(), retry_after: None })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn attach_failure(
-        &self,
-        ctx: &Ctx,
-        id: Uuid,
-        def: &TypeDef,
-        ft: &str,
-        attempts: i32,
-        a: &Attempt<'_>,
-        holder: Option<Uuid>,
-    ) -> Result<()> {
+        .await;
+        let (answer, keep) = match step {
+            Ok(x) => x,
+            Err(e) => {
+                sess.abort().await;
+                return Err(e);
+            }
+        };
+        let Some(answer) = answer.clone().filter(|x| x.failed) else {
+            // nothing to attach: keep what was counted or claimed
+            if keep {
+                sess.client().batch_execute("COMMIT").await.map_err(db)?;
+            }
+            sess.abort().await;
+            return Ok(answer);
+        };
+        // at the limit: the log and the failure type in the same transaction as the counter
         let context = def.failure_context.clone().unwrap_or_else(|| def.name.clone());
-        let c = self.client().await?;
-        let park: Uuid = c
-            .query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&ctx.tenant])
-            .await
-            .map_err(db)?
-            .map(|r| r.get(0))
-            .ok_or_else(|| BaseError::internal("the tenant has no park room of base yet"))?;
-        let locks: Vec<String> = match holder {
-            Some(h) => c
-                .query(
-                    "SELECT DISTINCT id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND mode='write' AND expires_at > now()",
-                    &[&ctx.tenant, &id, &h],
-                )
+        let tenant = ctx.tenant;
+        let prep = async {
+            let c = sess.client();
+            let park: Uuid = c
+                .query_opt("SELECT room_id FROM module_room WHERE tenant_id=$1 AND name='base:park'", &[&tenant])
                 .await
                 .map_err(db)?
-                .iter()
                 .map(|r| r.get(0))
-                .collect(),
-            None => vec![],
+                .ok_or_else(|| BaseError::internal("the tenant has no park room of base yet"))?;
+            let locks: Vec<String> = match &claim {
+                Claim::Fail { holder } => c
+                    .query(
+                        "SELECT DISTINCT id FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND mode='write' AND expires_at > now()",
+                        &[&tenant, &id, holder],
+                    )
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect(),
+                Claim::Expired { .. } => vec![],
+            };
+            Ok::<_, BaseError>((park, locks))
+        }
+        .await;
+        let (park, locks) = match prep {
+            Ok(x) => x,
+            Err(e) => {
+                sess.abort().await;
+                return Err(e);
+            }
         };
-        drop(c);
-        // the log first, in the park room of base: an object of the kernel, read through the list
         let mut log_values = Map::new();
         log_values.insert("object".into(), Value::String(id.to_string()));
         log_values.insert("processingType".into(), Value::String(def.name.clone()));
@@ -262,26 +367,6 @@ impl Store {
         if let Some(l) = a.log.filter(|l| !l.is_empty()) {
             log_values.insert("log".into(), Value::String(l.to_string()));
         }
-        let mut k = kernel_of(ctx);
-        let made = self
-            .execute(
-                &mut k,
-                &Order {
-                    dry_run: false,
-                    ops: vec![Op::Create {
-                        local: Some("log".into()),
-                        room: Some(park.to_string()),
-                        types: BTreeMap::from([(FAILURE_LOG.to_string(), log_values)]),
-                        same_rooms_as: None,
-                        same_whole_as: None,
-                    }],
-                    locks: vec![],
-                    release: false,
-                    expect: BTreeMap::new(),
-                },
-            )
-            .await?;
-        let log_id = made.created.get("log").copied().ok_or_else(|| BaseError::internal("the failure log was not created"))?;
         let mut v = Map::new();
         v.insert("message".into(), Value::String(a.message.to_string()));
         if let Some(t) = a.tool {
@@ -291,55 +376,37 @@ impl Store {
             v.insert("toolVersion".into(), Value::String(t.to_string()));
         }
         v.insert("failedAt".into(), Value::String(now_utc()));
-        v.insert("attempts".into(), json!(attempts));
+        v.insert("attempts".into(), json!(answer.attempts));
         v.insert("final".into(), Value::Bool(a.is_final));
         v.insert("processingType".into(), Value::String(def.name.clone()));
         v.insert("context".into(), Value::String(context));
-        v.insert("log".into(), Value::String(log_id.to_string()));
-        let mut k = kernel_of(ctx);
         k.order.locks = locks;
-        k.order.holder = holder;
-        let r = self
-            .execute(
-                &mut k,
-                &Order {
-                    dry_run: false,
-                    ops: vec![Op::Attach { id: id.to_string(), type_name: ft.to_string(), values: v }],
-                    locks: vec![],
-                    release: false,
-                    expect: BTreeMap::new(),
-                },
-            )
-            .await;
-        if let Err(e) = r {
-            let mut k = kernel_of(ctx);
-            let _ = self
-                .execute(
-                    &mut k,
-                    &Order {
-                        dry_run: false,
-                        ops: vec![Op::Delete { id: log_id.to_string() }],
-                        locks: vec![],
-                        release: false,
-                        expect: BTreeMap::new(),
-                    },
-                )
-                .await;
-            return Err(e);
+        if let Claim::Fail { holder } = &claim {
+            k.order.holder = Some(*holder);
         }
-        Ok(())
+        let order = Order {
+            dry_run: false,
+            ops: vec![
+                Op::Create {
+                    local: Some("log".into()),
+                    room: Some(park.to_string()),
+                    types: BTreeMap::from([(FAILURE_LOG.to_string(), log_values)]),
+                    same_rooms_as: None,
+                    same_whole_as: None,
+                },
+                Op::Attach { id: id.to_string(), type_name: ft.to_string(), values: v },
+            ],
+            locks: vec![],
+            release: false,
+            expect: BTreeMap::new(),
+        };
+        self.execute_in_session(sess, &mut k, &order).await?;
+        Ok(Some(answer))
     }
 
     /// Whether a lock by filter on processing type `pt` leaves object `id` out: it carries the
     /// failure type `ft` or waits for its next attempt.
-    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(
-        &self,
-        c: &C,
-        tenant: Uuid,
-        id: Uuid,
-        pt: &str,
-        ft: &str,
-    ) -> Result<bool> {
+    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, pt: &str, ft: &str) -> Result<bool> {
         Ok(c.query_one(
             "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$4 AND valid_to IS NULL AND deleted_at IS NULL) \
              OR EXISTS (SELECT 1 FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND retry_after > now())",
@@ -350,16 +417,58 @@ impl Store {
         .get(0))
     }
 
+    /// The SQL condition (on the alias `x.object_id`) that leaves out objects with an open failure
+    /// of processing type `pt` or waiting for their next attempt, as a lock by filter does; its
+    /// two names go into `params`. `None` for a type that is no processing type.
+    pub(crate) fn failure_condition(&self, pt: &str, params: &mut Vec<crate::sql::Param>) -> Option<String> {
+        let ft = self.model.processing(pt)?.failure_type.clone()?;
+        params.push(Box::new(ft));
+        let f = params.len();
+        params.push(Box::new(pt.to_string()));
+        let p = params.len();
+        Some(format!(
+            "NOT EXISTS (SELECT 1 FROM object_type fo WHERE fo.tenant_id=x.tenant_id AND fo.object_id=x.object_id AND fo.type_name=${f} AND fo.valid_to IS NULL AND fo.deleted_at IS NULL) \
+             AND NOT EXISTS (SELECT 1 FROM failure_attempt fa WHERE fa.tenant_id=x.tenant_id AND fa.object_id=x.object_id AND fa.type_name=${p} AND fa.retry_after > now())"
+        ))
+    }
+
+    /// The types of object `id` that keep it from being frozen as far as failures go: those of
+    /// [`types_of`] without failures already resolved (a discarded failure that stays on a result
+    /// object) and without the interface `base:Failure`, which the open ones bring along.
+    pub(crate) async fn freeze_types<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<BTreeMap<String, bool>> {
+        let mut set = types_of(c, tenant, id, None).await?;
+        set.remove(i3cm_core::catalog::FAILURE);
+        let failures: Vec<String> = set.keys().filter(|t| self.model.is_failure_type(t)).cloned().collect();
+        for t in failures {
+            let Some(d) = self.model.type_def(&t) else { continue };
+            let resolved = c
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM {} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL AND \"resolution\" IS NOT NULL",
+                        type_table(d)
+                    ),
+                    &[&tenant, &id],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if resolved {
+                set.remove(&t);
+            }
+        }
+        Ok(set)
+    }
+
     /// Count an attempt for each lock by filter on a processing type that expired while the type
-    /// still hangs on the object (the drone did not finish and did not report). Runs with the
-    /// sweep; answers how many were counted.
+    /// still hangs on the object and the object still stands in the filter (the drone neither
+    /// finished nor reported). Each lock is claimed in the transaction that counts it; when that
+    /// fails, the lock stays for the next run. Runs with the sweep; answers how many were counted.
     pub async fn count_expired_locks(&self) -> Result<u64> {
         let c = self.client().await?;
         let rows = c
             .query(
-                "WITH x AS (SELECT tenant_id, id, object_id, work_type FROM lease WHERE work_type IS NOT NULL AND NOT part AND expires_at <= now() FOR UPDATE SKIP LOCKED), \
-                 u AS (UPDATE lease l SET work_type = NULL FROM x WHERE l.tenant_id=x.tenant_id AND l.id=x.id AND l.object_id=x.object_id) \
-                 SELECT tenant_id, object_id, work_type FROM x",
+                "SELECT tenant_id, id, object_id, work_type, work_filter FROM lease \
+                 WHERE work_type IS NOT NULL AND work_type <> '' AND NOT part AND expires_at <= now() LIMIT 1000",
                 &[],
             )
             .await
@@ -367,35 +476,24 @@ impl Store {
         drop(c);
         let mut n = 0;
         for r in rows {
-            let (tenant, id, pt): (Uuid, Uuid, String) = (r.get(0), r.get(1), r.get(2));
+            let (tenant, lease, id, pt, filter): (Uuid, String, Uuid, String, Option<String>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
             let Some(def) = self.model.processing(&pt).cloned() else { continue };
             let Some(ft) = def.failure_type.clone() else { continue };
             let res = async {
                 let k = self.kernel_ctx(tenant).await?;
-                let c = self.client().await?;
-                if Self::live_places(&**c, tenant, id).await?.is_none() {
-                    return Ok(false);
-                }
-                let types = types_of(&**c, tenant, id, None).await?;
-                if types.get(&pt) != Some(&false) || types.contains_key(&ft) {
-                    return Ok(false);
-                }
-                drop(c);
                 let a = Attempt { message: LOCK_EXPIRED_MESSAGE, is_final: false, tool: None, tool_version: None, log: None };
-                self.count_attempt(&k, id, &def, &ft, &a, None).await.map(|_| true)
+                self.count_attempt(&k, id, &def, &ft, &a, Claim::Expired { lease: lease.clone(), filter: filter.clone() }).await
             }
             .await;
             match res {
-                Ok(true) => n += 1,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(error = %e.description, object = %id, "counting an expired lock as a failed attempt failed"),
+                Ok(Some(_)) => n += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e.description, object = %id, "counting an expired lock as a failed attempt failed; tried again by the next sweep"),
             }
         }
         Ok(n)
     }
 
-    /// May the caller see (`Art::Read`) or resolve (`Art::Delete`) the failures of failure type
-    /// `ft`: the right on it at the root room, whatever room the object lies in.
     fn may_failures(ctx: &Ctx, art: Art, ft: &str) -> bool {
         ctx.subject.kernel() || (!ctx.subject.drone && ctx.subject.may(art, ft, &[vec![ctx.root]]))
     }
@@ -440,19 +538,8 @@ impl Store {
                 .map_err(db)?;
             for r in rows {
                 let (id, row): (Uuid, Value) = (r.get(0), r.get(1));
-                let rooms: Vec<Uuid> = c
-                    .query(
-                        "SELECT DISTINCT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id",
-                        &[&ctx.tenant, &id],
-                    )
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|r| r.get(0))
-                    .collect();
                 let mut e = Map::new();
                 e.insert("id".into(), Value::String(id.to_string()));
-                e.insert("rooms".into(), json!(rooms));
                 e.insert("processingType".into(), Value::String(def.name.clone()));
                 e.insert("failureType".into(), Value::String(ft.to_string()));
                 e.insert("context".into(), Value::String(cx.clone()));
@@ -461,18 +548,8 @@ impl Store {
                         e.insert(k.into(), v.clone());
                     }
                 }
-                let types = types_of(&**c, ctx.tenant, id, None).await?;
-                let main = types
-                    .iter()
-                    .filter(|(t, imp)| !**imp && !self.model.is_failure_type(t))
-                    .map(|(t, _)| t)
-                    .find(|t| self.model.type_def(t).is_some_and(|d| !attachable(d)))
-                    .cloned();
-                if let Some(m) = main {
-                    e.insert("mainType".into(), Value::String(m));
-                }
-                if let Some(log) = row.get("log").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) {
-                    e.insert("log".into(), self.failure_log(&**c, ctx.tenant, log).await?);
+                if let Some(log) = self.failure_log(&**c, ctx.tenant, id, &def.name).await? {
+                    e.insert("log".into(), log);
                 }
                 // readable: the caller reads a type of the object beyond the failure types (the
                 // right on a failure type shows the failure part, nothing else)
@@ -482,8 +559,30 @@ impl Store {
                     shown = view.types.into_iter().filter(|t| !self.model.is_failure_type(&t.type_name)).collect();
                 }
                 e.insert("readable".into(), Value::Bool(!shown.is_empty()));
+                // where the object lies and what it is: only for a caller who reads the object
                 if !shown.is_empty() {
                     e.insert("types".into(), serde_json::to_value(&shown).unwrap_or_default());
+                    let rooms: Vec<Uuid> = c
+                        .query(
+                            "SELECT DISTINCT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id",
+                            &[&ctx.tenant, &id],
+                        )
+                        .await
+                        .map_err(db)?
+                        .iter()
+                        .map(|r| r.get(0))
+                        .collect();
+                    e.insert("rooms".into(), json!(rooms));
+                    let types = types_of(&**c, ctx.tenant, id, None).await?;
+                    let main = types
+                        .iter()
+                        .filter(|(t, imp)| !**imp && !self.model.is_failure_type(t))
+                        .map(|(t, _)| t)
+                        .find(|t| self.model.type_def(t).is_some_and(|d| !attachable(d)))
+                        .cloned();
+                    if let Some(m) = main {
+                        e.insert("mainType".into(), Value::String(m));
+                    }
                 }
                 let at = row.get("failedAt").and_then(Value::as_str).unwrap_or_default().to_string();
                 out.push((at, Value::Object(e)));
@@ -497,28 +596,30 @@ impl Store {
         Ok(json!({"failures": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "more": more}))
     }
 
-    async fn failure_log<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, log: Uuid) -> Result<Value> {
-        let Some(d) = self.model.type_def(FAILURE_LOG) else { return Ok(Value::Null) };
+    /// The open log of the failure of processing type `pt` on object `id` (`{"id", "log"}`).
+    async fn failure_log<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, pt: &str) -> Result<Option<Value>> {
+        let Some(d) = self.model.type_def(FAILURE_LOG) else { return Ok(None) };
         let row = c
             .query_opt(
-                &format!("SELECT to_jsonb(l) FROM {} l WHERE l.tenant_id=$1 AND l.object_id=$2 AND l.valid_to IS NULL", type_table(d)),
-                &[&tenant, &log],
+                &format!(
+                    "SELECT l.object_id, to_jsonb(l) FROM {} l WHERE l.tenant_id=$1 AND l.\"object\"=$2 AND l.\"processingType\"=$3 \
+                     AND l.\"resolvedAt\" IS NULL AND l.valid_to IS NULL AND l.deleted_at IS NULL ORDER BY l.valid_from DESC LIMIT 1",
+                    type_table(d)
+                ),
+                &[&tenant, &id.to_string(), &pt],
             )
             .await
             .map_err(db)?;
-        Ok(match row {
-            Some(r) => {
-                let v: Value = r.get(0);
-                // a text value is stored with its format: the list gives the text
-                let text = match v.get("log") {
-                    Some(Value::Object(t)) => t.get("content").cloned().unwrap_or(Value::Null),
-                    Some(x) => x.clone(),
-                    None => Value::Null,
-                };
-                json!({"id": log, "log": text})
-            }
-            None => json!({"id": log, "log": null}),
-        })
+        Ok(row.map(|r| {
+            let (log, v): (Uuid, Value) = (r.get(0), r.get(1));
+            // a text value is stored with its format: the list gives the text
+            let text = match v.get("log") {
+                Some(Value::Object(t)) => t.get("content").cloned().unwrap_or(Value::Null),
+                Some(x) => x.clone(),
+                None => Value::Null,
+            };
+            json!({"id": log, "log": text})
+        }))
     }
 
     /// Resolve the failure of processing type `pt` on object `id`: `retry` takes the failure type
@@ -551,8 +652,11 @@ impl Store {
                 .with("id", id.to_string())
                 .with("type", def.name.clone()));
         }
+        let log = self
+            .failure_log(&**c, ctx.tenant, id, &def.name)
+            .await?
+            .and_then(|v| v.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()));
         drop(c);
-        let log = row.as_ref().and_then(|r| r.get("log")).and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok());
         let at = now_utc();
         let keep = discard && !(attachable(&def) && types.get(&def.name) == Some(&false));
         let resolution = if discard { "discarded" } else { "retried" };
@@ -572,12 +676,19 @@ impl Store {
             lv.insert("resolvedAt".into(), Value::String(at));
             ops.push(Op::Update { id: l.to_string(), types: BTreeMap::from([(FAILURE_LOG.to_string(), lv)]) });
         }
+        // the counter goes in the same transaction as the failure
         let mut k = kernel_of(ctx);
-        let res = self.execute(&mut k, &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new() }).await?;
-        let c = self.client().await?;
-        c.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3", &[&ctx.tenant, &id, &def.name])
+        let sess = self.begin(&k, &Audit { module: None, function: Some(if discard { "discard" } else { "retry" }.into()), tool: None }).await?;
+        if let Err(e) = sess
+            .client()
+            .execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3", &[&ctx.tenant, &id, &def.name])
             .await
-            .map_err(db)?;
+            .map_err(db)
+        {
+            sess.abort().await;
+            return Err(e);
+        }
+        let res = self.execute_in_session(sess, &mut k, &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new() }).await?;
         Ok(json!({"id": id, "type": def.name, "resolution": resolution, "txn": res.txn}))
     }
 }

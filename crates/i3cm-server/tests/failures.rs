@@ -59,7 +59,6 @@ fn failure_attributes() -> Value {
         f("final", "boolean", false),
         f("processingType", "string", true),
         f("context", "string", true),
-        f("log", "string", false),
         f("resolution", "string", false),
         f("resolvedAt", "datetime", false),
         f("resolvedBy", "string", false)
@@ -248,6 +247,7 @@ async fn attempts_failure_list_and_retry() {
     assert_eq!(fs[0]["attempts"], 2);
     assert_eq!(fs[0]["log"]["log"], "step 3: exit 2");
     assert_eq!(fs[0]["readable"], true);
+    assert!(fs[0]["rooms"].as_array().is_some_and(|r| !r.is_empty()), "{list}");
     let by_ctx = env.admin.get_q_value("/failures", &[("context", "w:other")]).await.unwrap();
     assert!(by_ctx["failures"].as_array().unwrap().is_empty());
     // a failure reader who cannot read the document sees the failure, not the document
@@ -256,7 +256,7 @@ async fn attempts_failure_list_and_retry() {
     let fs = list["failures"].as_array().unwrap();
     assert_eq!(fs.len(), 1, "{list}");
     assert_eq!(fs[0]["readable"], false);
-    assert!(fs[0].get("types").is_none());
+    assert!(fs[0].get("types").is_none() && fs[0].get("rooms").is_none() && fs[0].get("mainType").is_none(), "{list}");
     if let Ok(v) = fr.get_object(d, None).await {
         assert!(!v.has_type("w:Doc") && v.attr("title").is_none(), "only the failure part shows, not the document");
     }
@@ -320,6 +320,10 @@ async fn result_object_keeps_a_discarded_failure() {
     assert!(v.has_type("w:Render") && v.has_type("w:RenderFailure"));
     assert_eq!(v.attr("resolution").and_then(Value::as_str), Some("discarded"));
     assert!(env.admin.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
+    // a resolved failure no longer keeps the result from being frozen
+    let mut o = Order::new();
+    o.freeze(r);
+    env.admin.order(&o).await.unwrap();
 }
 
 /// A lock by filter that expires while the work still hangs on the object counts one attempt,
@@ -373,4 +377,119 @@ async fn fail_refusals() {
     let mut o = Order::new();
     o.create("l", None, json!({"base:FailureLog": {"object": d.to_string(), "processingType": "w:Unpack", "context": "w:unpack"}}));
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "base.managed");
+}
+
+/// `fail` checks: a valid write lock of someone else refuses it, a caller who cannot read the
+/// object learns nothing about its state, NUL characters are dropped from the log.
+#[tokio::test]
+async fn fail_locks_visibility_and_nul() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let l = env.admin.post_value("/locks", &json!({"objects": [d]})).await.unwrap();
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "lock.held");
+    let lk = l["lock"].as_str().unwrap();
+    env.admin.post_value(&format!("/locks/{lk}/release"), &json!({"ids": [d]})).await.unwrap();
+    // without any lock (module code after a rollback) the right to write suffices
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    assert_eq!(a["counted"], true);
+    // no read on the object: not found, before failure.not_attached would tell its types
+    let (_, fr) = env.user("w:failureReader").await;
+    assert_eq!(err_id(fail(&fr, d, json!({"type": "w:Render", "message": "x"})).await.unwrap_err()), "rights.denied");
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "nul\0here", "log": "a\0b", "final": true})).await.unwrap();
+    assert_eq!(a["failed"], true);
+    let list = env.admin.get_q_value("/failures", &[]).await.unwrap();
+    assert_eq!(list["failures"][0]["log"]["log"], "ab", "{list}");
+    assert_eq!(list["failures"][0]["message"], "nulhere");
+}
+
+/// One transaction per count: the sweep's count of an expired lock and a late `fail` of its
+/// holder are the same attempt; when attaching fails, counter and claim roll back and the next
+/// sweep counts; an object that left the lock's filter is not counted.
+#[tokio::test]
+async fn sweep_and_fail_count_once_and_atomically() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let attempts = |id: Uuid| {
+        let store = env.store.clone();
+        async move {
+            let c = store.client().await.unwrap();
+            c.query_opt("SELECT attempts FROM failure_attempt WHERE object_id=$1", &[&id]).await.unwrap().map(|r| r.get::<_, i32>(0))
+        }
+    };
+    assert_eq!(locked(&lock_filter(&drone).await), vec![d.to_string()]);
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", d).await;
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 1);
+    let late = fail(&drone, d, json!({"type": "w:Unpack", "message": "late"})).await.unwrap();
+    assert_eq!(late["counted"], false, "{late}");
+    assert_eq!(late["attempts"], 1);
+    assert_eq!(attempts(d).await, Some(1));
+
+    // the second expiry would attach the failure; a write lock of someone else makes that fail
+    env.sql("UPDATE failure_attempt SET retry_after = NULL WHERE object_id=$1", d).await;
+    env.sql("DELETE FROM lease WHERE object_id=$1", d).await;
+    assert_eq!(locked(&lock_filter(&drone).await), vec![d.to_string()]);
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", d).await;
+    let other = env.admin.post_value("/locks", &json!({"objects": [d]})).await.unwrap();
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 0);
+    assert_eq!(attempts(d).await, Some(1), "the counter rolled back");
+    let lk = other["lock"].as_str().unwrap();
+    env.admin.post_value(&format!("/locks/{lk}/release"), &json!({"ids": [d]})).await.unwrap();
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 1, "the next sweep counts it");
+    assert!(env.admin.get_object(d, None).await.unwrap().has_type("w:UnpackFailure"));
+
+    // an object that left the filter (`_frozen = false`) is not counted, and the lock is claimed
+    let e = env.doc().await;
+    assert!(locked(&lock_filter(&drone).await).contains(&e.to_string()));
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", e).await;
+    let mut o = Order::new();
+    o.freeze(e);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 0);
+    assert_eq!(attempts(e).await, None);
+}
+
+/// The attempts go with the work: detaching the processing type or deleting the object.
+#[tokio::test]
+async fn attempts_go_with_the_work() {
+    let env = env().await;
+    let (_, drone) = env.user("w:drone").await;
+    let d = env.doc().await;
+    let e = env.doc().await;
+    for x in [d, e] {
+        fail(&drone, x, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    }
+    let n = |id: Uuid| {
+        let store = env.store.clone();
+        async move { store.client().await.unwrap().query_opt("SELECT 1 FROM failure_attempt WHERE object_id=$1", &[&id]).await.unwrap().is_some() }
+    };
+    assert!(n(d).await && n(e).await);
+    let mut o = Order::new();
+    o.detach(d, "w:Unpack");
+    env.admin.order(&o).await.unwrap();
+    assert!(!n(d).await, "detached");
+    let mut o = Order::new();
+    o.delete(e);
+    env.admin.order(&o).await.unwrap();
+    assert!(!n(e).await, "deleted");
+}
+
+/// The queue of a drone counts what a lock by filter would take: no object with an open failure
+/// or in its waiting time.
+#[tokio::test]
+async fn queue_leaves_out_failed_and_waiting_work() {
+    let env = env().await;
+    let (_, drone) = env.user("w:drone").await;
+    let [a, b, c] = [env.doc().await, env.doc().await, env.doc().await];
+    fail(&drone, a, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    fail(&drone, b, json!({"type": "w:Unpack", "message": "x", "final": true})).await.unwrap();
+    let _ = c;
+    let dr = env.admin.post_value("/drones", &json!({"name": format!("q-{}", Uuid::new_v4().simple()), "profiles": ["w:drone"]})).await.unwrap();
+    let id: Uuid = dr["id"].as_str().unwrap().parse().unwrap();
+    let mut o = Order::new();
+    o.attach(id, "base:DroneConfig", json!({"filters": ["w:needsUnpack"]}));
+    env.admin.order(&o).await.unwrap();
+    let v = env.admin.get_q_value(&format!("/drones/{id}"), &[]).await.unwrap();
+    assert_eq!(v["queue"][0]["open"], 1, "{v}");
 }
