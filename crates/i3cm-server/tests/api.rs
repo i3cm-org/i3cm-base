@@ -3920,6 +3920,59 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// A frozen document opens for viewing only: asking for `edit` gives a view pass, CheckFileInfo
+/// tells the office it may not write, and the office cannot lock or save (no text typed into an
+/// office that can never be stored).
+#[tokio::test]
+async fn wopi_frozen_document_opens_read_only() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    let (code, v) = session(&env.admin, doc, "edit").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["mode"], "view", "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 200);
+    let info: Value = r.json().await.unwrap();
+    assert_eq!(info["UserCanWrite"], false, "{info}");
+    assert_eq!(info["ReadOnly"], true, "{info}");
+    assert_eq!(office.post(doc, &t, "LOCK", "F1", &[]).await.status().as_u16(), 401);
+    assert_eq!(office.put(doc, &t, "", b"v2", &[]).await.status().as_u16(), 401);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // an open document still gets an edit pass
+    let other = scan(&env, b"o1").await;
+    assert_eq!(session(&env.admin, other, "edit").await.1["mode"], "edit");
+}
+
+/// An edit pass issued before the object was frozen can no longer lock or save, and freezing waits
+/// while an office lock runs.
+#[tokio::test]
+async fn wopi_edit_pass_meets_freezing() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let t = token(&env.admin, doc, "edit").await;
+    // the office holds its lock: freezing is refused
+    assert_eq!(office.post(doc, &t, "LOCK", "E1", &[]).await.status().as_u16(), 200);
+    let e = env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.office_session"), "{e:?}");
+    // the session ends without a save: freezing goes through
+    assert_eq!(office.post(doc, &t, "UNLOCK", "E1", &[]).await.status().as_u16(), 200);
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    // the old edit pass: read-only now, no lock, no save
+    let r = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await;
+    let info: Value = r.json().await.unwrap();
+    assert_eq!(info["UserCanWrite"], false, "{info}");
+    assert_eq!(info["ReadOnly"], true, "{info}");
+    assert_eq!(office.post(doc, &t, "LOCK", "E2", &[]).await.status().as_u16(), 401);
+    assert_eq!(office.put(doc, &t, "E2", b"v2", &[]).await.status().as_u16(), 401);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+}
+
 /// A delete lock of someone else keeps others only from deleting: the office locks and saves.
 #[tokio::test]
 async fn wopi_ignores_delete_locks() {
