@@ -190,7 +190,9 @@ while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes
 up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
 filter and the right are checked again once the objects are held, so an object another order
 changed meanwhile is left out. With a filter with `first` (see [Filters](#filters)) the lock takes
-members of the window only. Locking needs write on the object, or read on it and `derive` (so
+members of the window only. `n` bounds the objects held only while their order keys stay as they
+are: an object created later or changed to rank higher overtakes one already locked, and both are
+then held. Locking needs write on the object, or read on it and `derive` (so
 a worker that writes derived texts can lock a frozen object), or read on it and create on a type
 that can be attached to it and is not attached yet. A lock by filter takes frozen objects like any other; name
 `_frozen = false` in the filter to leave them out. The answer
@@ -848,14 +850,18 @@ hooks. It translates into SQL; what does not translate is refused when the catal
 * the first `n` per group: a named filter may carry `first: { n, per, order }` (see
   [modules](modules.md)). Of all objects of its type that match its `where`, only the first `n` of
   each group count, ranked by `order`, ties by id. The window is formed over all those objects,
-  whether the caller may read them or not; the caller gets only the readable members and learns no
-  number or rank, so `n` bounds a group for every caller alike (two drones with different rights
-  never hold more than `n` of a group together). Objects locked by someone else count as well.
+  whether the caller may read them or not; the caller gets only the readable members, so `n` bounds
+  a group for every caller alike (two drones with different rights never hold more than `n` of a
+  group together, as long as the order keys do not change). A caller left out of the window learns
+  that earlier objects exist which it cannot read; do not group or order a filter with `first` by
+  attributes its readers may not see. The window is ranked over every object matching `where`, so
+  keep `where` selective. Objects locked by someone else count as well.
   Such a filter works wherever a named filter does: views, queries of module code, `where` of the
   search, locks by filter. It carries no events and no `enter`/`leave` hooks (`filter.not_bindable`
   with `reason` `first`), because an object enters it when another one leaves. Its `where` may not
-  use `%me` (the window is the same for every caller); `filter.bad_first` names the problem with
-  `n`, a key or `%me` when the catalog is loaded.
+  use `%me` or `_hidden` (the window is the same for every caller); `per` may name a reference end
+  that reaches at most one object, `order` only attributes, `_room` and `_createdAt`;
+  `filter.bad_first` names the problem with `n`, a key, `%me` or `_hidden` when the catalog is loaded.
 
 `%me` is the account or any of its groups. Rights carry no conditions: they come from profiles
 assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or

@@ -347,6 +347,17 @@ impl Filter {
         }
     }
 
+    /// Does the filter ask whether objects are hidden (`_hidden`), which depends on the caller?
+    pub fn uses_hidden(&self) -> bool {
+        match self {
+            Filter::And(a, b) | Filter::Or(a, b) => a.uses_hidden() || b.uses_hidden(),
+            Filter::Not(a) => a.uses_hidden(),
+            Filter::First(w) => w.base.uses_hidden(),
+            Filter::Hidden(_) => true,
+            _ => false,
+        }
+    }
+
     /// Does the filter refer to `me`?
     pub fn uses_me(&self) -> bool {
         match self {
@@ -695,6 +706,12 @@ impl Lower<'_> {
             )
             .hint("move the condition on %me into the query that uses the filter"));
         }
+        if base.uses_hidden() {
+            return Err(first_bad(
+                &def.name,
+                "the `where` of a filter with `first` may not use `_hidden`: the window is the same for every caller",
+            ));
+        }
         if first.n == 0 || first.n > MAX_FIRST_N {
             return Err(first_bad(&def.name, "`first.n` is a whole number from 1 to 1000").with("n", first.n.to_string()));
         }
@@ -740,6 +757,10 @@ impl Lower<'_> {
                 }
                 None => {
                     let s = step(self.m, t, name).map_err(|_| bad("no attribute or reference end with this name"))?;
+                    // ids have no meaningful order
+                    if ordered {
+                        return Err(bad("an order key is an attribute, `_room` or `_createdAt`, not a reference end"));
+                    }
                     let def = self.m.ref_def(&s.reference).expect("resolved reference");
                     let end = if s.from_holder { &def.holder } else { &def.target };
                     if end.max.is_none_or(|m| m > 1) {

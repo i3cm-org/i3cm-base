@@ -244,8 +244,8 @@ pub struct FilterDef {
 /// `first: { n, per, order }` of a named filter: of the objects matching its `where`, only the
 /// first `n` per group count, the groups formed by the keys `per` (none: one group), the
 /// objects ranked by the keys `order` (none: creation time), ties by id. A key names an
-/// attribute (also of a host or attached type), a reference end that reaches at most one
-/// object, `_room` or `_createdAt`; an order key may end in ` asc` or ` desc`.
+/// attribute (also of a host or attached type), `_room` or `_createdAt`, in `per` also a reference
+/// end that reaches at most one object; an order key may end in ` asc` or ` desc`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FirstDef {
     pub n: u32,

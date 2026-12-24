@@ -608,19 +608,27 @@ export const filters: Record<string, FilterDef> = {
   ```typescript
   export const filters: Record<string, FilterDef> = {
     pending: { type: "mail:SendRecord", where: "not paused" },
-    readyToSend: { type: "mail:SendRecord", where: "@pending", first: { n: 20, per: ["mailbox"], order: ["now desc", "createdAt"] } },
+    readyToSend: { type: "mail:SendRecord", where: "@pending", first: { n: 20, per: ["mailbox"], order: ["now desc", "_createdAt"] } },
   };
   ```
 
+  Here `now` is a boolean attribute of the example type `mail:SendRecord` (send at once), not the
+  function `now()`.
+
   `n` is 1 to 1000. `per` and `order` take a name or a list of up to 3 names each: an attribute of
-  the type (also of a host or an attached type; no list), a reference end that reaches at most one
-  object (`Ref` or `Ref?`; the objects at the other end form the groups), `_room` (the room the
-  object was placed in itself first) or `_createdAt`. An order key may end in ` asc` (default) or
+  the type (also of a host or an attached type; no list), `_room` (the room the object was placed
+  in itself first) or `_createdAt`; `per` also a reference end that reaches at most one object
+  (`Ref` or `Ref?`; the objects at the other end form the groups). A reference end orders nothing
+  meaningful and is refused in `order` (`filter.bad_first`). An order key may end in ` asc` (default) or
   ` desc`; absent values come last. Without `per` all objects form one group; without `order` they
   rank by creation; ties go by id. Objects without a value for a `per` key form a group of their
   own. Every object that matches `where` counts, also one locked by a drone or waiting to retry, so
   a job that stays in the condition until it is done makes `n` the number of jobs at work at once per
-  group. Membership changes when other objects change (the next one moves up when one leaves), so
+  group, as long as the order keys of the jobs stay as they are: a job created later or changed to
+  rank higher overtakes one a drone already holds, and both are then at work. Order by keys that do
+  not change once a job waits (`_createdAt`, a priority set at creation) where the bound must hold.
+  The window is ranked over every object of the type that matches `where`, so keep `where`
+  selective (pending jobs, not all jobs ever). Membership changes when other objects change (the next one moves up when one leaves), so
   the filter carries no events and no hooks: `typecat` refuses an `enter`/`leave` hook on it
   (`filter.not_bindable`). A drone follows the events of the condition without `first` (here
   `@pending`) and then locks by the window (`POST /v1/locks {"filter": "@mail:readyToSend"}`).

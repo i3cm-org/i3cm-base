@@ -192,7 +192,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("events.wait_too_long", "wait at most the documented time per request and ask again"),
     (
         "filter.bad_first",
-        "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes, reference ends reaching one object, _room or _createdAt",
+        "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes, _room or _createdAt, in per also a reference end reaching one object; no %me or _hidden in where",
     ),
     ("filter.not_bindable", "bind only filters the module declares as bindable"),
     ("filter.too_complex", "split the filter into simpler named filters"),

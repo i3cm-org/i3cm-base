@@ -138,6 +138,7 @@ fn test_cat() -> Catalog {
                         // the first two pending requests per applicant, longest first; one per room
                         {"name": "t:pending", "type": "t:LeaveRequest", "where": "status = 'submitted'"},
                         {"name": "t:window", "type": "t:LeaveRequest", "where": "@pending", "first": {"n": 2, "per": ["applicant"], "order": ["days desc"]}},
+                        {"name": "t:top-of-window", "type": "t:LeaveRequest", "where": "@window", "first": {"n": 1, "per": ["applicant"], "order": ["days desc"]}},
                         {"name": "t:one-per-room", "type": "t:LeaveRequest", "where": "@pending", "first": {"n": 1, "per": ["_room"]}}],
             "aspects": [{"name": "t:names", "entry": {"type": "sample:Document", "groupBy": []},
                 "nodes": {"sample:Document": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
@@ -5605,6 +5606,9 @@ async fn first_n_per_group() {
     assert_eq!(query(ctx.clone(), "@t:window").await, ids(&["b", "c", "e", "f"]));
     assert_eq!(query(ctx.clone(), "@t:window and days > 2").await, ids(&["b", "c", "f"]), "combined in a free query");
     assert_eq!(query(ctx.clone(), "not(@t:window) and status = 'submitted'").await, ids(&["a"]));
+    assert_eq!(query(ctx.clone(), "not(@t:window)").await, ids(&["a", "d"]), "first under not");
+    // a window over a window: the longest of each applicant's first two
+    assert_eq!(query(ctx.clone(), "@t:top-of-window").await, ids(&["b", "e", "f"]));
     // one per room: the earliest, ties (one order) by id
     let in_tsub = ids(&["a", "b"]).into_iter().min().unwrap();
     let in_root = ids(&["c", "e", "f"]).into_iter().min().unwrap();
@@ -5663,6 +5667,7 @@ fn first_is_checked_with_the_catalog() {
         (json!({"n": 1, "per": ["a", "b", "c", "d"]}), "four keys"),
         (json!({"n": 1, "per": ["applicant.team"]}), "a path"),
         (json!({"n": 1, "per": ["_id"]}), "a reserved name"),
+        (json!({"n": 1, "order": ["applicant"]}), "a reference end has no meaningful order"),
     ] {
         assert_eq!(with(first, "days > 0"), Err("filter.bad_first".to_string()), "{why}");
     }
@@ -5678,6 +5683,10 @@ fn first_is_checked_with_the_catalog() {
     assert_eq!(Model::new(c).map(|_| ()).unwrap_err().error_id, "filter.bad_first");
     // the window is the same for every caller: no %me in its condition
     assert_eq!(with(json!({"n": 1}), "applicant = %me"), Err("filter.bad_first".to_string()));
+    // nor `_hidden`, which depends on the caller's rights (refused in every catalog filter)
+    assert!(with(json!({"n": 1}), "_hidden = false").is_err());
+    // a reference end groups, `_room` and `_createdAt` order
+    assert_eq!(with(json!({"n": 1, "per": ["applicant"], "order": ["_room", "_createdAt desc"]}), "days > 0"), Ok(()));
 }
 
 /// The view names the origin of each readable placement beside `rooms`.
