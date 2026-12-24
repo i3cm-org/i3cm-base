@@ -363,7 +363,7 @@ frame only places them ([ui.md](ui.md)).
 // i3cm/module.ts
 import type { PageDef } from "@i3cm/lib";
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Mail", titleKey: "demo-page-main" },
+  { name: "main", level: "work", title: "Mail", titleKey: "demo-page-main", icon: "mail.svg" },
   { name: "preferences", level: "self", title: "Preferences" },
   { name: "people", level: "useradmin", title: "People", requires: { profiles: ["clerk"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
@@ -383,6 +383,9 @@ export const pages: PageDef[] = [
 * `title`, and optionally `titleKey`: a text of the module's `.ftl` files that gives the title in
   the caller's language (English where the language lacks it, `title` where no file has it). The
   text `<module>-module-title` names the module beside its pages (default: the module's name).
+* `icon`: an SVG file of the module's `ui/icons/` (checked like the icons of default views,
+  [types.md](types.md)). A `work` page needs one: it is the page's row in the sidebar. Other
+  levels may carry one. `GET /v1/ui/pages` gives it as the address the file is served at.
 * `requires` (optional): who sees the page; every condition given must hold, and at least one
   must be given (an empty `requires` is refused). `profiles`: the caller holds any of them (own
   profiles unqualified), directly or through `includes`, at any room;
@@ -422,11 +425,14 @@ defines), `page.operator_requires`, `page.requires_empty` (a `requires` without 
 `page.requires_unknown` (an unknown profile, type, art or field of `requires`), `page.bad_art`
 (`*` as the art of `may`), `page.not_required` (a profile or type of a module the module does not
 require), `page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
-`page.no_template` (a page other than an operator page without its template). A template with
+`page.no_template` (a page other than an operator page without its template), `page.no_icon` (a
+`work` page without `icon`) and `icon.missing` (an `icon` that is no checked file of the module's
+`ui/icons/`). A template with
 `data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`, and
 `work` pages without one named `main` the warning `page.no_main`. The server checks the names,
 levels, titles and `requires` of the pages again when it loads a module (not the templates, not
-`titleKey` and not unknown fields of a page): a module whose pages fail is left out with the error
+`titleKey`, not `icon` and not unknown fields of a page; a module is never refused for a missing
+icon): a module whose pages fail is left out with the error
 (`GET /v1/modules`, `loadError`), the others load. An unknown field in `requires` or `may`, or an
 unknown art, does not parse: the module part is refused as malformed.
 
@@ -448,7 +454,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders): it is locked until the order ends without getting a version |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders): it is locked until the order ends without getting a version |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `call-data(op, params)` | a data source (0.7.0): an operation marked `dataSource: true`, same order, same identity, read only; any other operation is refused with `module.not_data_source` before it runs. Use it to read `ns:…Data` operations of other modules: a wrong name can never reach a writing operation |
 | `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
@@ -1064,7 +1070,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   and keep one registered object per agent that a caller can read: with several, the routes answer
   `pane.ambiguous`.
 * **Who may look and type:** `GET /v1/agents/{a}/pane` needs `read` on the object,
-  `POST /v1/agents/{a}/pane/keys` `write`. The kernel adds no right of its own: put the object
+  `POST /v1/agents/{a}/pane/keys` `write` on the declared pane type (`pane.type`), not on other
+  types the object carries. The kernel adds no right of its own: put the object
   where whoever starts the agent gets `write` (with the right to pass it on, if they may), and
   others what they need. Input takes a token of the caller's own, never the browser sign-in
   (`pane.token_required`), so the module's own pages can show a pane but not type into it.
@@ -1075,9 +1082,10 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   is printed as such by `i3cm showpane`. Other operations run from the command line with
   `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
-  queue). The kernel writes every input word for word into the audit trail, in the operation's own
-  order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
-  say so in the page where people type. A snapshot leaves a line without content.
+  queue). The kernel records every input in the audit trail with its length, never its text, in the
+  operation's own order (an input whose operation fails leaves no line). What the module keeps of
+  an input (an object, a queue, its answer) is its own: keep secrets out of it. A snapshot leaves
+  a line without content.
 * Errors at the routes: `pane.no_provider`, `rights.denied`, `pane.token_required`,
   `pane.keys_too_long`, `pane.ambiguous`, `operation.human_only` (for a `humanOnly` operation and
   a caller who is no person), and the operation's own errors; see

@@ -292,6 +292,19 @@ impl Guest for Example {
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
             "echo" => Ok(json!({ "params": args, "me": conn.me() }).to_string()),
             "callAny" => conn.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // each step in turn: a call (`op`, `params`) or an order of this frame (`order`)
+            "steps" => {
+                let mut out = vec![];
+                for s in args["steps"].as_array().cloned().unwrap_or_default() {
+                    let r = if s["order"].is_null() {
+                        conn.call(s["op"].as_str().unwrap_or_default(), &s["params"].to_string())?
+                    } else {
+                        conn.order(&s["order"].to_string())?
+                    };
+                    out.push(serde_json::from_str::<Value>(&r).unwrap_or(Value::Null));
+                }
+                Ok(json!({ "results": out }).to_string())
+            }
             // as the module's carrier, calls the operation it is given (`op`, `params`)
             "callAsSystem" => conn.impersonate("system")?.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
             // a pane provider (kernel tests, module `panes`): a snapshot and the input it got

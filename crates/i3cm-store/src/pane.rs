@@ -12,7 +12,7 @@ use i3cm_core::{BaseError, Result};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-/// Characters one `keys` request takes at most (the input goes word for word into the audit trail).
+/// Characters one `keys` request takes at most.
 pub const MAX_KEYS: usize = 1024;
 
 /// The pane of an agent the caller reads: the providing module, its object, its operations.
@@ -22,6 +22,8 @@ pub struct PaneTarget {
     pub object: Uuid,
     pub show: String,
     pub keys: String,
+    /// The type the module's `pane` declaration names: input asks `write` on it alone.
+    pub type_name: String,
 }
 
 pub fn no_write(object: Uuid) -> BaseError {
@@ -68,7 +70,13 @@ impl Store {
                     if found.iter().any(|f| f.object == id) || !self.readable_on(c, ctx, id).await? {
                         continue;
                     }
-                    found.push(PaneTarget { module: m.name.clone(), object: id, show: p.show.clone(), keys: p.keys.clone() });
+                    found.push(PaneTarget {
+                        module: m.name.clone(),
+                        object: id,
+                        show: p.show.clone(),
+                        keys: p.keys.clone(),
+                        type_name: p.type_name.clone(),
+                    });
                     // two readable objects decide the answer (ambiguous); no need to look further
                     if found.len() > 1 {
                         break 'modules;
@@ -108,13 +116,19 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the caller may write the pane object (to type into the pane).
+    /// Whether the caller may type into the pane: `write` on the pane type of its object (the type
+    /// the `pane` declaration names), not on every type the object carries.
     /// An agent a person invited never types into a pane: what it types runs on someone's host.
-    pub async fn pane_writable(&self, ctx: &Ctx, object: Uuid) -> Result<bool> {
+    pub async fn pane_writable(&self, ctx: &Ctx, t: &PaneTarget) -> Result<bool> {
+        let c = self.client().await?;
+        self.pane_writable_on(&**c, ctx, t.object, &t.type_name).await
+    }
+
+    /// As [`Self::pane_writable`], on a given connection (inside the operation's order).
+    pub async fn pane_writable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, object: Uuid, pane_type: &str) -> Result<bool> {
         if ctx.delegated.is_some() {
             return Ok(false);
         }
-        let c = self.client().await?;
-        self.may_on(&**c, ctx, object, Art::Write, None).await
+        self.may_on(c, ctx, object, Art::Write, Some(pane_type)).await
     }
 }

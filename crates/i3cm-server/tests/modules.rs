@@ -8124,3 +8124,79 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Module code names its rooms by name in every room-valued field: a move with a room id in `room`
+/// and the name of the module's room in `from` resolves `from`.
+#[test]
+fn module_code_names_the_room_a_move_leaves() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (root, ex) = (rooms["root"].as_str().unwrap().to_string(), rooms["example"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "room": ex, "types": {"example:Note": {"title": "mover"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": [{"op": "move", "id": n, "room": root, "from": "example"}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        let rooms: Vec<uuid::Uuid> = c
+            .query(
+                "SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &uuid::Uuid::parse_str(&n).unwrap()],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(rooms, vec![uuid::Uuid::parse_str(&root).unwrap()], "moved from the named room to the root");
+    });
+}
+
+/// Local names (`ref`) belong to one frame of module code: a module called twice in one operation
+/// may name its new objects the same; a name made in a callee is not seen by its caller, one made
+/// in an earlier order() of the same frame is.
+#[test]
+fn local_names_belong_to_one_frame() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let create = |title: &str| json!({"ops": [{"op": "create", "ref": "doc", "types": {"example:Note": {"title": title}}}]});
+        let call = |title: &str| json!({"op": "example:orderRaw", "params": {"order": create(title)}});
+        // two calls of the same operation, both naming their object `doc`
+        let (code, v) = e.op("steps", json!({"steps": [call("first doc"), call("second doc")]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (v["results"][0]["doc"].as_str().unwrap(), v["results"][1]["doc"].as_str().unwrap());
+        assert_ne!(a, b, "two objects: {v}");
+        // a name from a callee is not seen by the caller
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [call("callee doc"), {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "x"}}}]}}]}),
+            )
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.unknown_ref")), "{v}");
+        // a name from an earlier order() of the same frame is
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [{"order": create("own doc")}, {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "own doc 2"}}}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&"own doc 2".to_string()));
+        // the caller's own names come back after a call: its `doc` stays its own
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [{"order": create("outer doc")}, call("inner doc"), {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "outer doc 2"}}}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"outer doc 2".to_string()) && notes.contains(&"inner doc".to_string()), "{notes:?}");
+    });
+}
