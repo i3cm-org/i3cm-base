@@ -138,6 +138,11 @@ pub enum Op {
     Unhide {
         id: String,
     },
+    /// Hold the object until the end of the order, without writing it: orders that hold or write
+    /// the same object run one after another. No version, also on a frozen object.
+    Hold {
+        id: String,
+    },
     /// Put the object into room `room` and take it out of `from` (where it lies in exactly one
     /// room of its own, `from` may be left out). For a room: hang it under `room`.
     Move {
@@ -3044,6 +3049,31 @@ impl Exec<'_> {
             Op::Unhide { id } => {
                 let id = self.resolve(id)?;
                 self.unhide(id).await?;
+            }
+            Op::Hold { id } => {
+                let id = self.resolve(id)?;
+                // one created in this order is held already
+                if self.new_objects.contains(&id) {
+                    return Ok(());
+                }
+                // an object the caller cannot read does not exist for it
+                if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    return Err(not_found(id));
+                }
+                self.lock_placing(&[id]).await?;
+                // holding stops writers: only who may write one of the object's types holds it
+                let (_, path) = self.live(id).await?;
+                let types = types_of(self.tx, tenant, id, None).await?;
+                let mut may = false;
+                for t in self.m.table_types(&types.keys().cloned().collect()) {
+                    if self.check_on(Art::Write, &t, &path, id).await.is_ok() {
+                        may = true;
+                        break;
+                    }
+                }
+                if !may {
+                    return Err(denied(Art::Write, ANY));
+                }
             }
             Op::Move { id, room, from } => {
                 let id = self.resolve(id)?;
