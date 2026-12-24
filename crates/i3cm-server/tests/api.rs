@@ -3952,7 +3952,7 @@ async fn wopi_edit_pass_meets_freezing() {
     // the office holds its lock: freezing is refused
     assert_eq!(office.post(doc, &t, "LOCK", "E1", &[]).await.status().as_u16(), 200);
     let e = env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap_err();
-    assert_eq!(e.error_id(), "object.office_session", "{e:?}");
+    assert_eq!(e.error_id(), Some("object.office_session"), "{e:?}");
     // the session ends without a save: freezing goes through
     assert_eq!(office.post(doc, &t, "UNLOCK", "E1", &[]).await.status().as_u16(), 200);
     env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
