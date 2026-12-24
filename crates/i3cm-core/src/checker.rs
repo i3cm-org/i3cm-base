@@ -10,6 +10,46 @@ fn err(id: &str, d: &str) -> BaseError {
     BaseError::invalid(id, d)
 }
 
+/// Processing types and their failure types (`@retries`): a failure type is the one generated
+/// for a processing type of its own module, and nothing else derives from `base:Failure`.
+fn check_failure_type(m: &Model, t: &crate::catalog::TypeDef) -> Result<()> {
+    let bad = |d: &str| err("failure.bad_type", d).with("type", t.name.clone());
+    if let Some(n) = t.retries
+        && !(1..=crate::catalog::MAX_RETRIES).contains(&n)
+    {
+        return Err(bad("a processing type takes 1 to 20 attempts (`@retries`)"));
+    }
+    if t.retries.is_some() != t.failure_type.is_some() || (t.failure_context.is_some() && t.retries.is_none()) {
+        return Err(bad("a processing type names its failure type and context, and only a processing type does"));
+    }
+    if let Some(f) = &t.failure_type {
+        let ok = m
+            .type_def(f)
+            .is_some_and(|d| d.failure_of.as_deref() == Some(t.name.as_str()) && Model::module_of(f) == Model::module_of(&t.name));
+        if !ok {
+            return Err(bad("the failure type of a processing type is generated for it in the same module").with("failureType", f.clone()));
+        }
+    }
+    let derived = t.name != crate::catalog::FAILURE && m.is_a(&t.name, crate::catalog::FAILURE);
+    match &t.failure_of {
+        Some(p) => {
+            let ok = derived
+                && t.extends.as_deref() == Some(crate::catalog::FAILURE)
+                && m.type_def(p).is_some_and(|d| d.failure_type.as_deref() == Some(t.name.as_str()));
+            if !ok {
+                return Err(bad("a failure type extends base:Failure and belongs to a processing type that names it")
+                    .with("processingType", p.clone()));
+            }
+        }
+        None if derived => {
+            return Err(bad("failure types are generated from @retries; a type does not extend base:Failure")
+                .hint("declare @retries on the processing type"));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 pub fn check(m: &Model) -> Result<()> {
     let c = &m.catalog;
     let known = |t: &str| t == ANY || m.type_def(t).is_some();
@@ -35,6 +75,7 @@ pub fn check(m: &Model) -> Result<()> {
             .with("supertype", p.clone())
             .hint("attach an own type with @requires to the base type instead of deriving from it"));
         }
+        check_failure_type(m, t)?;
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
                 return Err(err("type.unknown_rule_type", "query rule names an unknown type")
@@ -359,6 +400,17 @@ pub fn check(m: &Model) -> Result<()> {
         for f in &module.filters {
             crate::paths::filter_in(m, &f.type_name, &f.filter, crate::paths::Origin::Catalog, &module.name, &BTreeSet::new())
                 .map_err(|e| e.with("filter", f.name.clone()))?;
+            // the window of `first`: its keys and limits
+            if f.first.is_some() {
+                crate::paths::filter_in(
+                    m,
+                    &f.type_name,
+                    &format!("@{}", f.name),
+                    crate::paths::Origin::Catalog,
+                    &module.name,
+                    &BTreeSet::new(),
+                )?;
+            }
         }
     }
     // hooks: on a type (create, update, delete, content, text) or on a named filter (enter,
@@ -504,12 +556,16 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("filter", def.name.clone()));
             }
             let f = crate::paths::filter_in(m, &def.type_name, &def.filter, crate::paths::Origin::Catalog, ns, &BTreeSet::new())?;
-            if let Some(why) = f.not_bindable() {
-                return Err(err("filter.not_bindable", "a filter of a hook may not use %me, now(), today() or paths over references")
-                    .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
-                    .with("module", module)
-                    .with("filter", def.name.clone())
-                    .with("uses", why));
+            // with `first` membership changes when other objects change
+            if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
+                return Err(err(
+                    "filter.not_bindable",
+                    "a filter of a hook may not use %me, now(), today(), paths over references or first",
+                )
+                .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
+                .with("module", module)
+                .with("filter", def.name.clone())
+                .with("uses", why));
             }
         }
         // freezing: `before` at the operation (may still write), `commit` on the end state

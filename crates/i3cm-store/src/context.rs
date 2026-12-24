@@ -129,7 +129,7 @@ pub struct OrderCtx {
     /// refuses (`wopi.buffer_gone`) when it is no longer there (a save or another autosave came
     /// first).
     pub wopi_adopt: Option<(Uuid, String, String)>,
-    /// The explicit transaction this request belongs to (way B): its writes are pending.
+    /// The explicit transaction this request belongs to: its writes are pending.
     pub transaction: Option<Uuid>,
     /// The request is the end of [`Self::transaction`] (`endTransaction`).
     pub tx_end: bool,
@@ -142,7 +142,7 @@ pub struct OrderCtx {
 }
 
 impl OrderCtx {
-    /// The lock of the order's transaction (way B; empty without one): the order writes past it,
+    /// The lock of the order's transaction (empty without one): the order writes past it,
     /// whoever presents the other locks (a drone's lock on a work item, see `transactions`).
     pub fn tx_lease(&self) -> String {
         self.transaction.map(crate::transactions::lease_id).unwrap_or_default()

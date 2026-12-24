@@ -302,7 +302,7 @@ fn bound_filters(model: &Model) -> IResult<Vec<Bound>> {
             else {
                 continue;
             };
-            if filter.not_bindable().is_some() {
+            if def.first.is_some() || filter.not_bindable().is_some() {
                 continue;
             }
             out.push(Bound { name: def.name.clone(), type_name: def.type_name.clone(), filter, hooks: vec![], events: true });

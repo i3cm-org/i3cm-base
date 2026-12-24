@@ -370,7 +370,7 @@ pub(crate) async fn end_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut C
 /// The end of a transaction for its hooks: the hooks of the deprecated phase `commit` (once per
 /// hook and object), then the transaction hooks on the end state, with what the transaction
 /// freezes frozen already. Both only read; any of them may refuse the transaction (the caller
-/// aborts it). Orders (way A) call it after their filter hooks and placement rules; a long
+/// aborts it). Orders of their own call it after their filter hooks and placement rules; a long
 /// transaction calls it at its end the same way.
 pub(crate) async fn transaction_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     super::run_commit_hooks(rt, shared, ctx).await?;

@@ -62,6 +62,14 @@ export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
 export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
+/** A processing type: work a drone or a schedule does on objects of this type (an order subtype,
+ *  or the result type of work on frozen objects). The kernel counts failed attempts (`fail`, and an
+ *  expired lock taken by a filter on this type) and after `n` of them (default 3, at most 20)
+ *  attaches the failure type `<Type>Failure` (generated, a `base:Failure`). */
+export function retries(_n?: number): ClassDeco { return noopC; }
+/** The failure context of a processing type: groups its failures in the failure list and its
+ *  rights. Without it the context is the processing type itself. Only with `@retries`. */
+export function failureContext(_name: string): ClassDeco { return noopC; }
 /** A facet that moves with its host: on an object carrying a host (`@requires`, `@requiresAll`,
  *  `@imprintsOn`), placing and removing need `place` and `remove` on the object's other explicit
  *  types, not on this one, as for an implied type. Blocks on this type still stop it. Only on such facets. */
@@ -224,7 +232,13 @@ export interface PageRequires { profiles?: string[]; may?: { art: Art; type: str
 export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; requires?: PageRequires }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
  *  `@ns:name` in `when` and `where`. */
-export interface FilterDef { type: string; where: string }
+export interface FilterDef { type: string; where: string; first?: FirstDef }
+/** Only the first `n` (1 to 1000) objects per group of a named filter: groups by the keys `per`
+ *  (none: one group), ranked by the keys `order` (none: creation time), ties by id. A key is an
+ *  attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end
+ *  reaching at most one object or `_room`; an order key may end in ` asc` or ` desc`. At most 3 keys each.
+ *  Such a filter carries no events and no `enter`/`leave` hooks. */
+export interface FirstDef { n: number; per?: string | string[]; order?: string | string[] }
 
 /* ---------- aspects (views) ---------- */
 /** Paths are FHIRPath expressions relative to the node object. */

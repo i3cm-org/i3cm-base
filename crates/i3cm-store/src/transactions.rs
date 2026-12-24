@@ -1,4 +1,4 @@
-//! Explicit transactions (way B): opened and ended by the caller over several requests; what they
+//! Explicit transactions: opened and ended by the caller over several requests; what they
 //! write is pending until the end. The design is in `docs/developer/transactions.md`.
 //!
 //! - Every versioned table carries `pending_tx` and `closing_tx` (`schema::tx_ddl`). Between

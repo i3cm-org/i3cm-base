@@ -415,7 +415,7 @@ BEGIN
     END;
   END LOOP;
 END $$;
--- explicit transactions (way B): one row each; volatile, not an object (see docs/developer/transactions.md)
+-- explicit transactions: one row each; volatile, not an object (see docs/developer/transactions.md)
 CREATE TABLE IF NOT EXISTS tx (tenant_id uuid NOT NULL, id uuid NOT NULL, owner uuid NOT NULL, module text, state text NOT NULL, deadline timestamptz NOT NULL, objects bigint NOT NULL DEFAULT 0, expect jsonb NOT NULL DEFAULT '{}'::jsonb, lease text NOT NULL, cause text, error jsonb, created_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, txn bigint, PRIMARY KEY (tenant_id, id));
 DROP INDEX IF EXISTS tx_open;
 CREATE INDEX IF NOT EXISTS tx_live ON tx (deadline) WHERE state IN ('open', 'ending');
@@ -509,6 +509,13 @@ BEGIN
     END IF;
   END LOOP;
 END $$;
+-- failed attempts of processing work per object and processing type (`fail`, expired locks)
+CREATE TABLE IF NOT EXISTS failure_attempt (tenant_id uuid NOT NULL, object_id uuid NOT NULL, type_name text NOT NULL, attempts int NOT NULL, retry_after timestamptz, message text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id, type_name));
+-- the processing type a lock by filter took the object for: an expired lock counts an attempt
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_type text;
+-- the named filter of that lock: the expiry counts only while the object still stands in it
+-- (`work_type` '' once the expiry was counted)
+ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_filter text;
 "#;
 
 /// Backfills of `SYSTEM` that run at every start as well (cheap, idempotent): during a rolling

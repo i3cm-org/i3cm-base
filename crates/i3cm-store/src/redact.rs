@@ -239,7 +239,7 @@ impl Store {
         // only the redaction freezes a type that is never frozen otherwise, and only confirmed
         if !freeze_structure {
             for x in &to_freeze {
-                let set = types_of(&*tx, tenant, *x, None).await?;
+                let set = self.freeze_types(&*tx, tenant, *x).await?;
                 if let Some(t) = self.model.no_freeze(set.keys()) {
                     return Err(structure_error(*x, &t));
                 }

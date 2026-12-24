@@ -7,6 +7,11 @@ network or the file system; everything goes through its host.
 - In a **drone** the host offers tools: `run-tool` runs a command in a tool's container through a
   runner, `fetch-tool-file` brings back what it produced. The drone writes the results back through
   the API with its own token and rights.
+- When the work of a drone fails, the drone reports it with `POST /v1/objects/{id}/fail` after its
+  order rolled back; the kernel counts the attempts of the processing type (`@retries`) and,
+  at the limit or for a final failure (`"final": true`, such as a package above the unpacker's
+  limits), attaches the failure type and lists the object for the administrators (see
+  [api.md](api.md#failures-of-processing-work)). The drone counts nothing itself.
 - In the **kernel** a worker runs without tools, on inputs the caller may read: as a **preview**
   (`POST /v1/workers/{name}/preview`), where nothing is stored, or from **module code** with
   `run-worker` (WIT `i3cm:module@0.7.0` and later), inside the module's order: each file the worker

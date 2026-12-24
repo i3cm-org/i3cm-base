@@ -1,4 +1,4 @@
-//! Explicit transactions (way B): pending versions seen only by the transaction (reads, lists,
+//! Explicit transactions: pending versions seen only by the transaction (reads, lists,
 //! search, history, backup), the end making all of it valid under one number, rollback, the
 //! deadline, temporary conflicts that refuse only the request, other errors that abort the
 //! transaction, pending unique values (`value.reserved`), expected versions, broken locks and the

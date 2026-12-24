@@ -68,6 +68,14 @@ export class JournalLine {
   `@requiresAll` or `@imprintsOn` again. The host must be carried by a type that is not itself
   marked; without it, or when the object has no other explicit type (its host is only implied),
   the facet counts as before.
+  `@retries(n)` marks a processing type (work a drone or a schedule does: an order subtype, or
+  the result type of work on frozen objects): the kernel counts its failed attempts and after `n`
+  (1 to 20, `@retries()` 3; else `failure.bad_retries`, not on an abstract class,
+  `failure.abstract`) attaches its failure type `<Type>Failure`, which typecat generates (a
+  `base:Failure`; a class of that name is `failure.name_taken`, a class extending
+  `base:Failure` `failure.declared`). `@failureContext("name")` (only with `@retries`, else
+  `failure.context_without_retries`) groups the failures of several processing types of the
+  module in the failure list; see [Failures of processing work](api.md#failures-of-processing-work).
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked

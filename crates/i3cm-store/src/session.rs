@@ -129,7 +129,7 @@ pub struct Session {
     frozen_skipped: BTreeMap<String, u64>,
     /// Open guards (see [`Session::frozen_guard`]); `apply` takes no guard of its own inside one.
     guards: u32,
-    /// The explicit transaction this request belongs to (way B), see [`crate::transactions`].
+    /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
     /// need it (kept in `tx_call.changes`).

@@ -103,6 +103,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "Make a transaction valid (`{expect, dry_run}`); any failure aborts it, a `dry_run` checks and leaves it open",
     ),
     ("post", "/v1/transactions/{id}/rollback", "Throw a transaction away"),
+    ("post", "/v1/objects/{id}/fail", "Report that the work of a processing type failed; counts an attempt"),
+    ("get", "/v1/failures", "Open failures of processing work with attempts, message and log"),
+    ("post", "/v1/failures/{id}/{t}/retry", "Resolve a failure: the work is done again"),
+    ("post", "/v1/failures/{id}/{t}/discard", "Resolve a failure: the work is given up"),
     ("get", "/v1/backup/tenants", "Backup readers: the tenants of the scope with their highest transaction number"),
     (
         "get",

@@ -444,6 +444,11 @@ fn managed(t: &str) -> BaseError {
             .with("type", t.to_string())
             .hint("generators and their templates are made and changed through /v1/generators, and by module code through the host function generator");
     }
+    if t == i3cm_core::catalog::FAILURE_LOG {
+        return BaseError::conflict("base.managed", "only the kernel writes this type")
+            .with("type", t.to_string())
+            .hint("failure logs are written by the kernel when work fails; read them through GET /v1/failures");
+    }
     if t == crate::tenant_settings::SETTINGS {
         return BaseError::conflict("base.managed", "only the kernel writes this type")
             .with("type", t.to_string())
@@ -1623,6 +1628,21 @@ impl Exec<'_> {
         }
     }
 
+    /// Failure types (`base:Failure` and the types generated for processing types) are attached,
+    /// changed and detached by the kernel alone: anyone else gets `failure.kernel_only`, so no
+    /// account can keep objects from being frozen or hide a failure by hand.
+    fn check_failure_types<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        match types.into_iter().find(|t| t.as_str() == i3cm_core::catalog::FAILURE || self.m.is_failure_type(t)) {
+            Some(t) => Err(BaseError::conflict("failure.kernel_only", "only the kernel attaches, changes and detaches a failure type")
+                .with("type", t.clone())
+                .hint("resolve the failure through POST /v1/failures/{id}/{type}/retry or /discard")),
+            None => Ok(()),
+        }
+    }
+
     /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
     /// it registered): placing, removing or moving it is the module sync's too. To a caller who
     /// cannot read the object it does not exist.
@@ -1759,8 +1779,8 @@ impl Exec<'_> {
                 continue;
             }
             // checked again on the end state: types attached, parts linked or created after the
-            // `freeze` (or before it, in any order) count as well
-            let set = types_of(self.tx, self.tenant(), x, None).await?;
+            // `freeze` (or before it, in any order) count as well; a resolved failure does not
+            let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
                 let readable = x == marked || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
                 return Err(no_freeze_error(self.m, x, (x != marked).then_some(marked), &t, &set, readable));
@@ -1979,6 +1999,10 @@ impl Exec<'_> {
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
         let fz = if freeze { "true" } else { "frozen" };
+        // a deleted object's work is not tried again: its attempts go
+        if delete {
+            self.tx.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&t, &id]).await.map_err(db)?;
+        }
         if cur == self.txn {
             self.tx
                 .execute(
@@ -2492,6 +2516,7 @@ impl Exec<'_> {
         let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
+        self.check_failure_types(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
             return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
@@ -2622,6 +2647,7 @@ impl Exec<'_> {
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
                 self.check_managed(types.keys())?;
+                self.check_failure_types(types.keys())?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
@@ -2660,6 +2686,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed([type_name])?;
+                self.check_failure_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 if !self.ctx.subject.kernel() {
@@ -2688,6 +2715,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
+                self.check_failure_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -2748,6 +2776,7 @@ impl Exec<'_> {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
                 self.check_managed([type_name])?;
+                self.check_failure_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -2774,6 +2803,7 @@ impl Exec<'_> {
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
+                self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
@@ -2791,6 +2821,15 @@ impl Exec<'_> {
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
+                // the attempts of work that is no longer attached go with it
+                let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
+                self.tx
+                    .execute(
+                        "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
+                        &[&tenant, &id, &dropped],
+                    )
+                    .await
+                    .map_err(db)?;
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
@@ -2988,7 +3027,7 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
                         return Err(denied(Art::Freeze, &t));
                     }
-                    let set = types_of(self.tx, tenant, x, None).await?;
+                    let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
                         let readable = x == id || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
                         return Err(no_freeze_error(self.m, x, (x != id).then_some(id), &t, &set, readable));

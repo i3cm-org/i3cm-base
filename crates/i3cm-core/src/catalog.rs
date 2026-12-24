@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+/// The fields every failure type carries (generated per processing type, `@retries`).
+pub const FAILURE: &str = "base:Failure";
+/// The technical log of a failure: an object of the kernel in the park room of `base`.
+pub const FAILURE_LOG: &str = "base:FailureLog";
+/// Most attempts a processing type may declare (`@retries`).
+pub const MAX_RETRIES: u32 = 20;
 /// The settings of a person for one module (see [`Model::settings_type`]).
 pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 /// The configuration of a module in a tenant (see [`Model::config_type`]).
@@ -235,6 +241,24 @@ pub struct FilterDef {
     pub type_name: String,
     #[serde(rename = "where")]
     pub filter: String,
+    /// Only the first `n` objects per group (`first`): a window over all objects matching
+    /// `where`, see [`FirstDef`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<FirstDef>,
+}
+
+/// `first: { n, per, order }` of a named filter: of the objects matching its `where`, only the
+/// first `n` per group count, the groups formed by the keys `per` (none: one group), the
+/// objects ranked by the keys `order` (none: creation time), ties by id. A key names an
+/// attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end that
+/// reaches at most one object or `_room`; an order key may end in ` asc` or ` desc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FirstDef {
+    pub n: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// A hook: an operation of the module run around writes. Either on a type (`on`: `create`,
@@ -598,6 +622,19 @@ pub struct TypeDef {
     /// 1000); subtypes without their own inherit it, none anywhere is 0.
     #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
     pub icon_weight: Option<i64>,
+    /// A processing type (`@retries`): failed attempts the kernel counts before it attaches the
+    /// failure type (1 to 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// The failure type generated for this processing type (`<Type>Failure`, a `base:Failure`).
+    #[serde(rename = "failureType", default, skip_serializing_if = "Option::is_none")]
+    pub failure_type: Option<String>,
+    /// The failure context of this processing type (`@failureContext`, else the type itself).
+    #[serde(rename = "failureContext", default, skip_serializing_if = "Option::is_none")]
+    pub failure_context: Option<String>,
+    /// On a generated failure type: the processing type it belongs to.
+    #[serde(rename = "failureOf", default, skip_serializing_if = "Option::is_none")]
+    pub failure_of: Option<String>,
 }
 
 /// The default view of a type: an icon of its module, optionally another icon by the value of an
@@ -1016,6 +1053,21 @@ impl Model {
             }
         }
         out
+    }
+
+    /// The processing type `t` (a type with `@retries`), if it is one.
+    pub fn processing(&self, t: &str) -> Option<&TypeDef> {
+        self.type_def(t).filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// The processing types of the catalog.
+    pub fn processing_types(&self) -> impl Iterator<Item = &TypeDef> {
+        self.catalog.types.iter().filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// Whether `t` is a failure type (generated for a processing type).
+    pub fn is_failure_type(&self, t: &str) -> bool {
+        self.type_def(t).is_some_and(|d| d.failure_of.is_some())
     }
 
     /// True if `t` equals `of` or is a subtype of it; everything is a subtype of ANY.

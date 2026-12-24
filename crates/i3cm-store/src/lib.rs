@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod defaultview;
 pub mod development;
 pub mod drones;
+pub mod failures;
 pub mod files;
 pub mod fs;
 pub mod generators;

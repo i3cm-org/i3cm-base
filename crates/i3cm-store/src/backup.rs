@@ -151,6 +151,10 @@ pub const NOT_IN_BACKUP: &[(&str, &str)] = &[
     ("filter_event_pruned", "volatile: events for drones"),
     ("filter_event_gone", "volatile: events for drones"),
     ("drone_error", "volatile: errors reported by drones"),
+    (
+        "failure_attempt",
+        "volatile: attempts of processing work under the limit; after a restore the work is tried anew (failures that reached the limit are objects)",
+    ),
     ("schedule_run", "volatile: runs of schedules"),
     ("install_request", "volatile: installs waiting for the controller of a host"),
     ("bridge_token", "instance: tokens the bridge issued, per deployment"),

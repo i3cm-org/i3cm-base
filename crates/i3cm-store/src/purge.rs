@@ -421,6 +421,7 @@ pub(crate) async fn purge_rows<C: tokio_postgres::GenericClient>(
         ("idempotency", "account"),
         ("wopi_session", "account"),
         ("wopi_buffer", "account"),
+        ("failure_attempt", "object_id"),
     ] {
         let n = tx.execute(&format!("DELETE FROM {t} WHERE tenant_id=$1 AND {col} = ANY($2)"), &[&tenant, &ids]).await.map_err(db)?;
         if n > 0 {

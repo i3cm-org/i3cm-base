@@ -61,6 +61,15 @@ droneconfig-secret = lege Zugangsdaten in die Umgebung der Drohne, nicht in ihre
 events-gone = lies den Kopf (GET ohne after), dann den aktuellen Stand neu (Typliste mit where=) und abonniere ab dem Kopf
 events-too_many = schließe Ströme, die du nicht mehr brauchst, bevor du einen neuen öffnest
 events-wait_too_long = warte höchstens die dokumentierte Zeit je Anfrage und frage erneut
+failure-bad_message = gib eine kurze Meldung ohne Inhalt des Objekts (1 bis 1000 Zeichen); technische Angaben gehören ins Log
+failure-bad_type = erkläre @retries am Verarbeitungstyp und lass typecat seinen Fehler-Teiltyp erzeugen
+failure-kernel_only = erledige den Fehler über die Fehlerliste (erneut versuchen oder verwerfen); Fehler-Teiltypen heftet nur der Kern an
+failure-log_too_large = halte im Log nur technische Angaben (Schritt, Fehlercode, Kennungen), höchstens 64 KiB
+failure-not_attached = melde den Fehler mit einem Verarbeitungstyp, den das Objekt trägt
+failure-not_found = liste die offenen Fehler mit GET /v1/failures
+failure-not_processing = melde den Fehler mit einem Typ, der @retries erklärt
+failure-open = warte, bis ein Admin den Fehler erneut versuchen lässt oder verwirft
+filter-bad_first = gib first ein n von 1 bis 1000 und je höchstens 3 Schlüssel in per und order: Attribute oder _createdAt, in per auch _room oder ein Verweisende zu höchstens einem Objekt; kein %me und kein _hidden in where
 filter-not_bindable = binde nur Filter, die das Modul als bindbar erklärt
 filter-too_complex = teile den Filter in einfachere benannte Filter
 filter-too_deep = verschachtele den Filter weniger tief
