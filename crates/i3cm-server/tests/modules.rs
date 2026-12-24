@@ -8147,6 +8147,8 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         let e = Env::with_catalog(&cat, &db_url()).await;
         e.activate().await;
         let carrier = e.store.module_carrier(e.tenant, "example", "example:system").await.unwrap();
+        let (_, me) = e.get("/v1/me").await;
+        let admin = me["account"].as_str().or(me["id"].as_str()).unwrap().to_string();
         let order = |ops: Value| {
             let e = &e;
             async move { e.post("/v1/orders", json!({ "ops": ops })).await }
@@ -8164,7 +8166,7 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part txreport"}}}])).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
         let p = &v["params"];
-        assert_eq!(p["changed"], json!([{"id": w, "kinds": ["part"], "deleted": false}]), "{v}");
+        assert_eq!(p["changed"], json!([{"id": w, "kinds": ["part"], "deleted": false, "by": admin}]), "{v}");
         assert_eq!((p["type"].as_str(), p["pages"].as_u64(), p["me"].as_str()), (Some("example:Note"), Some(1), Some(carrier.to_string().as_str())), "{v}");
         let (_, o) = e.get(&format!("/v1/objects/{d}")).await;
         let name = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Doc").map(|p| p["attributes"]["name"].clone());
@@ -8176,7 +8178,14 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         let d3 = v["created"]["d3"].as_str().unwrap().to_string();
         let (code, v) = order(json!([{"op": "link", "reference": "example:Doc.note", "from": d3, "to": w}])).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
-        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["link", "part"], "deleted": false}]), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["link", "part"], "deleted": false, "by": admin}]), "{v}");
+
+        // `by`: the account that wrote, here the module's carrier acting for the caller
+        let (code, v) = e.op("orderAsSystem", json!({"order": [{"op": "create", "types": {"example:Note": {"title": "by txreport"}}}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let changed = v["params"]["changed"].as_array().unwrap();
+        assert_eq!(changed.len(), 1, "{v}");
+        assert_eq!(changed[0]["by"], json!(carrier.to_string()), "the carrier wrote, not the caller: {v}");
 
         // the kinds of change of one object, each once; a refusal names them
         let (code, v) = order(json!([
@@ -8206,7 +8215,7 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
         let f = v["created"]["f"].as_str().unwrap().to_string();
         let (code, v) = order(json!([{"op": "freeze", "id": f}])).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
-        assert_eq!(v["params"]["changed"], json!([{"id": f, "kinds": ["freeze"], "deleted": false}]), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": f, "kinds": ["freeze"], "deleted": false, "by": admin}]), "{v}");
         assert_eq!(v["params"]["frozen"], json!(true), "the hook sees what the order froze: {v}");
         let (_, o) = e.get(&format!("/v1/objects/{f}")).await;
         assert_eq!(o["frozen"], json!(false), "refused: not frozen: {o}");
@@ -8217,7 +8226,7 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
             {"op": "delete", "id": d}]))
         .await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
-        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["part", "update"], "deleted": false}]), "{v}");
+        assert_eq!(v["params"]["changed"], json!([{"id": w, "kinds": ["part", "update"], "deleted": false, "by": admin}]), "{v}");
 
         // attaching another type to an object that carries example:Label runs the label's attach
         // hook, which may refuse; an object without the label is not concerned

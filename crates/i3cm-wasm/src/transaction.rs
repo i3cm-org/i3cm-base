@@ -36,6 +36,9 @@ pub(crate) struct Changed {
     /// Types attached and detached in the transaction (`attach`, `detach`).
     attached: BTreeSet<String>,
     detached: BTreeSet<String>,
+    /// The accounts that wrote the changes: the identity of the frame that ran each operation
+    /// (a carrier acting through `impersonate`, not the outer caller).
+    by: BTreeSet<Uuid>,
 }
 
 /// The changes of a transaction, per object.
@@ -270,8 +273,10 @@ pub(crate) async fn note_op(
             e.detached.insert(t);
         }
     }
+    let me = ctx.me();
     for (id, types, kind, deleted) in notes {
         let e = g.entry(id).or_default();
+        e.by.insert(me);
         e.types.extend(types);
         e.kinds.insert(kind);
         if deleted {
@@ -342,6 +347,11 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
                 if !c.detached.is_empty() {
                     v["detached"] = json!(c.detached);
                 }
+                // one writer as its id, several as a list
+                v["by"] = match c.by.len() {
+                    1 => json!(c.by.first()),
+                    _ => json!(c.by),
+                };
                 v
             })
             .collect();

@@ -763,7 +763,11 @@ export const filters: Record<string, FilterDef> = {
   event, it counts once.
 * Phase `transaction` (`type`, no `end`, `filter` or `textType`) runs once at the end of every
   order that changed objects of the type (or of a subtype), with the list of those objects:
-  `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted"}], "page", "pages"}`.
+  `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted", "by"}], "page", "pages"}`.
+  `by` is the account that wrote the change: the identity of the code that ran the operation (a
+  module's carrier acting through `impersonate`, not the person who called the operation; a
+  client's own order: its account), one id, or a list of ids when several accounts changed the
+  object in the order.
   `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
   `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
   and `detached`, sets without an order), `link`, `unlink` (a link at one of its

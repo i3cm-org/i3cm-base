@@ -196,6 +196,13 @@ export type HookDef =
    *  another whole). It reads as the module's (first) carrier, only reads, and may refuse the
    *  transaction. The module needs a carrier. */
   | { type: string; phase: "transaction"; on?: TransactionKind | TransactionKind[]; op: string };
+/** One entry of `changed` in the parameters of a transaction hook: the object, its kinds of
+ *  change, whether it was deleted, the types attached and detached (sets), and `by`: the account
+ *  that wrote the change (the identity of the code that ran it, a carrier rather than the outer
+ *  caller), a list when several accounts changed the object in the order. */
+export interface Changed { id: string; kinds: TransactionKind[]; deleted: boolean; attached?: string[]; detached?: string[]; by: string | string[] }
+/** The parameters of a transaction hook. */
+export interface TransactionHookParams { phase: "transaction"; type: string; changed: Changed[]; page: number; pages: number }
 /** The kinds of change a transaction hook asks for. */
 export type TransactionKind =
   | "create" | "update" | "delete" | "attach" | "detach" | "link" | "unlink" | "content" | "text" | "freeze" | "part";
