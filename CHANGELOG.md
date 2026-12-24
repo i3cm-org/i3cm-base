@@ -72,11 +72,14 @@ stable release stays 0.12.9.
   (`tx.too_many`). Rooms, assignments, memberships, tokens and hiding are not possible in a
   transaction yet (`tx.unsupported`). Only orders join a transaction: the single-object routes,
   uploads, the file system and module operations called by route do not, and module code cannot
-  open one yet. See [transactions.md](docs/developer/transactions.md).
+  open one yet. An object a live transaction wrote cannot be purged (409 `purge.in_transaction`).
+  See [transactions.md](docs/developer/transactions.md).
 - **Order operation `hold`.** `{"op": "hold", "id": "<id>"}` locks an object until the order ends
   without writing it: no version, no hook. Orders that hold or write the same object run one after
   another, so a module can serialize imports into one channel object. It needs read on the object
   and `write` on one of its types, and meets someone else's lock like a write (409 `lock.held`).
+  Inside a transaction it holds only until that one order ends; to keep an object for the whole
+  transaction, use `POST /v1/transactions/{id}/locks`.
 - **Embedded PostgreSQL waits up to 120 s for its start** (development and tests only), instead of
   the 5 s default that many test binaries starting at once on a loaded host overran;
   `I3CM_PG_START_TIMEOUT` (seconds) overrides it.
