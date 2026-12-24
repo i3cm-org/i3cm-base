@@ -2884,9 +2884,12 @@ impl Exec<'_> {
                         .map_err(db)?
                         .get::<_, bool>(0);
                     if busy {
-                        return Err(BaseError::conflict("object.office_session", "the object is being edited in an online office")
-                            .with("id", x.to_string())
-                            .hint("wait until the office session ends, then take over (POST /v1/objects/{id}/wopi-buffer/adopt) or drop (DELETE /v1/objects/{id}/wopi-buffer) its autosave"));
+                        // a part the caller cannot read is not named
+                        let mut e = BaseError::conflict("object.office_session", "the object is being edited in an online office");
+                        if x == id || self.store.readable_on(self.tx, self.ctx, x).await? {
+                            e = e.with("id", x.to_string());
+                        }
+                        return Err(e.hint("wait until the office session ends, then take over (POST /v1/objects/{id}/wopi-buffer/adopt) or drop (DELETE /v1/objects/{id}/wopi-buffer) its autosave"));
                     }
                 }
                 self.to_freeze.marked.insert(id);

@@ -286,6 +286,15 @@ impl Store {
         let id = pass.object;
         // the object rows serialize all lock calls (lock order: objects, then leases)
         let all = self.wopi_lock_rows(&tx, ctx.tenant, id).await?;
+        // frozen since the check above (freezing takes the same rows): no lock on it
+        if crate::read::frozen_version(&*tx, ctx.tenant, id).await?.is_some() {
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
+        }
         // a lock of the API on the object or a part (scope `all`) refuses WOPI; a delete lock
         // keeps only others from deleting
         if tx
@@ -604,6 +613,16 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
+        // frozen meanwhile: no buffer that could never become a version
+        if crate::read::frozen_version(&*tx, ctx.tenant, id).await?.is_some() {
+            cleanup(&staged);
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
+        }
         let ok = tx
             .query_opt(
                 "SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND scope='content' AND wopi_lock_id=$4 AND expires_at > now()",
