@@ -60,8 +60,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s | one module must not block the instance | `module.timeout` |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
 | deadline of an explicit transaction (`DEFAULT_TTL_SECS`, `DEFAULT_MAX_TTL_SECS`, `MAX_TTL_SECS`; per tenant `tx_ttl_max`) | 15 min if `ttl` is not given; at most 1 hour (a tenant's column allows 1 s to 24 hours; not settable through the API yet) | a forgotten transaction holds locks and values only so long | `tx.bad_ttl`; past it `tx.expired` (rolled back) |
-| objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
-| open explicit transactions per account (`MAX_OPEN`; per tenant `tx_open_max`, 1 to 256) | 16 | | 409 `tx.too_many` |
+| objects written per explicit transaction (`MAX_OBJECTS`; per tenant `tx_objects_max`, 1 to 1 000 000 = `MAX_OBJECTS_CAP`) | 100 000 | the end checks and switches them in one request | `tx.too_large` (aborts it) |
+| open explicit transactions per account (`MAX_OPEN`; per tenant `tx_open_max`, 1 to 256 = `MAX_OPEN_CAP`) | 16 | | 409 `tx.too_many` |
 | wait for tenant-wide setup (module sync, tenant creation, profile assignment) or for the write turn of a token, device, invitation, generator or tenant-settings write held elsewhere (`WRITE_WAIT_SECS`) | 20 s | these change tenant-wide state one at a time | 409 `tenant.busy` (retry) |
 | wait of a change to a generator for a run of it in progress (`RUNNING_WAIT_SECS`) | 5 s | a run holds its generator until it commits | 409 `generator.running` (retry) |
 | lock time (`LOCK_TTL_MIN`, `LOCK_TTL_DEFAULT`, `LOCK_TTL_MAX`) | 10 s to 1 hour, default 10 minutes | a forgotten lock expires by itself | `lock.bad_ttl` |

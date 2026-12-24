@@ -97,7 +97,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/transactions/{id}/resume", "Check that a transaction is still open and the caller's"),
     ("post", "/v1/transactions/{id}/locks", "Lock objects for a transaction until it ends"),
     ("get", "/v1/transactions/{id}/objects", "The objects a transaction wrote, as it sees them (`?after=`)"),
-    ("post", "/v1/transactions/{id}/end", "Make a transaction valid (`{expect, dry_run}`); any failure aborts it, a `dry_run` checks and leaves it open"),
+    (
+        "post",
+        "/v1/transactions/{id}/end",
+        "Make a transaction valid (`{expect, dry_run}`); any failure aborts it, a `dry_run` checks and leaves it open",
+    ),
     ("post", "/v1/transactions/{id}/rollback", "Throw a transaction away"),
     ("get", "/v1/backup/tenants", "Backup readers: the tenants of the scope with their highest transaction number"),
     (
