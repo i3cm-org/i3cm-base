@@ -172,12 +172,17 @@ There is no merging; versions, branches and merges are git's. `load` stops (exit
 would throw away changes made in the tenant since the last load or save, `save` when it would
 throw away changes made on disk; `--force` goes on. Hidden files and `node_modules` are not
 copied. `load` uploads the contents of new and changed files first (see [Uploads](api.md#uploads); up
-to 64 MiB per file) and then writes structure, contents and hashes in one order (all or nothing); if
-the server refuses it, the command gives the uploads up again (what is left of them expires). A reverse
-proxy must pass `/upload/` on as well: the uploads go to the configured server. If no answer comes, or
-only a gateway or internal error, `load` and `save` send the order again with the same
-`Idempotency-Key` for about a minute (a few minutes when the server accepts requests but does not
-answer them); if the outcome is still not known, the command says that the order may have gone through. New files
+to 64 MiB per file; a larger one stops it before the first upload) and then writes structure, contents
+and hashes in one order (all or nothing). A reverse proxy must pass `/upload/` on as well: the uploads
+go to the configured server. An upload is repeated a few times when no answer comes or the error may
+pass. If the server refuses the order, the command gives the uploads up again.
+
+`load` and `save` send their order again with the same `Idempotency-Key`, for about a minute, when the
+server asks for it (`order.retry`, `tenant.busy`, `server.busy`) or the outcome is not known: no
+answer, a gateway or internal error (a few minutes when the server accepts requests but does not
+answer them). If the outcome is still not known, the command says that the order may have gone
+through or is still running. The uploads of such a `load` stay until they expire (24 hours, see
+`I3CM_TICKET_TTL`) and count against the account's 8 GiB of unattached bytes until then. New files
 are created in the module's room (the first room of its container, for a new module the room
 `studio`). `save` refuses to write or delete through a symbolic link: if the repository
 directory, `i3cm/` or anything below it on the way to a file, the file itself included, is one, it

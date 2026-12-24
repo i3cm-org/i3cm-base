@@ -4,7 +4,7 @@ use crate::config::Config;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::time::Duration;
 
 pub struct Api {
     http: reqwest::blocking::Client,
@@ -64,13 +64,17 @@ impl Failure {
         Failure { unsent: e.is_connect(), message: format!("{UNREACHABLE}: {e}"), status: None, error_id: None }
     }
 
-    /// Whether an order answered like this may still have been written, or still be running. After
-    /// an earlier attempt `lost` its answer, only a refusal that comes after the server looked up the
-    /// `Idempotency-Key` says anything about that attempt.
-    fn uncertain(&self, lost: bool) -> bool {
+    /// What an answer like this says about an order. After an earlier attempt `lost` its answer, only
+    /// a refusal that comes after the server looked up the `Idempotency-Key` says anything about that
+    /// attempt.
+    fn outcome(&self, lost: bool) -> Outcome {
         let id = self.error_id.as_deref();
-        match self.status {
+        let unknown = match self.status {
             None => lost || !self.unsent,
+            // nothing was written, and the server asks to repeat it
+            Some(_) if id == Some("order.retry") => return Outcome::Again,
+            Some(_) if matches!(id, Some("tenant.busy" | "server.busy")) && !lost => return Outcome::Again,
+            Some(_) if matches!(id, Some("tenant.busy" | "server.busy")) => true,
             Some(_) if id == Some("idempotency.in_progress") => true,
             // an internal error may come after the order was written
             Some(500) => true,
@@ -79,34 +83,60 @@ impl Failure {
             // a server of another version may read the same order differently
             Some(_) if id == Some("idempotency.conflict") => lost,
             Some(s) => lost && (s >= 500 || s == 401 || s == 429 || id.is_none()),
-        }
+        };
+        if unknown { Outcome::Unknown } else { Outcome::Refused }
+    }
+
+    /// Whether an upload is worth another attempt: no answer, a passing error of the server or a
+    /// gateway, or too many uploads at once.
+    fn upload_again(&self) -> bool {
+        self.status.is_none_or(|s| s >= 500 || s == 408 || s == 429) || self.error_id.as_deref() == Some("upload.too_many")
     }
 }
 
-/// Pauses before an order whose outcome is not known is sent again (a minute in all), and the time
-/// after which no further attempt starts when the attempts themselves take long.
-const ORDER_PAUSES: &[std::time::Duration] = if cfg!(test) {
-    &[std::time::Duration::ZERO; 2]
-} else {
-    use std::time::Duration;
-    &[
-        Duration::from_secs(1),
-        Duration::from_secs(2),
-        Duration::from_secs(4),
-        Duration::from_secs(8),
-        Duration::from_secs(15),
-        Duration::from_secs(15),
-        Duration::from_secs(15),
-    ]
-};
-const ORDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+/// What is known about an order that was not answered with success.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Nothing was written, and a repeat would change nothing.
+    Refused,
+    /// Nothing was written; a repeat may go through.
+    Again,
+    /// It may have been written, or still be running.
+    Unknown,
+}
+
+/// Seconds between the attempts of an order (a minute in all) and of an upload.
+const ORDER_PAUSES: &[u64] = &[1, 2, 4, 8, 15, 15, 15];
+const UPLOAD_PAUSES: &[u64] = &[1, 2, 4];
+/// No further attempt starts after this time, when the attempts themselves take long.
+const REPEAT_BUDGET: Duration = Duration::from_secs(90);
+
+/// The pause before attempt `n` + 2, or `None` when it is time to give up.
+fn pause(pauses: &[u64], n: usize, elapsed: Duration) -> Option<Duration> {
+    pauses.get(n).map(|s| Duration::from_secs(*s)).filter(|p| elapsed + *p <= REPEAT_BUDGET)
+}
+
+/// Waits before the next attempt; false when it is time to give up. The unit tests get two repeats
+/// without a pause.
+fn wait(pauses: &[u64], n: usize, since: std::time::Instant) -> bool {
+    let p = if cfg!(test) { (n < 2).then_some(Duration::ZERO) } else { pause(pauses, n, since.elapsed()) };
+    p.inspect(|p| std::thread::sleep(*p)).is_some()
+}
+
+/// Longest time for one request, and for one upload (64 MiB over a slow line).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long one call keeps repeating while the server answers 503 with `Retry-After`.
 const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Api {
     pub fn new(c: &Config) -> Api {
-        let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(120)).build().expect("http client");
+        let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("http client");
         Api { http, base: c.server.trim_end_matches('/').to_string(), token: c.token.clone(), lang: c.lang.clone() }
     }
 
@@ -189,51 +219,72 @@ impl Api {
 
     /// Upload the bytes of a file in one request (at most 64 MiB) with an upload token
     /// ([`Api::upload_token`]); the answer is the pickup ticket for a `content` operation. The
-    /// server checks the bytes against `sha256` (lowercase hex).
-    pub fn upload(&self, token: &UploadToken, data: Vec<u8>, media_type: &str, sha256: &str) -> Result<String, String> {
-        // the server of the configuration, not the one in the token's `url`: this program may reach
-        // it under another address than the public one
-        let rb = self
-            .http
-            .post(format!("{}/upload/{}", self.base, token.tenant))
-            .query(&[("single", "1"), ("mediaType", media_type), ("sha256", sha256)])
-            .header(reqwest::header::AUTHORIZATION, format!("Upload {}", token.token))
-            .header(reqwest::header::ACCEPT_LANGUAGE, &self.lang)
-            .body(data);
-        let v: Value = Self::send(rb)?.json().map_err(|e| e.to_string())?;
-        v["ticket"].as_str().map(String::from).ok_or_else(|| "the server answered an upload without a ticket".into())
+    /// server checks the bytes against `sha256` (lowercase hex). Repeated a few times when no answer
+    /// comes or the error may pass; each attempt gets a ticket of its own.
+    pub fn upload(&self, token: &UploadToken, data: &[u8], media_type: &str, sha256: &str) -> Result<String, String> {
+        let start = std::time::Instant::now();
+        for n in 0.. {
+            // the server of the configuration, not the one in the token's `url`: this program may
+            // reach it under another address than the public one
+            let rb = self
+                .http
+                .post(format!("{}/upload/{}", self.base, token.tenant))
+                .timeout(UPLOAD_TIMEOUT)
+                .query(&[("single", "1"), ("mediaType", media_type), ("sha256", sha256)])
+                .header(reqwest::header::AUTHORIZATION, format!("Upload {}", token.token))
+                .header(reqwest::header::ACCEPT_LANGUAGE, &self.lang)
+                .body(data.to_vec());
+            match Self::attempt(rb).and_then(|r| r.json::<Value>().map_err(Failure::lost)) {
+                Ok(v) => {
+                    return v["ticket"].as_str().map(String::from).ok_or_else(|| "the server answered an upload without a ticket".into());
+                }
+                Err(f) if f.upload_again() && wait(UPLOAD_PAUSES, n, start) => {}
+                Err(f) => return Err(f.message),
+            }
+        }
+        unreachable!("the loop ends with an answer")
     }
 
     /// One order (`POST /v1/orders`) with a fresh `Idempotency-Key`. While its outcome is not known (no
-    /// answer, a gateway error, the first attempt still running) it is sent again with the same key,
-    /// for about a minute, so it never runs twice.
+    /// answer, a gateway or internal error, the first attempt still running) or the server asks to
+    /// repeat it (`order.retry`, `tenant.busy`, `server.busy`), it is sent again with the same key, for
+    /// about a minute, so it never runs twice.
     pub fn order(&self, ops: &[Value]) -> Result<Value, OrderError> {
-        let mut b = [0u8; 16];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut b))
-            .map_err(|e| OrderError { message: format!("random source unavailable: {e}"), uncertain: false })?;
-        let key: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let key = uuid::Uuid::new_v4().to_string();
         let body = json!({ "ops": ops });
-        let mut pauses = ORDER_PAUSES.iter();
-        let mut lost_at: Option<std::time::Instant> = None;
-        loop {
+        let mut lost = false;
+        let mut since = None;
+        for n in 0.. {
             let r = Self::attempt(self.req(reqwest::Method::POST, "/orders").header("Idempotency-Key", &key).json(&body));
-            let f = match r.and_then(|r| r.json().map_err(|e| Failure { unsent: false, ..Failure::lost(e) })) {
+            let f = match r.and_then(|r| {
+                let unread = |e| Failure {
+                    unsent: false,
+                    message: format!("the answer to the order could not be read: {e}"),
+                    status: None,
+                    error_id: None,
+                };
+                r.json().map_err(unread)
+            }) {
                 Ok(v) => return Ok(v),
                 Err(f) => f,
             };
-            if !f.uncertain(lost_at.is_some()) {
-                return Err(OrderError { message: f.message, uncertain: false });
-            }
-            let since = *lost_at.get_or_insert_with(std::time::Instant::now);
-            match pauses.next() {
-                Some(p) if since.elapsed() + *p <= ORDER_BUDGET => std::thread::sleep(*p),
-                _ => {
-                    let message = format!("{} (the order may have gone through all the same)", f.message);
-                    return Err(OrderError { message, uncertain: true });
-                }
+            lost = match f.outcome(lost) {
+                Outcome::Refused => return Err(OrderError { message: f.message, uncertain: false }),
+                Outcome::Again => false,
+                Outcome::Unknown => true,
+            };
+            if !wait(ORDER_PAUSES, n, *since.get_or_insert_with(std::time::Instant::now)) {
+                let message = match (lost, f.error_id.as_deref()) {
+                    (false, _) => f.message,
+                    (true, Some("idempotency.in_progress")) => {
+                        format!("{} (the order is still running; wait before you check or repeat it)", f.message)
+                    }
+                    (true, _) => format!("{} (the order may have gone through all the same)", f.message),
+                };
+                return Err(OrderError { message, uncertain: lost });
             }
         }
+        unreachable!("the loop ends with an answer")
     }
 
     /// A token for uploads (`POST /v1/upload-tokens`), good for an hour and any number of files.
@@ -333,5 +384,56 @@ impl Api {
     pub fn tool(&self, call: &i3cm_tools::Call) -> Result<i3cm_tools::Response, String> {
         let v = self.post_json(&format!("/tools/{}", call.tool.name()), &serde_json::to_value(&call.req).unwrap_or_default())?;
         serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn what_an_answer_says_about_an_order() {
+        use Outcome::*;
+        // status, error_id; the outcome for a first attempt, and after an attempt without an answer
+        let cases = [
+            (None, "", Unknown, Unknown),
+            (Some(400), "order.bad_local", Refused, Refused),
+            (Some(401), "auth.invalid", Refused, Unknown),
+            (Some(403), "", Refused, Unknown),
+            (Some(408), "", Unknown, Unknown),
+            (Some(409), "lock.held", Refused, Refused),
+            (Some(409), "order.retry", Again, Again),
+            (Some(409), "tenant.busy", Again, Unknown),
+            (Some(409), "server.busy", Again, Unknown),
+            (Some(409), "idempotency.in_progress", Unknown, Unknown),
+            (Some(409), "idempotency.conflict", Refused, Unknown),
+            (Some(413), "", Refused, Unknown),
+            (Some(429), "", Refused, Unknown),
+            (Some(500), "internal", Unknown, Unknown),
+            (Some(502), "", Unknown, Unknown),
+            (Some(503), "tenant.syncing", Refused, Unknown),
+            (Some(504), "", Unknown, Unknown),
+        ];
+        for (status, id, first, after) in cases {
+            let error_id = (!id.is_empty()).then(|| id.to_string());
+            let f = Failure { message: String::new(), status, error_id, unsent: false };
+            assert_eq!((f.outcome(false), f.outcome(true)), (first, after), "{status:?} {id}");
+        }
+        let f = Failure { message: String::new(), status: None, error_id: None, unsent: true };
+        assert_eq!((f.outcome(false), f.outcome(true)), (Refused, Unknown), "nothing was sent");
+    }
+
+    #[test]
+    fn repeats_last_about_a_minute() {
+        let mut waited = Duration::ZERO;
+        let mut n = 0;
+        while let Some(p) = pause(ORDER_PAUSES, n, waited) {
+            waited += p;
+            n += 1;
+        }
+        assert_eq!((n, waited), (7, Duration::from_secs(60)), "quick answers");
+        // attempts that run into the timeout: the second is the last
+        assert!(pause(ORDER_PAUSES, 0, Duration::ZERO).is_some());
+        assert_eq!(pause(ORDER_PAUSES, 1, REQUEST_TIMEOUT + Duration::from_secs(1)), None);
     }
 }

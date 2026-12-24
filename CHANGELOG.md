@@ -87,7 +87,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   attaches them with pickup tickets in its one order, instead of sending them inside the order. The
   limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. `load` and `save`
   send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
-  outcome is not known (no answer, a gateway or internal error).
+  outcome is not known (no answer, a gateway or internal error) or the server asks for it
+  (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times.
 
 ### Upgrade notes
 

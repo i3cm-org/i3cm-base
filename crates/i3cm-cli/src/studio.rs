@@ -21,6 +21,8 @@ pub const ROOM: &str = "studio";
 pub const SOURCE_DIR: &str = "i3cm";
 /// Media type of the source files in the tenant.
 const MEDIA_TYPE: &str = "text/plain";
+/// The most bytes a file may have for an upload in one request.
+const MAX_FILE: usize = 64 * 1024 * 1024;
 
 /// Hex SHA-256 of some bytes.
 pub fn hash(bytes: &[u8]) -> String {
@@ -458,6 +460,11 @@ pub fn load_ops(
     ops
 }
 
+/// The message of a failed order; with the way to look when its outcome is not known.
+fn order_error(e: crate::api::OrderError) -> String {
+    if e.uncertain { format!("{}; i3cm studio status shows the state of the tenant", e.message) } else { e.message }
+}
+
 /// Give up the tickets of an order that did not go through, so that they stop counting against the
 /// account's limits. Ends at the first failure (a server that does not answer would hold up the
 /// message once per file); what is left expires after a day.
@@ -476,10 +483,13 @@ fn upload(api: &Api, disk: &BTreeMap<String, Vec<u8>>, paths: &[&String]) -> Res
     if paths.is_empty() {
         return Ok(tickets);
     }
+    if let Some(p) = paths.iter().find(|p| disk[**p].len() > MAX_FILE) {
+        return Err(format!("{SOURCE_DIR}/{p}: larger than 64 MiB, the most one upload takes; nothing was uploaded"));
+    }
     let token = api.upload_token()?;
     for p in paths {
         let data = &disk[*p];
-        match api.upload(&token, data.clone(), MEDIA_TYPE, &hash(data)) {
+        match api.upload(&token, data, MEDIA_TYPE, &hash(data)) {
             Ok(t) => tickets.insert(p.to_string(), t),
             Err(e) => {
                 release(api, &tickets);
@@ -517,7 +527,8 @@ pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let ops = load_ops(&name, room.as_deref(), &remote, &disk, &plan, &tickets, &now(), revision(&repo).as_deref());
     if let Err(e) = api.order(&ops) {
         if e.uncertain {
-            return Err(format!("{}; i3cm studio status shows it", e.message));
+            // the tickets stay: the order may still use them
+            return Err(order_error(e));
         }
         release(api, &tickets);
         return Err(e.message);
@@ -586,7 +597,7 @@ pub fn save(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
     let mut ops: Vec<Value> =
         remote.files.iter().map(|f| json!({"op": "update", "id": f.id, "types": {FILE_TYPE: {"diskHash": hash(&f.content)}}})).collect();
     ops.push(json!({"op": "update", "id": container, "types": {CONTAINER_TYPE: {"savedAt": now()}}}));
-    api.order(&ops).map_err(|e| e.message)?;
+    api.order(&ops).map_err(order_error)?;
     println!("i3cm studio save: module {name}: {} written, {} deleted", plan.write.len(), plan.delete.len());
     Ok(0)
 }
@@ -749,6 +760,33 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_is_repeated_after_a_passing_error() {
+        let answers = std::sync::Mutex::new(
+            vec![(0, ""), (409, r#"{"error_id": "upload.too_many", "description": "too many"}"#), (200, r#"{"ticket": "tk_3"}"#)]
+                .into_iter(),
+        );
+        let (api, asked) = stub(move |line, _| match line {
+            "POST /v1/upload-tokens" => (200, TOKEN.into()),
+            _ => answers.lock().unwrap().next().map_or((0, String::new()), |(c, b)| (c, b.to_string())),
+        });
+        let t = upload(&api, &disk(&[("a.ts", "A")]), &[&"a.ts".to_string()]).unwrap();
+        assert_eq!(t["a.ts"], "tk_3");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 4);
+        assert!(asked[2..].iter().all(|a| (&a.0, &a.2) == (&asked[1].0, &asked[1].2)));
+    }
+
+    #[test]
+    fn a_file_too_large_stops_before_the_first_upload() {
+        let (api, asked) = stub(|_, _| (500, "{}".into()));
+        let mut d = disk(&[("a.ts", "A")]);
+        d.insert("b.ts".into(), vec![b' '; MAX_FILE + 1]);
+        let e = upload(&api, &d, &[&"a.ts".to_string(), &"b.ts".to_string()]).unwrap_err();
+        assert!(e.starts_with("i3cm/b.ts: larger than 64 MiB"), "{e}");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_failed_upload_gives_up_the_tickets_of_the_others() {
         let (api, asked) = stub(|line, body| match (line, body) {
             ("POST /v1/upload-tokens", _) => (200, TOKEN.into()),
@@ -803,9 +841,11 @@ mod tests {
         const DENIED: &str = r#"{"error_id": "auth.invalid", "description": "denied"}"#;
         const INTERNAL: &str = r#"{"error_id": "internal", "description": "internal error"}"#;
         const CONFLICT: &str = r#"{"error_id": "idempotency.conflict", "description": "other body"}"#;
+        const RETRY: &str = r#"{"error_id": "order.retry", "description": "repeat the order"}"#;
+        const BUSY: &str = r#"{"error_id": "tenant.busy", "description": "busy"}"#;
         const LOCKED: &str = r#"{"error_id": "lock.held", "description": "locked"}"#;
         // the answers in turn (0: the connection breaks); the result: done, refused or not known
-        let cases: [(&str, Vec<Answer>, &str); 14] = [
+        let cases: [(&str, Vec<Answer>, &str); 18] = [
             ("answered-again", vec![(0, ""), (200, "{}")], "done"),
             ("gateway-timeout", vec![(504, "<html>"), (409, RUNNING), (200, "{}")], "done"),
             ("no-answer", vec![(0, ""), (0, ""), (0, "")], "not known"),
@@ -814,6 +854,11 @@ mod tests {
             ("internal", vec![(500, INTERNAL), (200, "{}")], "done"),
             ("unreadable", vec![(200, "<html>"), (200, "{}")], "done"),
             ("conflict", vec![(0, ""), (409, CONFLICT), (409, CONFLICT)], "not known"),
+            // the server asks to repeat: same key, same tickets
+            ("retry", vec![(409, RETRY), (409, BUSY), (200, "{}")], "done"),
+            ("retry-only", vec![(409, RETRY), (409, RETRY), (409, RETRY)], "refused"),
+            ("lost-then-retry", vec![(0, ""), (409, RETRY), (409, RETRY)], "refused"),
+            ("lost-then-busy", vec![(0, ""), (409, BUSY), (409, BUSY)], "not known"),
             // these answers come before the server looks at the key
             ("syncing", vec![(0, ""), (503, SYNCING), (503, SYNCING)], "not known"),
             ("denied", vec![(0, ""), (401, DENIED), (401, DENIED)], "not known"),
@@ -836,7 +881,7 @@ mod tests {
             let released = asked.iter().any(|a| a.0 == "POST /v1/tickets/release");
             let got = match &r {
                 Ok(_) => "done",
-                Err(e) if e.contains("may have gone through") => "not known",
+                Err(e) if e.contains("i3cm studio status shows") => "not known",
                 Err(_) => "refused",
             };
             assert_eq!((got, released), (want, want == "refused"), "{name}: {r:?}");
@@ -845,9 +890,7 @@ mod tests {
 
     #[test]
     fn an_order_that_was_never_sent_failed() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = format!("http://{}", l.local_addr().unwrap());
-        drop(l); // nobody listens there now
+        let server = "http://127.0.0.1:1".to_string(); // nobody listens there
         let api = Api::new(&crate::config::Config { server, ..Default::default() });
         let e = api.order(&[]).unwrap_err();
         assert!(!e.uncertain && e.message.starts_with("server not reachable"), "{e:?}");
