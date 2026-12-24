@@ -206,7 +206,7 @@ fn activation_makes_the_module_visible_per_tenant() {
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
         assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:roomReader", "example:configurator"]));
+        assert_eq!(a["profiles"], json!(["example:writer", "example:failures", "example:roomReader", "example:configurator"]));
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -1315,7 +1315,10 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
             .iter()
             .map(|r| r.get(0))
             .collect();
-        assert_eq!(profiles, vec!["example:configurator".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]);
+        assert_eq!(
+            profiles,
+            vec!["example:configurator".to_string(), "example:failures".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]
+        );
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
         assert!(init.warnings.iter().any(|w| w == "example: activate hooks wait for a server with module code"), "{:?}", init.warnings);
