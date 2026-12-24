@@ -1288,3 +1288,29 @@ async fn pinned_end_page_of_1000() {
     let pinned = time(&r).await;
     println!("page of 1000 at a datum end: as it is now {now:?}, pinned at the freeze {pinned:?}");
 }
+
+/// A derived text written at a part (OCR of an attachment) versions the part, not its whole: it is
+/// no change a person made, and an archive of many parts would get a version per text. A text that
+/// is content does version the whole.
+#[tokio::test]
+async fn a_derived_text_of_a_part_does_not_version_the_whole() {
+    let env = env().await;
+    let mail = env.mail(None, "with attachment").await;
+    let att = env.att(mail, "scan").await;
+    let ver = |id: Uuid| {
+        let a = &env.admin;
+        async move { a.get_object(id, None).await.unwrap().version }
+    };
+    let (vm, va) = (ver(mail).await, ver(att).await);
+    let mut o = Order::new();
+    o.text(att, "p:ocr", "recognised words");
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!(ver(att).await, r.txn, "the part itself gets a version");
+    assert!(ver(att).await > va);
+    assert_eq!(ver(mail).await, vm, "the whole keeps its version");
+    // a change of the part's data versions the whole
+    let mut o = Order::new();
+    o.update(att, json!({"p:Att": {"title": "renamed"}}));
+    let r = env.admin.order(&o).await.unwrap();
+    assert_eq!(ver(mail).await, r.txn);
+}

@@ -191,7 +191,7 @@ pub(crate) async fn before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op, link
     };
     let wholes = if mode == Record::WithWholes {
         let mut ids: Vec<Uuid> = datum_ends(&rt.model, links);
-        if let Some(id) = t.filter(|_| part_change(op)) {
+        if let Some(id) = t.filter(|_| part_change(&rt.model, op)) {
             ids.push(id);
         }
         wholes(shared, ctx, &ids).await?
@@ -201,9 +201,13 @@ pub(crate) async fn before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op, link
     Ok(Some(Before { types, wholes }))
 }
 
-/// Whether the operation changes its object as a part (a freeze, hide or move does not).
-fn part_change(op: &Op) -> bool {
-    !matches!(kind_of(op), None | Some("freeze"))
+/// Whether the operation changes its object as a part (a freeze, hide, move or a derived text
+/// does not).
+fn part_change(model: &Model, op: &Op) -> bool {
+    match op {
+        Op::Text { text_type, .. } | Op::SetText { text_type, .. } => !model.text_type(text_type).is_some_and(|d| d.derived),
+        _ => !matches!(kind_of(op), None | Some("freeze")),
+    }
 }
 
 /// After `op` ran (`created`: the object it created): record its changes. `freeze`: the object
@@ -242,7 +246,7 @@ pub(crate) async fn note_op(
     let mut parts = pre.wholes;
     if record(&rt.model, &ctx.inactive) == Record::WithWholes {
         let mut ids = datum_ends(&rt.model, links);
-        if let Some(id) = t.filter(|_| part_change(op) && !matches!(op, Op::Delete { .. })) {
+        if let Some(id) = t.filter(|_| part_change(&rt.model, op) && !matches!(op, Op::Delete { .. })) {
             ids.push(id);
         }
         parts.extend(wholes(shared, ctx, &ids).await?);

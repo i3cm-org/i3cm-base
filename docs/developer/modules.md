@@ -795,6 +795,8 @@ export const filters: Record<string, FilterDef> = {
   however many of its parts the order changes) and reaches the wholes' transaction hooks as
   `part`. Phases `before`, `after` and `commit` of the whole do not run for it. Freezing is no
   change of a whole: freezing a part (or a whole with its parts) versions nothing above it.
+  Neither is a derived text (`@derivedTexts`, written with `derive` or `write`, such as OCR or a
+  rendering): it versions the part only, and its wholes get no `part`.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook

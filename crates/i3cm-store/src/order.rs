@@ -961,7 +961,8 @@ impl Exec<'_> {
         self.lock_as(ids, false).await
     }
 
-    /// Like `lock`, without versioning the wholes above them: freezing is no change of a whole.
+    /// Like `lock`, without versioning the wholes above them: freezing, and writing a derived
+    /// text, are no change of a whole.
     pub(crate) async fn lock_freezing(&mut self, ids: &[Uuid]) -> Result<()> {
         Box::pin(self.lock_now(ids, true, &BTreeSet::new(), None)).await.map(|_| ())
     }
@@ -3072,12 +3073,17 @@ impl Exec<'_> {
                     _ => unreachable!(),
                 };
                 let id = self.resolve(id)?;
-                self.lock(&[id]).await?;
                 let def = self
                     .m
                     .text_type(text_type)
                     .ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type").with("textType", text_type.clone()))?
                     .clone();
+                // a derived text (a rendering, OCR) is no change of the wholes above the object
+                if def.derived {
+                    self.lock_freezing(&[id]).await?;
+                } else {
+                    self.lock(&[id]).await?;
+                }
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
                 if !self.m.table_types(&set.keys().cloned().collect()).contains(&def.owner) {

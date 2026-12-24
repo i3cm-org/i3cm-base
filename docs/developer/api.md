@@ -1240,7 +1240,8 @@ ends are data.
   `id`, `holder`, `expires` only for a caller who may read them), and `expectVersions` of a whole
   see the change. A whole that another order versioned meanwhile never makes the order repeat
   (`order.retry`): it takes this order's version. The rights of a park are
-  not checked at a whole locked only for its part. Freezing versions no whole, and a change of the
+  not checked at a whole locked only for its part. Freezing versions no whole, nor does a derived
+  text written at a part (`@derivedTexts`: OCR, renderings), and a change of the
   whole versions no part. More than 10 000 wholes above the changed objects refuse the order
   (409 `partOf.too_many_wholes`). An object at a lookup end keeps its version,
   and a write lock someone else holds on it does not stop linking to it; its cardinalities are
