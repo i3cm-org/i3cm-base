@@ -138,7 +138,8 @@ impl Store {
 
     /// Report a failed attempt of the work of processing type `req.type_name` on object `id`.
     /// Needs read on the object and `write` on the processing type at it (the right a drone works
-    /// with); a valid write lock of someone else refuses it (`lock.held`).
+    /// with) or a valid lock by filter of the caller on the object for that processing type; a
+    /// valid write lock of someone else refuses it (`lock.held`).
     pub async fn fail(&self, ctx: &Ctx, id: Uuid, req: &FailRequest) -> Result<FailAnswer> {
         let (def, ft) = self.processing_def(ctx, &req.type_name)?;
         let message = no_nul(req.message.trim());
@@ -167,8 +168,20 @@ impl Store {
         if !self.readable_on(&**c, ctx, id).await? {
             return Err(gone());
         }
+        // `write` on the processing type, or a valid lock by filter the caller holds on the object
+        // for that work (a drone that found the object through its filter)
         if !ctx.subject.kernel() && !ctx.subject.may(Art::Write, &def.name, &places) {
-            return Err(denied().with("art", "write").with("type", def.name.clone()).with("id", id.to_string()));
+            let leased: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND object_id=$2 AND holder=$3 AND work_type=$4 AND expires_at > now())",
+                    &[&ctx.tenant, &id, &ctx.me(), &def.name],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            if !leased {
+                return Err(denied().with("art", "write").with("type", def.name.clone()).with("id", id.to_string()));
+            }
         }
         if let Some(r) = c
             .query_opt(

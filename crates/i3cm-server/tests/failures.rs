@@ -108,6 +108,7 @@ fn model() -> Model {
         "profiles": [
             {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
             {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
+            {"name": "w:docDrone", "rights": [plus(&["read", "write"], &["w:Doc"]), plus(&["read"], &["w:Unpack"])]},
             {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
             {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
         ]}))
@@ -503,4 +504,35 @@ async fn queue_leaves_out_failed_and_waiting_work() {
     env.admin.order(&o).await.unwrap();
     let v = env.admin.get_q_value(&format!("/drones/{id}"), &[]).await.unwrap();
     assert_eq!(v["queue"][0]["open"], 1, "{v}");
+}
+
+/// A drone without `write` on the processing type reports a failure with its own valid lock by
+/// filter on that type; without the lock, after it expired, or with the lock of someone else,
+/// it is refused.
+#[tokio::test]
+async fn fail_with_an_own_lock_by_filter() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:docDrone").await;
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "rights.denied");
+    let l = lock_filter(&drone).await;
+    assert!(locked(&l).contains(&d.to_string()), "{l}");
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    assert_eq!((a["counted"].clone(), a["attempts"].clone()), (json!(true), json!(1)), "{a}");
+    // the report claimed the lock's work: a second report needs a lock again
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "rights.denied");
+    // an expired lock by filter is no longer a right
+    env.sql("UPDATE failure_attempt SET retry_after = NULL WHERE object_id=$1", d).await;
+    env.sql("DELETE FROM lease WHERE object_id=$1", d).await;
+    let l = lock_filter(&drone).await;
+    assert!(locked(&l).contains(&d.to_string()), "{l}");
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", d).await;
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "rights.denied");
+    // a lock by filter of someone else does not count for the reporter
+    env.sql("DELETE FROM lease WHERE object_id=$1", d).await;
+    let (_, other) = env.user("w:docDrone").await;
+    let l = lock_filter(&other).await;
+    assert!(locked(&l).contains(&d.to_string()), "{l}");
+    let err = fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err();
+    assert_eq!(err_id(err), "rights.denied");
 }

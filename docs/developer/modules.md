@@ -473,6 +473,13 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 | `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 | `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). `zone` is the name as configured, an IANA name or an offset; `+00:00` when nothing is set. Errors: `time.bad_request` (not JSON, not an object, a key other than `local`, or `local` not a string), `time.bad_local` (`local` is not a time of that form, or its year is outside 1 to 9999; a zone, an offset or fractions of a second in it are refused). Needs no right; also on a read-only handle and in a data source |
+| `may-with(id, art, options)` | `may` with options as JSON `{"fallback", "exceptOwn"}` (0.13.0); `exceptOwn` leaves the calling module's own explicit types out of `write`, `delete` and `freeze` on the whole object (see below `may`) |
+| `begin-transaction(request)` | opens an explicit transaction (0.13.0) for this module and the handle's account, as `POST /v1/transactions`: `request` is JSON `{"ttl", "expect"}` (both optional; an empty string is `{}`); answers the transaction (`id`, `state`, `deadline`, …). See [Explicit transactions in module code](#explicit-transactions-in-module-code); not on a read-only handle |
+| `end-transaction(id, request)` | ends a transaction of this module and the handle's account (0.13.0), as `POST /v1/transactions/{id}/end`: `request` `{"expect", "dry_run"}` (both optional); answers the order result of the end; `tx.in_use` (409) for the transaction the open order runs in; not on a read-only handle |
+| `rollback-transaction(id)` | throws such a transaction away (0.13.0), as `POST /v1/transactions/{id}/rollback`; answers the transaction; `tx.in_use` as above; not on a read-only handle |
+| `transaction-lock(id, request)` | locks objects for a transaction of this module and the handle's account (0.13.0), as `POST /v1/transactions/{id}/locks`: `request` `{"objects": [...], "mode": "write"\|"read"}`; the lock holds until the transaction ends (a lock by filter is `tx.unsupported`); answers `{"lock", "mode", "objects", "expires"}`; `tx.in_use` as above; not on a read-only handle |
+| `transactions(request)` | the transactions of this module and the handle's account (0.13.0), newest first: `request` `{"state"}` (optional); answers `{"items": [...]}`; also on a read-only handle |
+| `fail(id, request)` | a failed attempt of processing work on object `id` (0.13.0), as `POST /v1/objects/{id}/fail`: `request` `{"type", "message", "final", "tool", "toolVersion", "log"}`; answers `{"attempts", "retries", "failed", "counted", "failureType", "retryAfter"}`. The handle's account needs read on the object and `write` on the processing type at it, or a valid lock by filter it holds on the object for that type. Counted at once in a database transaction of its own: it stays when the operation fails afterwards. An object the open order wrote is refused (`failure.written_in_order`, 409): its rows stay locked by the open order until it ends; report before writing the object, or in a later call. Errors as the route ([Failures of processing work](api.md#failures-of-processing-work)); not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -480,6 +487,63 @@ In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from`
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
 operation with `I3cm-Lock`.
+
+### Explicit transactions in module code
+
+From 0.13.0 module code uses explicit transactions ([transactions.md](transactions.md)) through its
+handle. `begin-transaction` opens one for this module and the handle's account: the person whose
+handle it is, or the carrier after `impersonate`. It is opened at once, in a database transaction of
+its own, and outlives the call: the module keeps the id (in an object of its own, or hands it to
+its caller) and later calls of the same module as the same account go on with it, whether a
+request, a schedule or a worker runs them. Another module, the same module as another account,
+and the person's own routes do not see it (`tx.not_found`).
+
+`order` with `{"ops": [...], "transaction": "<id>"}` runs the operations as a request of that
+transaction: in a database transaction of their own, beside the open order of the call, with the
+hooks they set off (filter and transaction hooks at the end, as for any request of a
+transaction). What they write stays pending until `end-transaction` makes it valid or
+`rollback-transaction` (or the deadline) throws it away; the open order does not see it. The
+answer is `{local name: id, "conflicts": []}`: unique values of a transaction are checked at its
+end. `expectVersions` of such an order are checked at the end, as in `POST /v1/orders`.
+
+A transaction is a **unit of its own**. Unlike an `order` or `call` in the open order, a failure of
+`begin-transaction`, of an `order` naming a transaction, of `end-transaction` or of
+`rollback-transaction` comes back to module code as an error it may catch, and does not abort the
+open order: the operation goes on, and an operation (or a schedule run) that returns normally
+succeeds with what it did itself. The error still has its effect on the transaction: an error of a
+request that is not a temporary conflict aborts the transaction, a failed end aborts it
+(see [transactions.md](transactions.md#failures)). So a schedule that works through several
+objects with one transaction each catches the failed end of one and goes on with the next; the
+others are committed. Conversely, the transaction does not follow the open order: what `begin`,
+a request, a lock or the end did stays when the operation fails afterwards, also when it fails by
+a trap or by the order's deadline (`module.trap`, `module.timeout`). Such a run counts as failed as
+before; the transactions it ended stay committed, and those still open stay open, also ones it
+opened in that call: they belong to the account, not to the run, so the next run of the module as
+that account finds them with `transactions` and goes on with them or rolls them back, and their
+deadline rolls back what nobody takes up.
+
+`transaction-lock` holds objects for a transaction, as `POST /v1/transactions/{id}/locks`: what the
+transaction reads for its decision or writes later stays as it is until the transaction ends.
+
+The requests and the end of a transaction run beside the open order and do not see what it wrote
+so far; an object the open order wrote stays locked by it until it ends, and a request or end of
+a transaction that writes the same object waits for it and fails with a lock error after the
+order's lock wait. Write an object either in the open order or in a transaction within one call.
+
+The open transactions of an account count together (16 by default, `tx_open_max`), whichever
+module or client opened them: those module code opens on a person's handle count for that person,
+those it opens as its carrier for the carrier, shared by every operation, schedule and worker of
+the module that acts as it. Keep transactions short and end or roll back what a run no longer
+needs; the deadline (15 minutes by default) rolls back what is left.
+
+A module operation called by route with `?transaction=<id>` (`POST /v1/modules/{name}/ops/{op}?transaction=<id>`)
+runs as a request of that transaction of the caller (who opened it through `POST /v1/transactions`):
+the whole operation, with every `order` its code makes in the open order (naming that id or none)
+and the hooks it sets off, is pending until the caller ends the transaction. So a drone can let
+module operations work inside its transaction. An operation that fails inside it aborts the
+transaction, unless the error is a temporary conflict. Module code cannot end or roll back the
+transaction it runs in (`tx.in_use`); an `order` naming another transaction runs beside it as
+above.
 
 ### Errors of module code
 
@@ -491,11 +555,26 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the loaded modules
+When an `order` or `call` of module code fails, the whole order is discarded at its end, whatever
+the module does next (see `order` above). The module may still go on: it may read (`get`, `query`,
+`ends`, `may`, `search`, …) after a failure a kernel check reported (rights, an unknown object, a
+`before` hook, a stale version, a malformed order), and answer with an error of its own; that error
+goes out with its own id and `status`. Only when the module returns an error with the same
+`error_id` as the failed order or call (it passes it on) does the kernel's recorded error go out,
+with the kernel's status and parameters. After a failure in the database itself (a lock wait that
+ran out, a serialization failure) the database transaction is aborted, and every further read or
+write of the order fails as well. Transactions are the exception: a failed request or end of an
+explicit transaction leaves the open order alone (see
+[Explicit transactions in module code](#explicit-transactions-in-module-code)).
+
+The WIT package is `i3cm:module@0.13.0` (kernel 0.13): it adds explicit transactions
+(`begin-transaction`, `end-transaction`, `rollback-transaction`, `transaction-lock`,
+`transactions`, and `"transaction"` in the object form of `order`), `fail` and `may-with`; components built against 0.12.0 keep
+running unchanged (`wit/compat/module-0.12.0.wit`). A component built against 0.13.0 needs kernel
+0.13 or later (`GET /v1/version` lists the feature `module-transactions`).
+0.12.0 (kernel 0.12.7) added `modules`, the loaded modules
 with their state in the tenant and their color start, and `tenant-time`, now and today in the
-tenant's time zone and wall-clock times there as instants; components built against 0.11.0 keep
-running unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
-against it needs kernel 0.12.7 or later (`GET /v1/version` lists the features `module-list` and
+tenant's time zone and wall-clock times there as instants (features `module-list` and
 `tenant-time`).
 0.11.0 (kernel 0.12.4) added the functions for the agent accounts of a module
 (`create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
@@ -506,14 +585,15 @@ id or the path of a room of the module; an unknown path is `room.unknown`; other
 0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
 new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.10.0`,
 `0.9.0`, `0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
-the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.11.0.wit`,
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.12.0.wit`, `wit/compat/module-0.11.0.wit`,
 `wit/compat/module-0.10.0.wit`,
 `wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
-`wit/compat/module-0.6.6.wit` beside 0.12.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+`wit/compat/module-0.6.6.wit` beside 0.13.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
 or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
-the module list with `modules` or the tenant's time with `tenant-time`.
+the module list with `modules` or the tenant's time with `tenant-time`, to 0.13.0 when it uses
+explicit transactions, `fail` or `may-with`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -560,6 +640,18 @@ through its whole) and `history` (the right to read earlier
 versions: the version list and states at earlier versions need it, also from module code). On a hidden object `may` gives `false` for every
 art to an identity that may not hide it. `derive` and `history` give `false` for an
 object the identity cannot read.
+
+`may-with(id, art, options)` (0.13.0) is `may` with options as JSON: `{"fallback": "<room>",
+"exceptOwn": true}` (both optional; an empty string is `{}`, another key or a wrong value is
+`module.bad_may_options`). `fallback` is the third parameter of `may`. `exceptOwn` leaves the
+explicit types of the calling module out of `write`, `delete` and `freeze` on the whole object:
+a module that carries a facet of its own on a foreign object (its `X:Documents` on an
+`hr:Employee`) asks whether the caller may change that object without needing a right on its
+facet, which ordinary users do not hold. Only the calling module's own types are left out, never
+other names, so nothing about types the identity cannot see is revealed. What stops the art on the
+object as a whole (blocks on it or its parts, a part that cannot be frozen) still counts; an object
+without an explicit type of another module gives `false`. With another art, or with
+`art@ns:Type`, `exceptOwn` is refused (`module.bad_art`).
 
 Module code sees hidden objects as the API does (see [Hiding](api.md#hiding)). For an identity
 that may not hide the object, `get` of a hidden object fails as not found, queries, lists and
@@ -1196,7 +1288,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.12.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.13.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files

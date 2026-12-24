@@ -4,6 +4,37 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Explicit transactions for module code (WIT `i3cm:module@0.13.0`).** `begin-transaction`,
+  `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the routes of
+  `/v1/transactions`, for the module and the handle's account (the person, or the carrier after
+  `impersonate`); `order` takes `{"ops": [...], "transaction": "<id>"}`. A transaction stays open
+  across calls: later requests, schedules and workers of the same module as the same account go on
+  with it. Its requests and its end run in database transactions of their own beside the open
+  order; their errors come back to module code as errors it may catch and do not abort the open
+  order (a schedule run that catches them and returns normally succeeds). A run that fails
+  (also by a trap or its deadline) leaves them as they are: ended ones committed, open ones open for
+  the next run of the module as that account. The open transactions of
+  an account count together, whichever module or client opened them. Components built against
+  0.12.0 keep running (`wit/compat/module-0.12.0.wit`); `GET /v1/version` lists the feature
+  `module-transactions`.
+- **Module operations by route inside a transaction.** `POST /v1/modules/{name}/ops/{op}?transaction=<id>`
+  runs the operation as a request of the caller's transaction: what its code writes in the open
+  order is pending until the caller ends the transaction; an operation that fails inside it aborts
+  the transaction unless the error is a temporary conflict. Module code cannot end or roll back the
+  transaction it runs in (`tx.in_use`).
+- **`fail` for module code (WIT 0.13.0)**, as `POST /v1/objects/{id}/fail`, counted at once in a
+  database transaction of its own; an object the open order wrote is refused
+  (`failure.written_in_order`).
+- **`fail` with an own lock by filter.** `POST /v1/objects/{id}/fail` accepts, instead of `write` on
+  the processing type, a valid lock by filter of the caller on the object for that processing type.
+- **`may-with(id, art, options)` (WIT 0.13.0)**: `may` with options; `exceptOwn` leaves the calling
+  module's own explicit types out of `write`, `delete` and `freeze` on the whole object, so a module
+  with a facet on a foreign object asks whether the caller may change that object.
+- The example module has a processing type `example:Review` and a profile `example:failures` that
+  names the generated failure type `example:ReviewFailure` at the room `root`.
+
 ## 0.13.0-alpha.1 (2026-12-24)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest

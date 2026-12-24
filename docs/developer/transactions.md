@@ -13,18 +13,36 @@ the work item stays as it was.
 
 ## What can join
 
-Only orders join a transaction: `POST /v1/orders` with `"transaction": "<id>"` in the body. Within
-such an order everything it sets off runs in the transaction as well: the hooks of every module
+Orders join a transaction: `POST /v1/orders` with `"transaction": "<id>"` in the body, and module
+operations called by route with `?transaction=<id>` (`POST /v1/modules/{name}/ops/{op}?transaction=<id>`):
+the whole operation is then a request of the transaction, with every order its module code makes
+in it. Within such an order everything it sets off runs in the transaction as well: the hooks of every module
 the operations reach (also hooks of a foreign type attached in it) and the orders and operations
 module code makes from those hooks. Without `transaction` (or with `null`) an order is what it
 always was.
 
-The single-object shortcuts (`PATCH`, `DELETE`, types, `move`, content and text writes), uploads,
-FUSE and module operations called by route (`POST /v1/modules/…/ops/…`) do not join a transaction.
-Module code has no entry of its own through its interface yet.
+The single-object shortcuts (`PATCH`, `DELETE`, types, `move`, content and text writes), uploads
+and FUSE do not join a transaction.
+
+Module code has its own entry through its interface (WIT 0.13.0, see
+[modules.md](modules.md#explicit-transactions-in-module-code)): `begin-transaction`,
+`order` with `"transaction"`, `transaction-lock`, `end-transaction`, `rollback-transaction` and
+`transactions`. A
+transaction it opens belongs to the module and the handle's account (the person, or the carrier
+after `impersonate`) and stays open across calls: later requests, schedules and workers of the same
+module acting as the same account go on with it. Its requests and its end run in database
+transactions of their own beside the open order of the call. Their errors come back to module code
+as errors it may catch and do not abort the open order; the transaction itself is aborted by them
+as below. A run that fails afterwards (an error, a trap, its deadline) leaves the transactions
+it touched as they are: ended ones stay committed, open ones stay open for the next run of the
+module as that account, until their deadline.
 
 Only the account that opened the transaction uses it; for module code that is the same module
-acting as the same carrier. For anyone else the transaction does not exist (`tx.not_found`).
+acting as the same account. For anyone else the transaction does not exist (`tx.not_found`): a
+person does not reach through the routes what module code opened on the person's handle, and
+module code does not reach what the person opened. A module operation the person calls by route
+with `?transaction=` runs in the person's transaction, but its code cannot end or roll it back
+(`tx.in_use`).
 
 ## Routes
 
@@ -171,6 +189,13 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   `aborted` with the error as cause, all pending versions go, all its locks end.
 - An error found before the order reached the transaction as its owner (a malformed order, an
   unknown or foreign transaction) answers and leaves the transaction alone.
+- A module operation called by route with `?transaction=` is one request: when it fails (an error
+  of the module, of an order of its code, of a hook) the transaction is aborted like after a failed
+  order, unless the error is a temporary conflict.
+- In module code an error of a request or of the end of a transaction is the transaction's alone:
+  it comes back to the code, which may catch it and go on; the operation, schedule run or worker
+  that made the call is not aborted by it (a schedule run that catches it and returns normally
+  succeeds).
 
 | Error | Status | When | Params | Aborts |
 |---|---|---|---|---|
@@ -182,6 +207,8 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `tx.too_many` | 409 | the account has too many open transactions at `begin` | `max` | – |
 | `tx.too_large` | 409 | the transaction wrote more objects than allowed | `max`, `objects` | yes |
 | `tx.unsupported` | 400 | a change that cannot be made in a transaction (below), or refreshing its lock | `detail` | yes (refresh: no) |
+| `tx.in_use` | 409 | module code ends or rolls back the transaction its operation runs in | `transaction` | yes (the operation fails) |
+| `tx.bad_request` | 400 | module code passes a request that is not a JSON object | `function`, `detail` | no |
 | `tx.lock_needs_transaction` | 400 | an order presents the transaction's lock without `transaction` | `lock` | no |
 | `value.reserved` | 409 | another open transaction holds the unique value | `attribute`, `until` | no (at `end`: yes) |
 | `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
@@ -298,9 +325,12 @@ yet.
 | objects written per transaction (`tx_objects_max`) | 100 000 | 1 to 1 000 000 | `tx.too_large` (aborts) |
 | open transactions per account (`tx_open_max`) | 16 | 1 to 256 | `tx.too_many` |
 
+The open transactions of an account count together, whichever client or module opened them: those
+module code opens on a person's handle count for the person, those it opens as a carrier for the
+carrier, across all operations, schedules and workers that act as it.
+
 ## Open
 
-- An entry for module code through its interface (open, keep open, end a transaction).
 - `@uniqueIn` and configuration indexes reserve pending values only at the end.
 - Rooms, assignments, memberships, tokens, hiding inside a transaction (`tx.unsupported`).
 - The end runs within its request: the state `ending` is visible to others while it runs, but the

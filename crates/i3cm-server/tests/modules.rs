@@ -8346,3 +8346,361 @@ fn transaction_hooks_run_once_at_the_end_of_a_long_transaction() {
         assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("rejected")), "{st}");
     });
 }
+
+/// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
+fn v13_component() -> &'static PathBuf {
+    static WASM: OnceLock<PathBuf> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let ex = root().join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-v13-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "building the example component against 0.13.0 failed");
+        let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
+        let bytes = std::fs::read(&wasm).unwrap();
+        assert!(bytes.windows(b"i3cm:module/host@0.13.0".len()).any(|w| w == b"i3cm:module/host@0.13.0"), "built against 0.13.0");
+        wasm
+    })
+}
+
+/// An environment running the example component built against 0.13.0, activated.
+async fn v13_env() -> Env {
+    let (cat, _) = example().clone();
+    let dir = std::env::temp_dir().join(format!("i3cm-v13-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+    let e = Env::with_dir(&cat, &db_url(), &dir).await;
+    e.activate().await;
+    e
+}
+
+impl Env {
+    /// One action of the example operation `tx` (0.13.0).
+    async fn tx(&self, args: Value) -> (u16, Value) {
+        self.op("tx", args).await
+    }
+
+    /// A note written by the administrator in the room `example`; its id.
+    async fn note_in_room(&self, title: &str, more: Value) -> String {
+        let (_, rooms) = self.get("/v1/rooms").await;
+        let mut types = json!({"example:Note": {"title": title}});
+        if let Value::Object(m) = more {
+            types.as_object_mut().unwrap().extend(m);
+        }
+        let (code, v) =
+            self.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "room": rooms["example"], "types": types}]})).await;
+        assert_eq!(code, 200, "{v}");
+        v["created"]["n"].as_str().unwrap().to_string()
+    }
+
+    async fn sql_tenant(&self, q: &str) {
+        self.store.client().await.unwrap().execute(q, &[&self.tenant]).await.unwrap();
+    }
+}
+
+/// Module code keeps an explicit transaction open across calls (0.13.0): it opens one, writes in
+/// two separate calls, and only the end makes the writes visible; a rollback throws them away.
+/// The transaction belongs to the module and the handle's account: the person does not see it
+/// through the routes, the module lists it.
+#[test]
+fn module_code_keeps_a_transaction_open_across_calls() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, t) = e.tx(json!({"action": "begin", "request": {"ttl": 600}})).await;
+        assert_eq!((code, t["state"].as_str(), t["module"].as_str()), (200, Some("open"), Some("example")), "{t}");
+        let id = t["id"].as_str().unwrap().to_string();
+        for title in ["tx-a", "tx-b"] {
+            let (code, v) = e.tx(json!({"action": "write", "transaction": id, "title": title})).await;
+            assert_eq!(code, 200, "{v}");
+            assert!(v["n"].is_string() && v["conflicts"] == json!([]), "{v}");
+        }
+        let notes = e.notes().await;
+        assert!(!notes.iter().any(|n| n.starts_with("tx-")), "pending until the end: {notes:?}");
+        let (code, v) = e.tx(json!({"action": "list", "request": {"state": "open"}})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["items"][0]["id"].as_str(), Some(id.as_str()), "{v}");
+        assert_eq!(v["items"][0]["objects"], 2, "{v}");
+        // the routes do not reach the module's transaction for the person, but show it to an
+        // administrator (as every transaction of the tenant)
+        let (_, tok) = person(&e, &format!("tx-{}", uuid::Uuid::new_v4().simple()), &["example:writer"]).await;
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(json!({"action": "begin"}))).await;
+        assert_eq!(code, 200, "{v}");
+        let own = v["id"].as_str().unwrap().to_string();
+        let (code, v) = call(&e, reqwest::Method::GET, &tok, &format!("/v1/transactions/{own}"), None).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("tx.not_found")), "{v}");
+        let (code, v) = e.get(&format!("/v1/transactions/{id}")).await;
+        assert_eq!((code, v["module"].as_str()), (200, Some("example")), "{v}");
+        let (code, v) = e.tx(json!({"action": "end", "transaction": id, "request": {"dry_run": true}})).await;
+        assert_eq!((code, v["dry_run"].as_bool()), (200, Some(true)), "{v}");
+        assert!(!e.notes().await.iter().any(|n| n.starts_with("tx-")));
+        let (code, v) = e.tx(json!({"action": "end", "transaction": id})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"tx-a".to_string()) && notes.contains(&"tx-b".to_string()), "{notes:?}");
+        let (code, v) = e.tx(json!({"action": "write", "transaction": id, "title": "tx-late"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("tx.not_open")), "{v}");
+        // a rollback throws the work away
+        let (_, t) = e.tx(json!({"action": "begin"})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "write", "transaction": id, "title": "tx-gone"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "rollback", "transaction": id})).await;
+        assert_eq!((code, v["state"].as_str()), (200, Some("rolledBack")), "{v}");
+        assert!(!e.notes().await.contains(&"tx-gone".to_string()));
+        // malformed requests
+        let (code, v) = e.tx(json!({"action": "begin", "request": [1]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("tx.bad_request")), "{v}");
+        let (code, v) = e.tx(json!({"action": "write", "transaction": "nope", "title": "x"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("tx.bad_id")), "{v}");
+    });
+}
+
+/// The open transactions of an account count together, whichever module or client opened them:
+/// the person's own and those module code opens on the person's handle; the module's carrier has
+/// a count of its own. Module code as the carrier sees only the carrier's transactions.
+#[test]
+fn module_transactions_count_per_account() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        e.sql_tenant("UPDATE tenant SET tx_open_max = 2 WHERE id=$1").await;
+        let (code, v) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "begin"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "begin"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("tx.too_many")), "{v}");
+        for _ in 0..2 {
+            let (code, v) = e.tx(json!({"action": "begin", "carrier": true})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, v) = e.tx(json!({"action": "begin", "carrier": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("tx.too_many")), "{v}");
+        let (code, v) = e.tx(json!({"action": "list", "carrier": true})).await;
+        assert_eq!((code, v["items"].as_array().map(Vec::len)), (200, Some(2)), "{v}");
+        let (code, v) = e.tx(json!({"action": "list"})).await;
+        assert_eq!((code, v["items"].as_array().map(Vec::len)), (200, Some(1)), "only the module's own: {v}");
+    });
+}
+
+/// A module operation called by route with `?transaction=` runs as a request of the caller's
+/// transaction: what module code writes there, with the id named or not, stays pending until the
+/// caller ends it. An operation that fails inside it aborts the transaction.
+#[test]
+fn module_operation_joins_the_callers_transaction() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, t) = e.post("/v1/transactions", json!({})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let (code, v) =
+            e.post(&format!("/v1/modules/example/ops/tx?transaction={id}"), json!({"action": "here", "title": "route-a"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .post(&format!("/v1/modules/example/ops/tx?transaction={id}"), json!({"action": "here", "title": "route-b", "transaction": id}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        // the transaction the operation runs in is not ended from inside it
+        let (code, v) = e.post(&format!("/v1/modules/example/ops/tx?transaction={id}"), json!({"action": "end", "transaction": id})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("tx.in_use")), "{v}");
+        let (_, info) = e.get(&format!("/v1/transactions/{id}")).await;
+        assert_eq!(info["state"], "aborted", "a failed operation inside the transaction aborts it: {info}");
+        assert!(!e.notes().await.iter().any(|n| n.starts_with("route-")));
+        // again, ended by the caller
+        let (_, t) = e.post("/v1/transactions", json!({})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        for title in ["route-c", "route-d"] {
+            let (code, v) =
+                e.post(&format!("/v1/modules/example/ops/tx?transaction={id}"), json!({"action": "here", "title": title})).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        assert!(!e.notes().await.iter().any(|n| n.starts_with("route-")));
+        let (code, v) = e.post(&format!("/v1/transactions/{id}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"route-c".to_string()) && notes.contains(&"route-d".to_string()), "{notes:?}");
+        // someone else's or an unknown transaction
+        let (code, v) = e
+            .post(&format!("/v1/modules/example/ops/tx?transaction={}", uuid::Uuid::new_v4()), json!({"action": "here", "title": "x"}))
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("tx.not_found")), "{v}");
+    });
+}
+
+/// A transaction is a unit of its own: module code that loops over three objects with one
+/// transaction each catches the failed end of the second (a stale expected version) and goes on;
+/// the first and the third are committed and the operation succeeds.
+#[test]
+fn module_code_catches_a_failed_transaction_and_goes_on() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let mut items = vec![];
+        for (i, title) in ["each-1", "each-2", "each-3"].iter().enumerate() {
+            let id = e.note_in_room(title, json!({})).await;
+            let (_, o) = e.get(&format!("/v1/objects/{id}")).await;
+            let ver = o["_version"].as_i64().unwrap();
+            items.push(json!({"id": id, "title": format!("{title}-done"), "expect": if i == 1 { ver - 1 } else { ver }}));
+        }
+        let (code, v) = e.tx(json!({"action": "loop", "items": items})).await;
+        assert_eq!(code, 200, "{v}");
+        let ok: Vec<bool> = v["results"].as_array().unwrap().iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+        assert_eq!(ok, vec![true, false, true], "{v}");
+        assert!(v["results"][1]["error"].is_string(), "{v}");
+        let notes = e.notes().await;
+        for t in ["each-1-done", "each-2", "each-3-done"] {
+            assert!(notes.contains(&t.to_string()), "{t}: {notes:?}");
+        }
+        assert!(!notes.contains(&"each-2-done".to_string()), "{notes:?}");
+    });
+}
+
+/// Module code reports failed processing work with `fail` (0.13.0) as the carrier, which has
+/// `write` on the processing type: counted in a transaction of its own, the failure type
+/// attached at the limit. An object the open order wrote is refused. A module profile names the
+/// generated failure type like any other type, at the room `root`.
+#[test]
+fn module_code_reports_failed_work() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("review-me", json!({"example:Review": {}})).await;
+        let req = json!({"type": "example:Review", "message": "the reviewer gave up"});
+        let (code, v) = e.tx(json!({"action": "fail", "carrier": true, "id": id, "request": req})).await;
+        assert_eq!((code, v["attempts"].as_i64(), v["failed"].as_bool()), (200, Some(1), Some(false)), "{v}");
+        let (code, v) = e.tx(json!({"action": "fail", "carrier": true, "id": id, "request": {"type": "example:Review", "message": "again", "final": true}})).await;
+        assert_eq!((code, v["failed"].as_bool(), v["failureType"].as_str()), (200, Some(true), Some("example:ReviewFailure")), "{v}");
+        let (code, v) = e.tx(json!({"action": "orderThenFail", "carrier": true, "title": "fresh", "request": req})).await;
+        assert_eq!(code, 200, "{v}");
+        let err: Value = serde_json::from_str(v["error"].as_str().unwrap()).unwrap();
+        assert_eq!(err["error_id"], "failure.written_in_order", "{v}");
+        // the profile with the generated failure type: its holder lists the failure
+        let (_, tok) = person(&e, &format!("f-{}", uuid::Uuid::new_v4().simple()), &["example:failures"]).await;
+        let (code, v) = call(&e, reqwest::Method::GET, &tok, "/v1/failures", None).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["failures"].as_array().unwrap().iter().any(|f| f["object"] == json!(id) || f["id"] == json!(id)), "{v}");
+    });
+}
+
+/// `may-with` with `exceptOwn` (0.13.0): a person who may write a foreign object (`hr:Employee`)
+/// but holds no right on the module's facet on it (`example:Badge`) may change it as far as the
+/// module asks; plain `may` says no. An object of the module's own types alone gives false; the
+/// option is refused for other arts and for one type.
+#[test]
+fn may_with_except_own_leaves_the_modules_own_types_out() {
+    rt().block_on(async {
+        let cat = catalog_variant("except-own", |cat| {
+            let ty = |name: &str, requires: Value| {
+                let (ns, local) = name.split_once(':').unwrap();
+                json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": null,
+                    "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+                    "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+            };
+            let types = cat["types"].as_array_mut().unwrap();
+            types.push(ty("hr:Employee", json!([])));
+            types.push(ty("example:Badge", json!(["hr:Employee"])));
+            cat["modules"].as_array_mut().unwrap().push(json!({"name": "hr", "requires": ["base"], "rooms": [], "i18n": {}, "aspects": [],
+                "operations": [], "hooks": [], "schedules": [], "carriers": [], "filters": [], "mandatory": true, "developmentOnly": false,
+                "profiles": [{"name": "hr:clerk", "includes": [], "guardian": false, "rights": [
+                    {"sign": "+", "art": ["read", "write", "delete"], "types": ["hr:Employee"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["example:Badge", "example:Note"], "room": "root"}]}]}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "a", "types": {"hr:Employee": {"title": "a"}, "example:Badge": {"title": "b"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let emp = v["created"]["a"].as_str().unwrap().to_string();
+        let note = e.note_in_room("own only", json!({})).await;
+        let (_, tok) = person(&e, &format!("clerk-{}", uuid::Uuid::new_v4().simple()), &["hr:clerk"]).await;
+        let ask = |id: &str, art: &str, options: Value| {
+            let (e, tok) = (&e, tok.clone());
+            let body = json!({"action": "may", "id": id, "art": art, "options": options});
+            async move { call(e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(body)).await }
+        };
+        let (code, v) = ask(&emp, "write", json!({"exceptOwn": true})).await;
+        assert_eq!((code, v["may"].as_bool(), v["mayWith"].as_bool()), (200, Some(false), Some(true)), "{v}");
+        let (code, v) = ask(&emp, "delete", json!({"exceptOwn": true})).await;
+        assert_eq!((code, v["mayWith"].as_bool()), (200, Some(true)), "{v}");
+        let (code, v) = ask(&emp, "write", json!({})).await;
+        assert_eq!((code, v["mayWith"].as_bool()), (200, Some(false)), "without the option as may: {v}");
+        // nothing but the module's own types: no other type to ask for
+        let (code, v) = ask(&note, "write", json!({"exceptOwn": true})).await;
+        assert_eq!((code, v["mayWith"].as_bool()), (200, Some(false)), "{v}");
+        let (code, v) = ask(&emp, "read", json!({"exceptOwn": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "{v}");
+        let (code, v) = ask(&emp, "write@hr:Employee", json!({"exceptOwn": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_art")), "{v}");
+        let (code, v) = ask(&emp, "write", json!({"exceptOwn": "yes"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_may_options")), "{v}");
+    });
+}
+
+/// `transaction-lock` (0.13.0) holds an object for module code's transaction until it ends:
+/// others are refused (`lock.held`), the transaction itself writes it, a rollback ends the lock.
+#[test]
+fn module_code_locks_objects_for_its_transaction() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("held", json!({})).await;
+        let (_, t) = e.tx(json!({"action": "begin"})).await;
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "lock", "transaction": t, "request": {"objects": [id]}})).await;
+        assert_eq!((code, v["mode"].as_str()), (200, Some("write")), "{v}");
+        assert!(v["lock"].as_str().unwrap().starts_with("tx_"), "{v}");
+        let update = |title: &str| json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": title}}}]});
+        let (code, v) = e.post("/v1/orders", update("other")).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+        let (code, v) = e.tx(json!({"action": "write", "transaction": t, "id": id, "title": "mine"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "lock", "transaction": t, "request": {"filter": "@example:open"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("tx.unsupported")), "{v}");
+        let (code, v) = e.tx(json!({"action": "rollback", "transaction": t})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", update("other")).await;
+        assert_eq!(code, 200, "the lock ended with the transaction: {v}");
+    });
+}
+
+/// A run that ended a transaction and then runs into the order's deadline fails as before
+/// (`module.timeout`, its own order rolled back), the ended transaction stays committed, and the
+/// one it left open stays open for the next run, which rolls it back.
+#[test]
+fn ended_transactions_outlive_a_run_that_times_out() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, v) = e.tx(json!({"action": "endThenSpin", "title": "spun"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"spun".to_string()), "{notes:?}");
+        assert!(!notes.contains(&"spun-open".to_string()) && !notes.contains(&"spun-order".to_string()), "{notes:?}");
+        let (code, v) = e.tx(json!({"action": "list", "request": {"state": "open"}})).await;
+        assert_eq!((code, v["items"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        let open = v["items"][0]["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "rollback", "transaction": open})).await;
+        assert_eq!((code, v["state"].as_str()), (200, Some("rolledBack")), "{v}");
+    });
+}
+
+/// After a failed `order` module code may still read and answer with an error of its own: that
+/// error goes out (the order is discarded all the same). Only an error with the id of the failed
+/// order goes out as the kernel's, with the kernel's status.
+#[test]
+fn module_error_after_a_failed_order() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("readable", json!({})).await;
+        let bad = json!([{"op": "update", "id": uuid::Uuid::new_v4().to_string(), "types": {"example:Note": {"title": "x"}}}]);
+        let (kcode, kv) = e.post("/v1/orders", json!({"ops": bad})).await;
+        assert_ne!(kcode, 200, "{kv}");
+        let (code, v) = e.tx(json!({"action": "ownError", "order": bad, "read": id})).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["read"].as_bool()), (422, Some("example.own"), Some(true)), "{v}");
+        let (code, v) = e.tx(json!({"action": "ownError", "order": bad, "read": id, "same": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (kcode, kv["error_id"].as_str()), "{v} {kv}");
+    });
+}

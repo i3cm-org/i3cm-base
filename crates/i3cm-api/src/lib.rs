@@ -266,7 +266,9 @@ struct Mods {
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
-/// modules with their state and color start for module code), `redact` (`i3cm-server redact` and
+/// modules with their state and color start for module code), `module-transactions` (WIT 0.13.0:
+/// explicit transactions, `fail` and `may-with` for module code, module operations by route inside a
+/// transaction with `?transaction=`), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code).
@@ -286,6 +288,7 @@ pub const FEATURES: &[&str] = &[
     "keys-reload",
     "module-agents",
     "module-list",
+    "module-transactions",
     "operator-tenant",
     "redact",
     "solo-http",
@@ -1175,10 +1178,19 @@ async fn schedule_run(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Pat
     Ok(Json(rt.run_schedule_now(&r.ctx, &name, &op).await?))
 }
 
+/// `?transaction=<id>` of a module operation called by route: the operation runs as a request of
+/// that explicit transaction of the caller.
+#[derive(Deserialize, Default)]
+struct OpQuery {
+    #[serde(default)]
+    transaction: Option<String>,
+}
+
 async fn module_op(
     State(m): State<Mods>,
     h: HeaderMap,
     Path((name, op)): Path<(String, String)>,
+    Query(q): Query<OpQuery>,
     body: Option<Json<Value>>,
 ) -> R<Response> {
     let r = auth(&m.store, &h).await?;
@@ -1191,10 +1203,21 @@ async fn module_op(
     if let Value::Object(o) = &mut params {
         o.remove("_context");
     }
-    let idem =
-        files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
+    let idem = files::idem_start(
+        &m.store,
+        &r.ctx,
+        &h,
+        &format!("op:{name}/{op}{}", q.transaction.as_deref().map(|t| format!("?transaction={t}")).unwrap_or_default()),
+        &serde_json::to_vec(&params).unwrap_or_default(),
+    )
+    .await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
+    ctx.order.transaction = match q.transaction.as_deref() {
+        Some(t) if !t.is_empty() => Some(i3cm_store::transactions::parse_id(t)?),
+        _ => None,
+    };
+    let store = m.store.clone();
     // the answer is recorded in the operation's own transaction
     if let files::Idem::Key(k) = &idem {
         ctx.order.idem = Some(k.clone());
@@ -1202,11 +1225,16 @@ async fn module_op(
     // an answer with a secret is not kept for a repeat
     let secret = rt.secret_result(&name, &op);
     files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
-        match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
+        let res = match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
             other => other,
+        };
+        // a request of an explicit transaction: an error that is not a temporary conflict
+        // aborts the transaction
+        if let (Err(e), Some(t)) = (&res, ctx.order.transaction) {
+            store.after_tx_error(&ctx, t, e).await;
         }
-        .map_err(ApiError::from)
+        res.map_err(ApiError::from)
     })
     .await
 }
