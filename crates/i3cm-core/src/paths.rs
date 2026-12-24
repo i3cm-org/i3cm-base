@@ -276,6 +276,9 @@ pub enum Filter {
     /// The object is hidden, itself or through its whole (`_hidden = true`), or not; only for
     /// free queries of a caller who holds `hide`.
     Hidden(bool),
+    /// No type of the object or of a part of it (at any depth) is marked `@noFreeze`
+    /// (`_freezable = true`), or one is (`_freezable = false`); only in catalog filters.
+    Freezable(bool),
     /// The object is among the first `n` of its group in a named filter with `first`.
     First(Box<Window>),
     And(Box<Filter>, Box<Filter>),
@@ -341,6 +344,8 @@ impl Filter {
             Filter::First(_) => Some("first"),
             Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
+            // depends on the parts, other objects
+            Filter::Freezable(_) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
             _ if self.joins() > 0 => Some("path"),
             _ => None,
@@ -373,6 +378,11 @@ impl Filter {
 /// `_frozen`: whether the object is frozen.
 fn is_frozen(e: &Expr) -> bool {
     matches!(e, Expr::Member(None, n) if n == "_frozen")
+}
+
+/// `_freezable`: whether no type of the object or its parts is marked `@noFreeze`.
+fn is_freezable(e: &Expr) -> bool {
+    matches!(e, Expr::Member(None, n) if n == "_freezable")
 }
 
 /// `_hidden`: whether the object is hidden.
@@ -875,6 +885,20 @@ impl Lower<'_> {
                 };
                 Ok(Filter::Frozen(yes))
             }
+            Expr::Bin(op, a, b) if is_freezable(a) || is_freezable(b) => {
+                let other = if is_freezable(a) { b } else { a };
+                let yes = match (other.as_ref(), *op) {
+                    (Expr::Lit(serde_json::Value::Bool(v)), "=") => *v,
+                    (Expr::Lit(serde_json::Value::Bool(v)), "!=") => !*v,
+                    _ => return Err(self.bad("path.bad_filter", "`_freezable` is compared with = or != to true or false")),
+                };
+                // it looks at every type of the object and its parts, also those the caller cannot
+                // read: a free query cannot ask, a named filter of the catalog can
+                if self.origin == Origin::Query {
+                    return Err(self.bad("path.freezable_in_query", "`_freezable` is a filter attribute of catalog filters only"));
+                }
+                Ok(Filter::Freezable(yes))
+            }
             Expr::Bin(op, a, b) if is_hidden(a) || is_hidden(b) => {
                 let other = if is_hidden(a) { b } else { a };
                 let yes = match (other.as_ref(), *op) {
@@ -980,6 +1004,18 @@ mod host_type_tests {
     fn named_filters_are_qualified_outside_strings() {
         assert_eq!(super::qualify_named("@big and x = '@a' or @m:f or `@q` = 1", "dms"), "@dms:big and x = '@a' or @m:f or `@q` = 1");
         assert_eq!(super::qualify_named("a = 'it\\'s @x' and @y", "n"), "a = 'it\\'s @x' and @n:y");
+    }
+
+    #[test]
+    fn freezable_only_in_catalog_filters() {
+        let m = model();
+        let f = super::view_filter(&m, "m:Task", "_freezable = true and _frozen = false").unwrap();
+        assert_eq!(f, super::Filter::And(Box::new(super::Filter::Freezable(true)), Box::new(super::Filter::Frozen(false))));
+        assert_eq!(super::view_filter(&m, "m:Task", "_freezable != true").unwrap(), super::Filter::Freezable(false));
+        assert_eq!(f.not_bindable(), Some("path"), "it depends on the parts");
+        assert_eq!(super::view_filter(&m, "m:Task", "_freezable = 1").unwrap_err().error_id, "path.bad_filter");
+        let q = super::filter(&m, "m:Task", "_freezable = true", super::Origin::Query).unwrap_err();
+        assert_eq!(q.error_id, "path.freezable_in_query");
     }
 
     #[test]

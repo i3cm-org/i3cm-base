@@ -1055,6 +1055,46 @@ impl Store {
                 "{}EXISTS (SELECT 1 FROM object_state fz WHERE fz.tenant_id=x.tenant_id AND fz.object_id=x.object_id AND fz.valid_to IS NULL AND fz.frozen)",
                 if *yes { "" } else { "NOT " }
             ),
+            Filter::Freezable(yes) => {
+                // the types marked `@noFreeze`, themselves or through a supertype
+                let marked: Vec<String> = self
+                    .model
+                    .catalog
+                    .types
+                    .iter()
+                    .filter(|t| self.model.no_freeze(std::iter::once(&t.name)).is_some())
+                    .map(|t| t.name.clone())
+                    .collect();
+                if marked.is_empty() {
+                    return Ok(if *yes { "true".to_string() } else { "false".to_string() });
+                }
+                params.push(Box::new(marked));
+                let n = params.len();
+                // the object and its parts at any depth (parts not deleted), as freezing takes them
+                let parts: Vec<String> = self
+                    .model
+                    .catalog
+                    .references
+                    .iter()
+                    .filter(|r| r.part_of)
+                    .map(|r| format!("SELECT a_id, b_id FROM {} WHERE tenant_id=x.tenant_id AND valid_to IS NULL", ref_table(r)))
+                    .collect();
+                let step = if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " UNION SELECT pr.a_id FROM fz_p JOIN ({}) pr ON pr.b_id=fz_p.id \
+                         JOIN object_state ps ON ps.tenant_id=x.tenant_id AND ps.object_id=pr.a_id AND ps.valid_to IS NULL AND ps.deleted_at IS NULL",
+                        parts.join(" UNION ALL ")
+                    )
+                };
+                format!(
+                    "{}EXISTS (WITH RECURSIVE fz_p(id) AS (SELECT x.object_id{step}) SELECT 1 FROM fz_p JOIN object_type fz_t \
+                     ON fz_t.tenant_id=x.tenant_id AND fz_t.object_id=fz_p.id AND fz_t.valid_to IS NULL AND fz_t.deleted_at IS NULL \
+                     WHERE fz_t.type_name = ANY(${n}))",
+                    if *yes { "NOT " } else { "" }
+                )
+            }
             Filter::Hidden(yes) => {
                 if !q.ctx.subject.holds_anywhere(Art::Hide) {
                     return Err(BaseError::invalid("query.hidden_needs_right", "only a caller with the right `hide` filters on `_hidden`"));

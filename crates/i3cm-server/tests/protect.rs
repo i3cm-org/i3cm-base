@@ -70,6 +70,16 @@ fn model() -> Model {
     for n in 0..=5 {
         c.types.push(ty(&format!("p:L{n}"), false, &[]));
     }
+    // work still to do: facets marked @noFreeze, on a mail and on an attachment (a part)
+    for (name, host) in [("p:Job", "p:Mail"), ("p:AttJob", "p:Att"), ("p:L2Job", "p:L2")] {
+        let (ns, local) = name.split_once(':').unwrap();
+        c.types.push(
+            serde_json::from_value(json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": null,
+                "attributes": [{"name": "step", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+                "requires": {"mode": "any", "types": [host]}, "imprintsOn": [], "brings": [], "content": null, "textTypes": [], "noFreeze": true}))
+            .unwrap(),
+        );
+    }
     for (name, owner, derived) in [("p:txt", "p:Mail", None), ("p:md", "p:Mail", Some(true)), ("p:ocr", "p:Att", Some(true))] {
         let mut t = json!({"name": name, "mediaType": "text/plain", "owner": owner, "grep": true});
         if let Some(d) = derived {
@@ -96,7 +106,11 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "p", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
             "filters": [{"name": "p:lockme", "type": "p:Mail", "where": "title = 'lockme'"},
-                        {"name": "p:lockmeOpen", "type": "p:Mail", "where": "title = 'lockme' and _frozen = false"}],
+                        {"name": "p:lockmeOpen", "type": "p:Mail", "where": "title = 'lockme' and _frozen = false"},
+                        {"name": "p:readyToFreeze", "type": "p:Mail", "where": "_freezable = true and _frozen = false"},
+                        {"name": "p:readyNamed", "type": "p:Mail", "where": "@p:readyToFreeze and title = 'nested'"},
+                        {"name": "p:busy", "type": "p:Mail", "where": "not(_freezable = true)"},
+                        {"name": "p:chainReady", "type": "p:L0", "where": "_freezable = true"}],
             "profiles": [
             {"name": "p:reader", "rights": [plus(&["read"], &["p:Mail", "p:Task", "p:Topic"])]},
             {"name": "p:historian", "rights": [plus(&["read", "history"], &["p:Mail"]), plus(&["read"], &["p:Task", "p:Topic"])]},
@@ -113,6 +127,7 @@ fn model() -> Model {
             {"name": "p:att-writer", "rights": [plus(&["read", "write"], &["p:Att"])]},
             {"name": "p:chain-reader", "rights": [plus(&["read"], &["p:L0"])]},
             {"name": "p:freezer-mail", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), plus(&["read", "write"], &["p:Att"])]},
+            {"name": "p:freezer-blind", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), block(&["read"], &["p:Att"])]},
             {"name": "p:freezer-both", "rights": [plus(&["read", "write", "freeze"], &["p:Mail", "p:Att"])]},
             {"name": "p:placer", "rights": [plus(&["read", "write"], &["p:Mail"]), plus(&["place"], &["p:Att"])]}
         ]}))
@@ -915,6 +930,186 @@ async fn freezing_checks_the_end_state() {
         fb.order(&order).await.unwrap_or_else(|e| panic!("link first: {link_first}: {e:?}"));
         assert!(env.admin.get_object(a, None).await.unwrap().frozen, "the part froze with the mail");
     }
+}
+
+/// A facet marked `@noFreeze` is work still to do: while it hangs at the object or at a part, the
+/// freeze is refused with a message naming the type and where it hangs; `_freezable` in a named
+/// filter finds the objects that may be frozen; nothing is attached to a frozen object.
+#[tokio::test]
+async fn freezing_waits_until_the_work_is_done() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let a = env.att(m, "a").await;
+    let ready = || async {
+        let v = env.admin.get_q_value("/types/p:Mail/objects", &[("where", "@p:readyToFreeze")]).await.unwrap();
+        let list = v.as_array().cloned().unwrap_or_else(|| v["objects"].as_array().cloned().unwrap_or_default());
+        list.iter().filter_map(|o| o["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())).collect::<Vec<_>>()
+    };
+    assert!(ready().await.contains(&m), "nothing hangs yet");
+    // a job at the mail itself
+    env.admin
+        .order(&one(|o| {
+            o.attach(m, "p:Job", json!({"step": "archive"}));
+        }))
+        .await
+        .unwrap();
+    assert!(!ready().await.contains(&m), "a job hangs at the mail");
+    let e = env.freeze(&env.admin, m).await.unwrap_err();
+    assert_eq!((e.status(), e.error_id()), (Some(409), Some("object.no_freeze")));
+    let p = params(&e);
+    assert_eq!((p["id"].as_str(), p["type"].as_str(), p.get("whole")), (Some(m.to_string().as_str()), Some("p:Job"), None), "{p}");
+    assert!(e.to_string().contains("p:Job is attached to object"), "the message names the type: {e}");
+    // a job at a part of the mail
+    env.admin
+        .order(&one(|o| {
+            o.detach(m, "p:Job");
+            o.attach(a, "p:AttJob", json!({}));
+        }))
+        .await
+        .unwrap();
+    assert!(!ready().await.contains(&m), "a job hangs at a part");
+    let e = env.freeze(&env.admin, m).await.unwrap_err();
+    let p = params(&e);
+    assert_eq!(e.error_id(), Some("object.no_freeze"));
+    assert_eq!(
+        (p["id"].as_str(), p["type"].as_str(), p["whole"].as_str()),
+        (Some(a.to_string().as_str()), Some("p:AttJob"), Some(m.to_string().as_str())),
+        "{p}"
+    );
+    assert!(e.to_string().contains(&format!("part {a} of object {m}")), "{e}");
+    env.admin
+        .order(&one(|o| {
+            o.detach(a, "p:AttJob");
+        }))
+        .await
+        .unwrap();
+    assert!(ready().await.contains(&m), "the work is done");
+    // a job attached after the `freeze` in the same order counts at the end
+    let o = one(|o| {
+        o.freeze(m);
+        o.attach(m, "p:Job", json!({}));
+    });
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!((e.error_id(), params(&e)["type"].as_str()), (Some("object.no_freeze"), Some("p:Job")));
+    // done: freeze; then nothing is attached any more, not to the mail and not to its part
+    env.freeze(&env.admin, m).await.unwrap();
+    assert!(!ready().await.contains(&m), "frozen");
+    for o in [
+        one(|o| {
+            o.attach(m, "p:Job", json!({}));
+        }),
+        one(|o| {
+            o.attach(a, "p:AttJob", json!({}));
+        }),
+    ] {
+        assert_eq!(fails(&env.admin, &o).await, "object.frozen", "{o:?}");
+    }
+    // a free query cannot ask: it would count types the caller cannot read
+    let e = env.admin.get_q_value("/types/p:Mail/objects", &[("where", "_freezable = true")]).await.unwrap_err();
+    assert_eq!(err_id(e), "path.freezable_in_query");
+}
+
+/// `object.no_freeze` does not name a part the caller cannot read: only the whole.
+#[tokio::test]
+async fn no_freeze_hides_a_part_the_caller_cannot_read() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let a = env.att(m, "a").await;
+    env.admin
+        .order(&one(|o| {
+            o.attach(a, "p:AttJob", json!({}));
+        }))
+        .await
+        .unwrap();
+    let (_, blind) = env.user("p:freezer-blind").await;
+    assert!(blind.get_object(a, None).await.is_err(), "the part is not readable for this caller");
+    let e = env.freeze(&blind, m).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.no_freeze"), "{e}");
+    let p = params(&e);
+    assert_eq!((p["whole"].as_str(), p.get("id"), p.get("type")), (Some(m.to_string().as_str()), None, None), "only the whole: {p}");
+    let text = e.to_string();
+    assert!(!text.contains(&a.to_string()) && !text.contains("p:AttJob"), "{text}");
+    // the admin reads the part and is told
+    let e = env.freeze(&env.admin, m).await.unwrap_err();
+    assert_eq!(params(&e)["id"].as_str(), Some(a.to_string().as_str()));
+}
+
+/// `_freezable` in a named filter used by another, under `not`, and through two levels of parts;
+/// a named filter with further terms is a free query and cannot ask.
+#[tokio::test]
+async fn freezable_in_nested_negated_and_deep_filters() {
+    let env = env().await;
+    let ids = |v: Value| {
+        let list = v.as_array().cloned().unwrap_or_else(|| v["objects"].as_array().cloned().unwrap_or_default());
+        list.iter().filter_map(|o| o["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())).collect::<Vec<_>>()
+    };
+    let q = |t: &'static str, w: &'static str| {
+        let c = &env.admin;
+        async move { ids(c.get_q_value(&format!("/types/{t}/objects"), &[("where", w)]).await.unwrap()) }
+    };
+    let m = env.mail(None, "nested").await;
+    assert!(q("p:Mail", "@p:readyNamed").await.contains(&m), "through a named filter");
+    assert!(!q("p:Mail", "@p:busy").await.contains(&m));
+    env.admin
+        .order(&one(|o| {
+            o.attach(m, "p:Job", json!({}));
+        }))
+        .await
+        .unwrap();
+    assert!(!q("p:Mail", "@p:readyNamed").await.contains(&m), "a job hangs");
+    assert!(q("p:Mail", "@p:busy").await.contains(&m), "under not");
+    // a chain L0 <- L1 <- L2: a job at L2 holds L0 open
+    let l0 = env.make("p:L0", None, "l0").await;
+    let l1 = env.make("p:L1", None, "l1").await;
+    let l2 = env.make("p:L2", None, "l2").await;
+    env.link("p:L1.up", l1, l0).await;
+    env.link("p:L2.up", l2, l1).await;
+    assert!(q("p:L0", "@p:chainReady").await.contains(&l0));
+    env.admin
+        .order(&one(|o| {
+            o.attach(l2, "p:L2Job", json!({}));
+        }))
+        .await
+        .unwrap();
+    assert!(!q("p:L0", "@p:chainReady").await.contains(&l0), "two levels down");
+    let e = env.freeze(&env.admin, l0).await.unwrap_err();
+    assert_eq!((params(&e)["id"].as_str(), params(&e)["whole"].as_str()), (Some(l2.to_string().as_str()), Some(l0.to_string().as_str())));
+    // more than the named filter alone: a free query
+    let e = env.admin.get_q_value("/types/p:Mail/objects", &[("where", "@p:readyToFreeze and title = 'x'")]).await.unwrap_err();
+    assert_eq!(err_id(e), "path.freezable_in_query");
+}
+
+/// A frozen object still moves: `place`, `remove` and `move` stay free.
+#[tokio::test]
+async fn frozen_objects_are_placed_removed_and_moved() {
+    let env = env().await;
+    let (ra, rb, rc) = (env.room("Fa").await, env.room("Fb").await, env.room("Fc").await);
+    let m = env.mail(Some(ra), "m").await;
+    env.freeze(&env.admin, m).await.unwrap();
+    let rooms = || async { env.admin.get_object(m, None).await.unwrap().rooms };
+    env.admin
+        .order(&one(|o| {
+            o.place(m, rb);
+        }))
+        .await
+        .expect("place");
+    let mut got = rooms().await;
+    got.sort();
+    let mut want = vec![ra, rb];
+    want.sort();
+    assert_eq!(got, want);
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "remove", "id": m, "room": ra}));
+    env.admin.order(&o).await.expect("remove");
+    assert_eq!(rooms().await, vec![rb]);
+    env.admin
+        .order(&one(|o| {
+            o.move_to(m, rc);
+        }))
+        .await
+        .expect("move");
+    assert_eq!(rooms().await, vec![rc]);
+    assert!(env.admin.get_object(m, None).await.unwrap().frozen, "still frozen");
 }
 
 /// Placements through a whole in the form of an earlier version (origin `whole`) take reference

@@ -777,8 +777,17 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(errs(`@ns("x") @autoFreeze @requires(Doc) export class Stamp {}\n`), ["autofreeze.attachable"]);
   assert.deepEqual(errs(`@ns("x") @autoFreeze @noFreeze export class Both {}\n`), ["freeze.conflict"]);
   assert.deepEqual(errs(`@ns("x") @noFreeze export class A {}\n@ns("x") @autoFreeze export class B extends A {}\n`), ["freeze.conflict"], "one line of inheritance");
-  assert.deepEqual(errs(`@ns("x") @noFreeze @requires(Doc) export class Note {}\n`), ["nofreeze.attachable"]);
-  assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), ["nofreeze.part"]);
+  // work still to do: a facet or a part may carry @noFreeze (it keeps the object open while it hangs)
+  assert.deepEqual(errs(`@ns("x") @noFreeze @requires(Doc) export class Note {}\n`), []);
+  assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), []);
+  const warns = (src) => {
+    const issues = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze, noFreeze, requires, imprintsOn } from "../../lib";\n@ns("x") export class Doc {}\n${src}` }), { issues });
+    return issues.filter((i) => i.error_id === "nofreeze.on_autofreeze").map((i) => i.params);
+  };
+  assert.deepEqual(warns(`@ns("x") @autoFreeze export class Receipt {}\n@ns("x") @noFreeze @requires(Receipt) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Receipt" }]);
+  assert.deepEqual(warns(`@ns("x") @autoFreeze export class Scan extends Doc {}\n@ns("x") @noFreeze @imprintsOn(Doc) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Scan" }], "through a subtype of the host");
+  assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
 });
 
 test("@movesWithHost only on a facet, and into the catalog", () => {

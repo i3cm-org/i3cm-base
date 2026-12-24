@@ -1483,14 +1483,34 @@ impl Store {
         .collect())
     }
 
+    /// Is the drone paused (`paused` in its `base:DroneConfig`)? Then it fetches no new work.
+    pub(crate) async fn drone_paused<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+        let Some(def) = self.model.type_def("base:DroneConfig") else { return Ok(false) };
+        if !def.attributes.iter().any(|a| a.name == "paused") {
+            return Ok(false);
+        }
+        let t = type_table(def);
+        Ok(c.query_opt(
+            &format!(
+                "SELECT 1 FROM {t} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.\"paused\""
+            ),
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
+    }
+
     /// The configuration of a drone (`base:DroneConfig` on its account), if attached.
     async fn drone_config<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
         let Some(def) = self.model.type_def("base:DroneConfig") else { return Ok(None) };
         let t = type_table(def);
+        // `paused` came later: a catalog without it reads as not paused
+        let paused = if def.attributes.iter().any(|a| a.name == "paused") { "COALESCE(x.\"paused\", false)" } else { "false" };
         let row = c
             .query_opt(
                 &format!(
-                    "SELECT to_jsonb(x.\"filters\"), x.\"worker\", x.\"concurrency\", x.\"pollSeconds\" FROM {t} x \
+                    "SELECT to_jsonb(x.\"filters\"), x.\"worker\", x.\"concurrency\", x.\"pollSeconds\", {paused} FROM {t} x \
                      WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
                 ),
                 &[&tenant, &id],
@@ -1517,6 +1537,7 @@ impl Store {
             "worker": r.get::<_, Option<String>>(1),
             "concurrency": r.get::<_, Option<i64>>(2),
             "pollSeconds": r.get::<_, Option<i64>>(3),
+            "paused": r.get::<_, bool>(4),
             "settings": settings.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         })))
     }
