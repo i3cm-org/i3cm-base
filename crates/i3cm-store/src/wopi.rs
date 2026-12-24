@@ -105,21 +105,35 @@ impl Store {
         Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
     }
 
+    /// Whether an office session on the object may edit: it is not frozen and the caller may
+    /// write its content. False also for an object the caller cannot see (the pass is refused
+    /// later, as for a view).
+    pub async fn wopi_editable(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let c = self.client().await?;
+        self.wopi_editable_in(&**c, ctx, id).await
+    }
+
+    async fn wopi_editable_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        if crate::read::frozen_version(c, ctx.tenant, id).await?.is_some() {
+            return Ok(false);
+        }
+        let Ok((t, path, _)) = self.type_with(c, ctx, id, has_content(self)).await else { return Ok(false) };
+        self.may_obj(c, ctx, Art::Write, &t, &path, id).await
+    }
+
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
-    /// the right to write it. A frozen object only gets a `view` pass, also when `edit` was asked
-    /// for. Answers the token, its end (milliseconds since 1970, WOPI's `access_token_ttl`) and
-    /// the mode of the pass.
+    /// the right to write it. A frozen object, or a caller who may read the content but not
+    /// write it, only gets a `view` pass, also when `edit` was asked for. Answers the token, its
+    /// end (milliseconds since 1970, WOPI's `access_token_ttl`) and the mode of the pass.
     pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
-        let mode: &'static str =
-            if mode == "edit" && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none() { "edit" } else { "view" };
+        let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
-        let art = if mode == "edit" { Art::Write } else { Art::Read };
-        if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
+        if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let mut raw = [0u8; 32];

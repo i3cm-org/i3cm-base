@@ -3947,6 +3947,48 @@ async fn wopi_frozen_document_opens_read_only() {
     assert_eq!(session(&env.admin, other, "edit").await.1["mode"], "edit");
 }
 
+/// A reader who may not write gets a view pass when asking for `edit` (not 404), a writer an
+/// edit pass; `_may` of the object tells each of them what they may do now, and a frozen object
+/// answers false for everyone.
+#[tokio::test]
+async fn wopi_reader_gets_view_pass_and_may_tells() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let (rid, reader) = env.person("wopi-reader", &[]).await;
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
+    let (wid, writer) = env.person("wopi-writer", &[]).await;
+    env.admin.assign("t:scan-editor", wid).await.unwrap();
+    // reader: edit asked, view given; the office may not write
+    let (code, v) = session(&reader, doc, "edit").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["mode"], "view", "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+    let info: Value = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await.json().await.unwrap();
+    assert_eq!(info["UserCanWrite"], false, "{info}");
+    assert_eq!(office.put(doc, &t, "", b"v2", &[]).await.status().as_u16(), 401);
+    // writer: edit
+    assert_eq!(session(&writer, doc, "edit").await.1["mode"], "edit");
+    // nobody without read: still 404
+    let (_, stranger) = env.person("wopi-nobody", &[]).await;
+    assert_eq!(session(&stranger, doc, "edit").await.0, 404);
+    // _may on an open object
+    let may = |w, d, f| i3cm_client::May { write: w, delete: d, freeze: f };
+    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false)));
+    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false)));
+    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true)));
+    // not on an earlier version
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    assert_eq!(env.admin.get_object(doc, Some(ver)).await.unwrap().may, None);
+    // frozen: false for everyone; the writer gets a view pass too
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    for c in [&reader, &writer, &env.admin] {
+        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false)));
+    }
+    assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
+}
+
 /// An edit pass issued before the object was frozen can no longer lock or save, and freezing waits
 /// while an office lock runs.
 #[tokio::test]

@@ -1265,7 +1265,14 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
     let r = auth(&s, &h).await?;
     let v = s.get_object_at(&r.ctx, id, at.at, at.via()?, &r.lang).await?;
     let etag = format!("\"{}\"", v.version);
-    Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
+    let mut o = serde_json::to_value(v).unwrap_or_default();
+    // what the caller may do with the object now (only on a read of the current state)
+    if at.at.is_none()
+        && let Some(m) = o.as_object_mut()
+    {
+        m.insert("_may".into(), json!(s.may_now(&r.ctx, id).await?));
+    }
+    Ok(([(header::ETAG, etag)], Json(o)).into_response())
 }
 
 #[derive(serde::Deserialize)]

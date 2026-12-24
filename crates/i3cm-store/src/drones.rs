@@ -681,6 +681,19 @@ impl Store {
         Ok(true)
     }
 
+    /// What the caller may do with object `id` now (`_may` of `GET /v1/objects/{id}`): `write`,
+    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object. Effective, not
+    /// only the right: a frozen object answers false for all three (its data stay, and deleting
+    /// it is refused). Locks of others do not count (they are shown on their own).
+    pub async fn may_now(&self, ctx: &Ctx, id: Uuid) -> Result<May> {
+        let c = self.client().await?;
+        if crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some() {
+            return Ok(May::default());
+        }
+        let on = |art| self.may_on(&**c, ctx, id, art, None);
+        Ok(May { write: on(Art::Write).await?, delete: on(Art::Delete).await?, freeze: on(Art::Freeze).await? })
+    }
+
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
@@ -1930,4 +1943,12 @@ mod secret_tests {
             assert!(!secret_key(k), "{k}");
         }
     }
+}
+
+/// What a caller may do with an object now (see [`Store::may_now`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct May {
+    pub write: bool,
+    pub delete: bool,
+    pub freeze: bool,
 }

@@ -275,6 +275,19 @@ pub struct ObjectView {
     /// whole (0.12.2; only a reader with the right `hide` sees a hidden object).
     #[serde(default)]
     pub hidden: Option<Value>,
+    /// What the reader may do with the object now (`GET /v1/objects/{id}` without `at`; 0.13):
+    /// none from older kernels and in lists, where it is unknown.
+    #[serde(rename = "_may", default)]
+    pub may: Option<May>,
+}
+
+/// `_may` of an object: whether the reader may write, delete and freeze it now (false on a
+/// frozen object for all three).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct May {
+    pub write: bool,
+    pub delete: bool,
+    pub freeze: bool,
 }
 
 impl ObjectView {

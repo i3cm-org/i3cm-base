@@ -14,13 +14,18 @@ function officeInfo(api: Api): Promise<OfficeInfo> {
   return infoPromise;
 }
 
-/** Whether an object is frozen (its content never changes again): the office then only views it. */
-async function frozen(api: Api, id: string): Promise<boolean> {
+/** Whether the caller may edit an object in the office: it is not frozen (its content never
+ * changes again) and `_may.write` of the object says the caller may write it. A kernel without
+ * `_may` (before 0.13) leaves it unknown: then only a frozen object is view-only, and the kernel
+ * decides when the pass is asked for (it answers the mode of the pass). */
+async function editable(api: Api, id: string): Promise<boolean> {
   try {
     const r = await api(`/v1/objects/${encodeURIComponent(id)}`);
-    return !!((await r.json()) as { frozen?: boolean }).frozen;
+    const o = (await r.json()) as { frozen?: boolean; _may?: { write?: boolean } };
+    if (o.frozen) return false;
+    return o._may ? o._may.write === true : true;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -77,9 +82,10 @@ export class OfficeFrame extends I3cmElement {
 }
 customElements.define("office-frame", OfficeFrame);
 
-// "Open in office" / "View in office" next to files the office opens. A frozen object offers
-// only "View in office" (the kernel gives it a view pass in any case); an open one offers "Open
-// in office" where the office edits the format, else "View in office".
+// "Open in office" / "View in office" next to files the office opens. A frozen object, or one
+// the caller may only read, offers only "View in office" (the kernel gives it a view pass in any
+// case); one the caller may write offers "Open in office" where the office edits the format,
+// else "View in office".
 for (const mode of ["edit", "view"] as const) {
   registerFileAction({
     module: "office",
@@ -89,8 +95,8 @@ for (const mode of ["edit", "view"] as const) {
       const info = await officeInfo(api);
       const known = info.configured ? info.extensions?.[extOf(name)] : undefined;
       if (!known) return false;
-      const editable = known.includes("edit") && !(await frozen(api, id));
-      return mode === "edit" ? editable : !editable && (known.some((a) => a === "view" || a === "embedview") || known.includes("edit"));
+      const edits = known.includes("edit") && (await editable(api, id));
+      return mode === "edit" ? edits : !edits && (known.some((a) => a === "view" || a === "embedview") || known.includes("edit"));
     },
     run: ({ id, api, show }) => {
       const f = el("office-frame", { object: id, mode }) as OfficeFrame;

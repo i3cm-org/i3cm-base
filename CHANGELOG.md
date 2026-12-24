@@ -6,6 +6,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Readers get into the online office.** A person who may read a document but not write it got
+  "Open in office" and then 404 `rights.denied`, and no "View in office". `POST
+  /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a view pass and
+  answers `"mode": "view"`, as for a frozen object; a caller who may not read it still gets 404.
+  The bundled module `office` offers "Open in office" only to a caller who may write the object,
+  otherwise "View in office".
+- **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may: {"write",
+  "delete", "freeze"}`: what the caller may do with the object now, effective (all `false` on a
+  frozen object; locks of others do not count). It is not in `?at=` reads, batch reads, lists or
+  summaries. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
+  client has it as `ObjectView::may`.
+
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every
