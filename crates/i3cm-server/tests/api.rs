@@ -5576,7 +5576,7 @@ async fn first_n_per_group() {
     let mut o = Order::new();
     o.create("p1", None, json!({"base:Person": {"firstName": "A", "lastName": "One"}}));
     o.create("p2", None, json!({"base:Person": {"firstName": "B", "lastName": "Two"}}));
-    let rows: [(&str, i64, &str, Option<&str>, Option<Uuid>); 6] = [
+    let rows = [
         ("a", 1, "submitted", Some("p1"), Some(tsub)),
         ("b", 5, "submitted", Some("p1"), Some(tsub)),
         ("c", 3, "submitted", Some("p1"), None),
