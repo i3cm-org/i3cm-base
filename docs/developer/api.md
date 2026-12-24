@@ -330,7 +330,10 @@ or deleting it releases its locks at once.
 **Configuration.** Attach `base:DroneConfig` to the drone account (`{"op": "attach", "id":
 "<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
 "ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
-works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
+works on (`ns:name`, see `GET /v1/filters`); `paused: true` (default false) stops the drone from
+fetching new work: a lock by filter answers as one that found nothing (`{"lock": null, "objects":
+[], "expires": null}`), the locks it holds stay until it releases them or they expire, and locks
+on named ids still work; `paused: false` lets it fetch again. free settings go into the text `base:settings`, a JSON
 object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
 "{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
 go there. The check is a heuristic against mistakes, not a protection: a key that names one is
@@ -822,6 +825,12 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
+* `_freezable = true` / `_freezable = false` (also `!=`): no type of the object or of a part of it,
+  at any depth, is marked `@noFreeze` (a facet for work still to do, or a structural type), or one
+  is; whether the object is frozen already, blocks and rights do not count, so a filter for work
+  done reads `_freezable = true and _frozen = false`. Only in named filters of the catalog (it
+  counts types the caller may not read): a free query gets 400 `path.freezable_in_query`, a query
+  with the named filter alone (`where=@ns:name`) works; a named filter with it has no events;
 * `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
   only in queries of a caller who holds `hide` somewhere (others get 400
   `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
@@ -1270,6 +1279,15 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
   memberships, accounts) is refused with 409 `object.no_freeze`, also once a redaction has frozen
   it ([Redaction](#redaction)).
+* **Freeze when the work is done.** A facet marked `@noFreeze` is work still to do (a job a drone
+  works off, an error): while it hangs at the object or at one of its parts, of whatever module,
+  the freeze is refused with 409 `object.no_freeze`. `params` name the type (`type`, the one the
+  object carries), the object or part that carries it (`id`) and, for a part, the object frozen
+  (`whole`); the description says the same. Detach the facet when the work is done, then freeze.
+  `_freezable` in a named filter finds the objects that no such type holds open (see
+  [Filters](#filters)); a schedule or a drone freezes what it finds. Nothing is attached to a
+  frozen object, so such work cannot come later: a later result is an object of its own that
+  links to the frozen one.
 * An object created with a type marked `@autoFreeze` is frozen at the end of the order that
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.
@@ -1280,7 +1298,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
   an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
-  frozen object gets no version), `place`, `remove` and locks.
+  frozen object gets no version), `place`, `remove`, `move` and locks: a frozen object can be
+  filed elsewhere, its data stay.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
   id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
 * Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and

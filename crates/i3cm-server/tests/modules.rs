@@ -1879,6 +1879,52 @@ fn drone_accounts_hold_locks_but_never_grant() {
     });
 }
 
+/// A paused drone (`paused` in `base:DroneConfig`) fetches no new work: a lock by filter answers
+/// empty, the locks it holds stay; unpaused it fetches again.
+#[test]
+fn paused_drone_fetches_no_new_work() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        for i in 0..2 {
+            let (code, v) = e
+                .post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Note": {"title": format!("p{i}"), "status": "open"}}}]}))
+                .await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, d) = e.post("/v1/drones", json!({"name": "pause-1", "profiles": ["example:writer"]})).await;
+        assert_eq!(code, 200, "{d}");
+        let (did, dtoken) = (d["id"].as_str().unwrap().to_string(), d["token"]["token"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"filters": ["example:open"], "worker": "mdplain"}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!(me["config"]["paused"], json!(false), "not paused by default: {me}");
+        let fetch = |limit: u64| {
+            e.http.post(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).json(&json!({"filter": "@example:open", "limit": limit, "ttl": 60})).send()
+        };
+        let first: Value = fetch(1).await.unwrap().json().await.unwrap();
+        assert_eq!(first["objects"].as_array().map(|a| a.len()), Some(1), "{first}");
+        let pause = |on: bool| e.post("/v1/orders", json!({"ops": [{"op": "update", "id": did, "types": {"base:DroneConfig": {"paused": on}}}]}));
+        let (code, v) = pause(true).await;
+        assert_eq!(code, 200, "{v}");
+        let r = fetch(5).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let none: Value = r.json().await.unwrap();
+        assert_eq!(none, json!({"lock": null, "mode": "write", "objects": [], "expires": null}), "paused: no new work");
+        let held: Value =
+            e.http.get(format!("{}/v1/locks", e.base)).bearer_auth(&dtoken).send().await.unwrap().json().await.unwrap();
+        assert_eq!(held["locks"][0]["lock"], first["lock"], "the lock it holds stays: {held}");
+        let (_, me) = e.get(&format!("/v1/drones/{did}")).await;
+        assert_eq!((me["config"]["paused"].as_bool(), me["openLocks"].as_i64()), (Some(true), Some(1)), "{me}");
+        let (code, v) = pause(false).await;
+        assert_eq!(code, 200, "{v}");
+        let again: Value = fetch(5).await.unwrap().json().await.unwrap();
+        assert!(again["lock"].is_string() && !again["objects"].as_array().unwrap().is_empty(), "fetches again: {again}");
+    });
+}
+
 /// Control panel: configuration with named filters and no credentials, queue counted per filter
 /// as the drone sees it, state, switching off ends event streams, rotating the token revokes the
 /// old one at once, worker view; nothing of it for others than tenant administrators.
