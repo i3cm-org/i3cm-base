@@ -129,6 +129,10 @@ pub struct Subject {
     /// The person's own room (outside the tree, like a park room), where the kernel assigned
     /// `base:self`; nil when there is none. Unlike park rooms, a block at the root does not reach it.
     pub personal: Uuid,
+    /// The rights as loaded for the request, before [`Subject::for_module`] narrowed the person's
+    /// own profile to one module (`None`: not narrowed). Every module frame narrows from these, so
+    /// a module called from another one still sees its own settings.
+    pub unnarrowed: Option<std::sync::Arc<HashMap<Uuid, Vec<EffRight>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,9 +203,17 @@ impl Subject {
     }
 
     /// The subject as module code of `module` acts with it: the person's own profile covers
-    /// only that module's settings, never those of other modules.
+    /// only that module's settings, never those of other modules. A subject already narrowed to
+    /// another module (module code calling a module, or a hook running inside module code) is
+    /// narrowed again from the rights the request loaded, not from the other module's.
     pub fn for_module(&self, module: &str) -> Subject {
         let mut s = self.clone();
+        let loaded = match &self.unnarrowed {
+            Some(r) => r.clone(),
+            None => std::sync::Arc::new(self.rights.clone()),
+        };
+        s.rights = (*loaded).clone();
+        s.unnarrowed = Some(loaded);
         for rights in s.rights.values_mut() {
             for r in rights.iter_mut().filter(|r| r.profile == crate::catalog::SELF_PROFILE) {
                 r.types.retain(|t| crate::catalog::Model::module_of(t) == module);
@@ -390,6 +402,30 @@ mod tests {
         // a park room (any other room outside the tree) is covered by the block
         s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::Read], &["x:S"], f.other), r(Sign::Block, &[Art::Read], &["*"], f.root)]);
         assert!(!s.may(Art::Read, "x:S", &one(&[f.other])));
+    }
+
+    /// A frame of module `b` inside a frame of module `a` narrows the person's own profile from
+    /// the request's rights, not from what `a` was left with.
+    #[test]
+    fn nested_module_frames_narrow_from_the_request() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, personal: f.sub, ..Default::default() };
+        let mut own = r(Sign::Plus, &[Art::Read, Art::Write], &["a:Settings", "b:Settings"], f.sub);
+        own.profile = crate::catalog::SELF_PROFILE.into();
+        s.rights.insert(f.me, vec![own, r(Sign::Plus, &[Art::Read], &["x:T"], f.root)]);
+        let in_own = one(&[f.sub]);
+        let a = s.for_module("a");
+        assert!(a.may(Art::Read, "a:Settings", &in_own));
+        assert!(!a.may(Art::Read, "b:Settings", &in_own), "a sees only its own settings");
+        let b = a.for_module("b");
+        assert!(b.may(Art::Read, "b:Settings", &in_own), "b, called from a, sees its own settings");
+        assert!(!b.may(Art::Read, "a:Settings", &in_own), "and not those of a");
+        assert!(b.may(Art::Read, "x:T", &one(&[f.root])), "other rights stay");
+        let back = b.for_module("a");
+        assert!(back.may(Art::Read, "a:Settings", &in_own) && !back.may(Art::Read, "b:Settings", &in_own));
+        let none = s.for_module("c");
+        assert!(!none.rights[&f.me].iter().any(|r| r.profile == crate::catalog::SELF_PROFILE), "no settings type of c: no own right");
+        assert!(none.for_module("a").may(Art::Read, "a:Settings", &in_own));
     }
 
     #[test]
