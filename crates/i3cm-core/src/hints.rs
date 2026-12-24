@@ -695,6 +695,7 @@ pub const HINTS: &[(&str, &str)] = &[
         "object.no_freeze",
         "the object or a part (params `id`, `whole`) carries `type`, marked @noFreeze: a facet so marked is work still to do, so finish it and detach the type first; objects of other such types (rooms, accounts, settings) are never frozen, freeze the objects that hold their data instead",
     ),
+    ("object.office_session", "wait until the office session ends, then take its autosave over or drop it, and freeze again"),
     (
         "placement.owned",
         "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule",

@@ -98,15 +98,25 @@ fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
 }
 
 impl Store {
+    /// Whether the object is frozen: its content never changes again, so an office session on it
+    /// is only ever a view (an edit pass would let the user type text that can never be saved).
+    pub async fn wopi_frozen(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let c = self.client().await?;
+        Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
+    }
+
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
-    /// the right to write it. Answers the token and its end (milliseconds since 1970, WOPI's
-    /// `access_token_ttl`).
-    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64)> {
+    /// the right to write it. A frozen object only gets a `view` pass, also when `edit` was asked
+    /// for. Answers the token, its end (milliseconds since 1970, WOPI's `access_token_ttl`) and
+    /// the mode of the pass.
+    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
+        let mode: &'static str =
+            if mode == "edit" && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none() { "edit" } else { "view" };
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
         let art = if mode == "edit" { Art::Write } else { Art::Read };
         if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
@@ -125,7 +135,7 @@ impl Store {
             .map_err(db)?;
         // passes long expired are of no use to anybody
         let _ = c.execute("DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'", &[]).await;
-        Ok((token, row.get(0)))
+        Ok((token, row.get(0), mode))
     }
 
     /// Resolve a session pass for object `id`: unknown, or for another object → unauthenticated
@@ -171,7 +181,9 @@ impl Store {
         if !self.may_content(&**c, ctx, id, Art::Read).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
-        let may_write = pass.mode == "edit" && self.may_content(&**c, ctx, id, Art::Write).await?;
+        let may_write = pass.mode == "edit"
+            && self.may_content(&**c, ctx, id, Art::Write).await?
+            && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none();
         let o = c
             .query_one("SELECT created_by, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
             .await
@@ -206,11 +218,21 @@ impl Store {
             .map(|r| (r.get(0), r.get(1))))
     }
 
-    /// Calls that change locks or content: an edit pass and the right to write now.
+    /// Calls that change locks or content: an edit pass, an object that is not frozen and the
+    /// right to write now. An edit pass issued before the object was frozen is refused like a
+    /// view pass, so the office never buffers text that can never be stored.
     async fn wopi_may_write<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, pass: &Pass) -> Result<()> {
         if pass.mode != "edit" {
             return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.view_only", "the WOPI session was opened for viewing")
                 .hint("open the document for editing (mode `edit`)"));
+        }
+        if crate::read::frozen_version(c, ctx.tenant, pass.object).await?.is_some() {
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
         }
         if !self.may_content(c, ctx, pass.object, Art::Write).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
@@ -264,6 +286,15 @@ impl Store {
         let id = pass.object;
         // the object rows serialize all lock calls (lock order: objects, then leases)
         let all = self.wopi_lock_rows(&tx, ctx.tenant, id).await?;
+        // frozen since the check above (freezing takes the same rows): no lock on it
+        if crate::read::frozen_version(&*tx, ctx.tenant, id).await?.is_some() {
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
+        }
         // a lock of the API on the object or a part (scope `all`) refuses WOPI; a delete lock
         // keeps only others from deleting
         if tx
@@ -582,6 +613,16 @@ impl Store {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         tx.query_one("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&ctx.tenant, &id]).await.map_err(db)?;
+        // frozen meanwhile: no buffer that could never become a version
+        if crate::read::frozen_version(&*tx, ctx.tenant, id).await?.is_some() {
+            cleanup(&staged);
+            return Err(BaseError::new(
+                i3cm_core::ErrorKind::Unauthenticated,
+                "wopi.view_only",
+                "the object is frozen; the office may only view it",
+            )
+            .hint("open the document again; a frozen document opens for viewing"));
+        }
         let ok = tx
             .query_opt(
                 "SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3 AND scope='content' AND wopi_lock_id=$4 AND expires_at > now()",
