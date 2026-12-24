@@ -213,7 +213,8 @@ A module may bring its own web components and further code for the browser:
   text, the note stays English. With `images: "text"`, every image is shown as its alternative
   text, so no image is requested when the fragment is added to the page; an image without
   alternative text leaves nothing, and any other value of `images` is an error. Without it, images
-  on the page's own origin outside the API are shown. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+  on the page's own origin outside the API are shown. Example:
+  `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
   [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
   code; links show their label, images their alternative text, tables their source, `[[target]]`

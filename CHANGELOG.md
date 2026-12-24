@@ -28,12 +28,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
   another module's settings to an ordinary object there, and the hooks of the object's own modules
-  (before, after, delete, content, links, transaction) no longer ran on it. Hooks now leave out only
-  the settings facet of another module, never an object's other types; a `leave` decides on the
-  types the object had before the order, and its `old` state leaves out other modules' settings.
-  Placement rules do not carry settings out of the personal room either, and a catalog where a
-  type brings settings or settings imprint on another type is refused (`type.settings_implied`,
-  also in typecat).
+  (before, after, commit, delete, content, links, transaction) no longer ran on it. Hooks now leave
+  out only the settings facet of another module, never an object's other types; a `leave` decides
+  on the types the object had before the order, and its `old` state leaves out other modules'
+  settings. Placement rules do not carry settings out of the personal room either, and a catalog
+  where a type brings settings or settings imprint on another type is refused
+  (`type.settings_implied`, also in typecat).
 - **Explicit transactions for module code (WIT `i3cm:module@0.13.0`).** `begin-transaction`,
   `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the routes of
   `/v1/transactions`, for the module and the handle's account (the person, or the carrier after
@@ -85,6 +85,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   role list and clear the failures of its processing type (types.md).
 - The example module has a processing type `example:Review` and a profile `example:failures` that
   names the generated failure type `example:ReviewFailure` at the room `root`.
+- **`renderMarkdown(md, { images: "text" })`** in the UI library shows every image as its
+  alternative text, so no image is requested when the fragment is added to the page; any other
+  value of `images` is an error (ui.md).
+- **Correction to the notes of 0.12.10:** the command-line client tries a call answered with
+  `order.retry`, `tenant.busy` or `server.busy` (409) up to five times in all, the first included,
+  waiting 25 ms to 400 ms between tries. `tenant.syncing` comes as 503 with `Retry-After`; the
+  client waits for it, for at most a minute per call, as before.
 
 ### Upgrade notes
 
@@ -109,6 +116,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`"counted": false`); to report another attempt, take the lock anew.
 - Transactions module code opens on a person's handle count against that person's open
   transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
+- Modules that created or attached settings outside a person's own room now get 409
+  `settings.not_personal`; create them through `PUT /v1/settings/{module}` or in the personal room.
+- `unlink` by `end` with write but no read on the named object now answers `object.not_found`.
+- The FUSE mount of the command-line client does not start on a kernel without atomic `O_TRUNC`.
+- `close` on a file in the FUSE mount no longer reports a refused send; scripts that need to know
+  call `fsync` on the writing descriptor or read `/.i3cm-errors`.
 
 ## 0.12.10 (2026-12-24)
 

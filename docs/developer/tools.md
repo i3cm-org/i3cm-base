@@ -61,11 +61,13 @@ closed, or earlier on `fsync`: the content or text behind it, or, for an object'
 `<name>.md`, the changed values in its front matter. Closing one of several descriptors (a
 duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing. Opening with
 `O_TRUNC` empties only the buffer (the mount needs the kernel's atomic `O_TRUNC` and does not
-start without it); `truncate` by path with no write handle open is sent at once. Each send is one order on the server, so rights and checks apply as
-always. A file copied into a folder whose view declares `dropType` creates an object at its
-first send; later sends (after an `fsync`, or after opening the name again) write that object's
-content. A send the server refuses with a conflict it asks to repeat (`order.retry`) is repeated
-up to five times before it counts as refused.
+start without it); `truncate` by path with no write handle open is sent at once. Each send is
+one order on the server, so rights and checks apply as always. A file copied into a folder whose
+view declares `dropType` creates an object at its first send; later sends (after an `fsync`, or
+after opening the name again) write that object's content. A call the server refuses with a
+conflict it asks to repeat (409 `order.retry`, `tenant.busy` or `server.busy`) is tried up to five
+times in all, 25 ms to 400 ms apart, before it counts as refused. A tenant that answers 503 with
+`Retry-After` (`tenant.syncing` after a deploy) is waited for, for at most a minute per call.
 
 **`close` reports no error.** The kernel hands the last close to the mount after `close` has
 returned, so the bytes reach the server a moment later (through the mount they read back at
