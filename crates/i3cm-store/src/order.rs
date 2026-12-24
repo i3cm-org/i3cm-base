@@ -553,6 +553,101 @@ fn not_found(id: Uuid) -> BaseError {
     BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())
 }
 
+/// The existing objects an operation names must be readable for the caller before anything
+/// about them is checked or told, and before the `before` hooks of module code see the
+/// operation: to a caller who cannot read one (a hidden one included, unless the caller may
+/// hide it) it does not exist, `object.not_found` as for an unknown id; a link named by its id
+/// shows only to a caller who reads one of its ends (`reference.not_found` otherwise). The
+/// rights of the operation and its state errors (`type.already_attached`, `object.frozen`, ...)
+/// come after. Objects created in this order are the caller's; the kernel reads everything.
+/// Groups, memberships and assignments are handled with `grant`: who may grant one of them where
+/// it lies sees it. Ends that need no read right stay as they were: the account an assignment is
+/// for, the parent of a room (moving a room checks read on it with its rights), and the caller's
+/// own account or groups.
+pub(crate) async fn check_visible(
+    store: &Store,
+    c: &Client,
+    ctx: &Ctx,
+    local: &HashMap<String, Uuid>,
+    new_objects: &BTreeSet<Uuid>,
+    op: &Op,
+) -> Result<()> {
+    if ctx.subject.kernel() {
+        return Ok(());
+    }
+    // a name that is neither a local reference nor a UUID fails in the operation itself
+    let resolve = |s: &str| local.get(s).copied().or_else(|| Uuid::parse_str(s).ok());
+    let mut must: Vec<Uuid> = vec![];
+    match op {
+        Op::Update { id, .. }
+        | Op::Attach { id, .. }
+        | Op::Detach { id, .. }
+        | Op::Delete { id }
+        | Op::Freeze { id }
+        | Op::Hold { id }
+        | Op::Move { id, .. }
+        | Op::Place { id, .. }
+        | Op::Remove { id, .. }
+        | Op::Content { id, .. }
+        | Op::SetContent { id, .. }
+        | Op::Text { id, .. }
+        | Op::SetText { id, .. }
+        | Op::Unlink { id, end: Some(_), .. } => must.extend(resolve(id)),
+        Op::Link { reference, from, to, .. } => {
+            must.extend(resolve(from));
+            let name = store.model.ref_def(reference).map(|d| d.name.as_str());
+            let free = name == Some(ASSIGNMENT_HOLDER) || name == Some(ROOM_PARENT);
+            if let Some(b) = resolve(to)
+                && !free
+                && !ctx.subject.carriers.contains(&b)
+            {
+                must.push(b);
+            }
+        }
+        Op::Unlink { reference: Some(r), id, end: None, .. } => {
+            let (Some(def), Ok(lid)) = (store.model.ref_def(r), Uuid::parse_str(id)) else { return Ok(()) };
+            let row = c
+                .query_opt(
+                    &format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL", ref_table(def)),
+                    &[&ctx.tenant, &lid],
+                )
+                .await
+                .map_err(db)?;
+            if let Some(row) = row {
+                let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+                let mut seen = false;
+                for x in [a, b] {
+                    if new_objects.contains(&x) || ctx.subject.carriers.contains(&x) || seen_by(store, c, ctx, x).await? {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", lid.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    for id in must {
+        if !new_objects.contains(&id) && !seen_by(store, c, ctx, id).await? {
+            return Err(not_found(id));
+        }
+    }
+    Ok(())
+}
+
+/// Does object `id` exist for the caller: readable, or a group, membership or assignment the
+/// caller may grant where it lies?
+async fn seen_by(store: &Store, c: &Client, ctx: &Ctx, id: Uuid) -> Result<bool> {
+    if store.readable_on(c, ctx, id).await? {
+        return Ok(true);
+    }
+    let Some(places) = Store::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+    let types = types_of(c, ctx.tenant, id, None).await?;
+    Ok(GRANT_TYPES.iter().any(|g| store.model.set_is_a(types.keys(), g) && ctx.subject.may(Art::Grant, g, &places)))
+}
+
 /// An error without the ids it must not name (rooms and wholes taken from a model object):
 /// parameters that mention one of them are left out.
 fn hide_ids<T>(r: Result<T>, hidden: &[Uuid]) -> Result<T> {
@@ -2687,6 +2782,7 @@ impl Exec<'_> {
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
         let tenant = self.tenant();
         self.check_delegated(op).await?;
+        check_visible(self.store, self.tx, self.ctx, &self.local, &self.new_objects, op).await?;
         match op {
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();

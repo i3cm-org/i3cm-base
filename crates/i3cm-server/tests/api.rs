@@ -3216,11 +3216,11 @@ async fn presented_locks_belong_to_their_holder() {
     // someone else's lock id does not open the object
     let mut c = wctx.clone();
     assert_eq!(env.store.execute(&mut c, &upd(vec![g.lock.clone().unwrap()], None)).await.unwrap_err().error_id, "lock.held");
-    // a caller without read learns neither lock nor version
+    // a caller without read learns neither lock nor version: the object does not exist for it
     let mut c = nctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "rights.denied");
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "object.not_found");
     let mut c = nctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "rights.denied");
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "object.not_found");
     assert_eq!(env.store.lock_objects(&nctx, &req(json!({"objects": [x]}))).await.unwrap_err().error_id, "rights.denied");
     env.store.release_lock(&ctx, &g.lock.clone().unwrap(), false).await.unwrap();
     // an own read lock does not allow writing
@@ -6390,11 +6390,12 @@ async fn park_rooms_are_the_modules_own() {
     o.create("m", None, json!({"base:GroupMembership": {}}));
     o.link("base:GroupMembership.group", "m", pg);
     o.link("base:GroupMembership.member", "m", wid);
-    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "rights.denied");
-    // and the group itself is not written by anyone else
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "object.not_found");
+    // and the group itself is not written by anyone else: to who cannot read it there it does
+    // not exist
     assert_eq!(
         code(env.admin.order(Order::new().update(pg, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()),
-        "park.write_reserved"
+        "object.not_found"
     );
     // neither the guardian role nor a right at the root reads there through the object API
     assert!(env.admin.get_object(lr, None).await.is_err());

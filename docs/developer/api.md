@@ -342,6 +342,23 @@ operations run by a schedule or from other module code get none.
 Integrity violations (preconditions, cardinalities, references needing a detached type) come
 back as `integrity.violated` with a list of violations.
 
+**Objects the caller cannot read.** Every operation on an existing object needs read on it
+(any of its types; a hidden object only for a caller who may hide it; a group, membership or
+assignment also for a caller who may `grant` it where it lies), whatever rights the caller has
+on the types it names: `update`, `attach`, `detach`, `delete`, `freeze`, `hold`, `place`,
+`remove`, `move`, `content`, `text`, `unlink` by end, and `link` at both ends (not at the
+account an assignment is for, at the parent of a room, see [Moving a room](#moving-a-room), nor
+at the caller's own account or groups). Without it the answer is 404 `object.not_found` with
+the id, exactly as for an unknown id; `unlink` by link id answers `reference.not_found` unless
+the caller reads one of the link's ends. So `attach` needs read on the object and `create` on
+the type, `detach` read and `delete` (`grant` for groups, memberships and assignments) on the
+type. The read check comes first; the rights of the operation (`rights.denied`) and the state
+of the object (for example 409 `type.already_attached`, 400 `type.not_attached`, 409
+`object.frozen`, `object.fixed_room`, `assignment.fixed`) only after it, so the state of an
+object is told only to who may read it. The `before` hooks of modules on an existing object run
+only after the read check as well: a hook that refuses never reveals an object the caller
+cannot see. The kernel's own orders are not concerned.
+
 ### Events of a named filter
 
 `GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
@@ -1396,7 +1413,8 @@ datum; the opposite end is a lookup, unless the reference is `@mutual` or `@part
 ends are data.
 
 * **Linking** a reference needs write on the object at a datum end (create for an object of the
-  same order) and read on the object at a lookup end. An end at the caller's own
+  same order) and read on the object at a lookup end (otherwise `object.not_found`, as for an
+  unknown id). An end at the caller's own
   account (or one of its groups) needs no read right. **Unlinking** needs write at a datum end and
   nothing at a lookup end. With `@mutual` and `@partOf` both linking and unlinking need write on
   both objects. Two references need more: `@partOf` and the parent of a room (see

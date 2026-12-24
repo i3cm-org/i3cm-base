@@ -268,8 +268,9 @@ keeps for itself (templates, data of its own). Neither rights at the root nor a 
 it through the object API (one exception: `base:admin` reads the module records in the park room of
 `base`, below); a block at the root does. Only the module writes there: its carrier
 (with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
-`park.write_reserved`. Objects do not cross between a park room and the tree (`room.park_boundary`);
-a new object is created from a template instead.
+`park.write_reserved` (writing an existing object there that the caller cannot read is
+`object.not_found`, as for an unknown id). Objects do not cross between a park room and the
+tree (`room.park_boundary`); a new object is created from a template instead.
 
 A tenant administrator looks into a park room with
 

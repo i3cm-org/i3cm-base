@@ -71,8 +71,9 @@ export const park = { types: ["demo:Template"] };
 ```
 
 Only the module writes in its park room: its carrier (module code with `impersonate`) and the
-module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
-type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
+module sync. Everyone else gets `park.write_reserved`, a tenant administrator included (an
+existing object there the caller cannot read answers `object.not_found`, as for an unknown
+id); another type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
 room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
 the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
 has one explicit right there: read on the module records in the park room of `base`

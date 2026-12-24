@@ -469,6 +469,13 @@ impl Session {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
 
+    /// Before the `before` hooks of module code see an operation: the existing objects it names
+    /// are readable for the caller (otherwise `object.not_found`, as the operation itself would
+    /// answer), so a hook that refuses tells nothing about an object the caller cannot see.
+    pub async fn check_visible(&self, store: &Store, ctx: &Ctx, op: &Op) -> Result<()> {
+        crate::order::check_visible(store, self.client(), ctx, &self.state.local, &self.state.new_objects, op).await
+    }
+
     /// Apply one operation immediately inside the open transaction; returns the object created
     /// by a `create` (its local name or id).
     pub async fn apply(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<Uuid>> {

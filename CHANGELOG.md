@@ -6,6 +6,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Security: operations no longer reveal objects the caller cannot read.** `attach` checked only
+  `create` on the type and `detach` only `delete`: someone with those rights but without read on
+  an object changed the types of an object they could not see. State errors came before the
+  rights (`type.already_attached`, `type.not_attached`, the types an `update` or `link` names,
+  and `object.office_session` before writing content), so anyone who knew an id learned that the
+  object existed and which types it carried; `before` hooks of modules ran before the rights as
+  well, so a hook that refused told the same. Now every operation on an existing object first
+  needs read on it (a hidden one only for who may hide it; a group, membership or assignment
+  also for who may grant it there): otherwise 404 `object.not_found`, the same answer as for an
+  unknown id, before the rights, the state errors and the `before` hooks. `link` needs it at
+  both ends (not at the account an assignment is for, the parent of a room, nor the caller's own
+  account or groups), `unlink` by link id at one of its ends (otherwise `reference.not_found`).
+  **Behaviour change:** a caller who may create or delete a type but not read the object now
+  gets `object.not_found` from `attach` and `detach`, and linking to a lookup end the caller
+  cannot read answers `object.not_found` instead of `rights.denied`; give the profile `read` (or
+  `write`, which covers it) on the object. Kernel orders are not concerned.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

@@ -8409,6 +8409,97 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
     });
 }
 
+/// An object the caller cannot read does not exist for it, whatever rights the caller has on its
+/// types: attach, detach and delete answer `object.not_found` as for an unknown id, before the
+/// rights and before the state errors (`type.already_attached`, `type.not_attached`,
+/// `object.frozen`), and no `before` hook of module code sees the operation. A caller who reads
+/// the object gets the specific errors and the hooks run.
+#[test]
+fn unreadable_objects_tell_nothing_to_attach_detach_and_delete() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("unreadable", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            hooks.push(json!({"type": "example:Label", "on": "attach", "phase": "before", "op": "refuse"}));
+            hooks.push(json!({"type": "example:Label", "on": "delete", "phase": "before", "op": "refuse"}));
+            let profiles = ex["profiles"].as_array_mut().unwrap();
+            profiles.push(json!({"name": "example:blind", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["create", "delete"], "types": ["example:Note", "example:Doc", "example:Label"], "room": "root"}]}));
+            profiles.push(json!({"name": "example:seer", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["example:Note", "example:Doc", "example:Label"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("unreadable_test")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain note"}}},
+            {"op": "create", "ref": "nd", "types": {"example:Note": {"title": "note with doc"}, "example:Doc": {"name": "d"}}},
+            {"op": "create", "ref": "f", "types": {"example:Doc": {"name": "frozen doc"}}},
+            {"op": "create", "ref": "l", "types": {"example:Label": {"code": "guarded"}}},
+            {"op": "freeze", "id": "f"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (n, nd, f, l) = (id("n"), id("nd"), id("f"), id("l"));
+        let (_, blind) = person(&e, &format!("bl{}", rand_u128() % 100000), &["example:blind"]).await;
+        let (_, seer) = person(&e, &format!("se{}", rand_u128() % 100000), &["example:seer"]).await;
+        let order = |token: &str, op: Value| {
+            let (e, token) = (&e, token.to_string());
+            async move { call(e, Method::POST, &token, "/v1/orders", Some(json!({ "ops": [op] }))).await }
+        };
+        let unknown = uuid::Uuid::new_v4().to_string();
+        let (code, v) = order(&blind, json!({"op": "attach", "id": unknown, "type": "example:Doc", "values": {"name": "x"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "an unknown id: {v}");
+
+        let cases = [
+            ("attach a new type", json!({"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "x"}}), n.clone(), None),
+            (
+                "attach an attached type",
+                json!({"op": "attach", "id": nd, "type": "example:Doc", "values": {"name": "x"}}),
+                nd.clone(),
+                Some((409, "type.already_attached")),
+            ),
+            ("detach an attached type", json!({"op": "detach", "id": nd, "type": "example:Doc"}), nd.clone(), None),
+            ("detach a type not attached", json!({"op": "detach", "id": n, "type": "example:Doc"}), n.clone(), Some((400, "type.not_attached"))),
+            ("delete a frozen object", json!({"op": "delete", "id": f}), f.clone(), Some((409, "object.frozen"))),
+            (
+                "attach with a refusing before hook",
+                json!({"op": "attach", "id": l, "type": "example:Note", "values": {"title": "on a label"}}),
+                l.clone(),
+                Some((400, "example.refused")),
+            ),
+            ("delete with a refusing before hook", json!({"op": "delete", "id": l}), l.clone(), Some((400, "example.refused"))),
+        ];
+        for (what, op, target, seen) in cases {
+            let (code, v) = order(&blind, op.clone()).await;
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{what} without read: {v}");
+            assert_eq!(v["params"]["id"].as_str(), Some(target.as_str()), "{what}: the answer for an unknown id: {v}");
+            if let Some((c, err)) = seen {
+                let (code, v) = order(&seer, op).await;
+                assert_eq!((code, v["error_id"].as_str()), (c, Some(err)), "{what} as a reader: {v}");
+            }
+        }
+        // nothing changed: the note has no document, the other keeps its, all are there
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert!(o["parts"].as_array().unwrap().iter().all(|p| p["type"] != "example:Doc"), "{o}");
+        let (_, o) = e.get(&format!("/v1/objects/{nd}")).await;
+        assert!(o["parts"].as_array().unwrap().iter().any(|p| p["type"] == "example:Doc"), "{o}");
+        for x in [&f, &l] {
+            let (code, o) = e.get(&format!("/v1/objects/{x}")).await;
+            assert_eq!(code, 200, "{o}");
+        }
+        // a reader with the rights attaches and detaches as before
+        let (code, v) = order(&seer, json!({"op": "attach", "id": n, "type": "example:Doc", "values": {"name": "by a reader"}})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = order(&seer, json!({"op": "detach", "id": n, "type": "example:Doc"})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// Transaction hooks of a long transaction run once, at its end, over what all its requests
 /// changed: a request that would be refused as an order of its own goes through, the end gets the
 /// object once with the kinds of all requests and may refuse the transaction (it is aborted).

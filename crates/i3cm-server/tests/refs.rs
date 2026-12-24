@@ -141,9 +141,10 @@ async fn datum_and_lookup_ends() {
     o.link("r:Doc.topic", doc, topic);
     assert_eq!(err_id(tw.order(&o).await.unwrap_err()), "rights.denied", "only the target written");
 
-    // write on the doc without read on the topic: the lookup end needs read
+    // write on the doc without read on the topic: the lookup end needs read, and an object the
+    // caller cannot read does not exist for it
     let blind = env.user("r:blind-doc-writer").await;
-    assert_eq!(err_id(blind.order(&o).await.unwrap_err()), "rights.denied", "lookup end not readable");
+    assert_eq!(err_id(blind.order(&o).await.unwrap_err()), "object.not_found", "lookup end not readable");
 
     // write on the doc and read on the topic links
     let dw = env.user("r:doc-writer").await;
