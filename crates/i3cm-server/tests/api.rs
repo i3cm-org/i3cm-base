@@ -134,13 +134,19 @@ fn test_cat() -> Catalog {
                      "en": "t-LeaveNote-name = { $mark } { $days }\nt-names--sample-Document-name = { $title }\n    .fallback = { $title } - { $label }\n"},
             "filters": [{"name": "t:big", "type": "t:LeaveRequest", "where": "days > 5"},
                         {"name": "t:open", "type": "t:LeaveRequest", "where": "status in ('submitted', 'checked')"},
-                        {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"}],
+                        {"name": "t:team-a", "type": "t:LeaveRequest", "where": "applicant.team.name = 'a'"},
+                        // the first two pending requests per applicant, longest first; one per room
+                        {"name": "t:pending", "type": "t:LeaveRequest", "where": "status = 'submitted'"},
+                        {"name": "t:window", "type": "t:LeaveRequest", "where": "@pending", "first": {"n": 2, "per": ["applicant"], "order": ["days desc"]}},
+                        {"name": "t:one-per-room", "type": "t:LeaveRequest", "where": "@pending", "first": {"n": 1, "per": ["_room"]}}],
             "aspects": [{"name": "t:names", "entry": {"type": "sample:Document", "groupBy": []},
                 "nodes": {"sample:Document": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
                 {"name": "t:mail-drop", "entry": {"type": "sample:Mail", "groupBy": []},
                 "nodes": {"sample:Mail": {"attributes": [], "subNodes": [{"label": "attachments", "path": "attachments", "folder": true, "dropType": "sample:MailAttachment"}],
                     "files": [{"name": "mail.md", "path": "_texts.`mail.md`"}, {"name": "mail.eml", "path": "_content"}], "tabs": [], "functions": [], "filesFirst": false}}},
                 {"name": "t:big-leaves", "entry": {"type": "t:LeaveRequest", "groupBy": [], "where": "@big and @t:open"},
+                "nodes": {"t:LeaveRequest": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "t:leave-window", "entry": {"type": "t:LeaveRequest", "groupBy": [], "where": "@window"},
                 "nodes": {"t:LeaveRequest": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
                 {"name": "t:unmarked", "entry": {"type": "t:LeaveRequest", "groupBy": [], "where": "mark.empty()"},
                 "nodes": {"t:LeaveRequest": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
@@ -5558,6 +5564,120 @@ async fn named_filters_with_paths_in_module_queries() {
         let e = env.store.query_in(&c, &ctx, "t:LeaveRequest", free, None, 50, "en").await.unwrap_err();
         assert_eq!(e.error_id, "query.path_not_allowed", "{free}");
     }
+}
+
+/// A named filter with `first`: the window is formed over all objects matching its `where`, per
+/// group and in order; lists, module queries and locks by filter see its readable members only, so
+/// `n` bounds a group for every caller; it carries no events.
+#[tokio::test]
+async fn first_n_per_group() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let mut o = Order::new();
+    o.create("p1", None, json!({"base:Person": {"firstName": "A", "lastName": "One"}}));
+    o.create("p2", None, json!({"base:Person": {"firstName": "B", "lastName": "Two"}}));
+    let rows: [(&str, i64, &str, Option<&str>, Option<Uuid>); 6] = [
+        ("a", 1, "submitted", Some("p1"), Some(tsub)),
+        ("b", 5, "submitted", Some("p1"), Some(tsub)),
+        ("c", 3, "submitted", Some("p1"), None),
+        ("d", 9, "done", Some("p1"), None),
+        ("e", 2, "submitted", Some("p2"), None),
+        ("f", 4, "submitted", None, None),
+    ];
+    for (r, days, status, who, room) in rows {
+        o.create(r, room, json!({"t:LeaveRequest": {"days": days, "status": status}}));
+        if let Some(w) = who {
+            o.link("t:LeaveRequest.applicant", r, w);
+        }
+    }
+    let created = env.admin.order(&o).await.unwrap().created;
+    let ids = |keys: &[&str]| -> std::collections::BTreeSet<Uuid> { keys.iter().map(|k| created[*k]).collect() };
+    let c = env.store.client().await.unwrap();
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let query = |ctx: i3cm_store::Ctx, w: &'static str| {
+        let (store, c) = (env.store.clone(), &c);
+        async move {
+            let (items, _) = store.query_in(c, &ctx, "t:LeaveRequest", w, None, 50, "en").await.unwrap();
+            items.into_iter().map(|x| x.id).collect::<std::collections::BTreeSet<Uuid>>()
+        }
+    };
+    // p1: b and c (a is third, d not pending); p2: e; without applicant: f
+    assert_eq!(query(ctx.clone(), "@t:window").await, ids(&["b", "c", "e", "f"]));
+    assert_eq!(query(ctx.clone(), "@t:window and days > 2").await, ids(&["b", "c", "f"]), "combined in a free query");
+    assert_eq!(query(ctx.clone(), "not(@t:window) and status = 'submitted'").await, ids(&["a"]));
+    // one per room: the earliest, ties (one order) by id
+    let in_tsub = ids(&["a", "b"]).into_iter().min().unwrap();
+    let in_root = ids(&["c", "e", "f"]).into_iter().min().unwrap();
+    assert_eq!(query(ctx.clone(), "@t:one-per-room").await, [in_tsub, in_root].into());
+    // the list of an aspect
+    let listed: std::collections::BTreeSet<Uuid> =
+        env.admin.aspect_children("t:leave-window", "").await.unwrap().into_iter().filter_map(|n| n.id).collect();
+    assert_eq!(listed, ids(&["b", "c", "e", "f"]));
+    // a reader of tsub only: a and b are readable, but a is not among the first two of p1
+    let (u, uc) = env.person("windowreader", &[]).await;
+    env.admin.assign_in("t:roomless-reader", u, tsub).await.unwrap();
+    let uctx = env.store.ctx(env.init.tenant, u).await.unwrap();
+    assert_eq!(query(uctx.clone(), "@t:window").await, ids(&["b"]), "n bounds the group whatever the caller reads");
+    let listed: Vec<Uuid> = uc.aspect_children("t:leave-window", "").await.unwrap().into_iter().filter_map(|n| n.id).collect();
+    assert_eq!(listed, vec![created["b"]]);
+    // a lock by filter takes members of the window only; one moves up when another leaves it
+    let req = |v: Value| -> i3cm_store::leases::LockRequest { serde_json::from_value(v).unwrap() };
+    let g = env.store.lock_objects(&ctx, &req(json!({"filter": "@t:window", "limit": 10, "ttl": 60}))).await.unwrap();
+    assert_eq!(g.objects.iter().copied().collect::<std::collections::BTreeSet<_>>(), ids(&["b", "c", "e", "f"]));
+    let b = created["b"];
+    let mut o = Order::new();
+    o.update(b, json!({"t:LeaveRequest": {"status": "done"}}));
+    let mut c2 = ctx.clone();
+    let mut order: i3cm_store::Order = serde_json::from_value(serde_json::to_value(&o).unwrap()).unwrap();
+    order.locks = g.lock.clone().into_iter().collect();
+    env.store.execute(&mut c2, &order).await.unwrap();
+    assert_eq!(query(ctx.clone(), "@t:window").await, ids(&["a", "c", "e", "f"]), "a moves up as b leaves");
+    // no events and no hooks on a window
+    let e = env.store.event_filter("t:window").unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params["reason"].as_str()), ("filter.not_bindable", Some("first")));
+    assert!(env.store.event_filter("t:pending").is_ok(), "its base condition carries events");
+    let listed = env.store.named_filters_for(&ctx);
+    let w = listed.iter().find(|f| f["name"] == "t:window").unwrap();
+    assert_eq!((w["events"].clone(), w["first"]["n"].clone()), (json!(false), json!(2)), "{w}");
+}
+
+/// A window's keys and limits are checked when the catalog is loaded.
+#[test]
+fn first_is_checked_with_the_catalog() {
+    let with = |first: Value, filter_where: &str| {
+        let mut c = test_cat();
+        let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
+        t.filters
+            .push(serde_json::from_value(json!({"name": "t:w", "type": "t:LeaveRequest", "where": filter_where, "first": first})).unwrap());
+        Model::new(c).map(|_| ()).map_err(|e| e.error_id)
+    };
+    assert_eq!(with(json!({"n": 3, "per": ["applicant", "_room"], "order": ["days desc", "_createdAt"]}), "days > 0"), Ok(()));
+    // an attribute of an attached type is a key, too
+    assert_eq!(with(json!({"n": 3, "per": ["mark"]}), "days > 0"), Ok(()));
+    for (first, why) in [
+        (json!({"n": 0}), "n of 0"),
+        (json!({"n": 1001}), "n above 1000"),
+        (json!({"n": 1, "per": ["nope"]}), "unknown name"),
+        (json!({"n": 1, "per": ["days desc"]}), "direction in a group key"),
+        (json!({"n": 1, "order": ["days up"]}), "unknown direction"),
+        (json!({"n": 1, "per": ["a", "b", "c", "d"]}), "four keys"),
+        (json!({"n": 1, "per": ["applicant.team"]}), "a path"),
+        (json!({"n": 1, "per": ["_id"]}), "a reserved name"),
+    ] {
+        assert_eq!(with(first, "days > 0"), Err("filter.bad_first".to_string()), "{why}");
+    }
+    // a reference end that reaches several objects (leaveRequests of a person) is no key
+    let mut c = test_cat();
+    let t = c.modules.iter_mut().find(|m| m.name == "t").unwrap();
+    t.filters.push(
+        serde_json::from_value(
+            json!({"name": "t:wp", "type": "base:Person", "where": "lastName != 'x'", "first": {"n": 1, "per": ["leaveRequests"]}}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(Model::new(c).map(|_| ()).unwrap_err().error_id, "filter.bad_first");
+    // the window is the same for every caller: no %me in its condition
+    assert_eq!(with(json!({"n": 1}), "applicant = %me"), Err("filter.bad_first".to_string()));
 }
 
 /// The view names the origin of each readable placement beside `rooms`.

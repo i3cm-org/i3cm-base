@@ -1202,13 +1202,18 @@ impl Store {
             ns,
             &Default::default(),
         )?;
-        if let Some(why) = f.not_bindable() {
-            return Err(BaseError::invalid(
+        if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
+            let e = BaseError::invalid(
                 "filter.not_bindable",
-                "events need a filter without %me, now(), today() or paths over references",
+                "events need a filter without %me, now(), today(), paths over references or first",
             )
             .with("filter", n)
-            .with("reason", why));
+            .with("reason", why);
+            return Err(if why == "first" {
+                e.hint("follow the events of a named filter for the condition without `first`, then read this filter")
+            } else {
+                e
+            });
         }
         Ok((def.name.clone(), def.type_name.clone()))
     }
@@ -1262,7 +1267,13 @@ impl Store {
                 continue;
             }
             out.push(
-                serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}),
+                {
+                    let mut v = serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()});
+                    if let Some(first) = &f.first {
+                        v["first"] = serde_json::json!(first);
+                    }
+                    v
+                },
             );
         }
         out

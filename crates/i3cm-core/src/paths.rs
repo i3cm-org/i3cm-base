@@ -26,6 +26,10 @@ fn bad(code: &str, msg: &str, src: &str) -> BaseError {
     BaseError::invalid(code, msg.to_string()).with("expr", src)
 }
 
+fn first_bad(filter: &str, msg: &str) -> BaseError {
+    BaseError::invalid("filter.bad_first", msg.to_string()).with("filter", filter)
+}
+
 /// The step to the room an object lies in directly (`_room`): no reference of the catalog but
 /// the room assignment (`object_state.room_id`), reaching the `base:Room` object. Only in rights
 /// paths and filters; there is no search up the room tree (`_room.parent` names the parent).
@@ -151,6 +155,10 @@ pub const MAX_FILTER_TERMS: usize = 32;
 pub const MAX_FILTER_JOINS: usize = 6;
 /// Most levels of named filters referring to named filters.
 const MAX_FILTER_DEPTH: usize = 4;
+/// Largest `n` of a named filter's `first`.
+pub const MAX_FIRST_N: u32 = 1000;
+/// Most keys in `per` and in `order` of a named filter's `first`, each.
+pub const MAX_FIRST_KEYS: usize = 3;
 
 /// An attribute reached from the entry object: over `steps` (empty: the entry object itself)
 /// to an object carrying `owner`, which defines attribute `name`. `optional` marks an attached
@@ -203,6 +211,44 @@ pub enum MeField {
     CreatedBy,
 }
 
+/// A key of a window (`first` of a named filter), read on the objects of the window's type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowKey {
+    /// An attribute of the object (own, inherited, host or attached type; not a list).
+    Attr(AttrRef),
+    /// The object at a reference end that reaches at most one.
+    End(Step),
+    /// The room the object was placed in itself first (`_room`; placements through a whole do
+    /// not count).
+    Room,
+    /// Creation time (`_createdAt`).
+    CreatedAt,
+}
+
+/// The first `n` objects per group of a named filter (`first`): ranked by `order` (then by id)
+/// within each group of equal `per` keys, among all objects of `type_name` matching `base`,
+/// whatever the caller may read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    /// Qualified name of the named filter.
+    pub name: String,
+    pub type_name: String,
+    pub base: Filter,
+    pub n: u32,
+    pub per: Vec<WindowKey>,
+    /// Keys with `true` for descending.
+    pub order: Vec<(WindowKey, bool)>,
+}
+
+impl Window {
+    fn end_steps(&self) -> impl Iterator<Item = &Step> {
+        self.per.iter().chain(self.order.iter().map(|(k, _)| k)).filter_map(|k| match k {
+            WindowKey::End(s) => Some(s),
+            _ => None,
+        })
+    }
+}
+
 /// A condition in the filter language (rights `when`, aspect `where`, named filters, queries);
 /// only what translates into SQL.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +276,8 @@ pub enum Filter {
     /// The object is hidden, itself or through its whole (`_hidden = true`), or not; only for
     /// free queries of a caller who holds `hide`.
     Hidden(bool),
+    /// The object is among the first `n` of its group in a named filter with `first`.
+    First(Box<Window>),
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
@@ -241,6 +289,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.terms() + b.terms(),
             Filter::Not(a) => a.terms(),
+            Filter::First(w) => 1 + w.base.terms(),
             _ => 1,
         }
     }
@@ -254,6 +303,7 @@ impl Filter {
             Filter::In(a, _) => op(a),
             Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.len(),
             Filter::AttrExists(a, _) => a.steps.len(),
+            Filter::First(w) => w.base.joins() + w.end_steps().count(),
             _ => 0,
         }
     }
@@ -269,6 +319,7 @@ impl Filter {
             Filter::In(a, _) => op(a),
             Filter::RefMe(s) | Filter::RefExists(s, _) | Filter::CreatedByOver(s) => s.iter().collect(),
             Filter::AttrExists(a, _) => a.steps.iter().collect(),
+            Filter::First(w) => w.base.steps().into_iter().chain(w.end_steps()).collect(),
             _ => vec![],
         }
     }
@@ -286,6 +337,8 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.not_bindable().or_else(|| b.not_bindable()),
             Filter::Not(a) => a.not_bindable(),
+            // membership changes when other objects change (one moves up as another leaves)
+            Filter::First(_) => Some("first"),
             Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
@@ -299,6 +352,7 @@ impl Filter {
         match self {
             Filter::And(a, b) | Filter::Or(a, b) => a.uses_me() || b.uses_me(),
             Filter::Not(a) => a.uses_me(),
+            Filter::First(w) => w.base.uses_me(),
             Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => true,
             _ => false,
         }
@@ -621,15 +675,81 @@ impl Lower<'_> {
         let e = fhirpath::parse(&def.filter)?;
         // inside a free query the same restriction holds for the named filter: no paths over
         // objects the caller might not read (the result could reveal them)
-        Lower {
+        let inner = Lower {
             m: self.m,
             src: &def.filter,
             origin: self.origin,
             ns: Model::module_of(&def.name).to_string(),
             inactive: self.inactive,
             depth: self.depth + 1,
+        };
+        let Some(first) = &def.first else {
+            return inner.lower(t, &e);
+        };
+        // the window is formed on the filter's own type, the same for every entry type below it
+        let base = inner.lower(&def.type_name, &e)?;
+        if base.uses_me() {
+            return Err(first_bad(
+                &def.name,
+                "the `where` of a filter with `first` may not use %me: the window is the same for every caller",
+            )
+            .hint("move the condition on %me into the query that uses the filter"));
         }
-        .lower(t, &e)
+        if first.n == 0 || first.n > MAX_FIRST_N {
+            return Err(first_bad(&def.name, "`first.n` is a whole number from 1 to 1000").with("n", first.n.to_string()));
+        }
+        if first.per.len() > MAX_FIRST_KEYS || first.order.len() > MAX_FIRST_KEYS {
+            return Err(first_bad(&def.name, "`first.per` and `first.order` take at most 3 keys each"));
+        }
+        let mut per = vec![];
+        for k in &first.per {
+            per.push(inner.window_key(&def.name, &def.type_name, k, false)?.0);
+        }
+        let mut order = vec![];
+        for k in &first.order {
+            order.push(inner.window_key(&def.name, &def.type_name, k, true)?);
+        }
+        Ok(Filter::First(Box::new(Window { name: def.name.clone(), type_name: def.type_name.clone(), base, n: first.n, per, order })))
+    }
+
+    /// A key of `first` on type `t`: a name, in `order` optionally followed by `asc` or `desc`.
+    fn window_key(&self, filter: &str, t: &str, src: &str, ordered: bool) -> Result<(WindowKey, bool)> {
+        let bad = |msg: &str| first_bad(filter, msg).with("key", src);
+        let mut words = src.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let desc = match (words.next(), words.next()) {
+            (None, _) => false,
+            (Some("asc"), None) if ordered => false,
+            (Some("desc"), None) if ordered => true,
+            _ if ordered => return Err(bad("an order key is a name, optionally followed by `asc` or `desc`")),
+            _ => return Err(bad("a group key is a name alone")),
+        };
+        let key = match name {
+            ROOM_STEP => WindowKey::Room,
+            "_createdAt" => WindowKey::CreatedAt,
+            _ if name.starts_with('_') || name.contains('.') || name.is_empty() => {
+                return Err(bad("a key is an attribute, a reference end, `_room` or `_createdAt`"));
+            }
+            _ => match self.attr_owner(t, name)? {
+                Some(owner) => {
+                    let a = AttrRef { steps: vec![], owner, name: name.to_string() };
+                    if self.is_list(&a) {
+                        return Err(bad("a key may not be a list attribute"));
+                    }
+                    WindowKey::Attr(a)
+                }
+                None => {
+                    let s = step(self.m, t, name).map_err(|_| bad("no attribute or reference end with this name"))?;
+                    let def = self.m.ref_def(&s.reference).expect("resolved reference");
+                    let end = if s.from_holder { &def.holder } else { &def.target };
+                    if end.max.is_none_or(|m| m > 1) {
+                        return Err(bad("a reference end as key must reach at most one object"));
+                    }
+                    WindowKey::End(s)
+                }
+            },
+        };
+        Ok((key, desc))
     }
 
     fn lower(&self, t: &str, e: &Expr) -> Result<Filter> {

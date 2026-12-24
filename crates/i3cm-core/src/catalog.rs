@@ -235,6 +235,24 @@ pub struct FilterDef {
     pub type_name: String,
     #[serde(rename = "where")]
     pub filter: String,
+    /// Only the first `n` objects per group (`first`): a window over all objects matching
+    /// `where`, see [`FirstDef`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<FirstDef>,
+}
+
+/// `first: { n, per, order }` of a named filter: of the objects matching its `where`, only the
+/// first `n` per group count, the groups formed by the keys `per` (none: one group), the
+/// objects ranked by the keys `order` (none: creation time), ties by id. A key names an
+/// attribute (also of a host or attached type), a reference end that reaches at most one
+/// object, `_room` or `_createdAt`; an order key may end in ` asc` or ` desc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FirstDef {
+    pub n: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// A hook: an operation of the module run around writes. Either on a type (`on`: `create`,

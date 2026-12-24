@@ -602,6 +602,30 @@ export const filters: Record<string, FilterDef> = {
 * A named filter is a condition in the filter language ([api](api.md#filters))
   on a type and its subtypes; aspects (`where: "@open"`), queries and hooks refer to it, so they
   use the same rule. Named filters are part of the catalog, not objects of a tenant.
+* A named filter may admit only the first `n` objects per group: `first: { n, per, order }`, for
+  example a send window of at most 20 jobs per mailbox, urgent ones first:
+
+  ```typescript
+  export const filters: Record<string, FilterDef> = {
+    pending: { type: "mail:SendRecord", where: "not paused" },
+    readyToSend: { type: "mail:SendRecord", where: "@pending", first: { n: 20, per: ["mailbox"], order: ["now desc", "createdAt"] } },
+  };
+  ```
+
+  `n` is 1 to 1000. `per` and `order` take a name or a list of up to 3 names each: an attribute of
+  the type (also of a host or an attached type; no list), a reference end that reaches at most one
+  object (`Ref` or `Ref?`; the objects at the other end form the groups), `_room` (the room the
+  object was placed in itself first) or `_createdAt`. An order key may end in ` asc` (default) or
+  ` desc`; absent values come last. Without `per` all objects form one group; without `order` they
+  rank by creation; ties go by id. Objects without a value for a `per` key form a group of their
+  own. Every object that matches `where` counts, also one locked by a drone or waiting to retry, so
+  a job that stays in the condition until it is done makes `n` the number of jobs at work at once per
+  group. Membership changes when other objects change (the next one moves up when one leaves), so
+  the filter carries no events and no hooks: `typecat` refuses an `enter`/`leave` hook on it
+  (`filter.not_bindable`). A drone follows the events of the condition without `first` (here
+  `@pending`) and then locks by the window (`POST /v1/locks {"filter": "@mail:readyToSend"}`).
+  "At most `n` per hour" is no window: that needs a count over time, which belongs to a mark on the
+  job or to the drone.
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the
@@ -715,8 +739,8 @@ export const filters: Record<string, FilterDef> = {
   of it `leave`, also for parts deleted with their whole; out and back within one order nothing).
   A filter of another module must be one of a module in `requires` (`filter.not_required`). Parameters `{"phase", "on", "filter",
   "type", "id"}`. Only the written objects are tested: a change of another object that a filter
-  reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()` or
-  paths over references (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
+  reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()`,
+  paths over references or `first` (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
   A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
   order's identity could read it before the delete, with its `references` as `get` shows them.

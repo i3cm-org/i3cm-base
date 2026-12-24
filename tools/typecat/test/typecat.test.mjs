@@ -359,6 +359,24 @@ test("hooks on filters, contents and texts are accepted, malformed hooks refused
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", textType: "m:sum", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
 });
 
+test("named filters with first: shape checked and normalised, no hooks on them", () => {
+  const base = (first, hooks = "[]") => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const filters = { open: { type: "m:A", where: "s = 'open'" }, win: { type: "m:A", where: "@open", first: ${first} } };\nexport const hooks = ${hooks};\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; box?: string; rank?: string; }\n`,
+  });
+  const cat = buildCatalog(base(`{ n: 20, per: "box", order: ["rank  desc", "_createdAt"] }`));
+  const f = cat.modules.find((m) => m.name === "m").filters.find((x) => x.name === "m:win");
+  assert.deepEqual(f.first, { n: 20, per: ["box"], order: ["rank desc", "_createdAt"] });
+  assert.equal(cat.modules.find((m) => m.name === "m").filters.find((x) => x.name === "m:open").first, undefined);
+  for (const bad of [`{ n: 0 }`, `{ n: 1001 }`, `{ n: 1.5 }`, `{ n: 1, per: ["box desc"] }`, `{ n: 1, order: ["rank up"] }`, `{ n: 1, per: ["a", "b", "c", "d"] }`, `{ n: 1, by: "box" }`, `{ n: 1, per: ["a.b"] }`])
+    assert.throws(() => buildCatalog(base(bad)), (e) => e.id === "filter.bad_first", bad);
+  // a hook on the window is refused, one on its base condition is fine
+  const issues = [];
+  buildCatalog(base(`{ n: 1 }`, `[{ filter: "@win", on: "enter", op: "h" }]`), { issues });
+  assert.ok(issues.some((i) => i.error_id === "filter.not_bindable" && i.params.filter === "m:win"), JSON.stringify(issues));
+  buildCatalog(base(`{ n: 1 }`, `[{ filter: "@open", on: "enter", op: "h" }]`));
+});
+
 test("lifecycle hooks need a semantic version of the module", () => {
   const base = (version) => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${version} };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "w", rights: [] }];\nexport const carriers = [{ name: "system", profiles: ["w"] }];\nexport const operations = [{ name: "h" }];\nexport const hooks = [{ on: "upgrade", op: "h" }];\n`,

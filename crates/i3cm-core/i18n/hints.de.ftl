@@ -61,6 +61,7 @@ droneconfig-secret = lege Zugangsdaten in die Umgebung der Drohne, nicht in ihre
 events-gone = lies den Kopf (GET ohne after), dann den aktuellen Stand neu (Typliste mit where=) und abonniere ab dem Kopf
 events-too_many = schließe Ströme, die du nicht mehr brauchst, bevor du einen neuen öffnest
 events-wait_too_long = warte höchstens die dokumentierte Zeit je Anfrage und frage erneut
+filter-bad_first = gib first ein n von 1 bis 1000 und je höchstens 3 Schlüssel in per und order: Attribute, Verweisenden zu höchstens einem Objekt, _room oder _createdAt
 filter-not_bindable = binde nur Filter, die das Modul als bindbar erklärt
 filter-too_complex = teile den Filter in einfachere benannte Filter
 filter-too_deep = verschachtele den Filter weniger tief
