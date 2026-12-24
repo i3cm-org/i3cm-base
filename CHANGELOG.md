@@ -22,6 +22,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   through the object itself; before, the second send went to a name the view need not have and
   was refused (`aspect.no_file`), and opening the name failed with an I/O error until the
   listing was read again.
+- **Security: ending the links at an empty end checks rights and changes nothing.** An `unlink`
+  with `id` and `end` at an end without links answered 200 to anyone who knew the id and gave the
+  object a new version, so it could break other writers' `expectVersions` and tell existing ids
+  from missing ones. It now needs the rights of ending a link there (write where the object's end
+  is a datum, read at a lookup end); an object the caller cannot read is `object.not_found`, as a
+  missing one, also for an unknown end name. For a caller with the rights it is a no-op without a
+  new version. Ending populated ends is unchanged.
 - **No false "package has no signature" warning at start.** The start-up check of an installed
   module re-read its kept package without the signature it had just verified, and logged it as
   an unsigned package accepted because the instance allows unsigned packages, also where that
