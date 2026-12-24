@@ -3974,17 +3974,25 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     let (_, stranger) = env.person("wopi-nobody", &[]).await;
     assert_eq!(session(&stranger, doc, "edit").await.0, 404);
     // _may on an open object
-    let may = |w, d, f| i3cm_client::May { write: w, delete: d, freeze: f };
-    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false)));
-    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false)));
-    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true)));
+    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k) };
+    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
+    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false, true)));
+    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true, true)));
+    // a second explicit type the writer may not write: no `write` (as PATCH needs it), but the
+    // content (as the office and a content write need it), and an edit pass
+    let mut o = Order::new();
+    o.create("s", None, json!({"t:Scan": {"label": "stamped"}, "t:Stamp": {"ink": "red"}}));
+    o.content("s", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("stamped.docx"));
+    let stamped = env.admin.order(&o).await.unwrap().created["s"];
+    assert_eq!(writer.get_object(stamped, None).await.unwrap().may, Some(may(false, false, false, true)));
+    assert_eq!(session(&writer, stamped, "edit").await.1["mode"], "edit");
     // not on an earlier version
     let ver = env.admin.get_object(doc, None).await.unwrap().version;
     assert_eq!(env.admin.get_object(doc, Some(ver)).await.unwrap().may, None);
     // frozen: false for everyone; the writer gets a view pass too
     env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
     for c in [&reader, &writer, &env.admin] {
-        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false)));
+        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
     }
     assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
 }

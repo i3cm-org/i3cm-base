@@ -641,22 +641,32 @@ The single-operation shortcuts take the same fields as the operations of an orde
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null,
- "_may": {"write": true, "delete": false, "freeze": false}}
+ "_may": {"write": true, "delete": false, "freeze": false, "content": true}}
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
 [Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
 object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)).
 
-`_may` tells what the caller may do with the object now, so a client offers only what will work:
-`write` (an update on every explicit type, as `PATCH` checks it), `delete` (on all types `*` or
-on each explicit type, no block on the object or its parts) and `freeze` (as a freeze checks it:
-its parts included). The values are effective, not only the rights: on a frozen object all three
-are `false`. Locks held by others do not count (see [Locks](#locks)); an order may still be
-refused for them, or for a frozen object that points to the object (deleting it). `_may` comes
-only with `GET /v1/objects/{id}` for the current state: not with `?at=`, not in
-`POST /v1/objects/batch` and not in lists or summaries. Kernels before 0.13 do not send it; a
-client treats a missing `_may` as unknown (and lets the order decide), not as `false`.
+`_may` tells what the caller may do with the object now, with the caller's own rights, so a
+client offers only what will work:
+
+- `write`: an update of the object as `PATCH` checks it, the right to write on every explicit
+  type. It is stricter than what the office and a content write need.
+- `content`: the right to write the content, on the type part that holds it, as a content write
+  and the office check it. For the office, the `mode` that `wopi-session` answers decides.
+- `delete`: on all types (`*`) or on each explicit type, with no block on the object or one of
+  its parts.
+- `freeze`: as a freeze checks it, the object's parts included.
+
+The values are effective, not only the rights: on a frozen or deleted object all values are
+`false`. Locks held by others do not count (see [Locks](#locks)). An order may still be refused
+because of such a lock, and a delete because a frozen object points to the object or a part of
+it is frozen. `_may` comes only with `GET /v1/objects/{id}` for the current state. It is not sent
+with `?at=` (nor with `via`, which needs `at`), in `POST /v1/objects/batch`, or in lists and
+summaries. When it cannot be determined, the field is left out and the read answers as usual.
+Kernels before 0.13 do not send it. A client treats a missing `_may` (or a missing value in it) as
+unknown and lets the order decide; it does not read it as `false`.
 
 `rooms` names the rooms the object lies in that the caller may read (a version read with `?at=`
 names all of them). `room` is kept for now as the first of them; read `rooms`. When the caller may read none of the
@@ -1988,13 +1998,13 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   then to the `edit` page, which a view pass opens read-only (every write of a view pass is
   refused). When the office opens no page for the extension the answer is `404 wopi.no_action` and
   no pass is issued.
-  The browser posts the token to `actionUrl` into an iframe (the module `office` does that). `view`
-  needs the right to read the content, `edit` the right to write it. A frozen object only ever gets
-  a view pass: asked for `edit`, the answer has `"mode": "view"` and the office's view page, and
-  CheckFileInfo answers `UserCanWrite: false`, `ReadOnly: true`. So does a caller who may read the
-  content but not write it: `edit` gives a view pass (before 0.13 it answered 404
-  `rights.denied`). A caller who may not read the content gets 404 for either mode. The answer always names the
-  `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before
+  The browser posts the token to `actionUrl` into an iframe (the module `office` does that). Both
+  modes need the right to read the content; an edit pass also needs the right to write it. A
+  frozen object only ever gets a view pass: asked for `edit`, the answer has `"mode": "view"` and
+  the office's view page, and CheckFileInfo answers `UserCanWrite: false`, `ReadOnly: true`. A
+  caller who may read the content but not write it gets the same: asked for `edit`, a view pass
+  with `"mode": "view"` (before 0.13: 404 `rights.denied`). A caller who may not read the content
+  gets 404 `rights.denied` in either mode. The answer always names the `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before
   the object was frozen can no longer lock or save (`wopi.view_only`). Freezing waits for the
   office: while an office lock runs or an autosave buffer waits, `freeze` is refused with 409
   `object.office_session` (take the buffer over or drop it first).

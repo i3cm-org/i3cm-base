@@ -1266,11 +1266,17 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
     let v = s.get_object_at(&r.ctx, id, at.at, at.via()?, &r.lang).await?;
     let etag = format!("\"{}\"", v.version);
     let mut o = serde_json::to_value(v).unwrap_or_default();
-    // what the caller may do with the object now (only on a read of the current state)
+    // what the caller may do with the object now (only on a read of the current state); best
+    // effort: when it cannot be told, the field is left out (unknown) and the read stands
     if at.at.is_none()
         && let Some(m) = o.as_object_mut()
     {
-        m.insert("_may".into(), json!(s.may_now(&r.ctx, id).await?));
+        match s.may_now(&r.ctx, id).await {
+            Ok(may) => {
+                m.insert("_may".into(), json!(may));
+            }
+            Err(e) => tracing::warn!(object = %id, error = %e, "_may left out"),
+        }
     }
     Ok(([(header::ETAG, etag)], Json(o)).into_response())
 }

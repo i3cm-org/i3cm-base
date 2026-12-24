@@ -98,16 +98,10 @@ fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
 }
 
 impl Store {
-    /// Whether the object is frozen: its content never changes again, so an office session on it
-    /// is only ever a view (an edit pass would let the user type text that can never be saved).
-    pub async fn wopi_frozen(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
-        let c = self.client().await?;
-        Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
-    }
-
-    /// Whether an office session on the object may edit: it is not frozen and the caller may
-    /// write its content. False also for an object the caller cannot see (the pass is refused
-    /// later, as for a view).
+    /// Whether an office session on the object may edit: it is not frozen (its content never
+    /// changes again, an edit pass would let the user type text that can never be saved) and the
+    /// caller may write its content. False also for an object that is not found or has no
+    /// content (the pass is refused later, as for a view); other errors are passed on.
     pub async fn wopi_editable(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let c = self.client().await?;
         self.wopi_editable_in(&**c, ctx, id).await
@@ -117,7 +111,11 @@ impl Store {
         if crate::read::frozen_version(c, ctx.tenant, id).await?.is_some() {
             return Ok(false);
         }
-        let Ok((t, path, _)) = self.type_with(c, ctx, id, has_content(self)).await else { return Ok(false) };
+        let (t, path) = match self.type_with(c, ctx, id, has_content(self)).await {
+            Ok((t, path, _)) => (t, path),
+            Err(e) if e.error_id == "object.not_found" || e.error_id == "type.no_such_part" => return Ok(false),
+            Err(e) => return Err(e),
+        };
         self.may_obj(c, ctx, Art::Write, &t, &path, id).await
     }
 

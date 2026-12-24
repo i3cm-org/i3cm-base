@@ -281,13 +281,16 @@ pub struct ObjectView {
     pub may: Option<May>,
 }
 
-/// `_may` of an object: whether the reader may write, delete and freeze it now (false on a
-/// frozen object for all three).
+/// `_may` of an object: whether the reader may write, delete and freeze it now, and write its
+/// content (an office edit session); all false on a frozen object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct May {
     pub write: bool,
     pub delete: bool,
     pub freeze: bool,
+    /// None from a kernel that does not send it (unknown).
+    #[serde(default)]
+    pub content: Option<bool>,
 }
 
 impl ObjectView {

@@ -15,15 +15,15 @@ function officeInfo(api: Api): Promise<OfficeInfo> {
 }
 
 /** Whether the caller may edit an object in the office: it is not frozen (its content never
- * changes again) and `_may.write` of the object says the caller may write it. A kernel without
- * `_may` (before 0.13) leaves it unknown: then only a frozen object is view-only, and the kernel
- * decides when the pass is asked for (it answers the mode of the pass). */
+ * changes again) and `_may.content` of the object says the caller may write its content. A
+ * kernel without it (before 0.13) leaves it unknown: then only a frozen object is view-only, and
+ * the kernel decides when the pass is asked for (it answers the mode of the pass). */
 async function editable(api: Api, id: string): Promise<boolean> {
   try {
     const r = await api(`/v1/objects/${encodeURIComponent(id)}`);
-    const o = (await r.json()) as { frozen?: boolean; _may?: { write?: boolean } };
+    const o = (await r.json()) as { frozen?: boolean; _may?: { content?: boolean } };
     if (o.frozen) return false;
-    return o._may ? o._may.write === true : true;
+    return typeof o._may?.content === "boolean" ? o._may.content : true;
   } catch {
     return true;
   }

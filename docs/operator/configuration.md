@@ -266,9 +266,8 @@ proxy (see the server's table above).
   otherwise it stays 0644, protected only by its directory. `--key-uid <n>` names another owner
   for a new key (as root only). Rootless Docker, `userns-remap` and
   images running as another user: [office.md](office.md#the-collabora-proof-key).
-* Tenants activate the module `office` to get "Open in office" next to files the office opens
-  (for a person who may write the file; one who may only read it, or a frozen file, gets
-  "View in office").
+* Tenants activate the module `office` to get "Open in office" next to files the office opens. A
+  person who may only read a file, and anyone on a frozen file, gets "View in office" instead.
 * Behind TLS the outer proxy terminates it; the overlay then tells the office (`I3CM_OFFICE_TLS`).
 * **The office proxies deny by default.** Only what the editor needs passes; everything else
   answers 403 with the header `X-I3cm-Proxy: denied`:
