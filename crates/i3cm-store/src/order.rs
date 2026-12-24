@@ -2735,8 +2735,10 @@ impl Exec<'_> {
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
-                let rooms: Vec<Uuid> = self.placements(id).await?.into_iter().map(|(r, _)| r).collect();
-                self.check_settings_personal(&rooms, closure.iter().filter(|t| !cur.contains_key(*t))).await?;
+                if closure.iter().any(|t| !cur.contains_key(t) && self.m.is_settings(t)) {
+                    let rooms: Vec<Uuid> = self.placements(id).await?.into_iter().map(|(r, _)| r).collect();
+                    self.check_settings_personal(&rooms, closure.iter().filter(|t| !cur.contains_key(*t))).await?;
+                }
                 self.not_frozen(id, None).await?;
                 for t in &closure {
                     let implied = !explicit.contains(t);

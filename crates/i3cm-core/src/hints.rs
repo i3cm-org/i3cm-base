@@ -589,6 +589,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("settings.not_person", "settings belong to people: sign in as a person"),
     ("settings.exists", "update the existing settings object of this module (GET /v1/settings/{module} names it)"),
     ("settings.multiple", "declare one subtype of base:PersonSettings in the module and put every setting there"),
+    ("type.settings_implied", "drop the @brings or @imprintsOn that joins settings of a person to another type"),
     ("settings.not_personal", "settings of a person lie only in the person's own room: write them with PUT /v1/settings/{module}"),
     ("personal.type_not_allowed", "a person's own room holds only the person's settings (subtypes of base:PersonSettings)"),
     ("config.no_type", "name an active module that declares a subtype of base:ModuleConfig"),

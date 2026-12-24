@@ -7089,6 +7089,14 @@ fn settings_stay_with_their_module_their_room_and_their_account() {
     });
 }
 
+/// The query in the upgrade notes (CHANGELOG) that lists settings outside a personal room.
+const SETTINGS_OUTSIDE_PERSONAL: &str = "SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s \
+    JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id AND st.valid_to IS NULL AND st.deleted_at IS NULL \
+    JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL \
+    WHERE s.valid_to IS NULL AND s.deleted_at IS NULL \
+    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id \
+    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id)";
+
 /// Settings lie only in a person's own room: attaching them to an ordinary object, or creating one
 /// with them, is refused. And an object that carries the settings of another module anyway
 /// (written past the kernel) keeps the hooks of the module of its other types: before, after,
@@ -7136,6 +7144,16 @@ fn settings_on_an_ordinary_object_are_refused_and_never_silence_its_hooks() {
             .await
             .unwrap();
         }
+        // the query of the upgrade notes lists it
+        let listed: Vec<uuid::Uuid> = c
+            .query(SETTINGS_OUTSIDE_PERSONAL, &[])
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.get::<_, uuid::Uuid>(0) == e.tenant)
+            .map(|r| r.get(1))
+            .collect();
+        assert_eq!(listed, vec![id]);
         let update = |title: &str| json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": title}}}]});
         let (code, v) = e.post("/v1/orders", update("forbidden now")).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.forbidden_title")), "the before hook ran: {v}");
@@ -7243,6 +7261,22 @@ fn two_settings_or_configuration_types_in_one_module_are_refused_at_load() {
         });
         let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(id), "{base}: {e}");
+    }
+}
+
+/// The server's checker refuses settings brought by another type or imprinted on one: activating
+/// the module would put them on ordinary objects.
+#[test]
+fn settings_brought_or_imprinted_are_refused_at_load() {
+    for (tag, (t, key, other)) in
+        [("brought", ("example:Note", "brings", "example:Settings")), ("imprinted", ("example:Settings", "imprintsOn", "example:Note"))]
+    {
+        let p = catalog_variant(&format!("settings-{tag}"), |cat| {
+            let def = cat["types"].as_array_mut().unwrap().iter_mut().find(|x| x["name"] == t).unwrap();
+            def[key] = json!([other]);
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("type.settings_implied"), "{tag}: {e}");
     }
 }
 

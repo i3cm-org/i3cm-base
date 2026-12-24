@@ -90,6 +90,15 @@ pub fn check(m: &Model) -> Result<()> {
                 .with("type", t.name.clone())
                 .with("other", x.clone()));
         }
+        // settings lie only in a person's own room: no other type brings them along, and they
+        // imprint on no other type (activating a module would put them on ordinary objects)
+        let settings = |x: &str| x == crate::catalog::PERSON_SETTINGS || m.is_settings(x);
+        let implied = if settings(&t.name) { t.imprints_on.iter().find(|x| !settings(x)) } else { t.brings.iter().find(|x| settings(x)) };
+        if let Some(x) = implied {
+            return Err(err("type.settings_implied", "settings of a person are neither brought by nor imprinted on another type")
+                .with("type", t.name.clone())
+                .with("other", x.clone()));
+        }
         let mut seen = BTreeSet::new();
         for a in &t.attributes {
             if RESERVED.contains(&a.name.as_str()) || a.name.starts_with('_') {

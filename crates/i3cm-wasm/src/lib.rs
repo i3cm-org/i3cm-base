@@ -174,6 +174,8 @@ struct Shared {
     changes: std::sync::Mutex<transaction::Changes>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
+    /// The types of objects when the order first changed them (whose hooks a `leave` reaches).
+    types_before: std::sync::Mutex<BTreeMap<Uuid, Vec<String>>>,
     /// Most linear memory per frame (view providers); `None`: as wasmtime allows.
     memory: Option<usize>,
     /// The first `order` or `call` of module code that failed. What it did before failing stays
@@ -894,6 +896,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         commit: std::sync::Mutex::new(vec![]),
         changes: std::sync::Mutex::new(BTreeMap::new()),
         old: std::sync::Mutex::new(BTreeMap::new()),
+        types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
         failed: std::sync::Mutex::new(None),
     })
@@ -1572,10 +1575,10 @@ fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, mod
 }
 
 /// Whether a hook of `module` on a filter over `filter_type` sees an object of `types` (as it is
-/// now: a type it left by a detach is gone, a deleted object has none). Not when the filter is over
+/// now, and for a `leave` also as it was before the order changed it). Not when the filter is over
 /// the settings of another module, nor when the object is of the filter's type only through such
-/// settings; an object without a type of the filter's any more is left out only when all that is
-/// left of it are such settings.
+/// settings; an object without a type of the filter's (its state before is unknown: a delete in
+/// a long transaction) is left out only when all that is known of it are such settings.
 fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: &str) -> bool {
     if foreign_settings(model, filter_type, module) {
         return false;
@@ -1585,6 +1588,18 @@ fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: 
         return types.is_empty() || !types.iter().all(|t| foreign_settings(model, t, module));
     }
     !matching.iter().all(|t| foreign_settings(model, t, module))
+}
+
+/// The state of a deleted object as `old` of a hook of `module`: without the settings of other
+/// modules.
+fn without_foreign_settings(model: &Model, old: &Value, module: &str) -> Value {
+    let mut out = old.clone();
+    for key in ["types", "parts"] {
+        if let Some(list) = out.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|p| !p["type"].as_str().is_some_and(|t| foreign_settings(model, t, module)));
+        }
+    }
+    out
 }
 
 /// The object an operation changes, if it already exists (for filter transitions).
@@ -1682,6 +1697,19 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
         let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
         ids.extend(shared.store.parts_deep(s.client(), ctx.tenant, uid).await?);
     }
+    {
+        // the types before the change decide whose hooks a `leave` reaches
+        let g = shared.session.lock().await;
+        if let Some(s) = g.as_ref() {
+            for id in &ids {
+                if shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                    continue;
+                }
+                let types = shared.store.types_in(s.client(), ctx.tenant, *id).await?;
+                shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, types);
+            }
+        }
+    }
     if matches!(op, Op::Delete { .. }) {
         // `leave` hooks fired by the delete learn the state before it (what the caller may read)
         let g = shared.session.lock().await;
@@ -1762,13 +1790,19 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                         sess.push_event(e);
                     }
                 }
-                let types: Vec<String> = {
+                let mut types: Vec<String> = {
                     let g = shared.session.lock().await;
                     match g.as_ref() {
                         Some(sess) => shared.store.types_in(sess.client(), ctx.tenant, id).await?,
                         None => vec![],
                     }
                 };
+                // an object leaves as it was: with the types it had before the order changed it
+                if on == "leave"
+                    && let Some(before) = shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+                {
+                    types.extend(before.iter().filter(|t| !types.contains(t)).cloned().collect::<Vec<_>>());
+                }
                 let run: Vec<&(String, HookDef)> = b
                     .hooks
                     .iter()
@@ -1783,7 +1817,7 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
                     {
                         params["deleted"] = json!(true);
                         if !old.is_null() {
-                            params["old"] = old.clone();
+                            params["old"] = without_foreign_settings(&rt.model, old, module);
                         }
                     }
                     hook_frame(rt, shared, ctx, module, &h.op, round, true, params).await?;
@@ -3857,5 +3891,71 @@ impl v11::i3cm::module::host::HostConnection for HostState {
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await
+    }
+}
+
+#[cfg(test)]
+mod settings_hook_tests {
+    use super::{filter_hook_sees, hook_sees, without_foreign_settings};
+    use i3cm_core::catalog::{Catalog, Model};
+    use serde_json::json;
+
+    fn ty(name: &str, extends: Option<&str>, is_abstract: bool) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        json!({"name": name, "ns": ns, "local": local, "abstract": is_abstract, "extends": extends, "attributes": [],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+    }
+
+    /// Module `a` with a note and settings, module `b` with settings.
+    fn model() -> Model {
+        let modules: Vec<serde_json::Value> =
+            ["base", "a", "b"].iter().map(|n| json!({"name": n, "requires": [], "rooms": [], "profiles": [], "i18n": {}})).collect();
+        let types = vec![
+            ty("base:PersonSettings", None, true),
+            ty("a:Note", None, false),
+            ty("a:Settings", Some("base:PersonSettings"), false),
+            ty("b:Settings", Some("base:PersonSettings"), false),
+        ];
+        let c: Catalog =
+            serde_json::from_value(json!({"format": 1, "modules": modules, "types": types, "references": [], "textTypes": []})).unwrap();
+        Model::new(c).unwrap()
+    }
+
+    fn v(ts: &[&str]) -> Vec<String> {
+        ts.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// Hooks leave out the settings of other modules, and only them: a note that carries the
+    /// settings of `b` keeps the hooks of `a` on notes.
+    #[test]
+    fn hooks_skip_only_the_settings_of_other_modules() {
+        let m = model();
+        let both = v(&["a:Note", "b:Settings"]);
+        assert!(hook_sees(&m, &both, "a", "a:Note"));
+        assert!(!hook_sees(&m, &both, "a", "base:PersonSettings"));
+        assert!(hook_sees(&m, &both, "b", "base:PersonSettings"));
+        assert!(hook_sees(&m, &v(&["a:Settings"]), "a", "base:PersonSettings"));
+        assert!(!hook_sees(&m, &v(&["b:Settings"]), "a", "b:Settings"));
+    }
+
+    /// A filter hook decides on what the object was for a `leave`: deleted settings of `b`
+    /// (no types now, theirs before) reach no filter hook of `a`; a note that lost its note type
+    /// still leaves a filter on notes.
+    #[test]
+    fn filter_hooks_decide_on_the_types_before_the_change() {
+        let m = model();
+        assert!(!filter_hook_sees(&m, &v(&["b:Settings"]), "a", "base:PersonSettings"));
+        assert!(filter_hook_sees(&m, &v(&["b:Settings"]), "b", "base:PersonSettings"));
+        assert!(!filter_hook_sees(&m, &v(&["a:Note"]), "a", "b:Settings"), "a filter over another module's settings");
+        assert!(filter_hook_sees(&m, &v(&["b:Settings", "a:Note"]), "a", "a:Note"));
+        // nothing known (a delete in a long transaction): as before
+        assert!(filter_hook_sees(&m, &[], "a", "a:Note"));
+        // the state before a delete leaves out the settings of other modules
+        let old = json!({"types": [{"type": "a:Note"}, {"type": "b:Settings"}],
+            "parts": [{"type": "a:Note", "attributes": {"title": "t"}}, {"type": "b:Settings", "attributes": {"flag": true}}]});
+        let seen = without_foreign_settings(&m, &old, "a");
+        assert_eq!(seen["parts"], json!([{"type": "a:Note", "attributes": {"title": "t"}}]));
+        assert_eq!(seen["types"], json!([{"type": "a:Note"}]));
+        assert_eq!(without_foreign_settings(&m, &old, "b"), old);
     }
 }
