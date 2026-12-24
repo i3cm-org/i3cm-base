@@ -389,6 +389,51 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
     });
 }
 
+/// A rule does not carry a person's settings out of the person's own room: a rule of `rules` that
+/// would file the settings of `example` into its archive refuses the person's write, and the
+/// settings stay where they were (here: nowhere, the first write is undone).
+#[test]
+fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
+    rt().block_on(async {
+        let cat = variant("settings", |m| {
+            m["requires"].as_array_mut().unwrap().push(json!("example"));
+            for p in m["profiles"].as_array_mut().unwrap() {
+                if p["name"] == "rules:worker" {
+                    p["rights"][0]["types"].as_array_mut().unwrap().push(json!("example:Settings"));
+                }
+            }
+            m["placements"].as_array_mut().unwrap().push(json!({"name": "settingsOut", "type": "example:Settings", "on": "notify", "is": [true], "action": "place", "target": "@rules/archive", "fallback": "@rules"}));
+        });
+        let e = Env::new(&cat, &db_named("rules_settings")).await;
+        let login = format!("p-{}", Uuid::new_v4());
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "p", "types": {"base:Person": {"lastName": login}, "base:PersonAccount": {"login": login}}}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let person = id(&v["created"]["p"]);
+        let (code, t) = e.post("/v1/tokens", json!({"account": person, "label": "test", "ttl": 1})).await;
+        assert_eq!(code, 200, "{t}");
+        let token = t["token"].as_str().unwrap().to_string();
+        let put = |values: Value| {
+            let (http, url, token) = (e.http.clone(), format!("{}/v1/settings/example", e.base), token.clone());
+            async move {
+                let r = http.put(url).bearer_auth(token).json(&json!({ "values": values })).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let (code, v) = put(json!({"notify": true})).await;
+        assert!((400..500).contains(&code), "the rule may not file the settings: {code} {v}");
+        let (code, v) = put(json!({"notify": false})).await;
+        assert_eq!(code, 200, "{v}");
+        let settings = id(&v["id"]);
+        let room = id(&v["room"]);
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())]);
+        let (code, v) = put(json!({"notify": true})).await;
+        assert!((400..500).contains(&code), "{code} {v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+    });
+}
+
 /// The catalog with `rules` filing done notes of `example` into its archive, and two facets of
 /// `example` on notes: `example:Tag` moves with its host (`@movesWithHost`), `example:Stamp` does
 /// not; `block` adds a block on `place` of tags to the carrier of `rules`.

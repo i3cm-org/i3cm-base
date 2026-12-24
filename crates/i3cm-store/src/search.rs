@@ -737,7 +737,15 @@ impl Store {
         let from = cursor.unwrap_or(Uuid::nil());
         if cursor.is_none() && total == 0 {
             let n: i64 = match types {
-                None => tx.query_one("SELECT count(*) FROM object WHERE tenant_id=$1", &[&tenant]).await,
+                // objects an open transaction created are not there yet
+                None => {
+                    tx.query_one(
+                        "SELECT count(*) FROM object o WHERE o.tenant_id=$1 \
+                         AND NOT EXISTS (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.id AND b.flags & 1 <> 0)",
+                        &[&tenant],
+                    )
+                    .await
+                }
                 Some(t) => {
                     tx.query_one(
                         "SELECT count(DISTINCT object_id) FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL",
@@ -751,7 +759,16 @@ impl Store {
             tx.execute("UPDATE search_state SET total=$3 WHERE tenant_id=$1 AND scope=$2", &[&tenant, &scope, &n]).await.map_err(db)?;
         }
         let ids: Vec<Uuid> = match types {
-            None => tx.query("SELECT id FROM object WHERE tenant_id=$1 AND id > $2 ORDER BY id LIMIT $3", &[&tenant, &from, &REINDEX_BATCH]).await,
+            // objects an open transaction created are indexed by its end
+            None => {
+                tx.query(
+                    "SELECT o.id FROM object o WHERE o.tenant_id=$1 AND o.id > $2 \
+                     AND NOT EXISTS (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.id AND b.flags & 1 <> 0) \
+                     ORDER BY o.id LIMIT $3",
+                    &[&tenant, &from, &REINDEX_BATCH],
+                )
+                .await
+            }
             Some(t) => {
                 tx.query(
                     "SELECT DISTINCT object_id FROM object_type WHERE tenant_id=$1 AND type_name = ANY($2) AND valid_to IS NULL AND object_id > $3 ORDER BY object_id LIMIT $4",

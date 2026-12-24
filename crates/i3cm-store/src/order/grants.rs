@@ -484,6 +484,26 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The settings of a person (subtypes of `base:PersonSettings` among `types`) lie only in a
+    /// person's own room: on an object in `rooms`, each of them must lie in one
+    /// (`settings.not_personal`). Settings carried by an ordinary object would take it out of the
+    /// hooks of other modules.
+    pub(super) async fn check_settings_personal<'a>(&self, rooms: &[Uuid], types: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let Some(t) = types.into_iter().find(|t| self.m.is_settings(t)) else { return Ok(()) };
+        let mut outside = rooms.is_empty();
+        for r in rooms {
+            if self.personal_of_rooms(&[*r]).await?.is_empty() {
+                outside = true;
+                break;
+            }
+        }
+        if outside {
+            return Err(BaseError::conflict("settings.not_personal", "settings of a person lie only in the person's own room")
+                .with("type", t.clone()));
+        }
+        Ok(())
+    }
+
     /// The modules whose park rooms the rooms `rooms` lie in (at or below them).
     pub(super) async fn parks_of_rooms(&self, rooms: &[Uuid]) -> Result<Vec<String>> {
         let rows = self

@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+/// The fields every failure type carries (generated per processing type, `@retries`).
+pub const FAILURE: &str = "base:Failure";
+/// The technical log of a failure: an object of the kernel in the park room of `base`.
+pub const FAILURE_LOG: &str = "base:FailureLog";
+/// Most attempts a processing type may declare (`@retries`).
+pub const MAX_RETRIES: u32 = 20;
 /// The settings of a person for one module (see [`Model::settings_type`]).
 pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 /// The configuration of a module in a tenant (see [`Model::config_type`]).
@@ -235,11 +241,32 @@ pub struct FilterDef {
     pub type_name: String,
     #[serde(rename = "where")]
     pub filter: String,
+    /// Only the first `n` objects per group (`first`): a window over all objects matching
+    /// `where`, see [`FirstDef`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<FirstDef>,
+}
+
+/// `first: { n, per, order }` of a named filter: of the objects matching its `where`, only the
+/// first `n` per group count, the groups formed by the keys `per` (none: one group), the
+/// objects ranked by the keys `order` (none: creation time), ties by id. A key names an
+/// attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end that
+/// reaches at most one object or `_room`; an order key may end in ` asc` or ` desc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FirstDef {
+    pub n: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// A hook: an operation of the module run around writes. Either on a type (`on`: `create`,
 /// `update`, `delete`, `content`, `text`) or on a named filter (`filter` with `on`: `enter`,
-/// `leave`: an object written in the order entered or left the filter).
+/// `leave`: an object written in the order entered or left the filter). A hook in phase
+/// `transaction` runs once at the end of a transaction with the list of the changed objects of
+/// its type; its `on` is one kind, a list of kinds (stored comma-separated, see
+/// [`HookDef::kinds`]) or empty for all kinds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookDef {
     #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
@@ -253,10 +280,52 @@ pub struct HookDef {
     /// Only for `on: "link"` / `"unlink"`: the reference end, seen from an object of `type`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
+    /// The event; in phase `transaction` the kinds of change, comma-separated (written as a list
+    /// in the manifest and the catalog), empty for all.
+    #[serde(default, skip_serializing_if = "String::is_empty", serialize_with = "on_ser", deserialize_with = "on_de")]
     pub on: String,
     #[serde(default = "after_phase")]
     pub phase: String,
     pub op: String,
+}
+
+/// The phase of transaction hooks: once at the end of a transaction, per type, with the list of
+/// the changed objects.
+pub const TRANSACTION_PHASE: &str = "transaction";
+
+/// The kinds of change a transaction hook can ask for (`on`).
+pub const TRANSACTION_KINDS: &[&str] =
+    &["create", "update", "delete", "attach", "detach", "link", "unlink", "content", "text", "freeze", "part"];
+
+impl HookDef {
+    /// The kinds of change of a transaction hook (`on`); empty: all kinds.
+    pub fn kinds(&self) -> Vec<&str> {
+        self.on.split(',').map(str::trim).filter(|k| !k.is_empty()).collect()
+    }
+
+    /// Whether a transaction hook asks for a change of one of these kinds.
+    pub fn wants_any<'a>(&self, kinds: impl IntoIterator<Item = &'a str>) -> bool {
+        let want = self.kinds();
+        want.is_empty() || kinds.into_iter().any(|k| want.contains(&k))
+    }
+}
+
+/// `on` as written: one kind as a string, several (phase `transaction`) as a list.
+fn on_ser<S: serde::Serializer>(on: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    if on.contains(',') { s.collect_seq(on.split(',').map(str::trim)) } else { s.serialize_str(on) }
+}
+
+fn on_de<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum On {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match On::deserialize(d)? {
+        On::One(s) => s,
+        On::Many(v) => v.join(","),
+    })
 }
 
 fn after_phase() -> String {
@@ -553,6 +622,19 @@ pub struct TypeDef {
     /// 1000); subtypes without their own inherit it, none anywhere is 0.
     #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
     pub icon_weight: Option<i64>,
+    /// A processing type (`@retries`): failed attempts the kernel counts before it attaches the
+    /// failure type (1 to 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// The failure type generated for this processing type (`<Type>Failure`, a `base:Failure`).
+    #[serde(rename = "failureType", default, skip_serializing_if = "Option::is_none")]
+    pub failure_type: Option<String>,
+    /// The failure context of this processing type (`@failureContext`, else the type itself).
+    #[serde(rename = "failureContext", default, skip_serializing_if = "Option::is_none")]
+    pub failure_context: Option<String>,
+    /// On a generated failure type: the processing type it belongs to.
+    #[serde(rename = "failureOf", default, skip_serializing_if = "Option::is_none")]
+    pub failure_of: Option<String>,
 }
 
 /// The default view of a type: an icon of its module, optionally another icon by the value of an
@@ -971,6 +1053,21 @@ impl Model {
             }
         }
         out
+    }
+
+    /// The processing type `t` (a type with `@retries`), if it is one.
+    pub fn processing(&self, t: &str) -> Option<&TypeDef> {
+        self.type_def(t).filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// The processing types of the catalog.
+    pub fn processing_types(&self) -> impl Iterator<Item = &TypeDef> {
+        self.catalog.types.iter().filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// Whether `t` is a failure type (generated for a processing type).
+    pub fn is_failure_type(&self, t: &str) -> bool {
+        self.type_def(t).is_some_and(|d| d.failure_of.is_some())
     }
 
     /// True if `t` equals `of` or is a subtype of it; everything is a subtype of ANY.

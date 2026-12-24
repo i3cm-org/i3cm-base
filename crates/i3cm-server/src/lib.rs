@@ -68,10 +68,16 @@ impl EmbeddedDb {
             }
             None => s.temporary = true,
         }
-        s.configuration.insert("max_connections".into(), "300".into());
+        // a test binary keeps the idle pools of its many stores open until it ends (the modules
+        // tests reach about 300)
+        s.configuration.insert("max_connections".into(), "400".into());
         s.configuration.insert("fsync".into(), "off".into());
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());
+        // the default wait for pg_ctl (5 s) is too short where many test binaries start their
+        // servers at once on a loaded build host; I3CM_PG_START_TIMEOUT (seconds) overrides 120
+        let secs = std::env::var("I3CM_PG_START_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        s.timeout = Some(std::time::Duration::from_secs(secs));
         let mut pg = PostgreSQL::new(s);
         // The first setup on a machine downloads PostgreSQL through the GitHub API, which
         // throttles shared addresses now and then (403, 504); a few waits get past that. Only

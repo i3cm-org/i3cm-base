@@ -14,6 +14,16 @@ function officeInfo(api: Api): Promise<OfficeInfo> {
   return infoPromise;
 }
 
+/** Whether an object is frozen (its content never changes again): the office then only views it. */
+async function frozen(api: Api, id: string): Promise<boolean> {
+  try {
+    const r = await api(`/v1/objects/${encodeURIComponent(id)}`);
+    return !!((await r.json()) as { frozen?: boolean }).frozen;
+  } catch {
+    return false;
+  }
+}
+
 const extOf = (name: string) => (name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "");
 
 export class OfficeFrame extends I3cmElement {
@@ -67,16 +77,20 @@ export class OfficeFrame extends I3cmElement {
 }
 customElements.define("office-frame", OfficeFrame);
 
-// "Open in office" / "View in office" next to files the office opens
+// "Open in office" / "View in office" next to files the office opens. A frozen object offers
+// only "View in office" (the kernel gives it a view pass in any case); an open one offers "Open
+// in office" where the office edits the format, else "View in office".
 for (const mode of ["edit", "view"] as const) {
   registerFileAction({
     module: "office",
     labelKey: mode === "edit" ? "office-open-edit" : "office-open-view",
     label: mode === "edit" ? "Open in office" : "View in office",
-    applies: async ({ name, api }) => {
+    applies: async ({ id, name, api }) => {
       const info = await officeInfo(api);
       const known = info.configured ? info.extensions?.[extOf(name)] : undefined;
-      return !!known && (mode === "edit" ? known.includes("edit") : known.some((a) => a === "view" || a === "embedview") || known.includes("edit"));
+      if (!known) return false;
+      const editable = known.includes("edit") && !(await frozen(api, id));
+      return mode === "edit" ? editable : !editable && (known.some((a) => a === "view" || a === "embedview") || known.includes("edit"));
     },
     run: ({ id, api, show }) => {
       const f = el("office-frame", { object: id, mode }) as OfficeFrame;

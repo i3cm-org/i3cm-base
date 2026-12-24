@@ -1870,10 +1870,16 @@ export class Mailing { /* … */ }
 * **Completing:** a row with an action is completed only in that action and shows no checkbox. A
   row without one is ticked off in the list. The server marks such a row `complete: true`, only
   when the caller may write the part of the display kind **and** no type on the object declares
-  an action, not even one the caller cannot read.
-* **Attached part type:** when a module attaches `tasks:Task` to an existing object, the task ends
-  **only** by detaching the type. It has no state "done" or "cancelled" of its own; the history
-  of the object keeps what happened.
+  an action, not even one the caller cannot read, **and** the task carries no `role`. A task with
+  `role` (the usual case for a task a module attaches) cannot be ticked off by anyone; without an
+  action its row then has neither checkbox nor action, and the link "Object" remains.
+* **Attached part type:** a task a module attaches to an existing object with `role` ends
+  **only** when the module detaches the type or the object is deleted. The server refuses setting "done" or "cancelled" on
+  it (`tasks.status_reserved`, from tasks 0.7.0), for every caller; the history of the object keeps what happened.
+  A task attached with `assignees` only is closed like any task (ticked off, `doneAt` set) and
+  stays on the object, closed. Attaching or detaching `tasks:Task` on an object whose type belongs
+  to another module is refused unless the caller may write the whole object or acts as one of the
+  modules involved (`tasks.part_reserved`, from tasks 0.7.0).
 * **Who is responsible:** attaching `tasks:Task` to an **existing** object without `role` and
   without `assignees` is refused (`tasks.no_responsible`). An object created together with
   `tasks:Task`, such as a step of a project, needs neither.
@@ -1992,7 +1998,7 @@ row `action`.
 | row without the right to read the module's type | only the fields of the display kind; no `view`, no `by`, no `action`, no link "Object" |
 | counts (tabs, Inbox) | cover only what is readable; no count without the right to read the counted type; at most 100 |
 | `action` | sent only when `action.requires` holds; without `requires` the server checks at the call. The frame shows it only when the target page is in the caller's list of pages |
-| `complete` | only when the caller may write the part of the display kind and no type on the object, readable or not, declares an action |
+| `complete` | only when the caller may write the part of the display kind, no type on the object (readable or not) declares an action, and the task carries no `role` |
 | tabs of an object | 404 when the caller may not read the object |
 | History, Links | only parts and targets the caller may read |
 | settings of a person | each person reads and writes only their own settings object |

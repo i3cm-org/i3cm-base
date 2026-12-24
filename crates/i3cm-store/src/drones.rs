@@ -702,6 +702,25 @@ impl Store {
         only: Option<&str>,
         on: CreateOn,
     ) -> Result<bool> {
+        self.may_on_except(c, ctx, id, art, only, on, None).await
+    }
+
+    /// As [`Self::may_on_with`]; for `write`, `delete` and `freeze` on the whole object,
+    /// `except_own` leaves the explicit types of that module (the module that asks) out of the
+    /// check: a module asks whether the caller may change a foreign object that carries a facet
+    /// of the module the caller holds no right on. Blocks on the other types still count; an
+    /// object with no other explicit type gives false.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn may_on_except<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        art: Art,
+        only: Option<&str>,
+        on: CreateOn,
+        except_own: Option<&str>,
+    ) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() {
@@ -833,7 +852,15 @@ impl Store {
             }
             return self.may_obj(c, ctx, art, t, &path, id).await;
         }
-        let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let explicit: Vec<&String> = types
+            .iter()
+            .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
+            .map(|(t, _)| t)
+            .collect();
+        // nothing of the object beside the module's own types: nothing to ask the right of
+        if except_own.is_some() && explicit.is_empty() {
+            return Ok(false);
+        }
         match art {
             // read: any type of the object is visible; derive and history alike on any of its types
             Art::Read | Art::Derive | Art::History => {
@@ -875,7 +902,7 @@ impl Store {
                     if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    let tx = types_of(c, ctx.tenant, x, None).await?;
+                    let tx = self.freeze_types(c, ctx.tenant, x).await?;
                     if self.model.no_freeze(tx.keys()).is_some() {
                         return Ok(false);
                     }
@@ -1202,13 +1229,18 @@ impl Store {
             ns,
             &Default::default(),
         )?;
-        if let Some(why) = f.not_bindable() {
-            return Err(BaseError::invalid(
+        if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
+            let e = BaseError::invalid(
                 "filter.not_bindable",
-                "events need a filter without %me, now(), today() or paths over references",
+                "events need a filter without %me, now(), today(), paths over references or first",
             )
             .with("filter", n)
-            .with("reason", why));
+            .with("reason", why);
+            return Err(if why == "first" {
+                e.hint("follow the events of a named filter for the condition without `first`, then read this filter")
+            } else {
+                e
+            });
         }
         Ok((def.name.clone(), def.type_name.clone()))
     }
@@ -1262,7 +1294,13 @@ impl Store {
                 continue;
             }
             out.push(
-                serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()}),
+                {
+                    let mut v = serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()});
+                    if let Some(first) = &f.first {
+                        v["first"] = serde_json::json!(first);
+                    }
+                    v
+                },
             );
         }
         out
@@ -1472,14 +1510,34 @@ impl Store {
         .collect())
     }
 
+    /// Is the drone paused (`paused` in its `base:DroneConfig`)? Then it fetches no new work.
+    pub(crate) async fn drone_paused<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+        let Some(def) = self.model.type_def("base:DroneConfig") else { return Ok(false) };
+        if !def.attributes.iter().any(|a| a.name == "paused") {
+            return Ok(false);
+        }
+        let t = type_table(def);
+        Ok(c.query_opt(
+            &format!(
+                "SELECT 1 FROM {t} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.\"paused\""
+            ),
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
+    }
+
     /// The configuration of a drone (`base:DroneConfig` on its account), if attached.
     async fn drone_config<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<Option<Value>> {
         let Some(def) = self.model.type_def("base:DroneConfig") else { return Ok(None) };
         let t = type_table(def);
+        // `paused` came later: a catalog without it reads as not paused
+        let paused = if def.attributes.iter().any(|a| a.name == "paused") { "COALESCE(x.\"paused\", false)" } else { "false" };
         let row = c
             .query_opt(
                 &format!(
-                    "SELECT to_jsonb(x.\"filters\"), x.\"worker\", x.\"concurrency\", x.\"pollSeconds\" FROM {t} x \
+                    "SELECT to_jsonb(x.\"filters\"), x.\"worker\", x.\"concurrency\", x.\"pollSeconds\", {paused} FROM {t} x \
                      WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
                 ),
                 &[&tenant, &id],
@@ -1506,6 +1564,7 @@ impl Store {
             "worker": r.get::<_, Option<String>>(1),
             "concurrency": r.get::<_, Option<i64>>(2),
             "pollSeconds": r.get::<_, Option<i64>>(3),
+            "paused": r.get::<_, bool>(4),
             "settings": settings.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         })))
     }

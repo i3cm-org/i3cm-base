@@ -129,6 +129,24 @@ pub struct OrderCtx {
     /// refuses (`wopi.buffer_gone`) when it is no longer there (a save or another autosave came
     /// first).
     pub wopi_adopt: Option<(Uuid, String, String)>,
+    /// The explicit transaction this request belongs to: its writes are pending.
+    pub transaction: Option<Uuid>,
+    /// The request is the end of [`Self::transaction`] (`endTransaction`).
+    pub tx_end: bool,
+    /// The end is a dry run: everything runs and is checked, then rolled back; the transaction
+    /// stays open.
+    pub tx_dry: bool,
+    /// Set once the request entered [`Self::transaction`] as its owner (the transaction row was
+    /// found, locked and its owner checked): only then may an error abort the transaction.
+    pub tx_entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OrderCtx {
+    /// The lock of the order's transaction (empty without one): the order writes past it,
+    /// whoever presents the other locks (a drone's lock on a work item, see `transactions`).
+    pub fn tx_lease(&self) -> String {
+        self.transaction.map(crate::transactions::lease_id).unwrap_or_default()
+    }
 }
 
 /// Uploads of another account a handle may assign: the caller of a module operation whose
@@ -158,6 +176,39 @@ impl Ctx {
     }
 }
 
+/// Seconds a side request waits for a row lock before it gives up with `order.retry` (see
+/// [`side_request`]).
+pub const SIDE_LOCK_TIMEOUT_SECS: u64 = 5;
+
+tokio::task_local! {
+    /// Set while a side request runs (see [`side_request`]).
+    static SIDE: ();
+}
+
+/// Run `f` as a side request: a database transaction that module code starts beside the order it
+/// runs in (explicit transactions, `fail`). The order waits while the side request runs, so a
+/// row the order holds would never come free: every transaction the side request begins waits at
+/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`.
+pub async fn side_request<F: std::future::Future>(f: F) -> F::Output {
+    SIDE.scope((), f).await
+}
+
+/// Whether a side request runs in this task.
+pub(crate) fn in_side_request() -> bool {
+    SIDE.try_with(|_| ()).is_ok()
+}
+
+/// How a transaction begins: in a side request with its lock timeout.
+pub(crate) fn begin_sql() -> &'static str {
+    if in_side_request() { "BEGIN; SET LOCAL lock_timeout = '5s'" } else { "BEGIN" }
+}
+
+/// The lock timeout after a wait with a timeout of its own (the tenant clock): none, or that of a
+/// side request.
+pub(crate) fn lock_timeout_sql() -> &'static str {
+    if in_side_request() { "SET LOCAL lock_timeout = '5s'" } else { "SET LOCAL lock_timeout = 0" }
+}
+
 pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
     if let Some(dbe) = e.as_db_error() {
         // another writer holds an object this order needs (lock timeout) or both wait for each
@@ -171,6 +222,18 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
             return BaseError::conflict("config.exists", "the module's configuration exists already in this tenant")
                 .hint("update the existing configuration object (GET /v1/modules/{module}/config)");
         }
+        // a pending unique value of another open transaction (`schema::reserve_ddl`): refuses
+        // only this request
+        if dbe.code().code() == "I3R01" {
+            return BaseError::conflict("value.reserved", "another open transaction holds this value")
+                .with("attribute", dbe.hint().unwrap_or("").to_string())
+                .with("until", dbe.detail().unwrap_or("").to_string());
+        }
+        // a write inside an explicit transaction that cannot be held back (`i3cm_tx_row`)
+        if dbe.code().code() == "I3T01" {
+            return BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
+                .with("detail", dbe.message().trim_start_matches("tx.unsupported: ").to_string());
+        }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")
                 .with("constraint", dbe.constraint().unwrap_or("").to_string());
@@ -178,7 +241,8 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         // the SQLSTATE tells a fault of the database or connection from one of the statement
         return BaseError::internal(format!("database: {}", dbe.message())).with("sqlstate", dbe.code().code());
     }
-    BaseError::internal(format!("database: {e}"))
+    // no answer of the database: the connection failed or was closed
+    BaseError::internal(format!("database: {e}")).with("fault", "connection")
 }
 
 impl Store {

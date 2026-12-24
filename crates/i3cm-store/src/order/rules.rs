@@ -248,7 +248,8 @@ impl Exec<'_> {
     }
 
     /// The carrier of a rule's module (its first) may put object `id` with types `types` into
-    /// `room`: the room exists, lies on the object's side of the park boundary, and the carrier
+    /// `room`: the room exists, lies on the object's side of the boundary of park and personal
+    /// rooms (settings never leave the person's own room), and the carrier
     /// has `place` there for each explicit type (a facet marked `@movesWithHost` goes with its
     /// host), without a block.
     async fn rule_may_place(&self, rule: &Rule, id: Uuid, room: Uuid, carrier: &Ctx, types: &BTreeMap<String, bool>) -> Result<()> {
@@ -267,12 +268,14 @@ impl Exec<'_> {
         if !alive {
             return Err(no_target(rule, id).with("room", room.to_string()));
         }
-        let (from, to) = (self.parks_of_objects(&[id]).await?, self.parks_of_rooms(&[room]).await?);
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
         if from != to {
             return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
                 .with("id", id.to_string())
                 .with("rule", rule.qualified()));
         }
+        self.check_settings_personal(&[room], types.keys()).await?;
+        let to = self.parks_of_rooms(&[room]).await?;
         for module in &to {
             if let Some(t) = types.keys().find(|t| !self.m.allowed_in_park(module, t)) {
                 return Err(BaseError::conflict("park.type_not_allowed", "the module does not keep this type in its park room")

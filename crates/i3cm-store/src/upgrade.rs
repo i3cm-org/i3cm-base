@@ -655,7 +655,20 @@ pub async fn check_on<C: GenericClient>(c: &C, model: &Model, files: Option<&Pat
     let (mut done, mut objects_total) = (0usize, 0i64);
     for (id, name) in &list {
         let t0 = Instant::now();
-        let objects = if have.contains("object") { count(c, "SELECT count(*) FROM object WHERE tenant_id=$1", &[id]).await? } else { 0 };
+        // objects an open transaction created are not there yet
+        let objects = if have.contains("object") && have.contains("tx_object") {
+            count(
+                c,
+                "SELECT count(*) FROM object o WHERE o.tenant_id=$1 \
+                 AND NOT EXISTS (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.id AND b.flags & 1 <> 0)",
+                &[id],
+            )
+            .await?
+        } else if have.contains("object") {
+            count(c, "SELECT count(*) FROM object WHERE tenant_id=$1", &[id]).await?
+        } else {
+            0
+        };
         objects_total += objects;
         let txns = if have.contains("txn") { count(c, "SELECT count(*) FROM txn WHERE tenant_id=$1", &[id]).await? } else { 0 };
         let without_seq =
@@ -945,7 +958,7 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Numbered> {
         return Ok(Numbered::default());
     }
     let commit_ts: bool = c.query_one("SELECT current_setting('track_commit_timestamp') = 'on'", &[]).await.map_err(db)?.get(0);
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = async {
         // the tenant's write turn: writers of the tenant wait meanwhile (see `session::clock`)
         c.execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT DO NOTHING", &[&tenant]).await.map_err(db)?;
@@ -1002,7 +1015,7 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Numbered> {
 /// written before 0.12 (see [`before_012`]). Returns how many were added.
 async fn backfill<C: GenericClient>(c: &C, model: &Model, tenant: Uuid) -> Result<u64> {
     let have = tables(c).await?;
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = c
         .execute(
             &format!("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x.o, x.t, x.k FROM ({}) x WHERE x.t IS NOT NULL AND {} ON CONFLICT DO NOTHING", change_sources(model, &have), before_012(&have)),
