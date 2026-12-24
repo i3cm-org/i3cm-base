@@ -1006,6 +1006,7 @@ test("settings, configuration, color start and profile assign", () => {
     "base/credentials.ts": fs.readFileSync(path.join(typesDir, "base/credentials.ts"), "utf8"),
     "base/backup.ts": fs.readFileSync(path.join(typesDir, "base/backup.ts"), "utf8"),
     "base/generators.ts": fs.readFileSync(path.join(typesDir, "base/generators.ts"), "utf8"),
+    "base/failures.ts": fs.readFileSync(path.join(typesDir, "base/failures.ts"), "utf8"),
     "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
     // the base's types name its icons
     ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
@@ -1509,4 +1510,41 @@ test("an operation for hooks only is not warned about; one a hook runs without h
   assert.ok(w.every((i) => i.severity === "warning"), JSON.stringify(w));
   assert.match(w[0].description, /mark it hookOnly/);
   assert.match(w[1].description, /neither humanOnly nor hookOnly: let the schedule run an operation that acts as a carrier without grant/);
+});
+
+test("@retries: processing types and their generated failure types", () => {
+  const src = `import { ns, requires, retries, failureContext } from "../../lib";
+@ns("x") export class Doc { title?: string; }
+@ns("x") @requires(Doc) @retries(5) @failureContext("unpack") export class Unpack {}
+@ns("x") @requires(Doc) @retries() export class Render {}
+`;
+  const issues = [];
+  const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": src }), { issues });
+  assert.ok(!issues.some((i) => i.severity === "error" && i.error_id.startsWith("failure.")), JSON.stringify(issues));
+  const unpack = cat.types.find((t) => t.name === "x:Unpack");
+  assert.equal(unpack.retries, 5);
+  assert.equal(unpack.failureType, "x:UnpackFailure");
+  assert.equal(unpack.failureContext, "x:unpack");
+  const render = cat.types.find((t) => t.name === "x:Render");
+  assert.equal(render.retries, 3, "default 3");
+  assert.equal(render.failureContext, "x:Render", "without a context: the processing type");
+  const f = cat.types.find((t) => t.name === "x:UnpackFailure");
+  assert.equal(f.extends, "base:Failure");
+  assert.deepEqual(f.requires, { mode: "any", types: ["x:Unpack"] });
+  assert.equal(f.failureOf, "x:Unpack");
+  assert.ok(!("retries" in cat.types.find((t) => t.name === "x:Doc")));
+  const base = buildCatalog(typesDir);
+  const bf = base.types.find((t) => t.name === "base:Failure");
+  assert.equal(bf.noFreeze, true);
+  assert.equal(bf.abstract, true);
+  assert.ok(base.types.find((t) => t.name === "base:FailureLog"));
+  const errs = (s) => {
+    const is = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, retries, failureContext } from "../../lib";\n${s}` }), { issues: is });
+    return is.filter((i) => i.severity === "error" && i.error_id.startsWith("failure.")).map((i) => i.error_id);
+  };
+  assert.deepEqual(errs(`@ns("x") @retries(21) export class A {}\n`), ["failure.bad_retries"]);
+  assert.deepEqual(errs(`@ns("x") @retries(0) export class A {}\n`), ["failure.bad_retries"]);
+  assert.deepEqual(errs(`@ns("x") @failureContext("c") export class A {}\n`), ["failure.context_without_retries"]);
+  assert.deepEqual(errs(`@ns("x") @retries(2) export class A {}\n@ns("x") export class AFailure {}\n`), ["failure.name_taken"]);
 });

@@ -8,6 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+/// The fields every failure type carries (generated per processing type, `@retries`).
+pub const FAILURE: &str = "base:Failure";
+/// The technical log of a failure: an object of the kernel in the park room of `base`.
+pub const FAILURE_LOG: &str = "base:FailureLog";
+/// Most attempts a processing type may declare (`@retries`).
+pub const MAX_RETRIES: u32 = 20;
 /// The settings of a person for one module (see [`Model::settings_type`]).
 pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 /// The configuration of a module in a tenant (see [`Model::config_type`]).
@@ -616,6 +622,19 @@ pub struct TypeDef {
     /// 1000); subtypes without their own inherit it, none anywhere is 0.
     #[serde(rename = "iconWeight", default, skip_serializing_if = "Option::is_none")]
     pub icon_weight: Option<i64>,
+    /// A processing type (`@retries`): failed attempts the kernel counts before it attaches the
+    /// failure type (1 to 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// The failure type generated for this processing type (`<Type>Failure`, a `base:Failure`).
+    #[serde(rename = "failureType", default, skip_serializing_if = "Option::is_none")]
+    pub failure_type: Option<String>,
+    /// The failure context of this processing type (`@failureContext`, else the type itself).
+    #[serde(rename = "failureContext", default, skip_serializing_if = "Option::is_none")]
+    pub failure_context: Option<String>,
+    /// On a generated failure type: the processing type it belongs to.
+    #[serde(rename = "failureOf", default, skip_serializing_if = "Option::is_none")]
+    pub failure_of: Option<String>,
 }
 
 /// The default view of a type: an icon of its module, optionally another icon by the value of an
@@ -1034,6 +1053,21 @@ impl Model {
             }
         }
         out
+    }
+
+    /// The processing type `t` (a type with `@retries`), if it is one.
+    pub fn processing(&self, t: &str) -> Option<&TypeDef> {
+        self.type_def(t).filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// The processing types of the catalog.
+    pub fn processing_types(&self) -> impl Iterator<Item = &TypeDef> {
+        self.catalog.types.iter().filter(|d| d.retries.is_some() && d.failure_type.is_some())
+    }
+
+    /// Whether `t` is a failure type (generated for a processing type).
+    pub fn is_failure_type(&self, t: &str) -> bool {
+        self.type_def(t).is_some_and(|d| d.failure_of.is_some())
     }
 
     /// True if `t` equals `of` or is a subtype of it; everything is a subtype of ANY.

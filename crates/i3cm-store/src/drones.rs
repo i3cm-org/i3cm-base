@@ -875,7 +875,7 @@ impl Store {
                     if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    let tx = types_of(c, ctx.tenant, x, None).await?;
+                    let tx = self.freeze_types(c, ctx.tenant, x).await?;
                     if self.model.no_freeze(tx.keys()).is_some() {
                         return Ok(false);
                     }

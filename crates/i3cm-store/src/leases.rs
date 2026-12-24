@@ -149,7 +149,7 @@ impl Store {
     }
 
     /// Does the object still match the named filter (a catalog expression, paths allowed)?
-    async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
+    pub(crate) async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
         let name = f.trim_start_matches('@');
         let Some(def) = self.model.named_filter(name, "") else { return Ok(false) };
         let filter = i3cm_core::paths::filter_in(
@@ -230,6 +230,7 @@ impl Store {
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('lease:' || $1::text, 0))", &[&ctx.tenant.to_string()])
             .await
             .map_err(db)?;
+        let mut work: Option<(String, String, String)> = None;
         let chosen: Vec<Uuid> = match &req.filter {
             Some(f) => {
                 if !req.objects.is_empty() {
@@ -251,6 +252,12 @@ impl Store {
                 if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {
                     return Ok(LockGrant { lock: None, mode, objects: vec![], expires: None });
                 }
+                // a filter on a processing type leaves out objects whose work failed or waits
+                // for its next attempt, and its lock counts an attempt when it expires
+                work = self
+                    .model
+                    .processing(&def.type_name)
+                    .and_then(|d| d.failure_type.clone().map(|f| (d.name.clone(), f, def.name.clone())));
                 let limit = req.limit.unwrap_or(1).clamp(1, MAX_LOCK_OBJECTS);
                 let mut out = vec![];
                 let mut after = None;
@@ -268,6 +275,11 @@ impl Store {
                         )
                         .await?;
                     for v in page {
+                        if let Some((pt, ft, _)) = &work
+                            && self.failure_blocked(tx, ctx.tenant, v.id, pt, ft).await?
+                        {
+                            continue;
+                        }
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
                         if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock_as(tx, ctx, v.id, &mode).await? {
                             continue;
@@ -321,6 +333,10 @@ impl Store {
             let still = self.may_lock_as(tx, ctx, *id, &mode).await?
                 && match &req.filter {
                     Some(f) => self.matches_named(tx, ctx, f, *id).await?,
+                    None => true,
+                }
+                && match &work {
+                    Some((pt, ft, _)) => !self.failure_blocked(tx, ctx.tenant, *id, pt, ft).await?,
                     None => true,
                 };
             if still {
@@ -406,8 +422,18 @@ impl Store {
         let id = format!("lk_{}", Uuid::new_v4().simple());
         for o in &all {
             tx.execute(
-                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6), $7)",
-                &[&ctx.tenant, &id, o, &mode, &ctx.me(), &(ttl as f64), &!wholes.contains(o)],
+                "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part, work_type, work_filter) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6), $7, $8, $9)",
+                &[
+                    &ctx.tenant,
+                    &id,
+                    o,
+                    &mode,
+                    &ctx.me(),
+                    &(ttl as f64),
+                    &!wholes.contains(o),
+                    &work.as_ref().filter(|_| wholes.contains(o)).map(|w| w.0.clone()),
+                    &work.as_ref().filter(|_| wholes.contains(o)).map(|w| w.2.clone()),
+                ],
             )
             .await
             .map_err(db)?;

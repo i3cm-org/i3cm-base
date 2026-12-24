@@ -90,6 +90,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/locks", "The caller's locks with their objects and expiry"),
     ("post", "/v1/locks/{id}/refresh", "Set a lock to expire ttl seconds from now"),
     ("post", "/v1/locks/{id}/release", "Release some objects of a lock (`{\"ids\": [...]}`); the others stay locked"),
+    ("post", "/v1/objects/{id}/fail", "Report that the work of a processing type failed; counts an attempt"),
+    ("get", "/v1/failures", "Open failures of processing work with attempts, message and log"),
+    ("post", "/v1/failures/{id}/{t}/retry", "Resolve a failure: the work is done again"),
+    ("post", "/v1/failures/{id}/{t}/discard", "Resolve a failure: the work is given up"),
     ("get", "/v1/backup/tenants", "Backup readers: the tenants of the scope with their highest transaction number"),
     (
         "get",
