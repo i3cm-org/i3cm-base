@@ -844,6 +844,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("restore.unknown_column", "upgrade this instance or install the module version the backup was taken with"),
     ("restore.unknown_table", "upgrade this instance or install the modules the backup was taken with"),
     ("restore.until_invalid", "give --until between 1 and the last seq in the directory, for one tenant named with --tenant"),
+    ("tx.not_found", "list your transactions with GET /v1/transactions; an ended one is kept for 7 days"),
+    ("tx.not_open", "open a new transaction (POST /v1/transactions) and repeat the work in it"),
+    ("tx.expired", "open a new transaction with a longer ttl, or split the work into shorter transactions"),
+    ("tx.unsupported", "do this step in an order without a transaction, before or after the transaction"),
+    ("tx.too_large", "split the work into several transactions"),
+    ("tx.too_many", "end or roll back transactions you no longer need (GET /v1/transactions)"),
+    ("tx.bad_ttl", "give ttl in seconds within the tenant's limit"),
+    ("tx.bad_id", "name the transaction by the id POST /v1/transactions answered"),
+    ("value.reserved", "another open transaction holds the value: try again after it ends (params.until), or choose another value"),
 ];
 
 /// The table's hint for an error id.

@@ -464,6 +464,10 @@ impl Store {
     /// Set a lock the caller holds to expire `ttl` seconds from now (shorter or longer than
     /// before).
     pub async fn refresh_lock(&self, ctx: &Ctx, lock: &str, ttl: Option<u64>) -> Result<String> {
+        // the lock of a transaction lasts until its deadline, which nothing moves
+        if crate::transactions::of_lease(lock).is_some() {
+            return Err(BaseError::invalid("tx.unsupported", "the lock of a transaction ends with it; its deadline is not moved"));
+        }
         let ttl = ttl_of(ttl)?;
         let c = self.client().await?;
         let n = c
@@ -496,7 +500,14 @@ impl Store {
         tx.batch_execute("BEGIN").await.map_err(db)?;
         let res = self.release_in(tx, ctx, lock, force, ids).await;
         match &res {
-            Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
+            Ok(_) => {
+                tx.batch_execute("COMMIT").await.map_err(db)?;
+                // a lock of a transaction released or broken (even in part): the transaction can
+                // no longer keep its pending versions apart and is aborted
+                if let Some(t) = crate::transactions::of_lease(lock) {
+                    self.lock_broken(ctx, t).await?;
+                }
+            }
             Err(_) => {
                 let _ = tx.batch_execute("ROLLBACK").await;
             }

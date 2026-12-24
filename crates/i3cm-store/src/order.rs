@@ -47,6 +47,10 @@ pub struct Order {
     /// written by the order with another version refuses it with `version.changed`.
     #[serde(default, rename = "expectVersions", skip_serializing_if = "BTreeMap::is_empty")]
     pub expect: BTreeMap<String, i64>,
+    /// The explicit transaction the order belongs to (`POST /v1/transactions`); none: the order
+    /// is a transaction of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<String>,
 }
 
 /// The model object of `sameRoomsAs`: its id, or `{"of": id, "fallback": room}` with the room
@@ -512,9 +516,9 @@ pub(crate) struct Exec<'a> {
 #[derive(Default, Clone)]
 pub(crate) struct Freezing {
     /// Objects to freeze with their parts: marked by `freeze`, or created with `@autoFreeze`.
-    marked: BTreeSet<Uuid>,
+    pub(crate) marked: BTreeSet<Uuid>,
     /// Those of them marked by `freeze` (blocks on `freeze` count for their parts).
-    explicit: BTreeSet<Uuid>,
+    pub(crate) explicit: BTreeSet<Uuid>,
     /// Objects that existed before the order and were attached as parts in it, with their own
     /// placements then: frozen with a whole they need `freeze` on their own types.
     attached: BTreeMap<Uuid, Vec<Vec<Uuid>>>,
@@ -578,10 +582,18 @@ impl Store {
                 .map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
             ctx.order.expect.insert(id, *v);
         }
-        match self.order_runner() {
+        // a request of an explicit transaction: an error that is not a temporary conflict aborts it
+        if let Some(t) = &order.transaction {
+            ctx.order.transaction = Some(crate::transactions::parse_id(t)?);
+        }
+        let res = match self.order_runner() {
             Some(r) => r.run(self, ctx, order).await,
             None => self.execute_plain(ctx, order).await,
+        };
+        if let (Err(e), Some(t)) = (&res, ctx.order.transaction) {
+            self.after_tx_error(ctx, t, e).await;
         }
+        res
     }
 
     /// Execute an order inside an already open session (committed or aborted here), with the
@@ -1045,8 +1057,8 @@ impl Exec<'_> {
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') LIMIT 1",
-                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me())],
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND holder = $4 AND mode = 'write') AND id <> $5 LIMIT 1",
+                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease()],
             )
             .await
             .map_err(db)?

@@ -129,6 +129,18 @@ pub struct OrderCtx {
     /// refuses (`wopi.buffer_gone`) when it is no longer there (a save or another autosave came
     /// first).
     pub wopi_adopt: Option<(Uuid, String, String)>,
+    /// The explicit transaction this request belongs to (way B): its writes are pending.
+    pub transaction: Option<Uuid>,
+    /// The request is the end of [`Self::transaction`] (`endTransaction`).
+    pub tx_end: bool,
+}
+
+impl OrderCtx {
+    /// The lock of the order's transaction (way B; empty without one): the order writes past it,
+    /// whoever presents the other locks (a drone's lock on a work item, see `transactions`).
+    pub fn tx_lease(&self) -> String {
+        self.transaction.map(crate::transactions::lease_id).unwrap_or_default()
+    }
 }
 
 /// Uploads of another account a handle may assign: the caller of a module operation whose
@@ -170,6 +182,18 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         if dbe.code().code() == "23505" && dbe.constraint().is_some_and(|c| c.starts_with(crate::schema::CONFIG_INDEX_PREFIX)) {
             return BaseError::conflict("config.exists", "the module's configuration exists already in this tenant")
                 .hint("update the existing configuration object (GET /v1/modules/{module}/config)");
+        }
+        // a pending unique value of another open transaction (`schema::reserve_ddl`): refuses
+        // only this request
+        if dbe.code().code() == "I3R01" {
+            return BaseError::conflict("value.reserved", "another open transaction holds this value")
+                .with("attribute", dbe.hint().unwrap_or("").to_string())
+                .with("until", dbe.detail().unwrap_or("").to_string());
+        }
+        // a write inside an explicit transaction that cannot be held back (`i3cm_tx_row`)
+        if dbe.code().code() == "I3T01" {
+            return BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
+                .with("detail", dbe.message().trim_start_matches("tx.unsupported: ").to_string());
         }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")
