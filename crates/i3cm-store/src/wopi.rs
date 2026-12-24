@@ -98,15 +98,25 @@ fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
 }
 
 impl Store {
+    /// Whether the object is frozen: its content never changes again, so an office session on it
+    /// is only ever a view (an edit pass would let the user type text that can never be saved).
+    pub async fn wopi_frozen(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let c = self.client().await?;
+        Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
+    }
+
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
-    /// the right to write it. Answers the token and its end (milliseconds since 1970, WOPI's
-    /// `access_token_ttl`).
-    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64)> {
+    /// the right to write it. A frozen object only gets a `view` pass, also when `edit` was asked
+    /// for. Answers the token, its end (milliseconds since 1970, WOPI's `access_token_ttl`) and
+    /// the mode of the pass.
+    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
+        let mode: &'static str =
+            if mode == "edit" && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none() { "edit" } else { "view" };
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
         let art = if mode == "edit" { Art::Write } else { Art::Read };
         if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
@@ -125,7 +135,7 @@ impl Store {
             .map_err(db)?;
         // passes long expired are of no use to anybody
         let _ = c.execute("DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'", &[]).await;
-        Ok((token, row.get(0)))
+        Ok((token, row.get(0), mode))
     }
 
     /// Resolve a session pass for object `id`: unknown, or for another object → unauthenticated
@@ -171,7 +181,9 @@ impl Store {
         if !self.may_content(&**c, ctx, id, Art::Read).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
-        let may_write = pass.mode == "edit" && self.may_content(&**c, ctx, id, Art::Write).await?;
+        let may_write = pass.mode == "edit"
+            && self.may_content(&**c, ctx, id, Art::Write).await?
+            && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none();
         let o = c
             .query_one("SELECT created_by, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
             .await

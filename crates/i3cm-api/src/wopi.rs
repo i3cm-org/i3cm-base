@@ -765,10 +765,12 @@ pub(crate) async fn open_session(
     // the office page for the file's extension and the mode, chosen before a pass exists: edit
     // falls back to view when the office only views this format; view falls back to the edit
     // page, which a view pass opens read-only (the kernel refuses every write of a view pass)
+    // a frozen object opens for viewing only, whatever was asked for
+    let mode = if b.mode == "edit" && s.wopi_frozen(&r.ctx, id).await? { "view" } else { b.mode.as_str() };
     let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into() }).await?.name;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let pick = |n: &str| cfg.actions.iter().find(|a| a.ext == ext && a.name == n);
-    let action = if b.mode == "edit" {
+    let action = if mode == "edit" {
         pick("edit").or_else(|| pick("view"))
     } else {
         pick("view").or_else(|| pick("embedview")).or_else(|| pick("edit"))
@@ -776,9 +778,11 @@ pub(crate) async fn open_session(
     let Some(action) = action else {
         return Err(BaseError::not_found("wopi.no_action", "the online office does not open this file type").with("extension", ext).into());
     };
-    let (token, ttl) = s.wopi_open(&r.ctx, id, &b.mode).await?;
+    let (token, ttl, mode) = s.wopi_open(&r.ctx, id, mode).await?;
     let url = action_url(&action.urlsrc, &wopi_src);
-    Ok(Json(json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": wopi_src, "actionUrl": url, "action": action.name})))
+    Ok(Json(
+        json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": wopi_src, "actionUrl": url, "action": action.name, "mode": mode}),
+    ))
 }
 
 /// `GET /v1/office`: whether an online office is set up, its origin and the extensions it
