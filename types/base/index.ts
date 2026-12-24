@@ -8,3 +8,4 @@ export * from "./hosts";
 export * from "./credentials";
 export * from "./backup";
 export * from "./generators";
+export * from "./failures";

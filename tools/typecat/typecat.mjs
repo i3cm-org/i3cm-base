@@ -310,6 +310,22 @@ export function buildCatalog(typesDir, opts = {}) {
               }
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
+              case "retries": {
+                // a processing type: the kernel counts failed attempts and attaches its failure type
+                const txt = d.args.length === 1 ? d.args[0].getText() : d.args.length === 0 ? "3" : "";
+                const n = /^\d+$/.test(txt) ? Number(txt) : NaN;
+                if (!Number.isInteger(n) || n < 1 || n > 20)
+                  throw new CatError("failure.bad_retries", "@retries takes a whole number of attempts from 1 to 20", { class: full, retries: d.args[0]?.getText() ?? null });
+                t.retries = n;
+                break;
+              }
+              case "failureContext": {
+                const a = d.args[0];
+                if (d.args.length !== 1 || !ts.isStringLiteral(a) || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(a.text))
+                  throw new CatError("failure.bad_context", "@failureContext takes one name (letters, digits, _ and -, at most 64)", { class: full });
+                t.failureContext = `${ns}:${a.text}`;
+                break;
+              }
               case "movesWithHost": t.movesWithHost = true; break;
               case "uniqueIn": {
                 // on the class: an attribute (own or inherited) unique per room among the objects
@@ -415,6 +431,27 @@ export function buildCatalog(typesDir, opts = {}) {
         });
       }
     }
+    // the failure type of each processing type (`@retries`): generated, never declared
+    guarded(issues, null, () => {
+      for (const t of ownTypes) {
+        if (t.extends === "base:Failure")
+          throw new CatError("failure.declared", "failure types are generated from @retries, a class does not extend base:Failure", { class: t.name });
+        if (t.failureContext && t.retries === undefined)
+          throw new CatError("failure.context_without_retries", "@failureContext needs @retries on the same class", { class: t.name });
+      }
+      for (const t of [...ownTypes]) {
+        if (t.retries === undefined) continue;
+        if (t.abstract) throw new CatError("failure.abstract", "@retries on an abstract class: name the processing type itself", { class: t.name });
+        const local = `${t.local}Failure`, fname = `${t.ns}:${local}`;
+        if (ownTypes.some((x) => x.name === fname))
+          throw new CatError("failure.name_taken", "the failure type of a processing type is named after it with the suffix Failure; another class has that name", { class: t.name, failureType: fname });
+        t.failureType = fname;
+        t.failureContext ??= t.name;
+        ownTypes.push({ name: fname, ns: t.ns, local, abstract: false, extends: "base:Failure", attributes: failureAttributes(),
+          requires: { mode: "any", types: [t.name] }, imprintsOn: [], brings: [], content: null, textTypes: [], failureOf: t.name });
+        positions[`type:${fname}`] = positions[`type:${t.name}`];
+      }
+    }, path.join(dir, "module.ts"));
     if (!mod.name) { guarded(issues, null, () => { throw new CatError("typecat.module_name", "module.ts without module.name", { dir }); }, path.join(dir, "module.ts")); continue; }
     for (const t of ownTypes) moduleOf.set(t.name, mod.name);
     for (const r of ownRefs) moduleOf.set(r.name, mod.name);
@@ -1426,6 +1463,17 @@ function aspectOf(name, def) {
     throw new CatError("aspect.bad_icons", "icons maps type names (ns:Type) to icon files of the module (ui/icons/)", { aspect: name });
   const icons = def.icons && Object.keys(def.icons).length ? { icons: def.icons } : {};
   return { name, entry: { type: def.entry.type, groupBy, ...(def.entry.where ? { where: def.entry.where } : {}), ...(groupTabs.some((l) => l.length) ? { groupTabs } : {}) }, nodes, ...icons };
+}
+
+// The fields of every failure type (the interface base:Failure): each generated failure type
+// carries them itself, so that failures of several processing types can hang on one object.
+const FAILURE_FIELDS = [
+  ["message", "string", true], ["tool", "string", false], ["toolVersion", "string", false], ["failedAt", "datetime", true],
+  ["attempts", "int", true], ["final", "boolean", false], ["processingType", "string", true], ["context", "string", true],
+  ["log", "string", false], ["resolution", "string", false], ["resolvedAt", "datetime", false], ["resolvedBy", "string", false],
+];
+function failureAttributes() {
+  return FAILURE_FIELDS.map(([name, kind, required]) => ({ name, vt: { kind }, required, list: false, indexed: false, unique: false }));
 }
 
 function valueType(tn, type, attr) {

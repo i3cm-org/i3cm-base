@@ -1,0 +1,368 @@
+//! Failures of processing work: `fail` counts attempts with a waiting time, the limit (or a final
+//! attempt) attaches the generated failure type with a log, a lock by filter leaves such objects
+//! out, an expired lock counts, the failure list shows failures by the right on the failure type,
+//! and retry and discard resolve them. Failure types are the kernel's alone.
+
+use i3cm_client::{Client, ClientError, Order};
+use i3cm_core::Model;
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
+use i3cm_store::Store;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+static DB_URL: OnceLock<String> = OnceLock::new();
+static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+extern "C" fn stop_pg() {
+    if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
+        let _ = std::process::Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+fn db_url() -> String {
+    DB_URL
+        .get_or_init(|| {
+            std::thread::spawn(|| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                    let url = db.database("failures_test").await.unwrap();
+                    let st = db.pg.settings();
+                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    unsafe { atexit(stop_pg) };
+                    Box::leak(Box::new(db));
+                    url
+                })
+            })
+            .join()
+            .unwrap()
+        })
+        .clone()
+}
+
+/// The fields typecat gives every generated failure type.
+fn failure_attributes() -> Value {
+    let f = |name: &str, kind: &str, required: bool| {
+        json!({"name": name, "vt": {"kind": kind}, "required": required, "list": false, "indexed": false, "unique": false})
+    };
+    json!([
+        f("message", "string", true),
+        f("tool", "string", false),
+        f("toolVersion", "string", false),
+        f("failedAt", "datetime", true),
+        f("attempts", "int", true),
+        f("final", "boolean", false),
+        f("processingType", "string", true),
+        f("context", "string", true),
+        f("log", "string", false),
+        f("resolution", "string", false),
+        f("resolvedAt", "datetime", false),
+        f("resolvedBy", "string", false)
+    ])
+}
+
+/// The kernel catalog plus a module `w`: documents (`w:Doc`), the order subtype `w:Unpack`
+/// (2 attempts, context `w:unpack`) and the result type `w:Render` (1 attempt), each with its
+/// generated failure type, as typecat writes them.
+fn model() -> Model {
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
+    let mut c: Catalog = serde_json::from_str(&json).unwrap();
+    let title = json!([{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": false}]);
+    let ty = |v: Value| serde_json::from_value(v).unwrap();
+    let base = |name: &str, local: &str| {
+        json!({"name": name, "ns": "w", "local": local, "abstract": false, "extends": null, "attributes": [],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+    };
+    let mut doc = base("w:Doc", "Doc");
+    doc["attributes"] = title.clone();
+    c.types.push(ty(doc));
+    let mut unpack = base("w:Unpack", "Unpack");
+    unpack["requires"] = json!({"mode": "any", "types": ["w:Doc"]});
+    unpack["retries"] = json!(2);
+    unpack["failureType"] = json!("w:UnpackFailure");
+    unpack["failureContext"] = json!("w:unpack");
+    c.types.push(ty(unpack));
+    let mut render = base("w:Render", "Render");
+    render["attributes"] = title;
+    render["retries"] = json!(1);
+    render["failureType"] = json!("w:RenderFailure");
+    render["failureContext"] = json!("w:Render");
+    c.types.push(ty(render));
+    for (f, of) in [("UnpackFailure", "w:Unpack"), ("RenderFailure", "w:Render")] {
+        let mut t = base(&format!("w:{f}"), f);
+        t["extends"] = json!("base:Failure");
+        t["attributes"] = failure_attributes();
+        t["requires"] = json!({"mode": "any", "types": [of]});
+        t["failureOf"] = json!(of);
+        c.types.push(ty(t));
+    }
+    let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
+    c.modules.push(
+        serde_json::from_value(json!({"name": "w", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
+            "filters": [{"name": "w:needsUnpack", "type": "w:Unpack", "where": "_frozen = false"}],
+            "profiles": [
+                {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
+                {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
+                {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
+                {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
+            ]}))
+        .unwrap(),
+    );
+    Model::new(c).unwrap()
+}
+
+struct Env {
+    admin: Client,
+    base: String,
+    store: Store,
+}
+
+async fn env() -> Env {
+    let store = Store::connect(&db_url(), model(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-failures-{}", Uuid::new_v4())))
+        .unwrap();
+    let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let base = format!("http://{addr}");
+    Env { admin: Client::new(&base, &init.token), base, store }
+}
+
+impl Env {
+    async fn user(&self, profile: &str) -> (Uuid, Client) {
+        let mut o = Order::new();
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
+        let id = self.admin.order(&o).await.unwrap().created["p"];
+        self.admin.assign(profile, id).await.unwrap();
+        let tok = self.admin.create_token(id).await.unwrap();
+        (id, Client::new(&self.base, &tok))
+    }
+
+    /// A document with the order subtype `w:Unpack`.
+    async fn doc(&self) -> Uuid {
+        let mut o = Order::new();
+        o.create("d", None, json!({"w:Doc": {"title": "d"}}));
+        o.attach("d", "w:Unpack", json!({}));
+        self.admin.order(&o).await.unwrap().created["d"]
+    }
+
+    async fn sql(&self, q: &str, id: Uuid) {
+        self.store.client().await.unwrap().execute(q, &[&id]).await.unwrap();
+    }
+}
+
+fn err_id(e: ClientError) -> String {
+    e.error_id().unwrap_or_default().to_string()
+}
+
+async fn lock_filter(c: &Client) -> Value {
+    c.post_value("/locks", &json!({"filter": "@w:needsUnpack", "limit": 10})).await.unwrap()
+}
+
+fn locked(v: &Value) -> Vec<String> {
+    v["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+async fn fail(c: &Client, id: Uuid, body: Value) -> Result<Value, ClientError> {
+    c.post_value(&format!("/objects/{id}/fail"), &body).await
+}
+
+/// Attempts below the limit wait; the last one attaches the failure type with a log while the
+/// drone still holds its lock; then the filter leaves the object out, it cannot be frozen, the
+/// list shows it by the right on the failure type, and a retry brings it back with the counter
+/// set back.
+#[tokio::test]
+async fn attempts_failure_list_and_retry() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let l1 = lock_filter(&drone).await;
+    assert_eq!(locked(&l1), vec![d.to_string()]);
+    let a1 = fail(&drone, d, json!({"type": "w:Unpack", "message": "tool crashed"})).await.unwrap();
+    assert_eq!(a1["attempts"], 1);
+    assert_eq!(a1["retries"], 2);
+    assert_eq!(a1["failed"], false);
+    assert!(a1["retryAfter"].is_string(), "{a1}");
+    let lk = l1["lock"].as_str().unwrap();
+    drone.post_value(&format!("/locks/{lk}/release"), &json!({"ids": [d]})).await.unwrap();
+    let l2 = lock_filter(&drone).await;
+    assert!(l2["lock"].is_null(), "waits for its next attempt: {l2}");
+    env.sql("UPDATE failure_attempt SET retry_after = now() - interval '1 second' WHERE object_id=$1", d).await;
+    let l3 = lock_filter(&drone).await;
+    assert_eq!(locked(&l3), vec![d.to_string()], "after the waiting time");
+
+    // the last attempt, under the drone's own lock
+    let a2 = fail(&drone, d, json!({"type": "w:Unpack", "message": "tool crashed again", "tool": "unzip", "toolVersion": "6.0", "log": "step 3: exit 2"}))
+        .await
+        .unwrap();
+    assert_eq!(a2["attempts"], 2);
+    assert_eq!(a2["failed"], true);
+    assert_eq!(a2["failureType"], "w:UnpackFailure");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.has_type("w:UnpackFailure") && v.has_type("w:Unpack"), "failure attached, the work still hangs on the object");
+    assert_eq!(v.attr("message").and_then(Value::as_str), Some("tool crashed again"));
+    let lk3 = l3["lock"].as_str().unwrap();
+    drone.post_value(&format!("/locks/{lk3}/release"), &json!({"ids": [d]})).await.unwrap();
+    assert!(lock_filter(&drone).await["lock"].is_null(), "an open failure is left out");
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "failure.open");
+
+    // the failure keeps the object from being frozen, and only the kernel attaches or detaches it
+    let mut o = Order::new();
+    o.freeze(d);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "object.no_freeze");
+    let mut o = Order::new();
+    o.detach(d, "w:UnpackFailure");
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "failure.kernel_only");
+    let d2 = env.doc().await;
+    let mut o = Order::new();
+    o.attach(d2, "w:UnpackFailure", json!({"message": "m", "failedAt": "2026-12-24T00:00:00Z", "attempts": 1, "processingType": "w:Unpack", "context": "w:unpack"}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "failure.kernel_only");
+
+    // the list: the administrator sees all, with the log
+    let list = env.admin.get_q_value("/failures", &[]).await.unwrap();
+    let fs = list["failures"].as_array().unwrap();
+    assert_eq!(fs.len(), 1, "{list}");
+    assert_eq!(fs[0]["id"], d.to_string());
+    assert_eq!(fs[0]["context"], "w:unpack");
+    assert_eq!(fs[0]["processingType"], "w:Unpack");
+    assert_eq!(fs[0]["mainType"], "w:Doc");
+    assert_eq!(fs[0]["tool"], "unzip");
+    assert_eq!(fs[0]["attempts"], 2);
+    assert_eq!(fs[0]["log"]["log"], "step 3: exit 2");
+    assert_eq!(fs[0]["readable"], true);
+    let by_ctx = env.admin.get_q_value("/failures", &[("context", "w:other")]).await.unwrap();
+    assert!(by_ctx["failures"].as_array().unwrap().is_empty());
+    // a failure reader who cannot read the document sees the failure, not the document
+    let (_, fr) = env.user("w:failureReader").await;
+    let list = fr.get_q_value("/failures", &[("context", "w:unpack")]).await.unwrap();
+    let fs = list["failures"].as_array().unwrap();
+    assert_eq!(fs.len(), 1, "{list}");
+    assert_eq!(fs[0]["readable"], false);
+    assert!(fs[0].get("types").is_none());
+    assert!(fr.get_object(d, None).await.is_err(), "the object stays unreadable");
+    assert_eq!(err_id(fr.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap_err()), "rights.denied");
+    // a reader of the document has no right on failures
+    let (_, rd) = env.user("w:reader").await;
+    assert!(rd.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
+
+    // retry: the failure goes, the counter starts anew, the drone finds the work again
+    let (who, fa) = env.user("w:failures").await;
+    let r = fa.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "retried");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(!v.has_type("w:UnpackFailure") && v.has_type("w:Unpack"));
+    let vs = env.admin.versions(d).await.unwrap();
+    assert!(vs.len() >= 3, "attaching and resolving are versions of the object: {vs:?}");
+    let _ = who;
+    assert!(env.admin.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
+    assert_eq!(locked(&lock_filter(&drone).await), vec![d.to_string()]);
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "again"})).await.unwrap();
+    assert_eq!(a["attempts"], 1, "counted anew after the retry");
+    assert_eq!(err_id(fa.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap_err()), "failure.not_found");
+}
+
+/// A final attempt attaches the failure at once; discarding takes failure and work off.
+#[tokio::test]
+async fn final_attempt_and_discard() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "too large for this unpacker", "final": true})).await.unwrap();
+    assert_eq!(a["attempts"], 1);
+    assert_eq!(a["failed"], true);
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.has_type("w:UnpackFailure"));
+    assert_eq!(v.attr("final"), Some(&json!(true)));
+    let r = env.admin.post_value(&format!("/failures/{d}/w:Unpack/discard"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "discarded");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(!v.has_type("w:UnpackFailure") && !v.has_type("w:Unpack"), "failure and work are gone");
+    // now the document can be frozen
+    let mut o = Order::new();
+    o.freeze(d);
+    env.admin.order(&o).await.unwrap();
+}
+
+/// A result object (its own type is the processing type): discarding leaves the failure with the
+/// resolution `discarded`, so a condition "no result" does not find the work again.
+#[tokio::test]
+async fn result_object_keeps_a_discarded_failure() {
+    let env = env().await;
+    let (_, drone) = env.user("w:drone").await;
+    let mut o = Order::new();
+    o.create("r", None, json!({"w:Render": {"title": "r"}}));
+    let r = drone.order(&o).await.unwrap().created["r"];
+    let a = fail(&drone, r, json!({"type": "w:Render", "message": "renderer failed"})).await.unwrap();
+    assert_eq!(a["failed"], true, "one attempt only");
+    let x = env.admin.post_value(&format!("/failures/{r}/w:Render/discard"), &json!({})).await.unwrap();
+    assert_eq!(x["resolution"], "discarded");
+    let v = env.admin.get_object(r, None).await.unwrap();
+    assert!(v.has_type("w:Render") && v.has_type("w:RenderFailure"));
+    assert_eq!(v.attr("resolution").and_then(Value::as_str), Some("discarded"));
+    assert!(env.admin.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
+}
+
+/// A lock by filter that expires while the work still hangs on the object counts one attempt,
+/// once; a released lock counts nothing.
+#[tokio::test]
+async fn an_expired_lock_counts() {
+    let env = env().await;
+    let d = env.doc().await;
+    let e = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let l = lock_filter(&drone).await;
+    assert_eq!(locked(&l).len(), 2);
+    let lk = l["lock"].as_str().unwrap();
+    drone.post_value(&format!("/locks/{lk}/release"), &json!({"ids": [e]})).await.unwrap();
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", d).await;
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 1);
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 0, "counted once");
+    let c = env.store.client().await.unwrap();
+    let n: i32 = c.query_one("SELECT attempts FROM failure_attempt WHERE object_id=$1", &[&d]).await.unwrap().get(0);
+    assert_eq!(n, 1);
+    assert!(c.query_opt("SELECT 1 FROM failure_attempt WHERE object_id=$1", &[&e]).await.unwrap().is_none());
+    // the second expiry reaches the limit (2) and attaches the failure
+    env.sql("UPDATE failure_attempt SET retry_after = NULL WHERE object_id=$1", d).await;
+    let l = lock_filter(&drone).await;
+    assert!(locked(&l).contains(&d.to_string()));
+    env.sql("UPDATE lease SET expires_at = now() - interval '1 second' WHERE object_id=$1", d).await;
+    assert_eq!(env.store.count_expired_locks().await.unwrap(), 1);
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.has_type("w:UnpackFailure"));
+    assert_eq!(v.attr("message").and_then(Value::as_str), Some(i3cm_store::failures::LOCK_EXPIRED_MESSAGE));
+}
+
+/// What `fail` refuses: no right, no processing type, a type the object does not carry, a bad
+/// message, a log above the limit.
+#[tokio::test]
+async fn fail_refusals() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, rd) = env.user("w:reader").await;
+    let (_, drone) = env.user("w:drone").await;
+    assert_eq!(err_id(fail(&rd, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err()), "rights.denied");
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Doc", "message": "x"})).await.unwrap_err()), "failure.not_processing");
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Render", "message": "x"})).await.unwrap_err()), "failure.not_attached");
+    assert_eq!(err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "  "})).await.unwrap_err()), "failure.bad_message");
+    let big = "x".repeat(i3cm_store::failures::MAX_FAILURE_LOG + 1);
+    assert_eq!(
+        err_id(fail(&drone, d, json!({"type": "w:Unpack", "message": "x", "log": big})).await.unwrap_err()),
+        "failure.log_too_large"
+    );
+    // a failure log is the kernel's
+    let mut o = Order::new();
+    o.create("l", None, json!({"base:FailureLog": {"object": d.to_string(), "processingType": "w:Unpack", "context": "w:unpack"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "base.managed");
+}
