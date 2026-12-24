@@ -214,6 +214,7 @@ path-arguments = übergib so viele Argumente, wie die Funktion nimmt
 path-bad_filter = schreibe den Filter in der dokumentierten Filtersprache
 path-bad_room_step = führe den Pfad vom Raum weiter zu den Personen, etwa _room.roomProject.projectMembers = %me
 path-hidden_in_catalog = filtere auf `_hidden` in einer Abfrage (where=) mit dem Recht `hide`; ein Filter des Katalogs kann nicht davon abhängen
+path-freezable_in_query = nutze `_freezable` in einem benannten Filter des Katalogs und frage mit diesem Filter allein ab (where=@ns:name)
 path-function_not_allowed = nimm hier nur erlaubte Funktionen
 path-rights_form = Rechtspfade haben nur die dokumentierten Formen
 path-syntax = prüfe die Pfadsyntax an der Doku der Filtersprache
@@ -270,7 +271,7 @@ object-last_room = lege das Objekt zuerst in einen anderen Raum oder nutze `move
 object-not_in_room = lies `rooms` des Objekts und nenne einen davon
 object-frozen = ein eingefrorenes Objekt behält seine Daten: lege ein neues Objekt an, das darauf verweist; abgeleitete Texte schreibt, wer das Recht `derive` hat
 object-frozen--description = das Objekt ist eingefroren
-object-no_freeze = Objekte dieses Typs lassen sich nicht einfrieren; friere die Objekte ein, die seine Daten tragen
+object-no_freeze = das Objekt oder ein Teil (params `id`, `whole`) trägt `type`, markiert mit @noFreeze: ein so markierter Teiltyp ist noch offene Arbeit, erledige sie und nimm den Teiltyp zuerst ab; Objekte anderer solcher Typen (Räume, Konten, Einstellungen) werden nie eingefroren, friere stattdessen die Objekte ein, die ihre Daten tragen
 placement-owned = die Ablage kommt vom Ganzen des Objekts oder von einer Ablageregel (die params nennen sie); nimm das Ganze aus dem Raum oder löse den Teil, oder ändere, was die Regel auslöst
 room-not_empty = verschiebe oder lösche zuerst die Objekte des Raums
 room-root_fixed = der Wurzelraum hat keinen Elternraum; verschiebe andere Räume

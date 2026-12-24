@@ -566,6 +566,38 @@ pub(crate) fn part_too_deep(def: &RefDef) -> BaseError {
         .with("max", i3cm_core::catalog::INHERIT_DEPTH)
 }
 
+/// `object.no_freeze`: object `x` (a part of `whole`, when it is not the object frozen) carries
+/// type `t`, marked `@noFreeze` itself or through a supertype. A facet or part type so marked is
+/// work still to do: the message names it and where it hangs. A part the caller cannot read is
+/// not named: then only `whole` and a general description.
+fn no_freeze_error(m: &Model, x: Uuid, whole: Option<Uuid>, t: &str, set: &BTreeMap<String, bool>, readable: bool) -> BaseError {
+    if let (Some(w), false) = (whole, readable) {
+        return BaseError::conflict(
+            "object.no_freeze",
+            format!("a part of object {w} carries a type marked @noFreeze: the object is not frozen while it hangs there"),
+        )
+        .with("whole", w.to_string());
+    }
+    // the type the object carries that is (or derives from) the marked one
+    let carried = set.keys().find(|c| m.ancestors(c).iter().any(|d| d.name == t)).map_or(t, String::as_str);
+    let facet = m.type_def(carried).is_some_and(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty());
+    let t = carried;
+    let at = match whole {
+        Some(w) => format!("part {x} of object {w}"),
+        None => format!("object {x}"),
+    };
+    let description = if facet {
+        format!("{t} is attached to {at} and is marked @noFreeze: the object is not frozen while it hangs there")
+    } else {
+        format!("{at} has type {t}, marked @noFreeze: an object with this type cannot be frozen")
+    };
+    let mut e = BaseError::conflict("object.no_freeze", description).with("id", x.to_string()).with("type", t);
+    if let Some(w) = whole {
+        e = e.with("whole", w.to_string());
+    }
+    e
+}
+
 fn denied(art: Art, t: &str) -> BaseError {
     BaseError::not_found("rights.denied", "not allowed or not found").with("art", art.as_str()).with("type", t)
 }
@@ -1635,22 +1667,22 @@ impl Exec<'_> {
         if self.to_freeze.marked.is_empty() {
             return Ok(());
         }
-        // (object, frozen through an explicit `freeze`)
-        let mut all: Vec<(Uuid, bool)> = vec![];
+        // (object, frozen through an explicit `freeze`, the object marked it is frozen with)
+        let mut all: Vec<(Uuid, bool, Uuid)> = vec![];
         for id in self.to_freeze.marked.clone() {
             if state_of(self.tx, self.tenant(), id, None).await?.is_none_or(|s| s.deleted.is_some()) {
                 continue;
             }
             let explicit = self.to_freeze.explicit.contains(&id);
             for x in self.with_parts(id).await? {
-                match all.iter_mut().find(|(o, _)| *o == x) {
+                match all.iter_mut().find(|(o, ..)| *o == x) {
                     Some(e) => e.1 |= explicit,
-                    None => all.push((x, explicit)),
+                    None => all.push((x, explicit, id)),
                 }
             }
         }
-        self.lock(&all.iter().map(|(x, _)| *x).collect::<Vec<_>>()).await?;
-        for (x, explicit) in all {
+        self.lock(&all.iter().map(|(x, ..)| *x).collect::<Vec<_>>()).await?;
+        for (x, explicit, marked) in all {
             if self.is_frozen(x).await? {
                 continue;
             }
@@ -1658,9 +1690,8 @@ impl Exec<'_> {
             // `freeze` (or before it, in any order) count as well; a resolved failure does not
             let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
             if let Some(t) = self.m.no_freeze(set.keys()) {
-                return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
-                    .with("id", x.to_string())
-                    .with("type", t));
+                let readable = x == marked || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                return Err(no_freeze_error(self.m, x, (x != marked).then_some(marked), &t, &set, readable));
             }
             if explicit {
                 let (_, p) = self.live(x).await?;
@@ -2701,7 +2732,10 @@ impl Exec<'_> {
                 // the attempts of work that is no longer attached go with it
                 let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
                 self.tx
-                    .execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)", &[&tenant, &id, &dropped])
+                    .execute(
+                        "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
+                        &[&tenant, &id, &dropped],
+                    )
                     .await
                     .map_err(db)?;
                 for t in old_tables.difference(&new_tables) {
@@ -2903,9 +2937,8 @@ impl Exec<'_> {
                     }
                     let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
-                        return Err(BaseError::conflict("object.no_freeze", "an object with this type cannot be frozen")
-                            .with("id", x.to_string())
-                            .with("type", t));
+                        let readable = x == id || self.new_objects.contains(&x) || self.store.readable_on(self.tx, self.ctx, x).await?;
+                        return Err(no_freeze_error(self.m, x, (x != id).then_some(id), &t, &set, readable));
                     }
                 }
                 self.to_freeze.marked.insert(id);

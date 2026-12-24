@@ -20,10 +20,10 @@
 use crate::Store;
 use crate::agents::kernel_of;
 use crate::context::{Ctx, db};
-use crate::session::Audit;
 use crate::order::{Op, Order};
 use crate::read::types_of;
 use crate::schema::type_table;
+use crate::session::Audit;
 use i3cm_core::catalog::{Art, FAILURE_LOG, TypeDef};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,8 @@ impl Store {
                 .with("max", MAX_FAILURE_LOG as u64)
                 .hint("keep only technical details (step, error code, ids) in the log, never content of the object"));
         }
-        let (tool, tool_version, log) = (req.tool.as_deref().map(no_nul), req.tool_version.as_deref().map(no_nul), req.log.as_deref().map(no_nul));
+        let (tool, tool_version, log) =
+            (req.tool.as_deref().map(no_nul), req.tool_version.as_deref().map(no_nul), req.log.as_deref().map(no_nul));
         let c = self.client().await?;
         let gone = || denied().with("id", id.to_string());
         let places = Self::live_places(&**c, ctx.tenant, id).await?.ok_or_else(gone)?;
@@ -209,7 +210,15 @@ impl Store {
     /// attach the failure type as the kernel. When attaching fails, the counter and the claim
     /// roll back with it. `None`: the sweep found nothing to count (the lock was claimed
     /// meanwhile, or the object no longer stands in the lock's filter).
-    async fn count_attempt(&self, ctx: &Ctx, id: Uuid, def: &TypeDef, ft: &str, a: &Attempt<'_>, claim: Claim) -> Result<Option<FailAnswer>> {
+    async fn count_attempt(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        def: &TypeDef,
+        ft: &str,
+        a: &Attempt<'_>,
+        claim: Claim,
+    ) -> Result<Option<FailAnswer>> {
         let retries = def.retries.unwrap_or(DEFAULT_RETRIES);
         let mut k = kernel_of(ctx);
         let sess = self.begin(&k, &Audit { module: None, function: Some("fail".into()), tool: None }).await?;
@@ -406,7 +415,14 @@ impl Store {
 
     /// Whether a lock by filter on processing type `pt` leaves object `id` out: it carries the
     /// failure type `ft` or waits for its next attempt.
-    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, pt: &str, ft: &str) -> Result<bool> {
+    pub(crate) async fn failure_blocked<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+        pt: &str,
+        ft: &str,
+    ) -> Result<bool> {
         Ok(c.query_one(
             "SELECT EXISTS (SELECT 1 FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND type_name=$4 AND valid_to IS NULL AND deleted_at IS NULL) \
              OR EXISTS (SELECT 1 FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND retry_after > now())",
@@ -435,7 +451,12 @@ impl Store {
     /// The types of object `id` that keep it from being frozen as far as failures go: those of
     /// [`types_of`] without failures already resolved (a discarded failure that stays on a result
     /// object) and without the interface `base:Failure`, which the open ones bring along.
-    pub(crate) async fn freeze_types<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<BTreeMap<String, bool>> {
+    pub(crate) async fn freeze_types<C: tokio_postgres::GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<BTreeMap<String, bool>> {
         let mut set = types_of(c, tenant, id, None).await?;
         set.remove(i3cm_core::catalog::FAILURE);
         let failures: Vec<String> = set.keys().filter(|t| self.model.is_failure_type(t)).cloned().collect();
@@ -476,7 +497,8 @@ impl Store {
         drop(c);
         let mut n = 0;
         for r in rows {
-            let (tenant, lease, id, pt, filter): (Uuid, String, Uuid, String, Option<String>) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+            let (tenant, lease, id, pt, filter): (Uuid, String, Uuid, String, Option<String>) =
+                (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
             let Some(def) = self.model.processing(&pt).cloned() else { continue };
             let Some(ft) = def.failure_type.clone() else { continue };
             let res = async {
@@ -488,7 +510,9 @@ impl Store {
             match res {
                 Ok(Some(_)) => n += 1,
                 Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e.description, object = %id, "counting an expired lock as a failed attempt failed; tried again by the next sweep"),
+                Err(e) => {
+                    tracing::warn!(error = %e.description, object = %id, "counting an expired lock as a failed attempt failed; tried again by the next sweep")
+                }
             }
         }
         Ok(n)
@@ -678,7 +702,8 @@ impl Store {
         }
         // the counter goes in the same transaction as the failure
         let mut k = kernel_of(ctx);
-        let sess = self.begin(&k, &Audit { module: None, function: Some(if discard { "discard" } else { "retry" }.into()), tool: None }).await?;
+        let sess =
+            self.begin(&k, &Audit { module: None, function: Some(if discard { "discard" } else { "retry" }.into()), tool: None }).await?;
         if let Err(e) = sess
             .client()
             .execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3", &[&ctx.tenant, &id, &def.name])
@@ -688,7 +713,9 @@ impl Store {
             sess.abort().await;
             return Err(e);
         }
-        let res = self.execute_in_session(sess, &mut k, &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new() }).await?;
+        let res = self
+            .execute_in_session(sess, &mut k, &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new() })
+            .await?;
         Ok(json!({"id": id, "type": def.name, "resolution": resolution, "txn": res.txn}))
     }
 }

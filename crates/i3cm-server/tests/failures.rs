@@ -103,7 +103,8 @@ fn model() -> Model {
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     c.modules.push(
         serde_json::from_value(json!({"name": "w", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
-        "filters": [{"name": "w:needsUnpack", "type": "w:Unpack", "where": "_frozen = false"}],
+        "filters": [{"name": "w:needsUnpack", "type": "w:Unpack", "where": "_frozen = false"},
+                    {"name": "w:freezable", "type": "w:Render", "where": "_freezable = true"}],
         "profiles": [
             {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
             {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
@@ -314,6 +315,12 @@ async fn result_object_keeps_a_discarded_failure() {
     let r = drone.order(&o).await.unwrap().created["r"];
     let a = fail(&drone, r, json!({"type": "w:Render", "message": "renderer failed"})).await.unwrap();
     assert_eq!(a["failed"], true, "one attempt only");
+    let freezable = || async {
+        let v = env.admin.get_q_value("/types/w:Render/objects", &[("where", "@w:freezable")]).await.unwrap();
+        let list = v.as_array().cloned().unwrap_or_else(|| v["objects"].as_array().cloned().unwrap_or_default());
+        list.iter().any(|o| o["id"].as_str() == Some(r.to_string().as_str()))
+    };
+    assert!(!freezable().await, "an open failure holds the object open");
     let x = env.admin.post_value(&format!("/failures/{r}/w:Render/discard"), &json!({})).await.unwrap();
     assert_eq!(x["resolution"], "discarded");
     let v = env.admin.get_object(r, None).await.unwrap();
@@ -321,6 +328,7 @@ async fn result_object_keeps_a_discarded_failure() {
     assert_eq!(v.attr("resolution").and_then(Value::as_str), Some("discarded"));
     assert!(env.admin.get_q_value("/failures", &[]).await.unwrap()["failures"].as_array().unwrap().is_empty());
     // a resolved failure no longer keeps the result from being frozen
+    assert!(freezable().await, "a resolved failure does not");
     let mut o = Order::new();
     o.freeze(r);
     env.admin.order(&o).await.unwrap();
@@ -462,7 +470,9 @@ async fn attempts_go_with_the_work() {
     }
     let n = |id: Uuid| {
         let store = env.store.clone();
-        async move { store.client().await.unwrap().query_opt("SELECT 1 FROM failure_attempt WHERE object_id=$1", &[&id]).await.unwrap().is_some() }
+        async move {
+            store.client().await.unwrap().query_opt("SELECT 1 FROM failure_attempt WHERE object_id=$1", &[&id]).await.unwrap().is_some()
+        }
     };
     assert!(n(d).await && n(e).await);
     let mut o = Order::new();
@@ -485,7 +495,8 @@ async fn queue_leaves_out_failed_and_waiting_work() {
     fail(&drone, a, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
     fail(&drone, b, json!({"type": "w:Unpack", "message": "x", "final": true})).await.unwrap();
     let _ = c;
-    let dr = env.admin.post_value("/drones", &json!({"name": format!("q-{}", Uuid::new_v4().simple()), "profiles": ["w:drone"]})).await.unwrap();
+    let dr =
+        env.admin.post_value("/drones", &json!({"name": format!("q-{}", Uuid::new_v4().simple()), "profiles": ["w:drone"]})).await.unwrap();
     let id: Uuid = dr["id"].as_str().unwrap().parse().unwrap();
     let mut o = Order::new();
     o.attach(id, "base:DroneConfig", json!({"filters": ["w:needsUnpack"]}));
