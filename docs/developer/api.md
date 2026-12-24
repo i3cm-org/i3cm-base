@@ -293,6 +293,11 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 ]}
 ```
 
+`attach` writes the values given and leaves every other attribute of the type empty, also when
+the object carried the type before and it was detached: a detach removes the type's values, and
+attaching it again never brings back those of the earlier attachment (they stay in the object's
+versions).
+
 **Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
 `"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
 object id or the `ref` of an object created earlier in the order. The new object lies in every room
@@ -517,6 +522,12 @@ hooks run and may refuse.
   resolved failure no longer keeps the object from being frozen.
 * Both mark the log `resolvedAt` and set the attempts back in the same transaction; no open
   failure of the type is 404 `failure.not_found`.
+* Work that fails finally again after a retry (or after a discard and a new attach of the order
+  subtype) gets a fresh failure: the kernel attaches the failure type with only the values of the
+  new attempt (`tool`, `toolVersion` empty unless reported again, no `resolution`), so it is open,
+  listed, keeps the object from being frozen and is resolved as the first.
+* While the failure hangs, the processing type cannot be detached (409 `integrity.violated` with
+  `type.precondition`: the failure type requires it); `discard` takes both off.
 
 ### Workers
 

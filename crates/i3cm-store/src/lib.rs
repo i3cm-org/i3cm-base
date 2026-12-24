@@ -516,6 +516,9 @@ impl Store {
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
+            // failures attached anew by an earlier version with the resolution of the failure
+            // before them, at every start (cheap when there are none)
+            self.repair_reattached_failures(&**c).await?;
             // the extension indexes: made only when missing (`CREATE INDEX IF NOT EXISTS` locks
             // its table against writes even when the index exists)
             let have = extension_index(&**c, "pg_trgm", "text_part_trgm").await;

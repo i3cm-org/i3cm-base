@@ -6,6 +6,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A failure that comes back after a retry is open again.** When work failed finally a second
+  time after an administrator retried its first failure, the kernel attached the failure type
+  anew, but it kept `resolution: "retried"`, `resolvedAt`, `resolvedBy` and the old `tool` and
+  `toolVersion` of the first failure. Such a failure did not show in `GET /v1/failures`, retry and
+  discard answered 404 `failure.not_found`, the object could be frozen, `fail` answered
+  `failure.open` and a lock by filter left the object out: the work was stuck. A failure is now
+  attached with the values of its own attempt only. The processing type of such work cannot be
+  detached while the failure hangs (`type.precondition`); `discard` takes both off.
+- **Behaviour change: a type attached again starts empty.** Attaching a type to an object that
+  carried it before and had it detached copied the attribute values of the earlier attachment
+  for every attribute the `attach` did not name. Now detaching removes the values: the type starts
+  as on its first attach, with the values given and every other attribute empty (required
+  attributes must be given, `value.required`). The earlier values stay in the object's versions.
+  An order that relied on getting them back names them in `attach`.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every
@@ -86,6 +100,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ### Upgrade notes
 
+- **Stuck failures are opened at the start.** Failures a server of an earlier version attached
+  anew with the resolution of the failure before them (live failure rows whose `failedAt` lies
+  after their `resolvedAt`) get `resolution`, `resolvedAt` and `resolvedBy` cleared at every start
+  of the server, each logged as a warning naming tenant, object and type; they show in the failure
+  list again (their `tool` and `toolVersion` may still be those of the earlier failure) and are
+  retried or discarded as usual. A discarded failure on a result object
+  (resolved after it failed) stays as it is. Nothing to do for the operator.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a
   personal room keep them; the server does not repair them. The operator lists them with this
   query (tenant and object; a module or the tenant administrator then detaches the settings type

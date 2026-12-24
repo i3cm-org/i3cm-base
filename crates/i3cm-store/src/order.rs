@@ -2829,8 +2829,14 @@ impl Exec<'_> {
                         .map_err(db)?
                         .is_some();
                     if exists {
-                        // re-attach after an earlier detach: values given now must be complete
-                        self.version_type_row(id, t, v, Some(false)).await?;
+                        // re-attach after an earlier detach: the type starts as on a first
+                        // attach, with the values given now and nothing else; the values of the
+                        // earlier attachment stay only in the object's versions
+                        let mut fresh = v.clone();
+                        for a in &self.m.require_type(t)?.attributes {
+                            fresh.entry(a.name.clone()).or_insert(Value::Null);
+                        }
+                        self.version_type_row(id, t, &fresh, Some(false)).await?;
                     } else {
                         self.insert_type_row(id, t, v).await?;
                     }
