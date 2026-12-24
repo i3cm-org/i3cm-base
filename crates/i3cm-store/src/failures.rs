@@ -408,6 +408,7 @@ impl Store {
             locks: vec![],
             release: false,
             expect: BTreeMap::new(),
+            transaction: None,
         };
         self.execute_in_session(sess, &mut k, &order).await?;
         Ok(Some(answer))
@@ -714,7 +715,11 @@ impl Store {
             return Err(e);
         }
         let res = self
-            .execute_in_session(sess, &mut k, &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new() })
+            .execute_in_session(
+                sess,
+                &mut k,
+                &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new(), transaction: None },
+            )
             .await?;
         Ok(json!({"id": id, "type": def.name, "resolution": resolution, "txn": res.txn}))
     }
