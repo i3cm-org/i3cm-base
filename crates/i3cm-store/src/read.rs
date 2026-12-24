@@ -1687,6 +1687,14 @@ impl Store {
         // the rest count as not readable (the change shows as `hidden`)
         let mut other_readable: BTreeMap<Uuid, bool> = BTreeMap::new();
         let mut by_txn: BTreeMap<i64, BTreeSet<&'static str>> = window.iter().map(|t| (*t, BTreeSet::new())).collect();
+        // a version with nothing of the object's own but its history line: a part of it changed
+        // (a change of a part versions its wholes)
+        let own: BTreeSet<i64> = rows.iter().filter(|(_, k, _)| !k.is_empty()).map(|(t, _, _)| *t).collect();
+        for t in &window {
+            if !own.contains(t) {
+                by_txn.entry(*t).or_default().insert("part");
+            }
+        }
         for (t, kind, detail) in rows {
             if !in_window.contains(&t) {
                 continue;

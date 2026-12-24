@@ -586,7 +586,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "content", op: "onContent" },       // new content (phase after by default)
   { type: "example:Doc", on: "text", textType: "example:summary", op: "onSummary" },
   { type: "example:Note", on: "link", end: "about", phase: "after", op: "onAbout" },  // a link at end `about`
-  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // once, on the end state
+  { type: "example:Note", phase: "transaction", on: ["update", "part"], op: "checkNotes" }, // once per order, all changed notes
+  { type: "example:Note", on: "update", phase: "commit", op: "checkAtEnd" },           // deprecated: per object, on the end state
   { type: "example:Doc", on: "freeze", phase: "before", op: "render" },                // may still write
   { type: "example:Note", on: "hide", op: "onHidden" },          // also "unhide"; any phase, after by default
   { on: "activate", op: "setup" },                               // once per tenant, as the carrier
@@ -684,6 +685,12 @@ export const filters: Record<string, FilterDef> = {
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
+  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
+  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
+  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
+  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
+  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
+  write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
@@ -702,6 +709,16 @@ export const filters: Record<string, FilterDef> = {
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.
+* Hooks on `attach` and `detach` (`type` only, no `end` or `textType`, any phase, default `after`)
+  run when a type is attached to or detached from an object, for every type of the object: the
+  types it carries before the operation and the type named. A module thus sees a type of another
+  module attached to its objects and may refuse it in phase `before`: a hook on
+  `massmail:Recipient` runs when `mail:SendOrder` is attached to a mail that carries the
+  recipient. Parameters `{"phase", "on", "type", "id", "typeName", "op"}`: `type` the hooked type,
+  `typeName` the type attached or detached. The `create` and `delete` hooks of the attached or
+  detached type itself run as before (below). In phase `transaction` the kinds `attach` and
+  `detach` likewise count for every type of the object, and the entry lists the types in
+  `attached` and `detached`.
 * Hooks on `hide` and `unhide` (`type` only, no `end` or `textType`) run in any phase (default
   `after`) for the object the operation names, not for its parts hidden with it, also when the
   object was hidden already (or visible already, for `unhide`). They get `{"phase", "on", "type",
@@ -734,7 +751,8 @@ export const filters: Record<string, FilterDef> = {
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
-* Phase `commit` (any hook on a type or on references) runs once per hook and object at the end of
+* Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
+  references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
   (references included): checks across several operations (schedules, fixing a record) return an
   error to refuse the whole order. Parameters `{"phase": "commit", "on", "type", "id", …,
@@ -743,6 +761,46 @@ export const filters: Record<string, FilterDef> = {
   triggers). The same event stands there twice when it happened twice: two updates of one object
   give two `update` triggers. When several hooks with the same `op` and the same `type` match one
   event, it counts once.
+* Phase `transaction` (`type`, no `end`, `filter` or `textType`) runs once at the end of every
+  order that changed objects of the type (or of a subtype), with the list of those objects:
+  `{"phase": "transaction", "type", "changed": [{"id", "kinds", "deleted", "by"}], "page", "pages"}`.
+  `by` is the account that wrote the change: the identity of the code that ran the operation (a
+  module's carrier acting through `impersonate`, not the person who called the operation; a
+  client's own order: its account), one id, or a list of ids when several accounts changed the
+  object in the order.
+  `kinds` lists what happened to the object in the order, each kind once: `create`, `update`,
+  `delete`, `attach`, `detach` (a type attached or detached; the entry names them in `attached`
+  and `detached`, sets without an order), `link`, `unlink` (a link at one of its
+  ends made or ended), `content`, `text`, `freeze` (frozen by the order, also an `@autoFreeze`
+  type created; only the object frozen is listed, not the parts frozen with it, and freezing
+  is no change of a whole above it) and `part`: a part of the object (`@partOf`, at any level
+  below it) was created, changed, deleted, linked to it or moved to another whole (the old and
+  the new whole get `part`). An object created and deleted in the same order is listed with
+  `["create", "delete"]` and `"deleted": true`. What is deleted along with an object (its parts,
+  see [Deleting](api.md#references-rights-and-deletion)) runs no hooks of its own: `delete` stands
+  only at the object the order deletes, and its wholes get `part`. `on` narrows the hook to some kinds, one or a list
+  (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
+  objects fit together: it reads the end state of the whole order, including what the order
+  freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
+  reads as the module's first carrier, not as the caller, with the carrier's rights. The list
+  `changed` itself is not filtered by rights: it names every changed object of the type, also one
+  the carrier cannot read (`get` then fails); a message of the hook should name only what the
+  caller may read;
+  a module with a transaction hook declares a carrier (`hook.no_carrier` when the catalog is loaded,
+  `typecat.transaction_hook_carrier` in typecat). An object deleted in the order has `"deleted":
+  true` and cannot be read any more. The hooks run after the filter hooks, the placement rules and
+  the `commit` hooks, in the order of the module requirements (a required module first), within a
+  module by type name; more than 100 objects come in pages of 100, one call each (`page` from 0,
+  `pages` in all), within the order's time limit. Nothing is recorded for transaction hooks while
+  no active module declares one. A hook that wants to answer the end state with a change does it in
+  a filter hook of the same order or later, in an order of its own (a schedule or a drone).
+* A change of a part is a change of its whole, over all levels: creating, changing, deleting a
+  part or moving it to another whole gives every whole above it a new `_version` (once per order,
+  however many of its parts the order changes) and reaches the wholes' transaction hooks as
+  `part`. Phases `before`, `after` and `commit` of the whole do not run for it. Freezing is no
+  change of a whole: freezing a part (or a whole with its parts) versions nothing above it.
+  Neither is a derived text (`@derivedTexts`, written with `derive` or `write`, such as OCR or a
+  rendering): it versions the part only, and its wholes get no `part`.
 * Lifecycle hooks (`on: "activate" | "upgrade"`, nothing else but `op`) run once per tenant as the
   module's first carrier (a module with such hooks must declare one), inside the order that
   activates the module or brings a new version into the tenant: all or nothing, a failing hook
