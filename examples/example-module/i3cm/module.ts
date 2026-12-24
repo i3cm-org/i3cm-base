@@ -71,6 +71,9 @@ export const operations: OperationDef[] = [
   { name: "gen" },
   { name: "onLink" },
   { name: "checkAtEnd" },
+  /** A transaction hook (phase `transaction`) where a catalog binds one: reads the changed objects
+   * as the module's carrier and refuses (`txrefuse`) or reports what it got (`txreport`). */
+  { name: "txCheck" },
   { name: "may" }, { name: "children" },
   { name: "refuse" },
   { name: "orderRaw" },

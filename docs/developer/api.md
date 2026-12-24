@@ -36,6 +36,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
+| wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
@@ -113,6 +114,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | terms of a filter, named filters expanded (`MAX_FILTER_TERMS`) | 32 | SQL plans | `filter.too_complex` (catalog) |
 | reference joins of a filter (`MAX_FILTER_JOINS`) | 6 | SQL plans | `filter.too_complex` (catalog) |
 | named filters referring to named filters (`MAX_FILTER_DEPTH`) | 4 levels | stops cycles | `filter.too_deep` (catalog) |
+| `n` of a named filter's `first` (`MAX_FIRST_N`) | 1 to 1000 | the window is ranked in SQL over all objects of the filter | `filter.bad_first` (catalog) |
+| keys in `per` and in `order` of a named filter's `first` (`MAX_FIRST_KEYS`) | 3 each | SQL plans | `filter.bad_first` (catalog) |
 | token lifetime (`TOKEN_TTL_DAYS`, `TOKEN_TTL_MAX_DAYS`) | default 90 days, at most 365 | | `token.bad_ttl` |
 | start token of `init-tenant` (`INIT_TOKEN_TTL_DAYS`) | 1 day | only for issuing lasting tokens | `auth.expired_token` |
 | unused token | lapses after 90 days | | `auth.unused_token` |
@@ -162,7 +165,8 @@ of its types (otherwise `rights.denied`): a mere reader cannot hold writers off.
 of someone else like a write does (409 `lock.held`), works on frozen objects (holding changes
 nothing) and does nothing for an object created earlier in the same order. Written or deleted
 later in the same order, the object changes as usual. Holding locks only the object's own row,
-not its parts or its whole: to keep parts stable, hold each part. Several objects held in
+not its parts or its whole. A change of a part versions its wholes and so waits for a held whole
+as well, but placing or hiding a part does not; to keep parts stable, hold each part. Several objects held in
 different orders in different sequences can make one order wait for the other; hold them in a
 fixed order (for example sorted by id).
 
@@ -200,7 +204,10 @@ object may go from 81858 to 81861).
 while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes all objects or none and covers their parts; with `filter` it takes
 up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
 filter and the right are checked again once the objects are held, so an object another order
-changed meanwhile is left out. Locking needs write on the object, or read on it and `derive` (so
+changed meanwhile is left out. With a filter with `first` (see [Filters](#filters)) the lock takes
+members of the window only. `n` bounds the objects held only while their order keys stay as they
+are: an object created later or changed to rank higher overtakes one already locked, and both are
+then held. Locking needs write on the object, or read on it and `derive` (so
 a worker that writes derived texts can lock a frozen object), or read on it and create on a type
 that can be attached to it and is not attached yet. A lock by filter takes frozen objects like any other; name
 `_frozen = false` in the filter to leave them out. The answer
@@ -304,11 +311,14 @@ back as `integrity.violated` with a list of violations.
 ### Events of a named filter
 
 `GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
-`{"filters": [{"name", "type", "where", "events"}]}` (`events: false` for filters with `%me`, time
-or reference paths, which work in queries and views only).
+`{"filters": [{"name", "type", "where", "events", "first"?}]}` (`events: false` for filters with `%me`, time,
+reference paths or `first`, which work in queries, views and locks only; `first` as the catalog
+declares it).
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
-detection as filter hooks of modules: only filters without `%me`, time or reference paths). Each
+detection as filter hooks of modules: only filters without `%me`, time, reference paths or `first`;
+otherwise `400 filter.not_bindable` with `reason`). For a filter with `first`, follow a named filter
+of its condition without `first` and read the window when it reports a change. Each
 event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
 order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
 whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
@@ -344,7 +354,11 @@ or deleting it releases its locks at once.
 **Configuration.** Attach `base:DroneConfig` to the drone account (`{"op": "attach", "id":
 "<drone>", "type": "base:DroneConfig", "values": {"filters": ["dms:needsMdOcr"], "worker":
 "ocrmypdf", "concurrency": 2, "pollSeconds": 60}}`). `filters` names the named filters the drone
-works on (`ns:name`, see `GET /v1/filters`); free settings go into the text `base:settings`, a JSON
+works on (`ns:name`, see `GET /v1/filters`). `paused: true` (default false) is a hint to the
+drone, not a lock-out: a lock by filter answers as one that found nothing (`{"lock": null,
+"objects": [], "expires": null}`), but reading, events and locks on named ids go on, and the
+locks it holds stay until it releases them or they expire; to stop a drone, deactivate it.
+`paused: false` lets it fetch again. Free settings go into the text `base:settings`, a JSON
 object written as a text: `{"op": "text", "id": "<drone>", "textType": "base:settings", "content":
 "{\"batch\": 10}"}` (an `update` names values by type and does not take `values`). Credentials never
 go there. The check is a heuristic against mistakes, not a protection: a key that names one is
@@ -665,7 +679,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
-| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted or restored), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
@@ -836,6 +850,17 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
   compare with that form;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
+* `_freezable = true` / `_freezable = false` (also `!=`): no type of the object or of a part of it,
+  at any depth, is marked `@noFreeze` (a facet for work still to do, or a structural type), or one
+  is; whether the object is frozen already, blocks and rights do not count, so a filter for work
+  done reads `_freezable = true and _frozen = false`. Only in named filters of the catalog: a
+  free query gets 400 `path.freezable_in_query`, also a named filter combined with further terms
+  (`where=@ns:name and title = 'x'`). A query with the named filter alone (`where=@ns:name`)
+  works in lists of a type; full-text search always checks its `where` as a free query, so there
+  even `@ns:name` alone is `path.freezable_in_query`. A named filter with it has no events.
+  **A named filter with `_freezable` tells every caller who may use it something about the parts
+  of an object, also parts and types that caller cannot read** (whether some part carries a type
+  marked `@noFreeze`); the module that declares such a filter publishes that on purpose;
 * `_hidden = true` / `_hidden = false` (also `!=`): the object is hidden or not (itself or through a whole);
   only in queries of a caller who holds `hide` somewhere (others get 400
   `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
@@ -853,6 +878,21 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `@ns:name`, defined in the module's catalog (see [modules](modules.md)); a named filter on a type
   applies to its subtypes as well. Named filters and attachable types of modules not active in the
   tenant do not exist for its filters.
+* the first `n` per group: a named filter may carry `first: { n, per, order }` (see
+  [modules](modules.md)). Of all objects of its type that match its `where`, only the first `n` of
+  each group count, ranked by `order`, ties by id. The window is formed over all those objects,
+  whether the caller may read them or not; the caller gets only the readable members, so `n` bounds
+  a group for every caller alike (two drones with different rights never hold more than `n` of a
+  group together, as long as the order keys do not change). A caller left out of the window learns
+  that earlier objects exist which it cannot read; do not group or order a filter with `first` by
+  attributes its readers may not see. The window is ranked over every object matching `where`, so
+  keep `where` selective. Objects locked by someone else count as well.
+  Such a filter works wherever a named filter does: views, queries of module code, `where` of the
+  search, locks by filter. It carries no events and no `enter`/`leave` hooks (`filter.not_bindable`
+  with `reason` `first`), because an object enters it when another one leaves. Its `where` may not
+  use `%me` or `_hidden` (the window is the same for every caller); `per` may name a reference end
+  that reaches at most one object and `_room`, `order` only attributes and `_createdAt`;
+  `filter.bad_first` names the problem with `n`, a key, `%me` or `_hidden` when the catalog is loaded.
 
 `%me` is the account or any of its groups. Rights carry no conditions: they come from profiles
 assigned at rooms (see [Rooms and placements](#rooms-and-placements)), and a filter never grants or
@@ -1244,7 +1284,19 @@ ends are data.
   both objects. Two references need more: `@partOf` and the parent of a room (see
   [Rooms and placements](#rooms-and-placements)).
 * **Versions:** only objects at a datum end get a version when a link is made or ended
-  (`_version`, kind `reference` in the version list). An object at a lookup end keeps its version,
+  (`_version`, kind `reference` in the version list). A change of a part is a change of its whole:
+  creating, changing or deleting a part, or moving it to another whole, gives each whole above it
+  (`@partOf`, over all levels, not frozen ones) a new version too, one per order however many of
+  its parts the order changes. The order locks those wholes together with the parts, in one
+  sorted step: a write lock someone else holds on a whole refuses writing its parts (409
+  `lock.held`, "a whole of this part is locked by someone else"; `params.part` and the whole's
+  `id`, `holder`, `expires` only for a caller who may read them), and `expectVersions` of a whole
+  see the change. A whole that another order versioned meanwhile never makes the order repeat
+  (`order.retry`): it takes this order's version. The rights of a park are
+  not checked at a whole locked only for its part. Freezing versions no whole, nor does a derived
+  text written at a part (`@derivedTexts`: OCR, renderings), and a change of the
+  whole versions no part. More than 10 000 wholes above the changed objects refuse the order
+  (409 `partOf.too_many_wholes`). An object at a lookup end keeps its version,
   and a write lock someone else holds on it does not stop linking to it; its cardinalities are
   still checked on the end state of the order. Deleting an object ends its links at both kinds of
   ends; the objects at datum ends of those links get a version.
@@ -1284,6 +1336,17 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
   memberships, accounts) is refused with 409 `object.no_freeze`, also once a redaction has frozen
   it ([Redaction](#redaction)).
+* **Freeze when the work is done.** A facet marked `@noFreeze` is work still to do (a job a drone
+  works off, an error): while it hangs at the object or at one of its parts, of whatever module,
+  the freeze is refused with 409 `object.no_freeze`. `params` name the type (`type`, the one the
+  object carries), the object or part that carries it (`id`) and, for a part, the object frozen
+  (`whole`); the description says the same. A part the caller cannot read is not named: then
+  `params` hold only `whole`, and the description says that a part holds the object open. Detach
+  the facet when the work is done, then freeze.
+  `_freezable` in a named filter finds the objects that no such type holds open (see
+  [Filters](#filters)); a schedule or a drone freezes what it finds. Nothing is attached to a
+  frozen object, so such work cannot come later: a later result is an object of its own that
+  links to the frozen one.
 * An object created with a type marked `@autoFreeze` is frozen at the end of the order that
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.
@@ -1294,7 +1357,8 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   frozen part; `purge-object` of such a target alike, and `purge-object` of a frozen object or of
   an object with a frozen part.
 * Free stay: derived texts (with `derive`), links whose datum end is at the other object (the
-  frozen object gets no version), `place`, `remove`, `hold` and locks.
+  frozen object gets no version), `place`, `remove`, `move`, `hold` and locks: a frozen object
+  can be filed elsewhere, its data stay.
 * Checks run in this order: who cannot read the object gets `object.not_found` (as for an unknown
   id), who lacks the right for the operation `rights.denied`; only then `object.frozen`.
 * Module hooks `{ type, on: "freeze", phase: "before" | "commit", op }` run for the operation (and

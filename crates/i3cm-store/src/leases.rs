@@ -246,6 +246,11 @@ impl Store {
                             .hint("name the filter with its module, e.g. `@dms:needsMd`")
                     })?
                     .clone();
+                // a paused drone fetches no new work: the answer is that of a filter that found
+                // nothing; locks it holds stay
+                if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {
+                    return Ok(LockGrant { lock: None, mode, objects: vec![], expires: None });
+                }
                 let limit = req.limit.unwrap_or(1).clamp(1, MAX_LOCK_OBJECTS);
                 let mut out = vec![];
                 let mut after = None;

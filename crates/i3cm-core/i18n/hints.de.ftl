@@ -61,6 +61,7 @@ droneconfig-secret = lege Zugangsdaten in die Umgebung der Drohne, nicht in ihre
 events-gone = lies den Kopf (GET ohne after), dann den aktuellen Stand neu (Typliste mit where=) und abonniere ab dem Kopf
 events-too_many = schließe Ströme, die du nicht mehr brauchst, bevor du einen neuen öffnest
 events-wait_too_long = warte höchstens die dokumentierte Zeit je Anfrage und frage erneut
+filter-bad_first = gib first ein n von 1 bis 1000 und je höchstens 3 Schlüssel in per und order: Attribute oder _createdAt, in per auch _room oder ein Verweisende zu höchstens einem Objekt; kein %me und kein _hidden in where
 filter-not_bindable = binde nur Filter, die das Modul als bindbar erklärt
 filter-too_complex = teile den Filter in einfachere benannte Filter
 filter-too_deep = verschachtele den Filter weniger tief
@@ -201,11 +202,13 @@ page-undeclared_template = erkläre die Seite in pages des Moduls oder entferne 
 page-unknown_field = gib einer Seite nur name, level, title, titleKey und requires
 page-unknown_level = nimm eine der Ebenen work, self, useradmin, moduleadmin, tenantadmin, operator
 partOf-too_deep = hänge den Teil an ein Ganzes weiter oben: Teile desselben Typs schachteln höchstens vier Ebenen tief
+partOf-too_many_wholes = eine Änderung an einem Teil versioniert jedes Ganze darüber; teile den Auftrag oder verbinde weniger Ganze über @partOf
 path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt
 path-bad_filter = schreibe den Filter in der dokumentierten Filtersprache
 path-bad_room_step = führe den Pfad vom Raum weiter zu den Personen, etwa _room.roomProject.projectMembers = %me
 path-hidden_in_catalog = filtere auf `_hidden` in einer Abfrage (where=) mit dem Recht `hide`; ein Filter des Katalogs kann nicht davon abhängen
+path-freezable_in_query = nutze `_freezable` in einem benannten Filter des Katalogs und frage mit diesem Filter allein ab (where=@ns:name)
 path-function_not_allowed = nimm hier nur erlaubte Funktionen
 path-rights_form = Rechtspfade haben nur die dokumentierten Formen
 path-syntax = prüfe die Pfadsyntax an der Doku der Filtersprache
@@ -262,7 +265,7 @@ object-last_room = lege das Objekt zuerst in einen anderen Raum oder nutze `move
 object-not_in_room = lies `rooms` des Objekts und nenne einen davon
 object-frozen = ein eingefrorenes Objekt behält seine Daten: lege ein neues Objekt an, das darauf verweist; abgeleitete Texte schreibt, wer das Recht `derive` hat
 object-frozen--description = das Objekt ist eingefroren
-object-no_freeze = Objekte dieses Typs lassen sich nicht einfrieren; friere die Objekte ein, die seine Daten tragen
+object-no_freeze = das Objekt oder ein Teil (params `id`, `whole`) trägt `type`, markiert mit @noFreeze: ein so markierter Teiltyp ist noch offene Arbeit, erledige sie und nimm den Teiltyp zuerst ab; Objekte anderer solcher Typen (Räume, Konten, Einstellungen) werden nie eingefroren, friere stattdessen die Objekte ein, die ihre Daten tragen
 placement-owned = die Ablage kommt vom Ganzen des Objekts oder von einer Ablageregel (die params nennen sie); nimm das Ganze aus dem Raum oder löse den Teil, oder ändere, was die Regel auslöst
 room-not_empty = verschiebe oder lösche zuerst die Objekte des Raums
 room-root_fixed = der Wurzelraum hat keinen Elternraum; verschiebe andere Räume

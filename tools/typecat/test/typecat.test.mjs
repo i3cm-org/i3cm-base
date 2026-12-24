@@ -359,6 +359,24 @@ test("hooks on filters, contents and texts are accepted, malformed hooks refused
   assert.throws(() => buildCatalog(base(`[{ type: "m:A", on: "update", textType: "m:sum", op: "h" }]`)), (e) => e.id === "typecat.bad_hook");
 });
 
+test("named filters with first: shape checked and normalised, no hooks on them", () => {
+  const base = (first, hooks = "[]") => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const operations = [{ name: "h" }];\nexport const filters = { open: { type: "m:A", where: "s = 'open'" }, win: { type: "m:A", where: "@open", first: ${first} } };\nexport const hooks = ${hooks};\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; box?: string; rank?: string; }\n`,
+  });
+  const cat = buildCatalog(base(`{ n: 20, per: "box", order: ["rank  desc", "_createdAt"] }`));
+  const f = cat.modules.find((m) => m.name === "m").filters.find((x) => x.name === "m:win");
+  assert.deepEqual(f.first, { n: 20, per: ["box"], order: ["rank desc", "_createdAt"] });
+  assert.equal(cat.modules.find((m) => m.name === "m").filters.find((x) => x.name === "m:open").first, undefined);
+  for (const bad of [`{ n: 0 }`, `{ n: 1001 }`, `{ n: 1.5 }`, `{ n: 1, per: ["box desc"] }`, `{ n: 1, order: ["rank up"] }`, `{ n: 1, per: ["a", "b", "c", "d"] }`, `{ n: 1, by: "box" }`, `{ n: 1, per: ["a.b"] }`])
+    assert.throws(() => buildCatalog(base(bad)), (e) => e.id === "filter.bad_first", bad);
+  // a hook on the window is refused, one on its base condition is fine
+  const issues = [];
+  buildCatalog(base(`{ n: 1 }`, `[{ filter: "@win", on: "enter", op: "h" }]`), { issues });
+  assert.ok(issues.some((i) => i.error_id === "filter.not_bindable" && i.params.filter === "m:win"), JSON.stringify(issues));
+  buildCatalog(base(`{ n: 1 }`, `[{ filter: "@open", on: "enter", op: "h" }]`));
+});
+
 test("lifecycle hooks need a semantic version of the module", () => {
   const base = (version) => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${version} };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "w", rights: [] }];\nexport const carriers = [{ name: "system", profiles: ["w"] }];\nexport const operations = [{ name: "h" }];\nexport const hooks = [{ on: "upgrade", op: "h" }];\n`,
@@ -759,8 +777,17 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(errs(`@ns("x") @autoFreeze @requires(Doc) export class Stamp {}\n`), ["autofreeze.attachable"]);
   assert.deepEqual(errs(`@ns("x") @autoFreeze @noFreeze export class Both {}\n`), ["freeze.conflict"]);
   assert.deepEqual(errs(`@ns("x") @noFreeze export class A {}\n@ns("x") @autoFreeze export class B extends A {}\n`), ["freeze.conflict"], "one line of inheritance");
-  assert.deepEqual(errs(`@ns("x") @noFreeze @requires(Doc) export class Note {}\n`), ["nofreeze.attachable"]);
-  assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), ["nofreeze.part"]);
+  // work still to do: a facet or a part may carry @noFreeze (it keeps the object open while it hangs)
+  assert.deepEqual(errs(`@ns("x") @noFreeze @requires(Doc) export class Note {}\n`), []);
+  assert.deepEqual(errs(`@ns("x") @noFreeze export class Page { @partOf doc!: Ref<Doc, "pages">; }\n`), []);
+  const warns = (src) => {
+    const issues = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, autoFreeze, noFreeze, requires, imprintsOn } from "../../lib";\n@ns("x") export class Doc {}\n${src}` }), { issues });
+    return issues.filter((i) => i.error_id === "nofreeze.on_autofreeze").map((i) => i.params);
+  };
+  assert.deepEqual(warns(`@ns("x") @autoFreeze export class Receipt {}\n@ns("x") @noFreeze @requires(Receipt) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Receipt" }]);
+  assert.deepEqual(warns(`@ns("x") @autoFreeze export class Scan extends Doc {}\n@ns("x") @noFreeze @imprintsOn(Doc) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Scan" }], "through a subtype of the host");
+  assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
 });
 
 test("@movesWithHost only on a facet, and into the catalog", () => {
@@ -847,11 +874,26 @@ test("hooks on freeze run before or at commit", () => {
   assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("after"), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
 });
 
+test("transaction hooks name a type, kinds of change or none, and need a carrier", () => {
+  const m = (on, carriers = true) => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "r", rights: [] }];\n` +
+    (carriers ? `export const carriers = [{ name: "system", profiles: ["r"] }];\n` : "") +
+    `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", phase: "transaction"${on === undefined ? "" : `, on: ${JSON.stringify(on)}`}, op: "check" }];\n`;
+  const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
+  for (const on of [undefined, "part", "freeze", ["create", "part"]]) {
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on), "modules/x/types.ts": types }));
+    const h = cat.modules.find((x) => x.name === "x").hooks[0];
+    assert.equal(h.phase, "transaction");
+    assert.deepEqual(h.on, on);
+  }
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m(["create", "enter"]), "modules/x/types.ts": types })), (e) => e.id === "typecat.bad_hook");
+  assert.throws(() => buildCatalog(tmpTypes({ "modules/x/module.ts": m("part", false), "modules/x/types.ts": types })), (e) => e.id === "typecat.transaction_hook_carrier");
+});
+
 test("hooks on hide and unhide name a type, in any phase", () => {
   const m = (on, phase, extra = "") => `export const module = { name: "x", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n` +
     `export const operations = [{ name: "check" }];\nexport const hooks = [{ type: "x:Doc", on: "${on}", phase: "${phase}", op: "check"${extra} }];\n`;
   const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t?: string; }\n`;
-  for (const on of ["hide", "unhide"])
+  for (const on of ["hide", "unhide", "attach", "detach"])
     for (const phase of ["before", "after", "commit"]) {
       const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": m(on, phase), "modules/x/types.ts": types }));
       const h = cat.modules.find((x) => x.name === "x").hooks[0];

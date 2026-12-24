@@ -47,10 +47,16 @@ export class JournalLine {
   every other text type is content and freezes with the object; a name not declared with `@texts`
   is `text.derived_unknown`), `@autoFreeze` (an object created with this type is frozen at the end
   of the creating order; not on types with `@requires`, `@requiresAll` or `@imprintsOn`, which
-  is `autofreeze.attachable`, nor on structural types of the base), `@noFreeze` (objects with this
-  type cannot be frozen; the base's rooms, groups, memberships and accounts carry it; in a module
-  not on attachable types, `nofreeze.attachable`, nor on a part of a type without it,
-  `nofreeze.part`). `@autoFreeze` and `@noFreeze` in one line of inheritance are `freeze.conflict`.
+  is `autofreeze.attachable`, nor on structural types of the base), `@noFreeze` (an object is not frozen while it or a
+  part of it carries a type so marked, `409 object.no_freeze`; the base's rooms, groups,
+  memberships and accounts carry it and are never frozen; on a facet or a part type it marks work
+  still to do, such as a job a drone works off or an error: the object is frozen once it is
+  detached; a facet with `@noFreeze` that can be attached to an `@autoFreeze` type of its module,
+  or a subtype of one, is the warning `nofreeze.on_autofreeze`; known limits: the warning looks
+  at `@autoFreeze` types of the facet's own module only, and a `@noFreeze` type of the base that
+  is a part (`@partOf`) of a module's type holds the whole open as well, so such a whole is not
+  frozen while that part hangs at it). `@autoFreeze` and `@noFreeze` in one line of inheritance
+  are `freeze.conflict`.
   `@movesWithHost` (only on a facet, a type with `@requires`, `@requiresAll` or `@imprintsOn`;
   elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`): on an
   object that carries a host of the facet, `place` and `remove` (by people, module code and
@@ -91,7 +97,8 @@ export class JournalLine {
   (`@requires(tasks:Task)`) declares a `@partOf` reference `project`, rights on the project reach
   the step's `projects:Step` data but not its `tasks:Task` data. Rights on `tasks:Task` in the rooms of the project reach that part (a part
   lies in every room of its whole). Freezing a whole
-  freezes its parts. `typecat check` warns `partOf.rights_widened` for a `@partOf` without
+  freezes its parts. A change of a part versions its whole, at every level above it (see the API
+  reference, "References, rights and deletion"). `typecat check` warns `partOf.rights_widened` for a `@partOf` without
   `@inheritsRights` (these parts gained delete and freeze, and read and write where they had
   none; the catalog marks such a reference `"rightsWidened": true`, and the module sync lists
   it under `partsWidened` when a new version of the module reaches a tenant, not at its first

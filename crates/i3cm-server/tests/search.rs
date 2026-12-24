@@ -99,6 +99,7 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "s", "requires": ["base"], "rooms": ["sa", "sb"], "mandatory": true,
             "i18n": {"en": "s-Page-name = { $title }\ns-Note-name = { $title }\n"},
+            "filters": [{"name": "s:latest", "type": "s:Page", "where": "status = 'open'", "first": {"n": 1, "per": ["code"], "order": ["title desc"]}}],
             "aspects": [{"name": "s:pages", "entry": {"type": "s:Page", "groupBy": []},
                 "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}], "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
@@ -566,6 +567,29 @@ async fn where_reads_only_a_readable_type_part() {
     let full = e.user("s:reader", None).await;
     assert_eq!(ids(&full, by("s:Page", "code = 'k1'")).await, vec![p]);
     assert_eq!(ids(&full, by("s:Page", "code = 'k2'")).await, Vec::<Uuid>::new());
+}
+
+/// `where` with a named filter with `first`: only the first page per code counts, formed over
+/// all pages; a reader who cannot read that first one finds none of its group.
+#[tokio::test]
+async fn where_with_a_window() {
+    let e = env().await;
+    let sa = e.rooms["sa"];
+    let p1 = e.page(Some(sa), json!({"title": "heron 1", "status": "open", "code": "k1"}), None).await;
+    let p2 = e.page(None, json!({"title": "heron 2", "status": "open", "code": "k1"}), None).await;
+    let p3 = e.page(None, json!({"title": "heron 3", "status": "open", "code": "k2"}), None).await;
+    e.page(None, json!({"title": "heron 4", "status": "closed", "code": "k2"}), None).await;
+    let by = |w: &str| SearchQuery { types: Some("s:Page".into()), where_: Some(w.into()), ..q("heron") };
+    let mut got = ids(&e.admin, by("@s:latest")).await;
+    got.sort();
+    let mut want = vec![p2, p3];
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(ids(&e.admin, by("@latest and code = 'k1'")).await, vec![p2], "combined with other terms");
+    // p1 is readable for this reader, but p2 is first in its group
+    let sa_reader = e.user("s:sa-reader", Some(sa)).await;
+    assert_eq!(ids(&sa_reader, q("heron")).await, vec![p1]);
+    assert_eq!(ids(&sa_reader, by("@s:latest")).await, Vec::<Uuid>::new());
 }
 
 /// A long query and one with too many terms, also when they are joined by punctuation, are

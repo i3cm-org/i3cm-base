@@ -18,6 +18,9 @@ import { spawnSync } from "node:child_process";
 
 export const FORMAT = 1;
 
+// The kinds of change a hook in phase `transaction` can ask for (`on`).
+export const TRANSACTION_KINDS = ["create", "update", "delete", "attach", "detach", "link", "unlink", "content", "text", "freeze", "part"];
+
 // `mandatory` of a module: true (every tenant), false, or "development" (every development
 // tenant, nowhere else; needs developmentOnly: true so that other tenants cannot activate it)
 function mandatoryOf(v) {
@@ -39,6 +42,31 @@ function minKernelOf(v) {
 
 class CatError extends Error {
   constructor(id, description, params = {}, hint = null) { super(description); this.id = id; this.params = params; if (hint) this.hint = hint; }
+}
+
+// `first: { n, per?, order? }` of a named filter: the shape here, names and kinds of the keys when
+// the kernel loads the catalog. A key is a name; an order key may end in ` asc` or ` desc`. `per`
+// and `order` also take a single string.
+function firstOf(module, filter, f) {
+  const bad = (msg, extra = {}) => new CatError("filter.bad_first", msg, { module, filter, ...extra });
+  if (typeof f !== "object" || f === null || Array.isArray(f)) throw bad("first is { n, per?, order? }");
+  for (const k of Object.keys(f)) if (!["n", "per", "order"].includes(k)) throw bad("first takes only n, per and order", { key: k });
+  if (!Number.isInteger(f.n) || f.n < 1 || f.n > 1000) throw bad("first.n is a whole number from 1 to 1000", { n: JSON.stringify(f.n) });
+  const keys = (v, ordered) => {
+    const list = v === undefined ? [] : typeof v === "string" ? [v] : v;
+    if (!Array.isArray(list) || list.length > 3 || list.some((x) => typeof x !== "string"))
+      throw bad("first.per and first.order are a name or a list of at most 3 names");
+    for (const x of list)
+      if (!(ordered ? /^[A-Za-z_][\w]*(\s+(asc|desc))?$/ : /^[A-Za-z_][\w]*$/).test(x.trim()))
+        throw bad(ordered ? "an order key is a name, optionally followed by asc or desc" : "a group key is a name alone", { key: x });
+    return list.map((x) => x.trim().replace(/\s+/g, " "));
+  };
+  const out = { n: f.n };
+  const per = keys(f.per, false);
+  const order = keys(f.order, true);
+  if (per.length) out.per = per;
+  if (order.length) out.order = order;
+  return out;
 }
 
 // Where a node sits: absolute file, 1-based line and column.
@@ -457,7 +485,7 @@ export function buildCatalog(typesDir, opts = {}) {
     mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));
     // named filters: `{ name: { type, where } }` (or a list with `name`), qualified with the module
     const flist = Array.isArray(mod.filters) ? mod.filters : Object.entries(mod.filters ?? {}).map(([name, f]) => ({ name, ...f }));
-    mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where }));
+    mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where, ...(f.first !== undefined ? { first: firstOf(mod.name, q(f.name), f.first) } : {}) }));
     for (const f of mod.filters)
       if (f.name.split(":")[0] !== mod.name)
         throw new CatError("typecat.foreign_filter_name", "a named filter belongs to the namespace of its module", { module: mod.name, filter: f.name });
@@ -488,15 +516,27 @@ export function buildCatalog(typesDir, opts = {}) {
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
       for (const h of mod.hooks) {
         if (!opNames.has(h.op)) throw new CatError("typecat.unknown_operation", "hook names an operation the module does not declare", { module: mod.name, op: h.op });
+        // transaction hooks: once at the end of a transaction, per type, with the list of the
+        // changed objects; `on` is one kind of change, a list of them or none (all kinds)
+        if (h.phase === "transaction") {
+          const kinds = h.on === undefined ? [] : Array.isArray(h.on) ? h.on : [h.on];
+          if (!h.type || h.filter || h.end || h.textType || !kinds.every((k) => TRANSACTION_KINDS.includes(k)))
+            throw new CatError("typecat.bad_hook",
+              `a transaction hook names a type (no filter, end or textType) and on: one or a list of ${TRANSACTION_KINDS.join("|")}, or none for all`,
+              { module: mod.name, op: h.op });
+          if (mod.carriers.length === 0)
+            throw new CatError("typecat.transaction_hook_carrier", "a transaction hook reads as a carrier of its module: the module needs a carrier", { module: mod.name, op: h.op });
+          continue;
+        }
         const onType = ["create", "update", "delete", "content", "text"].includes(h.on) && h.type && !h.filter && !h.end;
         const onLink = ["link", "unlink"].includes(h.on) && h.type && h.end && !h.filter;
         const onFilter = ["enter", "leave"].includes(h.on) && h.filter && !h.type && h.phase === "after";
         const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
         const onFreeze = h.on === "freeze" && h.type && !h.filter && !h.end && !h.textType && ["before", "commit"].includes(h.phase);
-        const onHide = ["hide", "unhide"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
+        const onHide = ["hide", "unhide", "attach", "detach"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
         if (!(onType || onLink || onFilter || onLife || onFreeze || onHide) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
-            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier)",
+            "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide|attach|detach, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier), or type in phase transaction",
             { module: mod.name, op: h.op });
       }
       // lifecycle hooks run when the version changes: the kernel orders versions by semantic
@@ -586,6 +626,21 @@ export function buildCatalog(typesDir, opts = {}) {
       });
     }
   }
+  // a filter with `first` changes membership when other objects change: no enter/leave hooks
+  {
+    const firsts = new Set(modules.flatMap((m) => m.filters).filter((f) => f.first).map((f) => f.name));
+    for (const m of modules)
+      for (const h of m.hooks ?? [])
+        guarded(issues, null, () => {
+          if (!h.filter) return;
+          const n = h.filter.replace(/^@/, "");
+          const name = n.includes(":") ? n : `${m.name}:${n}`;
+          if (firsts.has(name))
+            throw new CatError("filter.not_bindable", "a hook may not bind a filter with first: an object moves into it when another one leaves",
+              { module: m.name, filter: name, uses: "first" },
+              "bind the hook to a named filter for the condition without first");
+        });
+  }
   // a module declares at most one subtype of base:PersonSettings and one of base:ModuleConfig
   {
     const byName = new Map(types.map((t) => [t.name, t]));
@@ -668,7 +723,7 @@ export function buildCatalog(typesDir, opts = {}) {
   guarded(issues, null, () => checkNames(types, references, moduleOf));
   checkShadowsHost(types, positions, issues);
   checkDefaultViews(types, modules, moduleOf, positions, issues);
-  checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues);
+  checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, issues);
   types.sort((a, b) => a.name.localeCompare(b.name));
   references.sort((a, b) => a.name.localeCompare(b.name));
   modules.sort((a, b) => a.name.localeCompare(b.name));
@@ -1162,7 +1217,7 @@ export function checkGrantsWithoutHuman(catalog) {
 
 // Object protection across types: derived texts name declared text types; `@autoFreeze` and
 // `@noFreeze` fit the type; chains of parts stay within the depth rights reach.
-function checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, refPos, issues) {
+function checkProtection(types, references, textTypes, moduleOf, derivedOf, positions, issues) {
   const byName = new Map(types.map((t) => [t.name, t]));
   const chain = (t) => {
     const out = [];
@@ -1197,13 +1252,21 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
     if (t.movesWithHost && !attachable(t))
       fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
-    if (t.noFreeze && moduleOf.get(t.name) !== "base" && attachable(t))
-      fail("nofreeze.attachable", "@noFreeze on a type that is attached to other objects would keep them from being frozen", { type: t.name }, at(t.name));
   }
-  const noFreeze = (t) => chain(t).some((x) => x.noFreeze);
-  for (const r of references.filter((r) => r.partOf)) {
-    if (noFreeze(r.holder.type) && r.target.type !== "*" && !noFreeze(r.target.type))
-      fail("nofreeze.part", "@noFreeze on a part of a type without it: freezing the whole freezes its parts", { type: r.holder.type, reference: r.name, whole: r.target.type }, refPos.get(r.name));
+  // `@noFreeze` on a facet or a part is allowed: while it hangs at an object (or a part of it),
+  // the object is not frozen, so work still to do keeps it open. A module that attaches such a
+  // facet to its own `@autoFreeze` types would have their creation refused: warn.
+  if (issues) {
+    const autoFrozen = (t) => types.filter((x) => moduleOf.get(x.name) === moduleOf.get(t.name)
+      && chain(x.name).some((y) => y.name === t.name) && chain(x.name).some((y) => y.autoFreeze));
+    for (const t of types.filter((t) => attachable(t) && chain(t.name).some((x) => x.noFreeze) && moduleOf.get(t.name) !== "base")) {
+      const hosts = [...t.requires.types, ...t.imprintsOn].map((h) => byName.get(h)).filter(Boolean);
+      const hit = hosts.flatMap(autoFrozen).map((x) => x.name);
+      if (hit.length)
+        issues.push({ severity: "warning", source: "typecat", error_id: "nofreeze.on_autofreeze",
+          description: "a facet marked @noFreeze can be attached to an @autoFreeze type of its module: creating such an object with the facet is refused, and the facet keeps it from being frozen later",
+          params: { type: t.name, hosts: [...new Set(hit)].sort().join(", ") }, ...(at(t.name) ?? {}) });
+    }
   }
   // chains of parts: rights reach four levels; a longer declared chain is refused (a type that
   // is a part of itself, as subtasks, inherits to the fourth level and stops there)
