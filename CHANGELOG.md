@@ -29,7 +29,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   marked `@notClonable` or a structural type of the base (rooms, groups, memberships, assignments,
   accounts, settings) or a module's subtype of one, 400 `clone.room_at_part` for `room` at the clone
   of a part (it hangs at the same whole), 409 `object.frozen` for a part of a frozen whole, 409
-  `clone.too_many_parts` beyond 10 000 parts. Module hooks: the `create` hooks of every type taken
+  `clone.too_many_parts` beyond 10 000 parts, 409 `clone.too_many_links` beyond 10 000 links of the
+  object and its parts together, 409 `order.retry` when the source kept changing while it was read
+  (the source and its parts are held shared until the order ends). A part hanging at two objects of
+  the source is cloned once. Module hooks: the `create` hooks of every type taken
   over run per object of the clone, with `op` in the shape of a create and the new parameter
   `clonedFrom`, and the right `create` is checked after the `before` hooks, as for a create; links
   taken over run no `link` hooks; transaction hooks see `kinds: ["create"]`. `_may` of `GET
@@ -38,10 +41,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `OrderResult::cloned` and `May::clone`.
 - **typecat: `@noClone`, `@keepOnClone`, `@notClonable`.** `@noClone` on a type, an attribute or
   a reference the type holds (not on `@partOf`: `noClone.part_of`; a warning `noClone.required` on
-  a required attribute); `@keepOnClone` on a facet; `@notClonable` on any type. All three are
-  inherited; `@keepOnClone` with `@noClone`, `@notClonable` or `@noFreeze` in one line of
-  inheritance is `clone.conflict`. The end names `clonedFrom` and `clones` are reserved: a module
-  reference with such an end is `reference.reserved_end`.
+  a required attribute; a warning `unique.required_part` on a required `@unique` or `@uniqueIn`
+  attribute of a part, which a clone of its whole leaves empty); `@keepOnClone` on a facet;
+  `@notClonable` on any type. All three are inherited; `@keepOnClone` with `@noClone`,
+  `@notClonable` or `@noFreeze` in one line of inheritance is `clone.conflict`. The end names
+  `clonedFrom` and `clones` are reserved: a module reference with such an end is
+  `reference.reserved_end`; a package built before that brings one keeps it at its type and its
+  subtypes, elsewhere the name means the kernel's end.
 
 ### Upgrade notes
 

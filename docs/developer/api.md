@@ -38,6 +38,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
 | wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
 | objects one clone makes, its parts at all levels (`MAX_CLONE_PARTS`) | 10 000 | one clone is one order: it locks and writes everything it copies | 409 `clone.too_many_parts` |
+| links one clone takes over, of the object and its parts together (`MAX_CLONE_LINKS`) | 10 000 | each link taken over is checked and written in the one order | 409 `clone.too_many_links` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | the search slot `q` of a list (`MAX_TERMS`, `MAX_QUERY_BYTES`) | as a search query: 32 words, 1 KiB | the same query as a search | `search.too_many_terms` / `search.query_too_long` |
@@ -1635,27 +1636,39 @@ of clones can come with the clone itself. Only types the clone carries (explicit
 those it leaves out): any other is 400 `clone.unknown_type` with `params.type`; values go to the
 object the operation names, not to its parts.
 
-**What is taken over:** the types (implied ones follow from the explicit ones as for `create`),
-the attribute values, the content (by its hash, without a copy), the texts as they are now, the
-links the source holds itself (open, to the current state of their targets; links only the other
-side holds are not), and the parts (`@partOf`), cloned along and hanging at the clone. A link
-between two objects of the source that are both cloned (the whole and a part, or two parts) links
-their clones: a page that points to the next page points to the clone of that page in the clone. A
-link to an object outside what is cloned (also to a part left out) keeps its target; so does a
-link of a part cloned alone to another part of its whole. The clone links to its source over
+**What is taken over:** the types (implied ones follow from the explicit ones as for `create`), the
+attribute values, the content (by its hash, without a copy), the texts as they are now, the links
+the source holds itself (open, to the current state of their targets; links only the other side
+holds are not; of a `@mutual` reference too, only the links the object holds), and the parts
+(`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
+(over two part references) is cloned once and hangs at both their clones. A link between two objects
+of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
+that points to the next page points to the clone of that page in the clone. A link to an object
+outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
+alone to another part of its whole. Where the target takes only one such link (an end with at most
+one link, or a `@mutual` reference), the clone then fails on the end state with the cardinality
+error of `link`: mark such a reference `@noClone`. The clone links to its source over
 `base:clonedFrom` (`clonedFrom` at the clone, a lookup end `clones` at the source: the source needs
 no right to write and gets no version; freezing the clone keeps the state of the source in that
-moment, as any link). Only the object the operation names gets this link; its cloned parts do not
-(a link per part would keep every part of the source alive as long as any copy lives), while the
-hooks still get each part's own source (see below). Only `clone` makes the link: `link` on
+moment, as any link). Only the object the operation names gets this link; its cloned parts do not (a
+link per part would keep every part of the source alive as long as any copy lives), while the hooks
+still get each part's own source (see below). Only `clone` makes the link: `link` on
 `base:clonedFrom` is 400 `reference.kernel_managed`; `unlink` ends it (to let the source go). The
 end names `clonedFrom` and `clones` are reserved (typecat: `reference.reserved_end`); a module
 package built before brings such an end and loads with a warning in the log: at the module's type
-its end keeps the name (`GET /v1/objects/{id}/ends/clones`, paths in filters) and the kernel's
-end is hidden there. A frozen source gives the state it was frozen in, in everything taken over:
-types, values, links, content and texts (a derived text written after freezing is not taken
+its end keeps the name (`GET /v1/objects/{id}/ends/clones`, paths in filters) and the kernel's end
+is hidden there and at its subtypes; at any other type (also one that shares objects with it) the
+name means the kernel's end. A frozen source gives the state it was frozen in, in everything taken
+over: types, values, links, content and texts (a derived text written after freezing is not taken
 over); the clone is open, and `@autoFreeze` does not freeze it: only an explicit `freeze` does.
-`created_by` is the account of the order.
+`created_by` is the account of the order. A clone is a copy, not a view of the source: a later
+redaction or erasure of the source does not reach its clones (the content is shared by its hash, the
+values and texts are copied).
+
+**The source while it is cloned:** the kernel reads the source and its parts, then holds them
+shared until the order ends, so no other order changes them meanwhile. If one changed between the
+read and the hold, the clone reads them again; after three such reads it is 409 `order.retry`.
+Targets of the links taken over are not held: one deleted meanwhile fails as a `link` to it does.
 
 **What is left out:**
 
@@ -1676,7 +1689,10 @@ over); the clone is open, and `@autoFreeze` does not freeze it: only an explicit
   whole still fails on the end state.
 - Attributes and references marked `@noClone`, and values unique per attribute (`@unique`,
   `@uniqueIn` on an attribute): left empty; module hooks or a later `update` of the same order
-  give them anew. Values unique per room of a class (`@uniqueIn("room", "contentHash")` on the
+  give them anew. `types` gives values to the object the operation names only: a required unique
+  attribute of a part needs a `create` hook of its type that fills it, or every clone of its whole
+  fails with `value.required` (typecat warns `unique.required_part`). Values unique per room of a
+  class (`@uniqueIn("room", "contentHash")` on the
   class) are taken over: a clone into the same room collides and fails with the message of the
   type (`integrity.not_unique`), unless a hook gives a new value.
 
@@ -1701,9 +1717,10 @@ modules (a module's subtype of `base:ModuleConfig` or `base:PersonSettings`). Th
 `create`: its `before` hooks, the right `create` in the target room for every type taken over
 (404 `rights.denied` with `params.type`, or `room.unknown` for a named room the caller
 cannot read, as for `create`), its `after` hooks; then the checks of the end state. A clone takes
-at most 10 000 parts (409 `clone.too_many_parts` with `params.max`). Named filters with hooks
-(`on: "enter"`) judge the objects of a clone on the end state of the order, as any created object:
-an `update` after the clone in the same order counts.
+at most 10 000 parts (409 `clone.too_many_parts` with `params.max`) and 10 000 links of the
+object and its parts together (409 `clone.too_many_links` with `params.max`). Named filters with
+hooks (`on: "enter"`) judge the objects of a clone on the end state of the order, as any created
+object: an `update` after the clone in the same order counts.
 
 **The answer** names the clone in `created` under its `ref`, and reports per `ref`:
 

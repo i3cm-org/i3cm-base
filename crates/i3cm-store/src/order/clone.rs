@@ -12,7 +12,7 @@
 
 use super::{Exec, Op, hide_ids, not_found};
 use crate::context::db;
-use crate::read::{state_of, types_of};
+use crate::read::{state_of, states_of, types_of};
 use crate::schema::{col, ref_table, type_table};
 use i3cm_core::catalog::{ANY, CLONED_FROM, Side};
 use i3cm_core::{BaseError, Result};
@@ -26,6 +26,12 @@ type HeldEnd = (String, Uuid, Option<i32>);
 
 /// The most parts one clone takes along (as many as a whole may be frozen with).
 pub const MAX_CLONE_PARTS: usize = 10_000;
+
+/// The most links one clone takes over, of all its objects together.
+pub const MAX_CLONE_LINKS: usize = 10_000;
+
+/// How often a clone reads its source again when it changed before it was held.
+const CLONE_READS: usize = 3;
 
 /// One object of a clone, as [`Exec::clone_plan`] laid it out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,9 +142,41 @@ impl Exec<'_> {
     /// Lay out the clone of operation `op` (`Op::Clone`): the objects to create, parents first.
     /// Checks in this order: the source is readable (`object.not_found`), it can be cloned
     /// (`object.no_clone`), the values given are of types the clone carries
-    /// (`clone.unknown_type`). The rights to create are checked per object as for `create`, after
-    /// its `before` hooks ([`Exec::clone_one`]).
+    /// (`clone.unknown_type`), the bounds (`clone.too_many_parts`, `clone.too_many_links`). The
+    /// rights to create are checked per object as for `create`, after its `before` hooks
+    /// ([`Exec::clone_one`]).
+    ///
+    /// The objects read are then held shared until the order ends (in id order, as `hold` takes
+    /// them), so no other order changes them while the clone is made; one that changed between
+    /// the read and the hold makes the clone read them again (`order.retry` after
+    /// [`CLONE_READS`] reads). Objects the links point to out of the source are not held.
     pub(crate) async fn clone_plan(&mut self, op: &Op) -> Result<Vec<CloneStep>> {
+        let tenant = self.tenant();
+        for _ in 0..CLONE_READS {
+            let (steps, read) = self.clone_read(op).await?;
+            let ids: Vec<Uuid> = read.keys().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
+            self.hold(&ids, false).await?;
+            let rows = self
+                .tx
+                .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids])
+                .await
+                .map_err(db)?;
+            if rows.iter().all(|r| read.get(&r.get::<_, Uuid>(0)) == Some(&r.get::<_, i64>(1))) {
+                return Ok(steps);
+            }
+        }
+        let id = match op {
+            Op::Clone { id, .. } => self.resolve(id)?,
+            _ => return Err(BaseError::internal("not a clone")),
+        };
+        Err(BaseError::conflict("order.retry", "the source changed while it was cloned")
+            .with("id", id.to_string())
+            .hint("repeat the order (with the same Idempotency-Key)"))
+    }
+
+    /// One read of the source for [`Exec::clone_plan`]: the steps, and the version of every
+    /// object read (as its view reported it, read before anything else of it).
+    async fn clone_read(&mut self, op: &Op) -> Result<(Vec<CloneStep>, BTreeMap<Uuid, i64>)> {
         let Op::Clone { id, local, room, same_rooms_as, types: given } = op else {
             return Err(BaseError::internal("not a clone"));
         };
@@ -162,7 +200,8 @@ impl Exec<'_> {
                     .hint("leave out `room` and `sameRoomsAs`, or clone the whole"));
             }
             let (mut rooms, _) = self.live(*w).await?;
-            rooms.dedup();
+            let mut once = BTreeSet::new();
+            rooms.retain(|r| once.insert(*r));
             let mut hidden = rooms.clone();
             hidden.extend(wholes.iter().map(|(_, w, _)| *w));
             (rooms, hidden)
@@ -181,8 +220,31 @@ impl Exec<'_> {
         let mut queue: VecDeque<(Uuid, Vec<HeldEnd>)> = VecDeque::new();
         queue.push_back((src, wholes.clone()));
         let mut first = Some(view);
-        let mut parts_seen = 0usize;
+        let (max_parts, max_links) = self.store.clone_caps();
+        let (mut parts_seen, mut links_seen) = (0usize, 0usize);
+        // the objects read, with their versions, and where each object of the source went: the
+        // index of its step, `None` when it is left out
+        let mut read: BTreeMap<Uuid, i64> = BTreeMap::new();
+        let mut placed: BTreeMap<Uuid, Option<usize>> = BTreeMap::new();
+        let mut step_of: BTreeMap<Uuid, usize> = BTreeMap::new();
         while let Some((x, at)) = queue.pop_front() {
+            // a part reached again over another whole of the source: cloned once, its clone hangs
+            // at the clone of that whole too (the link made with the later of the two)
+            if let Some(done) = placed.get(&x) {
+                if let Some(j) = *done {
+                    for (reference, w, rank) in at {
+                        match step_of.get(&w) {
+                            Some(&k) if k > j => {
+                                let part = steps[j].id;
+                                steps[k].incoming.push((reference, part, rank));
+                            }
+                            _ => steps[j].wholes.push((reference, w, rank)),
+                        }
+                    }
+                }
+                continue;
+            }
+            placed.insert(x, None);
             let root = x == src && steps.is_empty();
             let view = match first.take() {
                 Some(v) => v,
@@ -194,6 +256,7 @@ impl Exec<'_> {
                     }
                 },
             };
+            read.insert(x, view.version);
             // a frozen object: everything as it was frozen (a derived text may have changed since)
             let fv = view.frozen_version;
             let view = match fv {
@@ -304,6 +367,11 @@ impl Exec<'_> {
                 view.texts.iter().filter(|tt| self.m.text_type(tt).is_some_and(|d| tables.contains(&d.owner))).cloned().collect();
             // the links the object holds: of the frozen state for a frozen object
             let mut links = vec![];
+            let too_many_links = || {
+                BaseError::conflict("clone.too_many_links", "the object and its parts hold more links than one clone takes over")
+                    .with("id", src.to_string())
+                    .with("max", max_links)
+            };
             for r in &self.m.catalog.references {
                 if r.part_of || r.no_clone || r.name == CLONED_FROM || !self.m.set_is_a(closure.iter(), &r.holder.type_name) {
                     continue;
@@ -318,18 +386,27 @@ impl Exec<'_> {
                     None => self.tx.query(&sql, &[&tenant, &x]).await,
                 }
                 .map_err(db)?;
+                if rows.is_empty() {
+                    continue;
+                }
+                links_seen += rows.len();
+                if links_seen > max_links {
+                    return Err(too_many_links());
+                }
+                // the targets' states at once
+                let targets: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+                let states = states_of(self.tx, tenant, &targets).await?;
                 for row in rows {
                     let (b, rank): (Uuid, Option<i32>) = (row.get(0), row.get(1));
-                    let alive = state_of(self.tx, tenant, b, None).await?.is_some_and(|s| s.deleted.is_none());
-                    if !alive {
+                    let Some(st) = states.get(&b).filter(|s| s.deleted.is_none()) else {
                         if self.read_before_delete(b).await? {
                             omitted.deleted_links.insert(r.holder.end.clone());
                         } else {
                             omitted.unreadable += 1;
                         }
                         continue;
-                    }
-                    if !self.new_objects.contains(&b) && !self.store.readable_on(self.tx, self.ctx, b).await? {
+                    };
+                    if !self.new_objects.contains(&b) && !self.store.readable_at(self.tx, self.ctx, b, &st.places).await? {
                         omitted.unreadable += 1;
                         continue;
                     }
@@ -349,14 +426,16 @@ impl Exec<'_> {
                 );
                 for row in self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)? {
                     parts_seen += 1;
-                    if parts_seen > MAX_CLONE_PARTS {
+                    if parts_seen > max_parts {
                         return Err(BaseError::conflict("clone.too_many_parts", "the object has more parts than one clone takes along")
                             .with("id", src.to_string())
-                            .with("max", MAX_CLONE_PARTS));
+                            .with("max", max_parts));
                     }
                     queue.push_back((row.get(0), vec![(r.name.clone(), id, row.get(1))]));
                 }
             }
+            placed.insert(x, Some(steps.len()));
+            step_of.insert(id, steps.len());
             steps.push(CloneStep {
                 id,
                 from: x,
@@ -411,7 +490,7 @@ impl Exec<'_> {
         if let Some(s) = steps.first_mut() {
             s.report = Some(report);
         }
-        Ok(steps)
+        Ok((steps, read))
     }
 
     /// Create one object of a clone: the object with its values (the rights to create checked as

@@ -54,7 +54,8 @@ fn db_url() -> String {
 /// and a document to its first page; a configuration (a subtype of `base:ModuleConfig`); a link of
 /// topics to documents whose end is named `clones`, as packages built before the name was reserved
 /// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
-/// brings tasks marked `@noClone` that are no facet, and their steps.
+/// brings tasks marked `@noClone` that are no facet, and their steps. A page can also be a part of a
+/// note.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -115,6 +116,7 @@ fn model() -> Model {
     c.references.push(r("c:Page.see", "c:Page", "see", 0, "c:Page", "seenBy", false, json!({})));
     c.references.push(r("c:Doc.first", "c:Doc", "first", 0, "c:Page", "firstOf", false, json!({})));
     c.references.push(r("c:Topic.clones", "c:Topic", "clones", 0, "c:Doc", "topicCopies", false, json!({})));
+    c.references.push(r("c:Page.note", "c:Page", "note", 0, "c:Note", "notePages", true, json!({})));
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     let all =
         ["c:Doc", "c:Page", "c:Note", "c:Lock", "c:Job", "c:Flag", "c:Mark", "c:Ticket", "c:Topic", "c:Receipt", "c:Serial", "c:Need"];
@@ -146,6 +148,7 @@ fn model() -> Model {
 struct Env {
     admin: Client,
     base: String,
+    store: i3cm_store::Store,
 }
 
 async fn env() -> Env {
@@ -157,7 +160,7 @@ async fn env() -> Env {
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
-    Env { admin: Client::new(&base, &init.token), base }
+    Env { admin: Client::new(&base, &init.token), base, store }
 }
 
 impl Env {
@@ -710,4 +713,58 @@ async fn a_module_subtype_of_a_structural_type_cannot_be_cloned() {
     assert_eq!((err_id(&e), params(&e)["type"].clone()), ("object.no_clone".to_string(), json!("c:Config")), "{e:?}");
     let t = env.admin.get_q_value("/types/c:Config", &[]).await.unwrap();
     assert_eq!(t["clonable"], json!(false), "{t}");
+}
+
+/// A part that hangs at two objects of the source (a page of the document and of its note) is
+/// cloned once and hangs at both their clones.
+#[tokio::test]
+async fn a_part_reached_twice_is_cloned_once() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d", None, json!({"c:Doc": {"title": "d"}}));
+    o.create("n", None, json!({"c:Note": {"title": "n"}}));
+    o.link("c:Note.doc", "n", "d");
+    o.create("p", None, json!({"c:Page": {"title": "p"}}));
+    o.link("c:Page.doc", "p", "d");
+    o.link("c:Page.note", "p", "n");
+    let r = env.admin.order(&o).await.unwrap();
+    let (d, n, p) = (r.created["d"], r.created["n"], r.created["p"]);
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
+    assert_eq!(v["_written"]["created"].as_array().map(Vec::len), Some(3), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    let ends = |id: Uuid, end: &'static str| {
+        let admin = &env.admin;
+        async move { admin.ends(id, end, 10, 0).await.unwrap().into_iter().map(|s| s.id).collect::<Vec<Uuid>>() }
+    };
+    let pages = ends(c, "pages").await;
+    let notes = ends(c, "notes").await;
+    assert_eq!((pages.len(), notes.len()), (1, 1));
+    assert_eq!(ends(notes[0], "notePages").await, pages, "the same clone hangs at the clone of the note");
+    assert_eq!(ends(pages[0], "note").await, notes);
+    assert!(![d, n, p].contains(&pages[0]) && !notes.contains(&n));
+    // the source keeps its own
+    assert_eq!(ends(n, "notePages").await, vec![p]);
+}
+
+/// A clone takes at most so many parts and so many links (bounds made small for the test): 409
+/// `clone.too_many_parts`, `clone.too_many_links`, with `params.max`.
+#[tokio::test]
+async fn a_clone_is_bounded_in_parts_and_links() {
+    let env = env().await;
+    let (d, _, pages) = env.doc().await;
+    let mut o = Order::new();
+    o.link("c:Doc.first", d, pages[0]);
+    env.admin.order(&o).await.unwrap();
+    // the document holds two links taken over (topic, first page), the pages none
+    env.store.set_test_clone_caps(Some((1, 10)));
+    let e = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap_err();
+    assert_eq!((err_id(&e), params(&e)["max"].clone()), ("clone.too_many_parts".to_string(), json!(1)), "{e:?}");
+    env.store.set_test_clone_caps(Some((10, 1)));
+    let e = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap_err();
+    assert_eq!((err_id(&e), params(&e)["max"].clone()), ("clone.too_many_links".to_string(), json!(1)), "{e:?}");
+    env.store.set_test_clone_caps(Some((2, 2)));
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
+    env.store.set_test_clone_caps(None);
 }

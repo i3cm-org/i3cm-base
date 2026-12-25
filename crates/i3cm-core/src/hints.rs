@@ -730,6 +730,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "clone.too_many_parts",
         "a clone takes at most `max` parts: clone a smaller whole, or create the new object and link its parts in several orders",
     ),
+    (
+        "clone.too_many_links",
+        "a clone takes over at most `max` links of the object and its parts together: clone a smaller whole, or mark references the copy need not keep @noClone",
+    ),
     ("object.office_session", "wait until the office session ends, then take its autosave over or drop it, and freeze again"),
     (
         "placement.owned",

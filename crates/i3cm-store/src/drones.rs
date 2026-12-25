@@ -260,13 +260,19 @@ impl Store {
     /// A hidden object is readable only for a caller who may hide it.
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+        self.readable_at(c, ctx, id, &path).await
+    }
+
+    /// Whether the caller may read the live object `id` that lies at `path` (its places, read
+    /// before, e.g. by [`crate::read::states_of`] for several objects at once).
+    pub(crate) async fn readable_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &Places) -> Result<bool> {
         let types = types_of(c, ctx.tenant, id, None).await?;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
                 continue;
             }
-            if self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
-                return self.hidden_seen(c, ctx, id, &path).await;
+            if self.may_obj_raw(c, ctx, Art::Read, &t, path, id).await? {
+                return self.hidden_seen(c, ctx, id, path).await;
             }
         }
         Ok(false)

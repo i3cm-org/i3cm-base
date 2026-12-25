@@ -21,7 +21,7 @@ use uuid::Uuid;
 mod clone;
 mod grants;
 mod rules;
-pub use clone::{CloneStep, MAX_CLONE_PARTS};
+pub use clone::{CloneStep, MAX_CLONE_LINKS, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 pub(crate) use grants::{profile_info, rebuild_room_grant_on};

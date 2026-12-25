@@ -284,6 +284,7 @@ object-no_clone = das Objekt trägt einen mit @notClonable markierten Typ oder e
 clone-unknown_type = gib Werte in `types` nur für Typen, die der Klon trägt; weitere Typen hängst du in einer späteren Operation an
 clone-room_at_part = der Klon eines Teils hängt am selben Ganzen und liegt in dessen Räumen: lass `room` und `sameRoomsAs` weg
 clone-too_many_parts = ein Klon nimmt höchstens `max` Teile mit: klone ein kleineres Ganzes, oder lege das neue Objekt an und verknüpfe seine Teile in mehreren Aufträgen
+clone-too_many_links = ein Klon übernimmt höchstens `max` Verknüpfungen des Objekts und seiner Teile zusammen: klone ein kleineres Ganzes, oder markiere Referenzen, die die Kopie nicht braucht, mit @noClone
 reference-kernel_managed = die Operation `clone` verknüpft einen Klon mit seiner Quelle; `unlink` beendet die Verknüpfung
 reference-reserved_end = benenne das Ende anders: `clonedFrom` und `clones` sind die Enden von base:clonedFrom an jedem Objekt, Namen mit _ am Anfang sind reserviert
 object-office_session = warte, bis die Office-Sitzung endet, übernimm oder verwirf ihre Zwischenspeicherung und friere dann erneut ein
