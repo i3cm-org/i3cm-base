@@ -78,6 +78,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `object.deleted`. Rights and filter paths no longer lead through deleted objects. See
   [Deleting](docs/developer/api.md#references-rights-and-deletion).
 
+- **Deleting or freezing a whole through its original type (transition rule).** Deleting or
+  freezing a whole object needs `delete` (`freeze`) in one of its own rooms (its own placements,
+  not those through its whole or a placement rule) on `*` or on one type the object has carried
+  without a break since its creation and that the caller may read. Types attached later, facets
+  (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a right on them
+  only detaches them. The rights on the other types are no longer needed. Blocks, `@noFreeze`,
+  locks and the `delete` hooks of all types of the object stop it as before. The same rule
+  answers `_may.delete`, `_may.freeze`, `may(id, "delete")`, `may(id, "freeze")` and
+  `GET /v1/objects/{id}/blockers`. The rule holds until profiles name no types for deleting.
+- **`_may.writeTypes`.** `_may` of `GET /v1/objects/{id}` names, per explicit type the caller
+  can see, whether the caller may write that type part, so a client offers writing where a type
+  of another module hangs that the caller may not write (`_may.write` stays `false` there). The
+  Rust client gains `May::write_types`; `May` is no longer `Copy`.
+
 ### Upgrade notes
 
 - After the upgrade every object a caller reads can be cloned where the caller may create its
@@ -114,6 +128,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
   like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
   deleted while a setting or a module configuration names it.
+- Who may delete or freeze an object changes. A caller with `delete` (`freeze`) on the type an
+  object was created with may now delete (freeze) it also when another module attached a type
+  later on which the caller holds no right (a task, a mark, an annotation): such a type no longer
+  blocks deleting the whole. A caller whose right is only on a type attached later, a facet or a
+  failure type can no longer delete or freeze the whole, also where it held the right on every
+  type the object carried; it can still detach that type. A type that was detached and attached
+  again counts as attached later. Modules that must keep a part they attach (open work,
+  bookkeeping) refuse in their `delete` hook; modules whose profiles give `delete` on a type
+  objects are created with check where they give it. The right counts in the object's own rooms
+  only: a part that lies only in its whole's rooms is deleted on its own through the rights its
+  whole passes on, or with its whole.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 
