@@ -110,6 +110,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     ("module.not_carrier", "call this on a handle of a carrier of the module (impersonate)"),
     ("module.secret_result_needed", "mark the operation the request starts with secretResult: true"),
+    ("after.unknown", "page on with the I3cm-Next of the previous page, passed back unchanged; start again without after"),
     ("aspect.bad_group", "group by one of the aspect's declared groupings"),
     ("aspect.bad_group_tabs", "give groupTabs at most one entry per groupBy level, with distinct tab names and columns of the entry type"),
     ("aspect.bad_icons", "map type names to icon files of the module: icons: { \"ns:Type\": \"file.svg\" }"),
@@ -199,6 +200,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("failure.not_found", "list the open failures with GET /v1/failures"),
     ("failure.not_processing", "report the failure with a type that declares @retries"),
     ("failure.open", "wait until an administrator retries or discards the failure"),
+    ("failure.written_in_order", "report the failure before the operation writes the object, or in a later call"),
     (
         "filter.bad_first",
         "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes or _createdAt, in per also _room or a reference end reaching one object; no %me or _hidden in where",
@@ -236,7 +238,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("icon.color", "colour the icon with currentColor or none; the frame gives the colour"),
     ("icon.element", "keep to the elements of plain vector icons (svg, g, path, circle, rect, …): no script, style, image or text"),
     ("icon.external", "refer only to elements of the same file (#id, url(#id))"),
-    ("icon.missing", "put the SVG file into the module's ui/icons/ and name it in icon, iconRule or icons"),
+    ("icon.missing", "put the SVG file into the module's ui/icons/ and name it in icon, iconRule or icons (or in the icon of a page)"),
     ("icon.not_svg", "keep only .svg files in ui/icons/"),
     ("icon.too_large", "simplify the icon to at most 32 KiB"),
     ("idempotency.bad_key", "send an Idempotency-Key of 1 to 255 visible ASCII characters"),
@@ -277,6 +279,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.too_many", "release locks you no longer need"),
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
+    (
+        "module.code_mismatch",
+        "install a version of the module built against the WIT interfaces of this kernel (or run a kernel that offers them), then restart",
+    ),
+    ("module.code_invalid", "install the module again from a package built for this kernel, then restart"),
+    (
+        "module.kernel_feature_missing",
+        "upgrade the kernel to a version that lists the feature in GET /v1/version, or install a version of the module that does not need it",
+    ),
     (
         "operation.grants_without_human",
         "mark the operation humanOnly: true (hookOnly: true when only hooks run it), or let its carrier go without a profile that carries grant",
@@ -330,6 +341,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.no_runtime", "the server runs without module code; the operator enables it"),
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
+    (
+        "module.bad_may_options",
+        "send the options of may-with as a JSON object with fallback (a room) and exceptOwn (true or false), or an empty string",
+    ),
     ("module.read_only", "write in an operation or an after hook, not in a before hook or an operation marked as a data source"),
     ("module.stale", "nothing to do while the rollout runs; once the containers run the same module state the tenant is synced to it"),
     ("tools.too_large", "narrow the call: -maxdepth N, a deeper working directory or path, or a more specific aspect"),
@@ -499,6 +514,7 @@ pub const HINTS: &[(&str, &str)] = &[
         "page.name",
         "give each page of a module its own name of lowercase letters, digits and dashes, not one the frame keeps for its own pages",
     ),
+    ("page.no_icon", "give the work page an icon: an SVG file of the module under ui/icons/"),
     ("page.no_main", "declare a work page named main: the module's link opens it"),
     ("page.no_template", "add <template data-page=\"<module>\" data-name=\"<page>\"> for the page to the module's template file"),
     (
@@ -715,7 +731,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("search.too_many_terms", "search with at most 32 words; punctuation separates words"),
     ("search.unavailable", "ask the operator to install the PostgreSQL extension btree_gin"),
     ("search.unknown_config", "use one of the tenant's configurations, or leave cfg out"),
-    ("search.where_needs_type", "name exactly one type in types when you filter with where"),
+    ("search.where_needs_type", "name the types the filter is for in types when you filter with where"),
     ("search.where_too_long", "filter with at most 4 KiB in where"),
     ("tab.bad_format", "write the tab in the format it declares"),
     ("ticket.invalid", "upload the file again, or ask for a new ticket for existing content with POST /v1/objects/{id}/content/ticket"),
@@ -752,6 +768,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("token.not_found", "list your tokens and use one of their ids"),
     ("tool.unknown", "use one of the tools the documentation lists"),
     ("type.abstract", "attach a concrete subtype"),
+    (
+        "type.bad_identifying",
+        "mark with @identifying only a single, unstructured value that is @unique or @uniqueIn; on a class, an attribute its @uniqueIn names",
+    ),
     ("type.bad_searchable", "mark only string, text, enum, date or formatted attributes with @searchable, with a weight A to D"),
     ("type.already_attached", "update the attached type instead"),
     ("type.implied", "detach the type that implies this one"),
@@ -875,6 +895,11 @@ pub const HINTS: &[(&str, &str)] = &[
     ("tx.too_many", "end or roll back transactions you no longer need (GET /v1/transactions)"),
     ("tx.bad_ttl", "give ttl in seconds within the tenant's limit"),
     ("tx.bad_id", "name the transaction by the id POST /v1/transactions answered"),
+    ("tx.bad_request", "send the request of the transaction function as a JSON object with the fields of its route, or an empty string"),
+    ("tx.in_use", "end, roll back or lock for the transaction in a later call, outside the operation that runs inside it"),
+    ("tx.written_in_order", "use the object in the transaction in a later call, after the order that wrote it has ended"),
+    ("tx.nested_end", "end the transaction in a later call, after the end that runs this code"),
+    ("server.busy", "repeat the request after a moment"),
     ("value.reserved", "another open transaction holds the value: try again after it ends (params.until), or choose another value"),
 ];
 

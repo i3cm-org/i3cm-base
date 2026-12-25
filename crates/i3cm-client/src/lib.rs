@@ -275,6 +275,23 @@ pub struct ObjectView {
     /// whole (0.12.2; only a reader with the right `hide` sees a hidden object).
     #[serde(default)]
     pub hidden: Option<Value>,
+    /// What the reader may do with the object now (`GET /v1/objects/{id}` without `at`; 0.13):
+    /// none from older kernels and in lists, where it is unknown.
+    #[serde(rename = "_may", default)]
+    pub may: Option<May>,
+}
+
+/// `_may` of an object: whether the reader may write, delete and freeze it now, and write its
+/// content (an office edit session); on a frozen object all false but `delete` (a frozen object
+/// may be deleted as a whole).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct May {
+    pub write: bool,
+    pub delete: bool,
+    pub freeze: bool,
+    /// None from a kernel that does not send it (unknown).
+    #[serde(default)]
+    pub content: Option<bool>,
 }
 
 impl ObjectView {
@@ -340,6 +357,15 @@ pub struct ListQuery {
     pub offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<Uuid>,
+    /// A filter in the filter language (`active = true`, `@ns:name`).
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub where_: Option<String>,
+    /// The search slot: only objects the full-text search finds with these words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    /// With `q`: the last word also matches as the start of a word.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefix: bool,
 }
 
 /// A node of an aspect tree.
@@ -382,7 +408,7 @@ pub struct SearchQuery {
     /// Only objects placed in this room or below.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<Uuid>,
-    /// A filter over the attributes of the one type in `types`.
+    /// A filter over the attributes of the types in `types`.
     #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
     pub where_: Option<String>,
     /// One configuration instead of all of the tenant.
@@ -702,6 +728,13 @@ impl Client {
         self.get_q(&format!("/objects/{id}/ends/{end}"), &[("limit", limit), ("offset", offset)]).await
     }
 
+    /// The objects at an end that the full-text search finds with `q` (`prefix`: the last word
+    /// as a word start), paged like [`Client::ends`].
+    pub async fn ends_matching(&self, id: Uuid, end: &str, q: &str, prefix: bool, limit: i64, offset: i64) -> Result<Vec<Summary>> {
+        let query = [("q", q.to_string()), ("prefix", prefix.to_string()), ("limit", limit.to_string()), ("offset", offset.to_string())];
+        self.get_q(&format!("/objects/{id}/ends/{end}"), &query).await
+    }
+
     pub async fn list(&self, type_name: &str, q: &ListQuery) -> Result<Vec<Summary>> {
         self.get_q(&format!("/types/{type_name}/objects"), q).await
     }
@@ -742,6 +775,12 @@ impl Client {
     }
     pub async fn room_objects(&self, room: Uuid, limit: i64, offset: i64) -> Result<Vec<Summary>> {
         self.get_q(&format!("/rooms/{room}/objects"), &[("limit", limit), ("offset", offset)]).await
+    }
+    /// The objects in a room that the full-text search finds with `q` (`prefix`: the last word
+    /// as a word start), paged like [`Client::room_objects`].
+    pub async fn room_objects_matching(&self, room: Uuid, q: &str, prefix: bool, limit: i64, offset: i64) -> Result<Vec<Summary>> {
+        let query = [("q", q.to_string()), ("prefix", prefix.to_string()), ("limit", limit.to_string()), ("offset", offset.to_string())];
+        self.get_q(&format!("/rooms/{room}/objects"), &query).await
     }
     pub async fn room_path(&self, room: Uuid) -> Result<Vec<Summary>> {
         self.get(&format!("/rooms/{room}/path")).await
@@ -788,6 +827,21 @@ impl Client {
     /// Children of a node of an aspect; `""` is the entry.
     pub async fn aspect_children(&self, aspect: &str, node: &str) -> Result<Vec<AspectNode>> {
         self.get_q(&format!("/aspects/{aspect}/children"), &[("node", node)]).await
+    }
+    /// Children of a node with further parameters (`after`, `limit`, `offset`, the search slot
+    /// `q` and `prefix`), and the node to go on after (`I3cm-Next`, `None` at the end).
+    pub async fn aspect_children_query(
+        &self,
+        aspect: &str,
+        node: &str,
+        query: &[(&str, &str)],
+    ) -> Result<(Vec<AspectNode>, Option<String>)> {
+        let mut q = vec![("node", node)];
+        q.extend_from_slice(query);
+        let resp =
+            Self::check(self.req(reqwest::Method::GET, &format!("/aspects/{aspect}/children")).query(&q).send_retry().await?).await?;
+        let next = resp.headers().get("i3cm-next").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        Ok((resp.json().await?, next))
     }
     /// Children of a node, one page (built-in views page their long listings).
     pub async fn aspect_children_page(&self, aspect: &str, node: &str, offset: i64, limit: i64) -> Result<Vec<AspectNode>> {

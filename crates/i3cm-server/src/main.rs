@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[command(name = "i3cm-server", version, about = "i3cm core server")]
 struct Cli {
     /// PostgreSQL URL
-    #[arg(long, env = "I3CM_DATABASE_URL", global = true)]
+    #[arg(long, env = "I3CM_DATABASE_URL", hide_env_values = true, global = true)]
     db: Option<String>,
     /// File holding the PostgreSQL URL (a secret mounted into the container), instead of --db
     #[arg(long, env = "I3CM_DATABASE_URL_FILE", global = true)]
@@ -38,7 +38,7 @@ enum OffersCmd {
     Enable {
         name: String,
         /// External base URL of this instance (the office calls and signs it)
-        #[arg(long, env = "I3CM_PUBLIC_URL")]
+        #[arg(long, env = "I3CM_PUBLIC_URL", hide_env_values = true)]
         public_url: String,
         /// Origin of the office as the browser reaches it (e.g. https://office.example.com)
         #[arg(long)]
@@ -91,7 +91,7 @@ enum OffersCmd {
     /// An office run elsewhere: its origin (the discovery is <url>/hosting/discovery)
     External {
         office_url: String,
-        #[arg(long, env = "I3CM_PUBLIC_URL")]
+        #[arg(long, env = "I3CM_PUBLIC_URL", hide_env_values = true)]
         public_url: String,
         #[arg(long, default_value = ".")]
         dir: std::path::PathBuf,
@@ -397,7 +397,7 @@ enum ModuleCmd {
         /// Package file, or `name[@version]` with --registry
         package: PathBuf,
         /// Registry (URL or file of registry.json): install `name[@version]` from it
-        #[arg(long, env = "I3CM_REGISTRY")]
+        #[arg(long, env = "I3CM_REGISTRY", hide_env_values = true)]
         registry: Option<String>,
         /// Further trusted ed25519 public keys (hex), comma-separated; added to the built-in key of
         /// i3cm-org, I3CM_TRUSTED_KEYS and I3CM_TRUSTED_KEYS_FILE
@@ -594,6 +594,22 @@ fn database_url(url: Option<&str>, file: Option<&std::path::Path>) -> std::resul
             }
         }
         (None, None) => Err("--db or I3CM_DATABASE_URL required (or I3CM_DATABASE_URL_FILE naming a file that holds it)".into()),
+    }
+}
+
+/// `url` with the password of its userinfo replaced by `***`, for output: a PostgreSQL URL
+/// carries its password, and what is printed ends up in terminals and logs.
+/// Only the userinfo is redacted (not `password=` in the query, nor key-value connection strings):
+/// its one caller builds the URL itself.
+fn redact_url_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    // the last `@` ends the userinfo even where the password holds `@` or `/` unencoded
+    match rest.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{scheme}://{user}:***@{host}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
     }
 }
 
@@ -1461,7 +1477,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let (addr, task) = serve(store, listen).await?;
-            println!("database: {url}\nlistening: http://{addr}");
+            println!("database: {}\nlistening: http://{addr}", redact_url_password(&url));
             tokio::select! {
                 _ = task => {}
                 _ = tokio::signal::ctrl_c() => {}
@@ -1716,6 +1732,16 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_printed_database_url_hides_its_password() {
+        let r = super::redact_url_password;
+        assert_eq!(r("postgresql://postgres:s3cret@localhost:5432/i3cm"), "postgresql://postgres:***@localhost:5432/i3cm");
+        assert_eq!(r("postgres://u:p@ss/w@h/db?sslmode=require"), "postgres://u:***@h/db?sslmode=require");
+        assert_eq!(r("postgres://u@h/db"), "postgres://u@h/db");
+        assert_eq!(r("postgres://h:5432/db"), "postgres://h:5432/db");
+        assert_eq!(r("not a url"), "not a url");
+    }
+
     #[test]
     fn cli_user_is_short_and_one_line() {
         assert_eq!(super::cli_user(Some("ops")), "ops");

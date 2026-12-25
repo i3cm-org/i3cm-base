@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-static DB_URLS: OnceLock<(String, String, String)> = OnceLock::new();
+static DB_URLS: OnceLock<(String, String, String, String)> = OnceLock::new();
 static PG_STOP: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
 unsafe extern "C" {
@@ -30,9 +30,11 @@ extern "C" fn stop_pg() {
     }
 }
 
-/// The database written to, the one restored into, and one for the bridge (its own operator
-/// tenant with a deployment).
-fn urls() -> (String, String, String) {
+/// The database written to, the one restored into, one for the bridge (its own operator
+/// tenant with a deployment), and one for a scope over all tenants (it writes a line into the
+/// audit of every tenant of its database, which would change the history of other tests'
+/// tenants while they read it).
+fn urls() -> (String, String, String, String) {
     DB_URLS
         .get_or_init(|| {
             std::thread::spawn(|| {
@@ -42,11 +44,12 @@ fn urls() -> (String, String, String) {
                     let src = db.database("backup_src").await.unwrap();
                     let dst = db.database("backup_dst").await.unwrap();
                     let bridge = db.database("backup_bridge").await.unwrap();
+                    let scopes = db.database("backup_scopes").await.unwrap();
                     let st = db.pg.settings();
                     *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
-                    (src, dst, bridge)
+                    (src, dst, bridge, scopes)
                 })
             })
             .join()
@@ -73,6 +76,19 @@ fn model() -> Model {
         serde_json::from_value(json!({"name": LONG, "ns": "f", "local": &LONG[2..], "abstract": false, "extends": null,
             "attributes": [{"name": "note", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
+        .unwrap(),
+    );
+    // a unique value and a configuration, both free again once their object is deleted
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Card", "ns": "f", "local": "Card", "abstract": false, "extends": null,
+            "attributes": [{"name": "number", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": true}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Config", "ns": "f", "local": "Config", "abstract": false, "extends": "base:ModuleConfig",
+            "attributes": [{"name": "greeting", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
         .unwrap(),
     );
     // a note with two texts, for the redaction of texts
@@ -1313,7 +1329,8 @@ async fn the_right_backup_is_reserved() {
 /// once the scope is gone; `allTenants` takes in a new tenant.
 #[tokio::test]
 async fn scopes_tokens_and_running_answers() {
-    let (store, base) = served(&urls().0).await;
+    // a database of its own: `allTenants` below reaches every tenant of the database
+    let (store, base) = served(&urls().3).await;
     let o = ops(&store).await;
     let t = tenant(&store, &base).await;
     // tokens: 90 days at most, also for a drone that gets the profile later
@@ -1585,4 +1602,128 @@ async fn a_restored_tenant_rejoins_its_scope_with_an_audit_line() {
     assert!(lines.iter().any(|a| a.contains(&drone.to_string()) && a.contains("named in its scope")), "{lines:?}");
     let (st, _) = call(&base, "GET", &format!("/v1/backup/tenants/{}/changes", t.id), None, &token).await;
     assert_eq!(st, 200);
+}
+
+async fn create(admin: &Client, ty: &str, attrs: Value) -> Uuid {
+    let mut o = Order::new();
+    o.create("x", None, Value::Object([(ty.to_string(), attrs)].into_iter().collect()));
+    admin.order(&o).await.unwrap().created["x"]
+}
+
+/// Delete objects as an earlier version did, without the mark on the rows of their types
+/// (`tables`), let a backup read them, then mark the rows as the upgrade does: in place, which
+/// the backup never sees.
+async fn deleted_before_the_upgrade(src: &Store, t: &Tenant, ids: &[Uuid], tables: &[&str], base: &str, token: &str, dir: &Path) {
+    let mut o = Order::new();
+    for id in ids {
+        o.delete(*id);
+    }
+    t.admin.order(&o).await.unwrap();
+    let c = src.client().await.unwrap();
+    for tb in tables {
+        let n =
+            c.execute(&format!("UPDATE {tb} SET deleted_at=NULL WHERE object_id = ANY($1) AND valid_to IS NULL"), &[&ids]).await.unwrap();
+        assert_eq!(n, ids.len() as u64, "{tb}");
+    }
+    fetch(base, token, dir, 1000).await;
+    for tb in tables {
+        c.execute(&i3cm_store::schema::deleted_rows_backfill(tb), &[]).await.unwrap();
+    }
+}
+
+/// The objects with a current row without the deletion mark in a type table.
+async fn unmarked(store: &Store, tenant: Uuid, table: &str) -> std::collections::BTreeSet<Uuid> {
+    let sql = format!("SELECT object_id FROM {table} WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL");
+    store.client().await.unwrap().query(&sql, &[&tenant]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// A unique value held by an object deleted before the upgrade and given to another one after it:
+/// a backup that spans the upgrade restores both, and values nobody took again are free.
+#[tokio::test]
+async fn a_backup_from_before_the_upgrade_restores_values_used_again() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    let used = create(&t.admin, "f:Card", json!({"number": "1"})).await;
+    let free = create(&t.admin, "f:Card", json!({"number": "2"})).await;
+    let live = create(&t.admin, "f:Card", json!({"number": "3"})).await;
+    deleted_before_the_upgrade(&src, &t, &[used, free], &["t_f_card"], &base, &token, &dir).await;
+    let again = create(&t.admin, "f:Card", json!({"number": "1"})).await;
+    fetch(&base, &token, &dir, 1000).await;
+    let last = seq_of(&src, t.id).await;
+
+    let (dst, dbase) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
+    assert_eq!(unmarked(&dst, t.id, "t_f_card").await, [again, live].into());
+    create(&Client::new(&dbase, t.admin.token()), "f:Card", json!({"number": "2"})).await;
+}
+
+/// The same for the one live configuration of a module (`config.exists`): deleted before the
+/// upgrade, made anew after it.
+#[tokio::test]
+async fn a_backup_from_before_the_upgrade_restores_a_configuration_made_anew() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    let old = create(&t.admin, "f:Config", json!({"greeting": "a"})).await;
+    deleted_before_the_upgrade(&src, &t, &[old], &["t_f_config", "t_base_moduleconfig"], &base, &token, &dir).await;
+    let new = create(&t.admin, "f:Config", json!({"greeting": "b"})).await;
+    fetch(&base, &token, &dir, 1000).await;
+    let last = seq_of(&src, t.id).await;
+
+    let (dst, _) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
+    for tb in ["t_f_config", "t_base_moduleconfig"] {
+        assert_eq!(unmarked(&dst, t.id, tb).await, [new].into(), "{tb}");
+    }
+}
+
+/// An object deleted only after `--until` stays without the mark; rows that do not name the
+/// column of the mark at all get it all the same.
+#[tokio::test]
+async fn the_mark_of_a_restore_follows_until_and_reaches_rows_without_the_column() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    let early = create(&t.admin, "f:Card", json!({"number": "1"})).await;
+    let late = create(&t.admin, "f:Card", json!({"number": "2"})).await;
+    deleted_before_the_upgrade(&src, &t, &[early], &["t_f_card"], &base, &token, &dir).await;
+    let until = seq_of(&src, t.id).await;
+    deleted_before_the_upgrade(&src, &t, &[late], &["t_f_card"], &base, &token, &dir).await;
+    let again = create(&t.admin, "f:Card", json!({"number": "2"})).await;
+    fetch(&base, &token, &dir, 1000).await;
+
+    let (dst, _) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], Some(until), Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_eq!(unmarked(&dst, t.id, "t_f_card").await, [late].into());
+
+    let mut stripped = 0;
+    for f in walk(&dir.join("changes")) {
+        let lines: Vec<String> = std::fs::read_to_string(&f)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                if v["table"] == "t_f_card" && v["op"] == "opened" && v["row"].as_object_mut().unwrap().remove("deletedAt").is_some() {
+                    stripped += 1;
+                }
+                v.to_string()
+            })
+            .collect();
+        std::fs::write(&f, lines.join("\n") + "\n").unwrap();
+    }
+    assert!(stripped >= 3, "{stripped}");
+    let copy = format!("{}-copy", t.name);
+    let r = dst.restore(&opts(&dir, &[&t.name], &[(&t.name, &copy)], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    let id = dst.tenant_by_name(&copy).await.unwrap();
+    assert_eq!(unmarked(&dst, id, "t_f_card").await, [again].into());
 }

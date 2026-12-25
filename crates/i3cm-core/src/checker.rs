@@ -111,6 +111,16 @@ pub fn check(m: &Model) -> Result<()> {
                     .with("type", t.name.clone())
                     .with("attribute", a.name.clone()));
             }
+            if a.identifying
+                && (a.list || !(a.unique || a.unique_in.is_some()) || crate::values::Col::of(&a.vt) == crate::values::Col::Json)
+            {
+                return Err(err(
+                    "type.bad_identifying",
+                    "@identifying needs @unique or @uniqueIn on a single value that is not structured (no text, money or struct)",
+                )
+                .with("type", t.name.clone())
+                .with("attribute", a.name.clone()));
+            }
             if let Some(w) = &a.searchable {
                 use crate::catalog::ValueType as V;
                 if !matches!(w.as_str(), "A" | "B" | "C" | "D") {
@@ -163,6 +173,17 @@ pub fn check(m: &Model) -> Result<()> {
                         .with("attribute", a.clone()));
                 }
                 _ => {}
+            }
+        }
+        for a in &t.identifying {
+            let structured = m
+                .defining_type(&t.name, a)
+                .and_then(|d| d.attributes.iter().find(|x| &x.name == a))
+                .is_some_and(|x| crate::values::Col::of(&x.vt) == crate::values::Col::Json);
+            if !t.unique_in_room.contains(a) || structured {
+                return Err(err("type.bad_identifying", "@identifying on a class names an attribute of its @uniqueIn")
+                    .with("type", t.name.clone())
+                    .with("attribute", a.clone()));
             }
         }
         let mut cur = t.extends.clone();

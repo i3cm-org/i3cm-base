@@ -1,4 +1,4 @@
-import type { ProfileDef, OperationDef, CarrierDef } from "@i3cm/lib";
+import type { ProfileDef, OperationDef, CarrierDef, HookDef } from "@i3cm/lib";
 
 /** Kernel test module (not shipped): agents a person invites. Its code is the example module's
  * component, copied under this module's name; the operations dispatch by name. */
@@ -6,7 +6,7 @@ export const module = { name: "agents", requires: ["base"], version: "1.0.0" };
 export const rooms = ["agents"];
 export const profiles: ProfileDef[] = [
   /** Works on documents where it is assigned. */
-  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "freeze"], types: ["agents:Doc"] } ] },
+  { name: "writer", rights: [ { sign: "+", art: ["read", "write", "create", "place", "remove", "delete", "freeze"], types: ["agents:Doc", "agents:Archived"] } ] },
   /** Works on documents everywhere (the carrier's). */
   { name: "allDocs", rights: [ { sign: "+", art: ["read", "write", "create", "delete"], types: ["agents:Doc"], room: "root" } ] },
   /** Reads documents where it is assigned. */
@@ -34,4 +34,10 @@ export const operations: OperationDef[] = [
   { name: "noteData", dataSource: true },
   /** As the carrier `system`, runs the order it is given: hands out rights, and is not humanOnly. */
   { name: "orderAsSystem", impersonates: ["system"] },
+  /** Hook: when `agents:Archived` is detached from a document titled `lift:<assignment>`, the
+   * carrier `system` ends that assignment (a block, say). */
+  { name: "liftBlock", impersonates: ["system"], hookOnly: true },
+];
+export const hooks: HookDef[] = [
+  { type: "agents:Archived", on: "delete", phase: "after", op: "liftBlock" },
 ];

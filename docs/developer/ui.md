@@ -213,7 +213,8 @@ A module may bring its own web components and further code for the browser:
   text, the note stays English. With `images: "text"`, every image is shown as its alternative
   text, so no image is requested when the fragment is added to the page; an image without
   alternative text leaves nothing, and any other value of `images` is an error. Without it, images
-  on the page's own origin outside the API are shown. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+  on the page's own origin outside the API are shown. Example:
+  `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
   [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
   code; links show their label, images their alternative text, tables their source, `[[target]]`
@@ -770,6 +771,23 @@ In the frame (`ui/frame.js`):
   a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
   of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
   again, as it is now.
+* **Delete:** beside "Edit" the Details tab offers "Delete…" once `GET /v1/objects/{id}` has
+  answered, unless it answers `_may.delete: false` or a deleted object (a missing `_may`, as from
+  kernels before 0.13, or a read that failed counts as unknown: the button is shown and the server
+  decides). "Delete…" first sends `DELETE /v1/objects/{id}?dry_run=true` and shows what the
+  delete would do, from `_written` of the answer (`ui/lib/deleting.js`): the parts deleted with
+  the object, the references that end and the changes the caller cannot read. "Delete" sends the
+  delete; the focus starts on "Cancel", Escape cancels, and "Cancel" is disabled while the delete
+  runs. A refusal, in the dry run or in the delete, shows the error with its `hint` (a module that
+  still holds the object says so there, e.g. with 409). After the delete the frame reads the tree
+  again; while the object is still shown, it shows the entry above it in the tree with the note
+  "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
+  that has no entry in the tree leaves an empty pane titled "Deleted." and an address without a
+  node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
+  deleted the object already: the frame says so and does not ask. An answer that cannot be read
+  is checked with `GET /v1/objects/{id}`, in the dry run and in the delete: only a 404 or a
+  deleted object counts as deleted, anything else is shown as an error. "Edit" closes an open
+  confirmation and is disabled while the delete runs.
 * **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
   of other components, and an action (`<base-action>`) of the node's template does not show the
   node again, so the form keeps its edits and its lock; only the form's own save shows the
@@ -790,9 +808,10 @@ Known limits:
   input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
-* The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
-  (0.12), the picker and a search on the main view use it.
+* The filter of the picker looks only at the entries already loaded; a far entry is reached with
+  "Load more". The kernel offers the search on the server for it: `GET /v1/types/{type}/objects`
+  takes the search slot `q` and `prefix` (see [api.md](api.md#search-slot-of-lists)); the picker
+  does not use it yet.
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -1026,14 +1045,15 @@ needs of a declared page only its template (next section) and its entry in the l
 ```ts
 // i3cm/module.ts (excerpt; the profile and the type are declared by the module)
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main" },
+  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main", icon: "overview.svg" },
   { name: "settings", level: "self", title: "Settings", requires: { profiles: ["user"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
     requires: { may: { art: "write", type: "example:Config", room: "example" } } },
 ];
 ```
 
-`title` is required, `titleKey` (a text of the module's `.ftl` files) optional. There is no field
+`title` is required, `titleKey` (a text of the module's `.ftl` files) optional; `icon` (a file of
+the module's `ui/icons/`) is required on `work` pages. There is no field
 for the order: within a level a module's pages are listed in the order it declares them.
 
 ### The template of a page
@@ -1090,7 +1110,7 @@ declares them:
 ```json
 [
   {"module": "example", "moduleTitle": "Example", "name": "main", "level": "work",
-   "title": "Overview", "titleKey": "example-page-main"},
+   "title": "Overview", "titleKey": "example-page-main", "icon": "/v1/ui/modules/example/icons/overview.svg"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "example", "moduleTitle": "Example", "name": "settings", "level": "self",
    "title": "Settings"},
@@ -1105,6 +1125,9 @@ declares them:
 * `title`: the title as the server resolved it; `titleKey`: the key of that text in the module's
   texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
   the module name).
+* `icon` (from 0.13): the address of the page's icon (`GET /v1/ui/modules/{path}` with the path
+  `<ns>/icons/<file>`, served without a token); absent when the page declares none or names a file the module does not carry.
+  Show it as a CSS mask in the colour of the text, as the icons of default views.
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
   (`self`, every account but drones) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
   server lists them so that one rule decides who sees a page, with their titles.
@@ -1585,7 +1608,7 @@ New fields of a page (`PageDef`):
 
 | Field | | Meaning |
 |---|---|---|
-| `icon` | optional (from 0.12.x) | The icon of a `work` page in the sidebar. `typecat` warns when a `work` page has none and refuses it from 0.13. |
+| `icon` | required on `work` pages (from 0.13), optional on others | The icon of a `work` page in the sidebar. `typecat` refuses a `work` page without one (`page.no_icon`) and an `icon` that is no checked file of the module's `ui/icons/` (`icon.missing`); the server never refuses a module for it. |
 | `instances` | optional (from 0.13) | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
 | `view` | optional (from 0.13) | `{ tree }` or `{ list }` instead of a template (see [Building blocks](#building-blocks)). |
 | `in` | optional (from 0.12.x) | On a `self` page: the frame page whose section the page becomes (see [Administration and My settings](#administration-and-my-settings)). |
@@ -1649,8 +1672,8 @@ object page and the search hits. Only app windows have none.
 
   The addition "<title> · <moduleTitle>" of today's header ends with the switch.
 * **Icon:** the `icon` of the `work` page. Without one the frame takes the module's icon.
-  `typecat` warns about a `work` page without `icon` from 0.12.x (`page.no_icon`) and refuses it
-  from 0.13; the server never refuses a module for it.
+  `typecat` refuses a `work` page without `icon` (`page.no_icon`, from 0.13); the server never
+  refuses a module for it.
 * **Collapsed:** only the icons, each with its title as tooltip and `aria-label`.
 * **What is shown:** the sidebar marks the work view shown. An object page marks the work view it
   was opened from, a direct link none.
@@ -2060,7 +2083,25 @@ frame can already use.
 The header holds a search field (`<base-search>`, `ui/components/search.js`): a form with
 `role="search"` and a label ("Search objects"). Enter searches with the words typed; `/` moves the
 focus to the field when no other field has it, Escape clears the field (and leaves it when it is
-empty). There is no search while typing.
+empty).
+
+While the person types, the field suggests objects: from 3 characters on, about 150 ms after the
+last key press, it asks `GET /v1/search?q=<words>&limit=8&prefix=true&views=declared` (the last
+word also matches as the start of a word; view providers do not run) and shows up to eight hits
+below the field, each with its title and type, and the room where the hit names one. The field
+is then an ARIA combobox (a text input with `enterkeyhint="search"`, `role="combobox"`,
+`aria-expanded`, `aria-controls`, `aria-activedescendant`) with a listbox of options, each named
+by title, type and room. The arrow keys move through the suggestions, and typing drops the
+highlight; Enter on one, or a click, opens its object like a hit (event `open`, the stable
+address `#a=_id&n=o:<id>`). Enter without a highlighted suggestion shows all hits as before, also
+while the suggestions are still waiting for their delay. Escape closes the suggestions and clears
+the field; a second Escape leaves it. Searching, choosing, Escape and a new value forget the
+suggestions; leaving the field closes them, cancels the request still running and keeps them for
+a return with the arrow keys. An answer that arrives late, or after the field lost the focus, is
+dropped. A suggestion that fails stays quiet and is not repeated after a 503 (Enter shows the
+error with the hits). Hits without a valid id are left out. A polite live region says how many
+there are ("8 of 37 hits" when more are found than offered). Keys of an input method that is
+still composing are left to it. Typing adds no entry to the browser's history.
 
 The hits take the place of the detail pane, beside the tree, like a page, at the address `#s=<words>`, so
 Back from an object returns to them and the address can be kept. `<base-search-results>` asks
@@ -2099,6 +2140,39 @@ snippet's marks are found by splitting at `**`, so a text that itself contains `
 in the wrong places (text only, never mark-up). The texts are English and German, like the rest
 of the frame (a test checks that each has a German entry). The reference picker of the object
 form does not search yet.
+
+### The search slot
+
+`<base-search-slot>` (`ui/components/search-slot.js`) is the search field above a list, a tree or
+a picker. It searches while the person types: from 2 characters on, about 150 ms after the last
+key press; Enter (which submits no form) and setting `value` search at once. A new text cancels
+the request still running (`AbortController`), and an answer that arrives late is dropped. The
+slot shows no hits itself; the list that holds it does. Below the field one polite live region,
+which stays for the element's life, says how many hits there are ("3 hits", "More than 20 hits"
+when the answer has a further page, "No hits for “…”") or why the search failed.
+
+| Property, method or attribute | Meaning |
+|---|---|
+| `search` | `(text, signal) => Promise<{items, more}>`: the list's own route; `more` says there is a further page. Without it the slot only reports the text |
+| `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
+| `t` | the frame's texts |
+| `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
+| `value` | the text; setting it searches it at once |
+| `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
+
+Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
+`{text, items, more}`), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
+too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
+Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
+the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
+`clear` each time. Keys of an input method that is still composing are left to it. The logic without the
+DOM (when a text is asked, the debounce, the hit count, what Escape does) is in
+`ui/lib/search-slot.js`.
+
+Today the slot can search with `GET /v1/search`, which takes `types`, `room` and `where`
+([api.md](api.md#full-text-search)). Planned: the frame's lists, trees and pickers each get a
+slot; it searches on the server within the condition of the list and the person's rights and is
+paged like the list.
 
 ## Running it
 

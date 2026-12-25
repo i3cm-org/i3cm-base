@@ -175,11 +175,15 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
         if ctx.inactive.contains(&m.name) {
             continue;
         }
-        let entry = |i: usize, name: &str, level: &str, title: String, key: Option<&str>| {
+        let entry = |i: usize, name: &str, level: &str, title: String, key: Option<&str>, icon: Option<&str>| {
             let mut v =
                 json!({"module": m.name, "moduleTitle": module_title(i18n, lang, &m.name), "name": name, "level": level, "title": title});
             if let Some(k) = key {
                 v["titleKey"] = json!(k);
+            }
+            // the address the icon is served at, only for a file of the module's checked icons
+            if let Some(f) = icon.filter(|f| m.icons.contains_key(*f)) {
+                v["icon"] = json!(format!("/v1/ui/modules/{}/icons/{f}", m.name));
             }
             (level_rank(level), true, m.name.clone(), i, v)
         };
@@ -196,7 +200,7 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
                     .and_then(|k| text(i18n, lang, k))
                     .or_else(|| l.title.clone().filter(|t| !t.trim().is_empty()))
                     .unwrap_or_else(|| m.name.clone());
-                out.push(entry(0, "main", "work", title, l.title_key.as_deref()));
+                out.push(entry(0, "main", "work", title, l.title_key.as_deref(), None));
             }
             continue;
         }
@@ -213,7 +217,7 @@ pub fn visible(model: &Model, i18n: &I18n, lang: &str, ctx: &Ctx, facts: &PageFa
                 (_, None) => sees,
             };
             if ok {
-                out.push(entry(i, &p.name, &p.level, page_title(i18n, lang, p), p.title_key.as_deref()));
+                out.push(entry(i, &p.name, &p.level, page_title(i18n, lang, p), p.title_key.as_deref(), p.icon.as_deref()));
             }
         }
     }

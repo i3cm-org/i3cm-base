@@ -34,6 +34,10 @@ tokio::task_local! {
     static TRIPS: std::cell::Cell<u64>;
 }
 
+/// The position of a link in the order of its end: its rank (ordered ends) and its sequence
+/// number (unique, in the order the links were made).
+pub(crate) type LinkPos = (Option<i32>, i64);
+
 /// Count one database round trip of a read (only inside [`count_trips`]).
 pub(crate) fn trip() {
     let _ = TRIPS.try_with(|c| c.set(c.get() + 1));
@@ -48,6 +52,27 @@ pub async fn count_trips<F: std::future::Future>(f: F) -> (F::Output, u64) {
             (out, TRIPS.with(|c| c.get()))
         })
         .await
+}
+
+tokio::task_local! {
+    static PAUSE: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Barrier>>>;
+}
+
+/// The point of a view between taking the object's version and reading its state (only inside
+/// [`pause_after_version`], once): it meets the barrier twice, so a test can commit a change
+/// between the two.
+async fn version_taken() {
+    if let Some(b) = PAUSE.try_with(|p| p.borrow_mut().take()).ok().flatten() {
+        b.wait().await;
+        b.wait().await;
+    }
+}
+
+/// Run `f` and hold its first view right after it took the object's version, until the other
+/// side has met `barrier` (a two-party barrier) twice (tests: a change committed in between
+/// must show in the state read, never as an older state under the newer version).
+pub async fn pause_after_version<F: std::future::Future>(barrier: std::sync::Arc<tokio::sync::Barrier>, f: F) -> F::Output {
+    PAUSE.scope(std::cell::RefCell::new(Some(barrier)), f).await
 }
 
 /// Condition on a reference table for the links where object `$2` has a datum end: the holder
@@ -87,6 +112,10 @@ pub(crate) struct State {
     /// Per room in `rooms`, the origins of the placements there (`''` its own,
     /// `whole:<reference>:<level>` through a whole, `rule:<module>:<rule>` by a placement rule).
     pub origins: Vec<Vec<String>>,
+    /// The object's current version, read in the same statement as the placements (only by
+    /// [`states_of`]): a view built on this state names it, so whatever it reads later is at
+    /// most newer than the version it reports.
+    pub version: Option<i64>,
 }
 
 impl State {
@@ -132,7 +161,8 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
 }
 
 /// The current states of several objects (a page of a list or a batch) in one query, as
-/// [`state_of`] reads each of them; an object without a state is missing from the map.
+/// [`state_of`] reads each of them, with their current versions; an object without a state is
+/// missing from the map.
 ///
 /// The states are read once per page, before the views of its objects: every view of the page
 /// sees the placements as of that one moment (not as of the start of its own view). A view stays
@@ -146,7 +176,8 @@ pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid
     trip();
     let rows = c
         .query(
-            "SELECT x.object_id, x.deleted_at, p.room_id, a.anc_id, p.origins FROM object_state x \
+            "SELECT x.object_id, x.deleted_at, p.room_id, a.anc_id, p.origins, coalesce(o.last_txn, o.created_txn) FROM object_state x \
+             JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
              LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=x.tenant_id AND y.object_id=x.object_id AND y.valid_to IS NULL GROUP BY y.room_id) p ON true \
              LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=x.tenant_id AND z.room_id=p.room_id) a ON true \
              WHERE x.tenant_id=$1 AND x.object_id = ANY($2) AND x.valid_to IS NULL \
@@ -156,7 +187,7 @@ pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid
         .await
         .map_err(db)?;
     for r in &rows {
-        let st = out.entry(r.get(0)).or_insert_with(|| State { deleted: r.get(1), ..Default::default() });
+        let st = out.entry(r.get(0)).or_insert_with(|| State { deleted: r.get(1), version: Some(r.get(5)), ..Default::default() });
         st.add_row(r.get(2), r.get(3), r.get(4));
     }
     Ok(out)
@@ -332,6 +363,12 @@ pub struct ListQuery {
     /// A filter in the filter language (`active = true`, `@ns:name`); ordered by id then.
     #[serde(rename = "where")]
     pub where_: Option<String>,
+    /// The search slot: only objects the full-text search finds with these words (see
+    /// [`Store::text_match`]); blank is absent.
+    pub q: Option<String>,
+    /// With `q`: the last word also matches as the start of a word.
+    #[serde(default)]
+    pub prefix: bool,
 }
 
 impl Store {
@@ -502,6 +539,19 @@ impl Store {
         self.view_pre(c, ctx, id, at, known, lang, mode, None).await
     }
 
+    /// The object row of a view: creator, creation time, current version and the version it was
+    /// frozen in (at or before `at`; freezing is never undone).
+    async fn object_row<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<tokio_postgres::Row>> {
+        c.query_opt(
+            "SELECT created_by, created_at, coalesce(last_txn, created_txn), \
+             (SELECT min(f.valid_from) FROM object_state f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.id AND f.frozen AND f.valid_from <= coalesce($3, f.valid_from)) \
+             FROM object o WHERE tenant_id=$1 AND id=$2",
+            &[&tenant, &id, &at],
+        )
+        .await
+        .map_err(db)
+    }
+
     /// The current state of an object: from `pre` when the page read it already, else asked.
     async fn state_now<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, pre: Option<&States>) -> Result<Option<State>> {
         match pre {
@@ -525,6 +575,16 @@ impl Store {
         pre: Option<&States>,
     ) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
+        // The current version first, then the state: each query of a read without a snapshot
+        // sees what is committed when it runs, so an order committing in between makes the state
+        // at most newer than the version, and a write expecting that version is refused
+        // (`version.changed`) instead of overwriting a change the reader never saw. A page read
+        // took the version with its placements (`pre`, see [`states_of`]) before this; a read
+        // at a version does not take it from the object row.
+        let pre_version = if at.is_none() { pre.and_then(|m| m.get(&id)).and_then(|s| s.version) } else { None };
+        let early =
+            if at.is_none() && pre_version.is_none() { Some(Self::object_row(c, ctx.tenant, id, at).await?.ok_or_else(nf)?) } else { None };
+        version_taken().await;
         let st = match at {
             None => Self::state_now(c, ctx.tenant, id, pre).await?,
             Some(_) => state_of(c, ctx.tenant, id, at).await?,
@@ -539,7 +599,13 @@ impl Store {
         // a caller reading an earlier version needs the rights of now (where the object lies now;
         // where it lay then for an object deleted since)
         let path = match (at, mode) {
-            (Some(_), AtMode::History | AtMode::Via) => match pre {
+            // a pinned state (through a frozen object) of an object deleted since: the rights as if
+            // the mark were missing, where it lies now (a deleted object keeps its placements)
+            (Some(_), AtMode::Via) => match Self::state_now(c, ctx.tenant, id, pre).await? {
+                Some(l) if !l.places.is_empty() => l.places,
+                _ => st.places.clone(),
+            },
+            (Some(_), AtMode::History) => match pre {
                 // as `live_places`: where it lies now, unless deleted since
                 Some(m) => m.get(&id).filter(|l| l.deleted.is_none()).map(|l| l.places.clone()),
                 None => Self::live_places(c, ctx.tenant, id).await?,
@@ -620,16 +686,10 @@ impl Store {
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
         }
-        // with the version it was frozen in (at or before `at`): freezing is never undone
-        let obj = c
-            .query_one(
-                "SELECT created_by, created_at, coalesce(last_txn, created_txn), \
-                 (SELECT min(f.valid_from) FROM object_state f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.id AND f.frozen AND f.valid_from <= coalesce($3, f.valid_from)) \
-                 FROM object o WHERE tenant_id=$1 AND id=$2",
-                &[&ctx.tenant, &id, &at],
-            )
-            .await
-            .map_err(db)?;
+        let obj = match early {
+            Some(o) => o,
+            None => Self::object_row(c, ctx.tenant, id, at).await?.ok_or_else(nf)?,
+        };
         let frozen_version: Option<i64> = obj.get(3);
         let content_type =
             tables.iter().find(|t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false) && readable.contains_key(*t));
@@ -679,7 +739,8 @@ impl Store {
             }
         }
         let version: i64 = match at {
-            None => obj.get(2),
+            // taken before the state (with the page's placements, or from the object row)
+            None => pre_version.unwrap_or_else(|| obj.get(2)),
             // the newest change at or before `at`: what an `If-Match` on this state names
             Some(_) if known.is_some() => known.unwrap_or_default(),
             Some(v) => {
@@ -1009,7 +1070,7 @@ impl Store {
         limit: i64,
         lang: &str,
     ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
-        self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, lang).await
+        self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, None, lang).await
     }
 
     /// As `query_in`, for an expression from the signed catalog (a named filter of a lock):
@@ -1024,10 +1085,11 @@ impl Store {
         origin: i3cm_core::paths::Origin,
         after: Option<Uuid>,
         limit: i64,
+        text: Option<&crate::search::TextMatch>,
         lang: &str,
     ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
         let limit = limit.clamp(1, 500);
-        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit)? else {
+        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit, text)? else {
             return Ok((vec![], None));
         };
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
@@ -1048,12 +1110,13 @@ impl Store {
     /// diagnosis (`EXPLAIN`).
     #[doc(hidden)]
     pub fn query_sql(&self, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
-        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500))
+        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500), None)
     }
 
     /// The statement of [`Store::query_origin`]. Each rights branch walks the type in id order
     /// and stops at the limit, and so does their union: a query with a limit reads only as many
-    /// rows as it takes to find that many hits.
+    /// rows as it takes to find that many hits. With `text`, only objects the search slot finds.
+    #[allow(clippy::too_many_arguments)]
     fn query_origin_sql(
         &self,
         ctx: &Ctx,
@@ -1062,6 +1125,7 @@ impl Store {
         origin: i3cm_core::paths::Origin,
         after: Option<Uuid>,
         limit: i64,
+        text: Option<&crate::search::TextMatch>,
     ) -> Result<Option<(String, Vec<Param>)>> {
         let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
@@ -1077,6 +1141,9 @@ impl Store {
         if let Some(a) = after {
             params.push(Box::new(a));
             conds.push_str(&format!(" AND x.object_id > ${}", params.len()));
+        }
+        if let Some(m) = text {
+            conds.push_str(&format!(" AND {}", self.text_match_cond(ctx, m, "x.object_id", &mut params)?));
         }
         let from = format!("FROM {} x", type_table(def));
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");
@@ -1135,7 +1202,30 @@ impl Store {
         at: Option<i64>,
         limit: i64,
         offset: i64,
+        pinned: bool,
     ) -> Result<Option<Vec<(Uuid, Uuid)>>> {
+        Ok(self
+            .end_rows_text(c, ctx, id, end, at, limit, offset, None, None, pinned)
+            .await?
+            .map(|rows| rows.into_iter().map(|(o, l, _)| (o, l)).collect()))
+    }
+
+    /// [`Store::end_rows`], with `text` only the links to objects the search slot finds, from
+    /// `after` on; `pinned` (the frozen version of a frozen object): what was deleted since stays.
+    #[allow(clippy::too_many_arguments)]
+    async fn end_rows_text<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        end: &str,
+        at: Option<i64>,
+        limit: i64,
+        offset: i64,
+        text: Option<&crate::search::TextMatch>,
+        after: Option<LinkPos>,
+        pinned: bool,
+    ) -> Result<Option<Vec<(Uuid, Uuid, LinkPos)>>> {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
         let Some((def, side)) = self.model.end_by_name(&set, end) else { return Ok(None) };
         let (this, other) = match side {
@@ -1143,18 +1233,45 @@ impl Store {
             Side::Target => ("b_id", "a_id"),
         };
         let order = if def.ordered { "x.rank NULLS LAST, x.seq" } else { "x.seq" };
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(id), Box::new(limit), Box::new(offset)];
+        if let Some(v) = at {
+            params.push(Box::new(v));
+        }
+        let matched = match text {
+            Some(m) => format!(" AND {}", self.text_match_cond(ctx, m, &format!("x.{other}"), &mut params)?),
+            None => String::new(),
+        };
+        // keyset: the links after the position `after` in the order of the end; the position
+        // orders also when its link is gone since
+        let keyed = match after {
+            Some((rank, seq)) if def.ordered => {
+                params.push(Box::new(seq));
+                let s = params.len();
+                match rank {
+                    Some(r) => {
+                        params.push(Box::new(r));
+                        let r = params.len();
+                        format!(" AND (x.rank IS NULL OR x.rank > ${r} OR (x.rank = ${r} AND x.seq > ${s}))")
+                    }
+                    None => format!(" AND x.rank IS NULL AND x.seq > ${s}"),
+                }
+            }
+            Some((_, seq)) => {
+                params.push(Box::new(seq));
+                format!(" AND x.seq > ${}", params.len())
+            }
+            None => String::new(),
+        };
+        // pinned (the frozen version of a frozen object): what was deleted since stays
+        let live = if pinned { "" } else { " AND s.deleted_at IS NULL" };
         let sql = format!(
-            "SELECT x.{other}, x.id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-             WHERE x.tenant_id=$1 AND x.{this}=$2 AND {} ORDER BY {order} LIMIT $3 OFFSET $4",
+            "SELECT x.{other}, x.id, x.rank, x.seq FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL{live} \
+             WHERE x.tenant_id=$1 AND x.{this}=$2 AND {}{matched}{keyed} ORDER BY {order} LIMIT $3 OFFSET $4",
             ref_table(def),
             at_cond("x.", at, 5)
         );
-        let rows = match at {
-            None => c.query(&sql, &[&ctx.tenant, &id, &limit, &offset]).await,
-            Some(v) => c.query(&sql, &[&ctx.tenant, &id, &limit, &offset, &v]).await,
-        }
-        .map_err(db)?;
-        Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
+        let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
+        Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1), (r.get(2), r.get(3)))).collect()))
     }
 
     /// Readable objects at the named end of an object inside an open order (module code).
@@ -1169,7 +1286,7 @@ impl Store {
     ) -> Result<Vec<Uuid>> {
         self.view(c, ctx, id, None, "en").await?;
         let rows = self
-            .end_rows(c, ctx, id, end, None, limit, offset)
+            .end_rows(c, ctx, id, end, None, limit, offset, false)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let mut out = vec![];
@@ -1214,7 +1331,7 @@ impl Store {
             let mut offset = 0i64;
             let mut cut = false;
             'pages: for page in 0..REFS_SCAN_PAGES {
-                let Some(rows) = self.end_rows(c, ctx, id, &n, None, per_end + 1, offset).await? else { break };
+                let Some(rows) = self.end_rows(c, ctx, id, &n, None, per_end + 1, offset, false).await? else { break };
                 let full = rows.len() as i64 > per_end;
                 for (other, _) in rows.into_iter().take(per_end as usize) {
                     if self.readable(c, ctx, other).await? {
@@ -1286,7 +1403,11 @@ impl Store {
             )
             .hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
             (Some(v), None) => {
-                let mode = if frozen_version(c, ctx.tenant, id).await? == Some(v) { AtMode::Via } else { AtMode::History };
+                // a deleted frozen object is read at its frozen version only with `history`
+                // (through another frozen object it shows without)
+                let pinned = frozen_version(c, ctx.tenant, id).await? == Some(v)
+                    && state_of(c, ctx.tenant, id, None).await?.is_some_and(|st| st.deleted.is_none());
+                let mode = if pinned { AtMode::Via } else { AtMode::History };
                 Ok((self.view_mode(c, ctx, id, Some(v), lang, mode).await?, Some(v)))
             }
             (Some(v), Some((f, end))) => {
@@ -1645,8 +1766,12 @@ impl Store {
             add(kind, &rs);
         }
         for t in &tables {
+            // a row that only carries the deletion mark of the object (its version is the delete,
+            // the same `now()` as the state's mark) is no change of attributes
             let sql = format!(
-                "SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
+                "SELECT x.valid_from, $3::text FROM {} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.pending_tx IS NULL \
+                 AND NOT (x.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id \
+                 AND s.valid_from=x.valid_from AND s.deleted_at = x.deleted_at))",
                 type_table(self.model.require_type(t)?)
             );
             let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
@@ -1792,6 +1917,67 @@ impl Store {
         offset: i64,
         lang: &str,
     ) -> Result<(Vec<Summary>, Option<i64>)> {
+        self.ends_page_q(ctx, id, end, at, limit, offset, None, false, lang).await
+    }
+
+    /// [`Store::ends_page_at`] with the search slot `q` (and `prefix`): only links to objects
+    /// the full-text search finds in their current state (also at a version), paged the same way
+    /// (the offset counts the links found).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ends_page_q(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        end: &str,
+        at: Option<i64>,
+        limit: i64,
+        offset: i64,
+        q: Option<&str>,
+        prefix: bool,
+        lang: &str,
+    ) -> Result<(Vec<Summary>, Option<i64>)> {
+        let text = {
+            let c = self.client().await?;
+            self.text_match(&**c, ctx, q, prefix).await?
+        };
+        let (out, next, _) = self.ends_rows(ctx, id, end, at, limit, offset, None, text.as_ref(), lang).await?;
+        Ok((out, next))
+    }
+
+    /// One page of an end (its current links, as [`Store::ends_page`]), with `after` by key:
+    /// the links after that position in the order of the end (`offset` counts from there). Also
+    /// answers the links read with their positions, unreadable ones included: a page that is short
+    /// because unreadable objects were left out is not the end.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ends_after(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        end: &str,
+        limit: i64,
+        offset: i64,
+        after: Option<LinkPos>,
+        lang: &str,
+    ) -> Result<(Vec<Summary>, Vec<(Uuid, LinkPos)>)> {
+        let (out, _, read) = self.ends_rows(ctx, id, end, None, limit, offset, after, None, lang).await?;
+        Ok((out, read))
+    }
+
+    /// The rows behind [`Store::ends_page_q`] and [`Store::ends_after`]: the readable entries,
+    /// the offset of the next page and the links read with their positions.
+    #[allow(clippy::too_many_arguments)]
+    async fn ends_rows(
+        &self,
+        ctx: &Ctx,
+        id: Uuid,
+        end: &str,
+        at: Option<i64>,
+        limit: i64,
+        offset: i64,
+        after: Option<LinkPos>,
+        text: Option<&crate::search::TextMatch>,
+        lang: &str,
+    ) -> Result<(Vec<Summary>, Option<i64>, Vec<(Uuid, LinkPos)>)> {
         let c = self.client().await?;
         let v = self.view(&**c, ctx, id, None, lang).await?;
         let (at, mode) = match at {
@@ -1807,7 +1993,7 @@ impl Store {
         };
         // one more row than asked tells whether there is a next page
         let mut rows = self
-            .end_rows(&**c, ctx, id, end, at, limit + 1, offset)
+            .end_rows_text(&**c, ctx, id, end, at, limit + 1, offset, text, after, at.is_some() && mode == AtMode::Via)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let next = if rows.len() as i64 > limit {
@@ -1818,7 +2004,8 @@ impl Store {
         };
         let mut out = vec![];
         // the state of each entry at `at`, for the whole page at once
-        let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
+        let ids: Vec<Uuid> = rows.iter().map(|(o, _, _)| *o).collect();
+        let read: Vec<(Uuid, LinkPos)> = rows.iter().map(|(_, l, p)| (*l, *p)).collect();
         let states = match at {
             Some(a) => {
                 let seq = commit_seq(&**c, ctx.tenant, a).await?;
@@ -1828,7 +2015,7 @@ impl Store {
         };
         // the current placements of the whole page in one query
         let pre = states_of(&**c, ctx.tenant, &ids).await?;
-        for (other, link) in rows {
+        for (other, link, _) in rows {
             let s = match at {
                 None => self.summary_pre(&**c, ctx, other, lang, Some(&pre)).await?,
                 Some(a) => self.summary_at(&**c, ctx, other, a, states.get(&other).copied().unwrap_or(a), mode, lang, Some(&pre)).await?,
@@ -1838,7 +2025,7 @@ impl Store {
                 out.push(s);
             }
         }
-        Ok((out, next))
+        Ok((out, next, read))
     }
 
     fn filter_param(&self, t: &str, attr: &str, raw: &str) -> Result<Param> {
@@ -1874,6 +2061,7 @@ impl Store {
             }
             let def = self.model.require_type(t)?;
             let c = self.client().await?;
+            let text = self.text_match(&**c, ctx, q.q.as_deref(), q.prefix).await?;
             // a named filter alone is checked as in the catalog (it may follow references)
             let w = w.trim();
             // `attr` with `eq`, `from`, `to` joins the filter: one query for a period and a filter
@@ -1926,7 +2114,8 @@ impl Store {
                 combined = parts.join(" and ");
             }
             let w = if combined.is_empty() { w } else { combined.as_str() };
-            let (views, _) = self.query_origin(&c, ctx, t, w, query_origin_of(w), q.after, q.limit.unwrap_or(100), lang).await?;
+            let (views, _) =
+                self.query_origin(&c, ctx, t, w, query_origin_of(w), q.after, q.limit.unwrap_or(100), text.as_ref(), lang).await?;
             return Ok(views
                 .into_iter()
                 .filter(|v| !v.deleted)
@@ -1946,8 +2135,13 @@ impl Store {
             return Ok(vec![]);
         }
         let tb = type_table(def);
+        let c = self.client().await?;
+        let text = self.text_match(&**c, ctx, q.q.as_deref(), q.prefix).await?;
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = vec![];
+        if let Some(m) = &text {
+            conds.push(self.text_match_cond(ctx, m, "x.object_id", &mut params)?);
+        }
         let order_col = match &q.attr {
             Some(a) => {
                 let c = col(a);
@@ -2010,7 +2204,6 @@ impl Store {
                 parts.join(" UNION ")
             )
         };
-        let c = self.client().await?;
         trip();
         let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
@@ -2177,17 +2370,42 @@ impl Store {
         offset: i64,
         lang: &str,
     ) -> Result<(Vec<Summary>, Option<i64>)> {
+        self.room_objects_page_q(ctx, room, limit, offset, None, false, lang).await
+    }
+
+    /// [`Store::room_objects_page`] with the search slot `q` (and `prefix`): only objects the
+    /// full-text search finds, in the same order and paging (the offset counts the objects
+    /// found).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn room_objects_page_q(
+        &self,
+        ctx: &Ctx,
+        room: Uuid,
+        limit: i64,
+        offset: i64,
+        q: Option<&str>,
+        prefix: bool,
+        lang: &str,
+    ) -> Result<(Vec<Summary>, Option<i64>)> {
         let c = self.client().await?;
+        let text = self.text_match(&**c, ctx, q, prefix).await?;
         // one more row than asked tells whether there is a next page
         let ask = limit + 1;
+        let mut params: Vec<Param> = vec![Box::new(ctx.tenant), Box::new(room), Box::new(ask), Box::new(offset)];
+        let matched = match &text {
+            Some(m) => format!(" AND {}", self.text_match_cond(ctx, m, "p.object_id", &mut params)?),
+            None => String::new(),
+        };
         let rows = c
             .query(
                 // each object once: its earliest placement in the room (in the order of the index)
-                "SELECT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND (q.valid_from, q.origin) < (p.valid_from, p.origin)) \
-                 ORDER BY p.valid_from, p.object_id LIMIT $3 OFFSET $4",
-                &[&ctx.tenant, &room, &ask, &offset],
+                &format!(
+                    "SELECT p.object_id FROM object_room p JOIN object_state s ON s.tenant_id=p.tenant_id AND s.object_id=p.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE p.tenant_id=$1 AND p.room_id=$2 AND p.valid_to IS NULL{matched} \
+                     AND NOT EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND (q.valid_from, q.origin) < (p.valid_from, p.origin)) \
+                     ORDER BY p.valid_from, p.object_id LIMIT $3 OFFSET $4"
+                ),
+                &refs(&params),
             )
             .await
             .map_err(db)?;

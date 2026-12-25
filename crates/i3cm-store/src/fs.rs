@@ -156,26 +156,25 @@ impl<'a> FsTree<'a> {
     /// caller refuses the call as too large). Answers the entries and whether they are complete.
     async fn list_dir(&self, parent: &str, aspect: &str, node: &str, limit: usize) -> Result<(Vec<Node>, bool), String> {
         let mut all = vec![];
-        let mut offset = 0;
+        let mut after: Option<String> = None;
         let mut complete = true;
         loop {
             if all.len() > limit {
                 complete = false;
                 break;
             }
-            // keyset where the listing supports it (group levels), offset otherwise
-            let after = all.last().map(|c: &crate::aspect::NodeOut| c.node.clone());
-            let page = self
+            // by key: the listing names where the next page starts (a page may be short and
+            // still not the last one)
+            let (page, next) = self
                 .store
-                .children_page(self.ctx, aspect, node, &self.lang, Page { offset, limit: Some(PAGE), after }, false)
+                .children_block(self.ctx, aspect, node, &self.lang, Page { offset: 0, limit: Some(PAGE), after: after.clone() }, false)
                 .await
                 .map_err(|e| e.description)?;
-            let n = page.len() as i64;
             all.extend(page);
-            if n < PAGE {
-                break;
+            match next {
+                Some(n) if after.as_ref() != Some(&n) => after = Some(n),
+                _ => break,
             }
-            offset += PAGE;
         }
         // indexes under another name than the listing assumed (collisions) have other links
         let named: Vec<Named> =

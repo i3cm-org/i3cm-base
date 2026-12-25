@@ -38,7 +38,7 @@ struct Args {
     #[arg(long)]
     server: Option<String>,
     /// Admin token (with --server)
-    #[arg(long, env = "I3CM_TOKEN")]
+    #[arg(long, env = "I3CM_TOKEN", hide_env_values = true)]
     token: Option<String>,
     #[arg(long, default_value_t = 1000)]
     accounts: usize,
@@ -85,7 +85,7 @@ struct Args {
     #[arg(long, default_value = "small")]
     size: String,
     /// Profile `rooms`: database of the state (built or copied from its dump)
-    #[arg(long, env = "I3CM_LOADTEST_DATABASE_URL")]
+    #[arg(long, env = "I3CM_LOADTEST_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
     /// Profile `rooms`: the gauge catalog (written by `catalog`, read by the others)
     #[arg(long, default_value = "rooms-catalog.json")]

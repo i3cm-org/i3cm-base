@@ -102,7 +102,8 @@ fn model() -> Model {
                 {"name": "h:writer", "rights": [plus(&["read", "write", "create", "delete", "freeze"], &["h:Mail", "h:Att", "h:Task"])]},
                 {"name": "h:atthider", "rights": [plus(&["read", "hide"], &["h:Att"])]},
                 {"name": "h:reviewer", "rights": [plus(&["read", "history"], &["h:Mail", "h:Att", "h:Task"]), plus(&["hide"], &["h:Mail"])]},
-                {"name": "h:star", "rights": [plus(&["*"], &["h:Mail"])]}
+                {"name": "h:star", "rights": [plus(&["*"], &["h:Mail"])]},
+                {"name": "h:grouper", "rights": [plus(&["grant"], &["base:Group", "base:GroupMembership"])]}
             ]}))
         .unwrap(),
     );
@@ -682,6 +683,38 @@ async fn without_hide_a_hidden_object_cannot_be_written() {
     }))
     .await
     .unwrap();
+}
+
+/// A group is handled with `grant`: who may grant it writes it without reading it. Groups (like
+/// memberships and assignments) are never hidden, so a granter never meets a hidden one; a hidden
+/// object of another type stays unknown to a granter of groups.
+#[tokio::test]
+async fn a_granter_sees_groups_but_no_hidden_object() {
+    let e = env().await;
+    let mut o = Order::new();
+    o.create("g", None, json!({"base:Group": {"name": "helpers"}}));
+    let g = e.admin.order(&o).await.unwrap().created["g"];
+    let (_, gr) = e.user("h:grouper").await;
+    gr.order(&one(|o| {
+        o.update(g, json!({"base:Group": {"name": "seen"}}));
+    }))
+    .await
+    .expect("a granter writes a group it may grant");
+    let hide = one(|o| {
+        o.hide(g, None);
+    });
+    assert_eq!(err_id(e.admin.order(&hide).await.unwrap_err()), "hide.structural");
+    let m = e.mail("hidden", "x").await;
+    e.admin
+        .order(&one(|o| {
+            o.hide(m, None);
+        }))
+        .await
+        .unwrap();
+    let mut o = Order::new();
+    o.create("ms", None, json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.member", "ms", m);
+    assert_eq!(err_id(gr.order(&o).await.unwrap_err()), "object.not_found", "a hidden member is unknown");
 }
 
 /// A part hidden through a whole the caller cannot read carries `hidden` without naming the

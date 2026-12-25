@@ -61,11 +61,13 @@ closed, or earlier on `fsync`: the content or text behind it, or, for an object'
 `<name>.md`, the changed values in its front matter. Closing one of several descriptors (a
 duplicate, as a shell's `echo x > f` closes one before it writes) sends nothing. Opening with
 `O_TRUNC` empties only the buffer (the mount needs the kernel's atomic `O_TRUNC` and does not
-start without it); `truncate` by path with no write handle open is sent at once. Each send is one order on the server, so rights and checks apply as
-always. A file copied into a folder whose view declares `dropType` creates an object at its
-first send; later sends (after an `fsync`, or after opening the name again) write that object's
-content. A send the server refuses with a conflict it asks to repeat (`order.retry`) is repeated
-up to five times before it counts as refused.
+start without it); `truncate` by path with no write handle open is sent at once. Each send is
+one order on the server, so rights and checks apply as always. A file copied into a folder whose
+view declares `dropType` creates an object at its first send; later sends (after an `fsync`, or
+after opening the name again) write that object's content. A call the server refuses with a
+conflict it asks to repeat (409 `order.retry`, `tenant.busy` or `server.busy`) is tried up to five
+times in all, 25 ms to 400 ms apart, before it counts as refused. A tenant that answers 503 with
+`Retry-After` (`tenant.syncing` after a deploy) is waited for, for at most a minute per call.
 
 **`close` reports no error.** The kernel hands the last close to the mount after `close` has
 returned, so the bytes reach the server a moment later (through the mount they read back at
@@ -183,7 +185,20 @@ come from. In a repository with `.i3cm/studio.toml`, `i3cm config` shows these v
 There is no merging; versions, branches and merges are git's. `load` stops (exit code 3) when it
 would throw away changes made in the tenant since the last load or save, `save` when it would
 throw away changes made on disk; `--force` goes on. Hidden files and `node_modules` are not
-copied. `load` writes structure, contents and hashes in one order (all or nothing); new files
+copied. `load` uploads the contents of new and changed files first (see [Uploads](api.md#uploads); up
+to 64 MiB per file; a larger one stops it before the first upload) and then writes structure, contents
+and hashes in one order (all or nothing). A reverse proxy must pass `/upload/` on as well: the uploads
+go to the configured server. An upload is repeated a few times when no answer comes or the error may
+pass, unless it took longer than about a minute and a half already; an attempt whose answer was lost
+leaves a ticket that expires by itself.
+If the server refuses the order, the command gives the uploads up again.
+
+`load` and `save` send their order again with the same `Idempotency-Key`, for about a minute, when the
+server asks for it (`order.retry`, `tenant.busy`, `server.busy`) or the outcome is not known: no
+answer, a gateway or internal error (a few minutes when the server accepts requests but does not
+answer them). If the outcome is still not known, the command says that the order may have gone
+through or is still running. The uploads of such a `load` stay until they expire (24 hours, see
+`I3CM_TICKET_TTL`) and count against the account's 8 GiB of unattached bytes until then. New files
 are created in the module's room (the first room of its container, for a new module the room
 `studio`). `save` refuses to write or delete through a symbolic link: if the repository
 directory, `i3cm/` or anything below it on the way to a file, the file itself included, is one, it

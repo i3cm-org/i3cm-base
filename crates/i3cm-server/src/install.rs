@@ -328,9 +328,17 @@ pub fn merged_catalog_checked(base: &Path, dir: Option<&Path>, check: &PartCheck
                             "the module needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel or install a version of the module for this kernel"
                         ),
                         _ => format!(
-                            "the module names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH; install the module again"
+                            "the module names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH (optionally with a pre-release such as -alpha.2); install the module again"
                         ),
                     },
+                )
+            } else if let Some(feature) = feature_missing(part) {
+                // a package needing a feature this kernel lacks: left out, the start goes on
+                Verdict::Drop(
+                    KERNEL_FEATURE_MISSING.into(),
+                    format!(
+                        "the module needs the kernel feature {feature}, which this kernel ({KERNEL_VERSION}) does not list; upgrade the kernel or install a version of the module for this kernel"
+                    ),
                 )
             } else if let Some(profile) = conditional_profile(part) {
                 // a package built for an earlier kernel: left out, the start goes on (0.12)
@@ -607,6 +615,9 @@ pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Error id of a module that needs a later kernel than this one.
 pub const KERNEL_TOO_OLD: &str = "module.kernel_too_old";
 
+/// Error id of a module that needs a feature this kernel does not list in `GET /v1/version`.
+pub const KERNEL_FEATURE_MISSING: &str = "module.kernel_feature_missing";
+
 /// Why this kernel refuses a module part for its smallest kernel version (`minKernel`): the
 /// version it names and the error id (`module.kernel_too_old` when this kernel is older,
 /// `module.bad_part` when the version cannot be read); `None` when the part names none or this
@@ -615,23 +626,96 @@ pub fn kernel_refused(part: &Catalog) -> Option<(String, &'static str)> {
     kernel_refused_by(part, KERNEL_VERSION)
 }
 
+/// Whether `v` is a version as `minKernel` takes it: MAJOR.MINOR.PATCH without leading zeros,
+/// optionally followed by a SemVer pre-release (`-alpha.2`: dot-separated identifiers of
+/// letters, digits and hyphens, numeric ones without leading zeros); no build metadata.
+fn min_kernel_readable(v: &str) -> bool {
+    let number = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()) && (x.len() == 1 || !x.starts_with('0'));
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let n: Vec<&str> = core.split('.').collect();
+    if n.len() != 3 || !n.iter().all(|x| number(x)) {
+        return false;
+    }
+    pre.is_none_or(|p| {
+        p.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                // a numeric identifier compares as a number: at most 19 digits (fits u64)
+                && (!id.bytes().all(|b| b.is_ascii_digit()) || (number(id) && id.len() <= 19))
+        })
+    })
+}
+
 fn kernel_refused_by(part: &Catalog, kernel: &str) -> Option<(String, &'static str)> {
     let min = part.modules.iter().find_map(|m| m.min_kernel.clone())?;
-    // MAJOR.MINOR.PATCH only, without leading zeros (as typecat writes it); a pre-release kernel
-    // counts as its release
-    let plain = |v: &str| {
-        let n: Vec<&str> = v.split('.').collect();
-        n.len() == 3 && n.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()) && (x.len() == 1 || !x.starts_with('0')))
-    };
-    if !plain(&min) {
+    if !min_kernel_readable(&min) {
         return Some((min, "module.bad_part"));
     }
-    let kernel = kernel.split(['-', '+']).next().unwrap_or(kernel);
+    // ordered as SemVer (0.13.0-alpha.1 < 0.13.0-alpha.2 < 0.13.0) when the module names a
+    // pre-release; a smallest version without one is met by the pre-releases of that release too
+    // (a module for 0.13.0 runs on 0.13.0-alpha.2), as before
+    let kernel = kernel.split('+').next().unwrap_or(kernel);
+    let kernel = if min.contains('-') { kernel } else { kernel.split('-').next().unwrap_or(kernel) };
     match i3cm_store::tenant::version_order(Some(kernel), Some(&min)) {
         Some(std::cmp::Ordering::Less) => Some((min, KERNEL_TOO_OLD)),
         Some(_) => None,
         // a number too large to compare: refused, never loaded unchecked
         None => Some((min, "module.bad_part")),
+    }
+}
+
+/// The first feature a module part needs (`kernelFeatures`) that this kernel does not list in
+/// `GET /v1/version`; `None` when it has them all.
+pub fn feature_missing(part: &Catalog) -> Option<String> {
+    feature_missing_from(part, i3cm_api::FEATURES)
+}
+
+fn feature_missing_from(part: &Catalog, features: &[&str]) -> Option<String> {
+    part.modules.iter().flat_map(|m| m.kernel_features.iter()).find(|f| !features.contains(&f.as_str())).cloned()
+}
+
+/// The code of a package (`module.wasm`) checked as the start loads it: compiled and linked
+/// against the kernel's interfaces ([`i3cm_wasm::CodeFit`]). Code that does not fit is refused
+/// with `module.code_mismatch` (or `module.code_invalid`) before anything is written.
+/// Compiling takes seconds: it runs on a blocking thread, not on the server's async workers. A
+/// kernel that cannot set up its engine answers `internal` (a fault of the kernel, not of the
+/// package).
+async fn check_package_code(module: &str, part: &Catalog, files: &Files) -> Result<()> {
+    let Some(wasm) = files.get("module.wasm") else {
+        return Ok(());
+    };
+    // code of a module without operations is never loaded
+    if part.modules.iter().all(|m| m.operations.is_empty()) {
+        return Ok(());
+    }
+    let (module, wasm) = (module.to_string(), wasm.clone());
+    tokio::task::spawn_blocking(move || {
+        let fit = i3cm_wasm::CodeFit::new().map_err(|e| anyhow::anyhow!("{INTERNAL}: {}: {}", e.error_id, e.description))?;
+        if let Err(e) = fit.check(&module, &wasm) {
+            bail!("{}", code_refusal(&module, &e));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{INTERNAL}: the check of the module code ended: {e}"))?
+}
+
+/// The prefix of an installation error that is a fault of the kernel (`internal: ...`).
+pub const INTERNAL: &str = "internal";
+
+/// `<error id>: <text>` of module code that does not fit, naming the import and the next step.
+fn code_refusal(module: &str, e: &i3cm_core::BaseError) -> String {
+    match e.params.get("import").and_then(|v| v.as_str()).filter(|i| !i.is_empty()) {
+        Some(import) => format!(
+            "{}: the code of the module {module} imports {import}, which this kernel ({KERNEL_VERSION}) does not offer as the code expects it; install a version of the module built for this kernel ({})",
+            e.error_id, e.description
+        ),
+        None => {
+            format!("{}: the code of the module {module} cannot be loaded by this kernel ({KERNEL_VERSION}): {}", e.error_id, e.description)
+        }
     }
 }
 
@@ -803,6 +887,76 @@ pub fn trust_check<'a>(
         }
         let ui = files.iter().filter_map(|(k, v)| k.strip_prefix("ui/").map(|r| (r.to_string(), hex_sha(v)))).collect();
         Verdict::Verified(ModuleCode { wasm: files.get("module.wasm").map(|w| hex_sha(w)), ui, package: Some(hex_sha(&pkg)) })
+    }
+}
+
+/// The check of module code at the start: compiled through the instance's precompiled code
+/// (its key read from `instance_secret` when the database has one, so the runtime takes the code
+/// compiled here) and linked as [`i3cm_wasm::Runtime::new`] links it.
+pub async fn code_fit(db_url: &str, dir: &Path) -> Result<i3cm_wasm::CodeFit> {
+    let (client, conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls)
+        .await
+        .context("cannot connect to the database to read the key of precompiled module code")?;
+    let task = tokio::spawn(conn);
+    let has: bool = client
+        .query_one("SELECT to_regclass('instance_secret') IS NOT NULL", &[])
+        .await
+        .context("cannot read the key of precompiled module code")?
+        .get(0);
+    let key: Option<Vec<u8>> = if has {
+        client
+            .query_opt("SELECT value FROM instance_secret WHERE name='wasm_cache'", &[])
+            .await
+            .context("cannot read the key of precompiled module code")?
+            .map(|r| r.get(0))
+    } else {
+        None
+    };
+    drop(client);
+    let _ = task.await;
+    // a database the kernel never served has no key yet: the code compiled here is handed to
+    // the runtime of this process instead
+    i3cm_wasm::CodeFit::for_start(dir, key.and_then(|k| <[u8; 32]>::try_from(k).ok()))
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
+}
+
+/// Like `check`, and the code of a part it lets load (`<dir>/<module>.wasm` of a module with
+/// operations) must compile and link against the kernel's interfaces (`fit`): code that does
+/// not fit leaves its module out (`module.code_mismatch` or `module.code_invalid`, with the
+/// modules that require it) and the start goes on. A mandatory module left out this way is
+/// named in `mandatory` (the caller stops the start). Code that is missing is reported by the
+/// runtime as before.
+pub fn fit_check<'a>(
+    dir: &'a Path,
+    check: impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a,
+    fit: &'a i3cm_wasm::CodeFit,
+    mandatory: &'a std::cell::RefCell<Vec<String>>,
+) -> impl Fn(&Path, &[u8], &Catalog) -> Verdict + 'a {
+    move |p: &Path, bytes: &[u8], part: &Catalog| {
+        let verdict = check(p, bytes, part);
+        if !matches!(verdict, Verdict::Load | Verdict::Verified(_) | Verdict::LoadUntrusted(_)) {
+            return verdict;
+        }
+        // every module of the part with operations, as the runtime loads them
+        for m in part.modules.iter().filter(|m| !m.operations.is_empty()) {
+            let Ok(wasm) = std::fs::read(dir.join(format!("{}.wasm", m.name))) else {
+                continue;
+            };
+            if let Err(e) = fit.check(&m.name, &wasm) {
+                let why = code_refusal(&m.name, &e);
+                if m.mandatory != i3cm_core::catalog::Mandatory::No {
+                    mandatory.borrow_mut().push(format!("the mandatory module {} cannot be loaded: {why}", m.name));
+                }
+                let text = why.split_once(": ").map(|(_, t)| t).unwrap_or(&why);
+                return Verdict::Drop(
+                    e.error_id.clone(),
+                    format!(
+                        "{text}; the kernel starts without it, its operations, hooks and pages stay off; install a fitting version, then restart"
+                    ),
+                );
+            }
+        }
+        verdict
     }
 }
 
@@ -1209,7 +1363,15 @@ pub fn package_part(files: &Files) -> Result<(String, Catalog)> {
                 "{KERNEL_TOO_OLD}: the module {module} needs kernel {min} or later, this kernel is {KERNEL_VERSION}; upgrade the kernel first"
             );
         }
-        bail!("module.bad_part: the module {module} names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH");
+        bail!(
+            "module.bad_part: the module {module} names its smallest kernel version as {min:?}, not as MAJOR.MINOR.PATCH (optionally with a pre-release such as -alpha.2)"
+        );
+    }
+    // a package needing a feature this kernel does not offer is refused before anything is written
+    if let Some(feature) = feature_missing(&part) {
+        bail!(
+            "{KERNEL_FEATURE_MISSING}: the module {module} needs the kernel feature {feature}, which this kernel ({KERNEL_VERSION}) does not list in GET /v1/version; upgrade the kernel first"
+        );
     }
     // browser code only in the module's own places: a package must not replace another module's
     // template or code (served publicly under /v1/ui/modules/)
@@ -1231,9 +1393,11 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}; {UNSIGNED_HINT}", sig_path.display())),
     };
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
+    let (module, part) = package_part(&files)?;
+    // code that the kernel could not load at its next start is refused before anything is written
+    check_package_code(&module, &part, &files).await?;
     // the modules directory is written by one install or bundle copy at a time
     let _lock = lock_modules_dir(dir)?;
-    let (module, part) = package_part(&files)?;
     let mut cat = merged_catalog(base, Some(dir))?;
     if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(&part, &[&cat]) {
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
@@ -2311,6 +2475,57 @@ mod bundle_tests {
             kernel_refused_by(&with(Some("99999999999999999999.0.0")), "0.12.1"),
             Some(("99999999999999999999.0.0".into(), "module.bad_part"))
         );
+        // a smallest version with a pre-release is ordered as SemVer against the whole kernel
+        // version: 0.13.0-alpha.1 < 0.13.0-alpha.2 < 0.13.0
+        let pre = Some("0.13.0-alpha.2");
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.1"), Some(("0.13.0-alpha.2".into(), KERNEL_TOO_OLD)));
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.2"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.3"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.10"), None, "numeric identifiers compare as numbers");
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-beta.1"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.1-alpha.1"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.12.9"), Some(("0.13.0-alpha.2".into(), KERNEL_TOO_OLD)));
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.2+abc"), None, "build metadata of the kernel does not count");
+        assert_eq!(kernel_refused_by(&with(Some("0.13.0-alpha")), "0.13.0-alpha.1"), None, "fewer identifiers come first");
+        // without a pre-release the smallest version is met by the pre-releases of its release
+        assert_eq!(kernel_refused_by(&with(Some("0.13.0")), "0.13.0-alpha.1"), None);
+        assert_eq!(kernel_refused_by(&with(Some("0.13.0-alpha.1234567890123456789")), "0.13.0"), None, "19 digits are read");
+        for bad in [
+            "0.13.0-",
+            "0.13.0-alpha..1",
+            "0.13.0-01",
+            "0.13.0-rc_1",
+            "0.13.0+build",
+            "0.13.0-alpha+build",
+            "0.13.0-alpha.12345678901234567890",
+        ] {
+            assert_eq!(kernel_refused_by(&with(Some(bad)), "0.13.0"), Some((bad.into(), "module.bad_part")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_module_needing_a_kernel_feature_this_kernel_lacks_is_refused() {
+        let with = |features: &[&str]| -> Catalog {
+            let mut v: serde_json::Value = serde_json::from_str(&part("m", "1.0.0")).unwrap();
+            if !features.is_empty() {
+                v["modules"][0]["kernelFeatures"] = serde_json::json!(features);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let have = &["module-list", "tenant-time"];
+        assert_eq!(feature_missing_from(&with(&[]), have), None);
+        assert_eq!(feature_missing_from(&with(&["tenant-time"]), have), None);
+        assert_eq!(feature_missing_from(&with(&["tenant-time", "teleport"]), have), Some("teleport".into()));
+        // the kernel's own list (GET /v1/version)
+        assert_eq!(feature_missing(&with(&["module-transactions"])), None);
+        assert_eq!(feature_missing(&with(&["no-such-feature"])), Some("no-such-feature".into()));
+        // written back only when named
+        assert!(serde_json::to_value(with(&[])).unwrap()["modules"][0].get("kernelFeatures").is_none());
+        let mut files = Files::new();
+        files.insert("module.json".into(), serde_json::to_vec(&with(&["no-such-feature"])).unwrap());
+        let e = package_part(&files).unwrap_err().to_string();
+        assert!(e.starts_with("module.kernel_feature_missing:") && e.contains("no-such-feature"), "{e}");
     }
 
     #[test]

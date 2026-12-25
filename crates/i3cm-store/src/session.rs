@@ -45,6 +45,8 @@ struct State {
     limits_checked: BTreeSet<Uuid>,
     /// Rooms and wholes taken from model objects: errors never name them.
     unnamed: BTreeSet<Uuid>,
+    /// What the order found visible for an account (the read check of each operation).
+    seen: crate::order::Seen,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -129,6 +131,9 @@ pub struct Session {
     frozen_skipped: BTreeMap<String, u64>,
     /// Open guards (see [`Session::frozen_guard`]); `apply` takes no guard of its own inside one.
     guards: u32,
+    /// The operation (its address) whose read check [`Session::check_before_hooks`] made: its
+    /// `apply` does not ask again.
+    checked: Option<usize>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -245,7 +250,7 @@ pub(crate) async fn clock<C: tokio_postgres::GenericClient>(c: &C, tenant: Uuid)
             }
         })?
         .get(0);
-    c.batch_execute("SET LOCAL lock_timeout = 0").await.map_err(db)?;
+    c.batch_execute(crate::context::lock_timeout_sql()).await.map_err(db)?;
     let txn: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
     Ok((txn, seq))
 }
@@ -256,7 +261,7 @@ impl Store {
     /// and the tenant's commit number is taken right before COMMIT.
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
         let client = self.client().await?;
-        client.batch_execute("BEGIN").await.map_err(db)?;
+        client.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
         let mut s = Session {
@@ -270,6 +275,7 @@ impl Store {
             skip_frozen: false,
             frozen_skipped: BTreeMap::new(),
             guards: 0,
+            checked: None,
             tx: None,
             tx_changes: None,
         };
@@ -428,6 +434,13 @@ impl Session {
         Ok(())
     }
 
+    /// Expected versions an order brings inside the explicit transaction of this request (see
+    /// [`crate::transactions::record_expected`]); outside one nothing.
+    pub async fn tx_expect(&self, store: &Store, ctx: &Ctx, expect: &BTreeMap<Uuid, i64>) -> Result<()> {
+        let Some(t) = &self.tx else { return Ok(()) };
+        crate::transactions::record_expected(store, self.client(), ctx, t, expect).await
+    }
+
     /// The object an id of an operation names: a UUID or the local name of an object created
     /// earlier in this order.
     /// Expected versions of objects this order has already locked (they are not checked again
@@ -465,8 +478,30 @@ impl Session {
             .with("objects", serde_json::Value::Array(objects)))
     }
 
+    /// Put `names` in place of the local names of the order and return the ones it held: each
+    /// frame of module code (an operation, a call, a hook) starts with its own empty table, and
+    /// the outer one is put back when the frame returns.
+    pub fn swap_local(&mut self, names: HashMap<String, Uuid>) -> HashMap<String, Uuid> {
+        std::mem::replace(&mut self.state.local, names)
+    }
+
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
+    }
+
+    /// Before the `before` hooks of module code see an operation: the guards for agents a person
+    /// invited that need only the operation, then the read check of the existing objects it
+    /// names (`object.not_found` otherwise), as the operation itself would answer; a hook that
+    /// refuses tells nothing about an object the caller cannot see. Nothing is written; `apply`
+    /// of the same operation does not check again.
+    pub async fn check_before_hooks(&mut self, store: &Store, ctx: &Ctx, op: &Op) -> Result<()> {
+        self.checked = None;
+        crate::order::check_delegated_op(&store.model, ctx, op)?;
+        let client = self.client.as_ref().expect("session is open");
+        let st = &mut self.state;
+        crate::order::check_visible(store, client, ctx, &st.local, &st.new_objects, &mut st.seen, op).await?;
+        self.checked = Some(op as *const Op as usize);
+        Ok(())
     }
 
     /// Apply one operation immediately inside the open transaction; returns the object created
@@ -579,6 +614,7 @@ impl Session {
             let had = store.has_admin(self.client(), ctx.tenant).await?;
             self.state.admin_before = Some(had);
         }
+        let pre_checked = self.checked.take() == Some(op as *const Op as usize);
         let before: BTreeSet<Uuid> = self.state.new_objects.clone();
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
@@ -609,6 +645,8 @@ impl Session {
             searched: st.searched,
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
+            seen: st.seen,
+            pre_checked,
         };
         let mut res = ex.apply(op).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
@@ -648,6 +686,7 @@ impl Session {
             searched: ex.searched,
             limits_checked: ex.limits_checked,
             unnamed: ex.unnamed,
+            seen: ex.seen,
             rules_dirty: true,
             movements,
         };
@@ -783,6 +822,9 @@ impl Session {
             searched: st.searched,
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
+            // placement rules move objects: what was visible is asked again
+            seen: Default::default(),
+            pre_checked: false,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -815,6 +857,7 @@ impl Session {
             searched: ex.searched,
             limits_checked: ex.limits_checked,
             unnamed: ex.unnamed,
+            seen: ex.seen,
             rules_dirty: true,
             movements,
         };
@@ -888,6 +931,8 @@ impl Session {
                 searched: BTreeSet::new(),
                 moved: std::sync::atomic::AtomicU64::new(0),
                 unnamed: st.unnamed,
+                seen: Default::default(),
+                pre_checked: false,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -1144,23 +1189,62 @@ impl Session {
             if skip_locked && rows.len() < want.len() {
                 return Ok(None);
             }
-            let newest = rows.iter().map(|r| r.get::<_, i64>(1)).max().unwrap_or(0);
-            if newest > self.txn && self.unwritten() {
-                let old = self.txn;
-                let c = self.client();
-                let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
-                c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
-                c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
-                self.txn = new;
-            }
-            if let Some(r) = rows.iter().find(|r| r.get::<_, i64>(1) > self.txn) {
-                return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
-                    .with("id", r.get::<_, Uuid>(0).to_string())
-                    .hint("repeat the order (with the same Idempotency-Key)"));
-            }
+            let versions: Vec<(Uuid, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            self.not_newer(tenant, &versions).await?;
         }
         self.kernel_wrote(ids);
         Ok(Some(self.txn))
+    }
+
+    /// Objects a later order committed while this one waited for them: an order that has written
+    /// nothing yet takes a newer number and goes on, otherwise `order.retry`.
+    async fn not_newer(&mut self, tenant: Uuid, versions: &[(Uuid, i64)]) -> Result<()> {
+        let newest = versions.iter().map(|v| v.1).max().unwrap_or(0);
+        if newest > self.txn && self.unwritten() {
+            let old = self.txn;
+            let c = self.client();
+            let new: i64 = c.query_one("SELECT nextval('txn_seq')", &[]).await.map_err(db)?.get(0);
+            c.execute("UPDATE txn SET id=$3 WHERE tenant_id=$1 AND id=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            c.execute("UPDATE txn_audit SET txn=$3 WHERE tenant_id=$1 AND txn=$2", &[&tenant, &old, &new]).await.map_err(db)?;
+            self.txn = new;
+        }
+        if let Some((id, _)) = versions.iter().find(|v| v.1 > self.txn) {
+            return Err(i3cm_core::BaseError::conflict("order.retry", "a later order changed this object first")
+                .with("id", id.to_string())
+                .hint("repeat the order (with the same Idempotency-Key)"));
+        }
+        Ok(())
+    }
+
+    /// The end of the explicit transaction, before its checks and hooks (see
+    /// [`crate::transactions::end_locks`]): one pass in id order, each object locked for update
+    /// or shared as the end needs it, held until it commits. The end has written nothing yet: an
+    /// object committed meanwhile gives it a newer number.
+    pub(crate) async fn lock_tx_end(&mut self, store: &Store) -> Result<()> {
+        let Some(t) = self.tx.clone().filter(|t| t.end) else {
+            return Err(i3cm_core::BaseError::internal("the locks of an end are taken only in the end of a transaction"));
+        };
+        let want = crate::transactions::end_locks(store, self.client(), &t).await?;
+        if want.is_empty() {
+            return Ok(());
+        }
+        let (ids, write): (Vec<Uuid>, Vec<bool>) = want.into_iter().unzip();
+        // the lock order: `want` is sorted by id (the order of `Uuid` is the bytewise order
+        // PostgreSQL compares `uuid` in), `unnest` yields the list in that order, and the lateral
+        // subqueries (which refer to its row) make the plan a nested loop over it: each object is
+        // locked, for update or shared, in id order in this one statement
+        let rows = self
+            .client()
+            .query(
+                "SELECT u.id, coalesce(w.v, s.v) FROM unnest($2::uuid[], $3::bool[]) AS u(id, w) \
+                 LEFT JOIN LATERAL (SELECT coalesce(o.last_txn, o.created_txn) AS v FROM object o WHERE u.w AND o.tenant_id=$1 AND o.id=u.id FOR UPDATE) w ON true \
+                 LEFT JOIN LATERAL (SELECT coalesce(o.last_txn, o.created_txn) AS v FROM object o WHERE NOT u.w AND o.tenant_id=$1 AND o.id=u.id FOR SHARE) s ON true",
+                &[&t.tenant, &ids, &write],
+            )
+            .await
+            .map_err(db)?;
+        let versions: Vec<(Uuid, i64)> = rows.iter().filter_map(|r| Some((r.get(0), r.get::<_, Option<i64>>(1)?))).collect();
+        self.not_newer(t.tenant, &versions).await
     }
 
     /// Objects the kernel wrote (or created) in this order under its transaction: the order gets a
