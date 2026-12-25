@@ -3222,6 +3222,42 @@ async fn expected_versions_refuse_stale_writes() {
     env.store.execute(&mut c, &fresh).await.unwrap();
 }
 
+/// A read takes the version before the state: an order committed between the two shows in the
+/// attributes read, never as older attributes under the newer version, so a write expecting the
+/// version read is refused instead of overwriting the change (the single read and the batch read).
+#[tokio::test]
+async fn a_change_between_version_and_state_is_not_lost() {
+    let env = env().await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    for batch in [false, true] {
+        let (id, _) = env.person(if batch { "bert" } else { "berta" }, &[]).await;
+        let v1 = env.store.get_object(&ctx, id, None, "en").await.unwrap().version;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let (store, rctx, b) = (env.store.clone(), ctx.clone(), barrier.clone());
+        let reader = tokio::spawn(i3cm_store::read::pause_after_version(b, async move {
+            if batch {
+                store.get_objects(&rctx, &[id], "en").await.unwrap().0.remove(0)
+            } else {
+                store.get_object(&rctx, id, None, "en").await.unwrap()
+            }
+        }));
+        // the reader holds right after taking the version: another order commits now
+        barrier.wait().await;
+        let mut o = Order::new();
+        o.update(id, json!({"base:Person": {"lastName": "between"}}));
+        env.admin.order(&o).await.unwrap();
+        barrier.wait().await;
+        let read = reader.await.unwrap();
+        assert_eq!(read.version, v1, "the version taken before the change (batch: {batch})");
+        let last = read.parts.iter().find_map(|p| p.attributes.get("lastName")).cloned();
+        assert_eq!(last, Some(json!("between")), "the state read after the change (batch: {batch})");
+        // a write on what was read expects the older version: refused, the change stays
+        let stale: i3cm_store::Order = serde_json::from_value(json!({"ops": [{"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "late"}}}], "expectVersions": {id.to_string(): read.version}})).unwrap();
+        let mut c = ctx.clone();
+        assert_eq!(env.store.execute(&mut c, &stale).await.unwrap_err().error_id, "version.changed");
+    }
+}
+
 /// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
 /// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
 /// expired lock no longer counts; breaking someone else's lock needs `grant`.

@@ -54,6 +54,27 @@ pub async fn count_trips<F: std::future::Future>(f: F) -> (F::Output, u64) {
         .await
 }
 
+tokio::task_local! {
+    static PAUSE: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Barrier>>>;
+}
+
+/// The point of a view between taking the object's version and reading its state (only inside
+/// [`pause_after_version`], once): it meets the barrier twice, so a test can commit a change
+/// between the two.
+async fn version_taken() {
+    if let Some(b) = PAUSE.try_with(|p| p.borrow_mut().take()).ok().flatten() {
+        b.wait().await;
+        b.wait().await;
+    }
+}
+
+/// Run `f` and hold its first view right after it took the object's version, until the other
+/// side has met `barrier` (a two-party barrier) twice (tests: a change committed in between
+/// must show in the state read, never as an older state under the newer version).
+pub async fn pause_after_version<F: std::future::Future>(barrier: std::sync::Arc<tokio::sync::Barrier>, f: F) -> F::Output {
+    PAUSE.scope(std::cell::RefCell::new(Some(barrier)), f).await
+}
+
 /// Condition on a reference table for the links where object `$2` has a datum end: the holder
 /// always, the target only when its end is a datum too (`@mutual`, `@partOf`).
 pub(crate) fn datum_side(r: &i3cm_core::catalog::RefDef) -> &'static str {
@@ -91,6 +112,10 @@ pub(crate) struct State {
     /// Per room in `rooms`, the origins of the placements there (`''` its own,
     /// `whole:<reference>:<level>` through a whole, `rule:<module>:<rule>` by a placement rule).
     pub origins: Vec<Vec<String>>,
+    /// The object's current version, read in the same statement as the placements (only by
+    /// [`states_of`]): a view built on this state names it, so whatever it reads later is at
+    /// most newer than the version it reports.
+    pub version: Option<i64>,
 }
 
 impl State {
@@ -136,7 +161,8 @@ pub(crate) async fn state_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
 }
 
 /// The current states of several objects (a page of a list or a batch) in one query, as
-/// [`state_of`] reads each of them; an object without a state is missing from the map.
+/// [`state_of`] reads each of them, with their current versions; an object without a state is
+/// missing from the map.
 ///
 /// The states are read once per page, before the views of its objects: every view of the page
 /// sees the placements as of that one moment (not as of the start of its own view). A view stays
@@ -150,7 +176,8 @@ pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid
     trip();
     let rows = c
         .query(
-            "SELECT x.object_id, x.deleted_at, p.room_id, a.anc_id, p.origins FROM object_state x \
+            "SELECT x.object_id, x.deleted_at, p.room_id, a.anc_id, p.origins, coalesce(o.last_txn, o.created_txn) FROM object_state x \
+             JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
              LEFT JOIN LATERAL (SELECT y.room_id, array_agg(y.origin ORDER BY y.origin) AS origins FROM object_room y WHERE y.tenant_id=x.tenant_id AND y.object_id=x.object_id AND y.valid_to IS NULL GROUP BY y.room_id) p ON true \
              LEFT JOIN LATERAL (SELECT z.anc_id, z.depth FROM room_anc z WHERE z.tenant_id=x.tenant_id AND z.room_id=p.room_id) a ON true \
              WHERE x.tenant_id=$1 AND x.object_id = ANY($2) AND x.valid_to IS NULL \
@@ -160,7 +187,7 @@ pub(crate) async fn states_of<C: GenericClient>(c: &C, tenant: Uuid, ids: &[Uuid
         .await
         .map_err(db)?;
     for r in &rows {
-        let st = out.entry(r.get(0)).or_insert_with(|| State { deleted: r.get(1), ..Default::default() });
+        let st = out.entry(r.get(0)).or_insert_with(|| State { deleted: r.get(1), version: Some(r.get(5)), ..Default::default() });
         st.add_row(r.get(2), r.get(3), r.get(4));
     }
     Ok(out)
@@ -512,6 +539,19 @@ impl Store {
         self.view_pre(c, ctx, id, at, known, lang, mode, None).await
     }
 
+    /// The object row of a view: creator, creation time, current version and the version it was
+    /// frozen in (at or before `at`; freezing is never undone).
+    async fn object_row<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<Option<tokio_postgres::Row>> {
+        c.query_opt(
+            "SELECT created_by, created_at, coalesce(last_txn, created_txn), \
+             (SELECT min(f.valid_from) FROM object_state f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.id AND f.frozen AND f.valid_from <= coalesce($3, f.valid_from)) \
+             FROM object o WHERE tenant_id=$1 AND id=$2",
+            &[&tenant, &id, &at],
+        )
+        .await
+        .map_err(db)
+    }
+
     /// The current state of an object: from `pre` when the page read it already, else asked.
     async fn state_now<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, pre: Option<&States>) -> Result<Option<State>> {
         match pre {
@@ -535,6 +575,16 @@ impl Store {
         pre: Option<&States>,
     ) -> Result<ObjectView> {
         let nf = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
+        // The current version first, then the state: each query of a read without a snapshot
+        // sees what is committed when it runs, so an order committing in between makes the state
+        // at most newer than the version, and a write expecting that version is refused
+        // (`version.changed`) instead of overwriting a change the reader never saw. A page read
+        // took the version with its placements (`pre`, see [`states_of`]) before this; a read
+        // at a version does not take it from the object row.
+        let pre_version = if at.is_none() { pre.and_then(|m| m.get(&id)).and_then(|s| s.version) } else { None };
+        let early =
+            if at.is_none() && pre_version.is_none() { Some(Self::object_row(c, ctx.tenant, id, at).await?.ok_or_else(nf)?) } else { None };
+        version_taken().await;
         let st = match at {
             None => Self::state_now(c, ctx.tenant, id, pre).await?,
             Some(_) => state_of(c, ctx.tenant, id, at).await?,
@@ -636,16 +686,10 @@ impl Store {
             let (n, d) = self.i18n.names(lang, t, &merged);
             types.push(Shown { type_name: t.clone(), implied: *implied, display_name: n, display_description: d });
         }
-        // with the version it was frozen in (at or before `at`): freezing is never undone
-        let obj = c
-            .query_one(
-                "SELECT created_by, created_at, coalesce(last_txn, created_txn), \
-                 (SELECT min(f.valid_from) FROM object_state f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.id AND f.frozen AND f.valid_from <= coalesce($3, f.valid_from)) \
-                 FROM object o WHERE tenant_id=$1 AND id=$2",
-                &[&ctx.tenant, &id, &at],
-            )
-            .await
-            .map_err(db)?;
+        let obj = match early {
+            Some(o) => o,
+            None => Self::object_row(c, ctx.tenant, id, at).await?.ok_or_else(nf)?,
+        };
         let frozen_version: Option<i64> = obj.get(3);
         let content_type =
             tables.iter().find(|t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false) && readable.contains_key(*t));
@@ -695,7 +739,8 @@ impl Store {
             }
         }
         let version: i64 = match at {
-            None => obj.get(2),
+            // taken before the state (with the page's placements, or from the object row)
+            None => pre_version.unwrap_or_else(|| obj.get(2)),
             // the newest change at or before `at`: what an `If-Match` on this state names
             Some(_) if known.is_some() => known.unwrap_or_default(),
             Some(v) => {
