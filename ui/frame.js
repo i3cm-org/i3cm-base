@@ -414,7 +414,7 @@ async function expand(item, more = false) {
     if (m) m.textContent = `${moreText(item)} ${T("Error: {e}").replace("{e}", () => e.message)}`;
     else {
       i.loaded = false;
-      item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
+      item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = T("Error: {e}").replace("{e}", () => e.message)));
     }
   } finally { i.busy--; busyMark(item, i); if (!i.busy && i.dirty && i.loaded) refreshItem(item); }
   return first;
