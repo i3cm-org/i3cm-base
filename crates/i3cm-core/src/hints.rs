@@ -715,6 +715,15 @@ pub const HINTS: &[(&str, &str)] = &[
         "object.no_freeze",
         "the object or a part (params `id`, `whole`) carries `type`, marked @noFreeze: a facet so marked is work still to do, so finish it and detach the type first; objects of other such types (rooms, accounts, settings) are never frozen, freeze the objects that hold their data instead",
     ),
+    (
+        "object.no_clone",
+        "the object carries a type marked @notClonable or a structural type of the base (params `type` when readable): create a new object instead; `_may.clone` tells beforehand",
+    ),
+    ("clone.room_at_part", "a clone of a part hangs at the same whole and lies in its rooms: leave out `room` and `sameRoomsAs`"),
+    (
+        "clone.too_many_parts",
+        "a clone takes at most `max` parts: clone a smaller whole, or create the new object and link its parts in several orders",
+    ),
     ("object.office_session", "wait until the office session ends, then take its autosave over or drop it, and freeze again"),
     (
         "placement.owned",
