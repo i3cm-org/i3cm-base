@@ -4,6 +4,20 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Pages of the UI may frame further origins (`I3CM_FRAME_ORIGINS`).** The UI image reads
+  `I3CM_FRAME_ORIGINS`: origins separated by spaces, each written like `I3CM_OFFICE_ORIGIN`
+  (`https://apps.example.org`, a wildcard host such as `https://*.example.org` is passed on). They
+  join `frame-src` of the page's content security policy beside the online office, so a module
+  page may frame an app on another origin while an office is configured. They do not join
+  `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its meaning
+  and stays in `frame-src`; an origin named in both appears once. A value that is not an origin
+  (no `http://` or `https://`, quotes, `;`, `,` or braces) stops the start of the container with a
+  message naming the variable; `I3CM_OFFICE_ORIGIN` still takes exactly one origin.
+  `compose.ui.yaml` passes the variable on (empty by default). The WOPI origin check of the server
+  stays with the office origin.
+
 ## 0.13.0-alpha.3 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest

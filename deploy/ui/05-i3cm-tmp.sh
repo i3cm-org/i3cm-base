@@ -24,8 +24,5 @@ esac
 if [ "$I3CM_LISTEN_PORT" -lt 1024 ] || [ "$I3CM_LISTEN_PORT" -gt 65535 ]; then
     fail "I3CM_LISTEN_PORT=$I3CM_LISTEN_PORT: expected 1024 to 65535 (nginx runs without root)"
 fi
-# I3CM_OFFICE_ORIGIN: empty, or one http(s) source of the Content-Security-Policy it joins
-if [ -n "${I3CM_OFFICE_ORIGIN:-}" ] && ! printf '%s' "$I3CM_OFFICE_ORIGIN" | grep -Eq '^https?://[^][:space:];,"'"'"'{}]+$'; then
-    fail "I3CM_OFFICE_ORIGIN='$I3CM_OFFICE_ORIGIN': expected one address such as https://office.example.com (no spaces, quotes, ; or braces), or nothing"
-fi
+# I3CM_OFFICE_ORIGIN and I3CM_FRAME_ORIGINS are checked by 04-i3cm-frame.envsh
 mkdir -p /tmp/nginx
