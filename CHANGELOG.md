@@ -4,6 +4,21 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Security: `--help` no longer shows secret values from the environment.** clap printed the
+  current value of every option backed by an environment variable in `--help`, so
+  `i3cm-server --help` and the help of every subcommand (`--db` is global) showed
+  `I3CM_DATABASE_URL` with its password to anyone who could run the binary or read its output;
+  `i3cm-loadtest --help` showed `I3CM_TOKEN` and `I3CM_LOADTEST_DATABASE_URL` the same way. This
+  affects every release up to and including 0.12.10 and 0.13.0-alpha.2 (it has been so since the
+  first one, under the earlier `BASE_*` names as well). The help now names the variable without its
+  value for `I3CM_DATABASE_URL`, `I3CM_PUBLIC_URL`, `I3CM_REGISTRY` (URLs that may carry
+  credentials), `I3CM_TOKEN` and `I3CM_LOADTEST_DATABASE_URL`. `i3cm-server dev` prints the URL of
+  its embedded database with the password replaced by `***`. Operators who passed the database URL
+  through the environment and may have shared help output: change the database password, or move
+  the URL into the file `I3CM_DATABASE_URL_FILE` names.
+
 ## 0.13.0-alpha.2 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
