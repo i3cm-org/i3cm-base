@@ -1000,14 +1000,15 @@ needs of a declared page only its template (next section) and its entry in the l
 ```ts
 // i3cm/module.ts (excerpt; the profile and the type are declared by the module)
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main" },
+  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main", icon: "overview.svg" },
   { name: "settings", level: "self", title: "Settings", requires: { profiles: ["user"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
     requires: { may: { art: "write", type: "example:Config", room: "example" } } },
 ];
 ```
 
-`title` is required, `titleKey` (a text of the module's `.ftl` files) optional. There is no field
+`title` is required, `titleKey` (a text of the module's `.ftl` files) optional; `icon` (a file of
+the module's `ui/icons/`) is required on `work` pages. There is no field
 for the order: within a level a module's pages are listed in the order it declares them.
 
 ### The template of a page
@@ -1064,7 +1065,7 @@ declares them:
 ```json
 [
   {"module": "example", "moduleTitle": "Example", "name": "main", "level": "work",
-   "title": "Overview", "titleKey": "example-page-main"},
+   "title": "Overview", "titleKey": "example-page-main", "icon": "/v1/ui/modules/example/icons/overview.svg"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "example", "moduleTitle": "Example", "name": "settings", "level": "self",
    "title": "Settings"},
@@ -1079,6 +1080,9 @@ declares them:
 * `title`: the title as the server resolved it; `titleKey`: the key of that text in the module's
   texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
   the module name).
+* `icon` (from 0.13): the address of the page's icon (`GET /v1/ui/modules/{path}` with the path
+  `<ns>/icons/<file>`, served without a token); absent when the page declares none or names a file the module does not carry.
+  Show it as a CSS mask in the colour of the text, as the icons of default views.
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
   (`self`, every account but drones) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
   server lists them so that one rule decides who sees a page, with their titles.
@@ -1548,7 +1552,7 @@ New fields of a page (`PageDef`):
 
 | Field | | Meaning |
 |---|---|---|
-| `icon` | optional (from 0.12.x) | The icon of a `work` page in the sidebar. `typecat` warns when a `work` page has none and refuses it from 0.13. |
+| `icon` | required on `work` pages (from 0.13), optional on others | The icon of a `work` page in the sidebar. `typecat` refuses a `work` page without one (`page.no_icon`) and an `icon` that is no checked file of the module's `ui/icons/` (`icon.missing`); the server never refuses a module for it. |
 | `instances` | optional (from 0.13) | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
 | `view` | optional (from 0.13) | `{ tree }` or `{ list }` instead of a template (see [Building blocks](#building-blocks)). |
 | `in` | optional (from 0.12.x) | On a `self` page: the frame page whose section the page becomes (see [Administration and My settings](#administration-and-my-settings)). |
@@ -1612,8 +1616,8 @@ object page and the search hits. Only app windows have none.
 
   The addition "<title> · <moduleTitle>" of today's header ends with the switch.
 * **Icon:** the `icon` of the `work` page. Without one the frame takes the module's icon.
-  `typecat` warns about a `work` page without `icon` from 0.12.x (`page.no_icon`) and refuses it
-  from 0.13; the server never refuses a module for it.
+  `typecat` refuses a `work` page without `icon` (`page.no_icon`, from 0.13); the server never
+  refuses a module for it.
 * **Collapsed:** only the icons, each with its title as tooltip and `aria-label`.
 * **What is shown:** the sidebar marks the work view shown. An object page marks the work view it
   was opened from, a direct link none.

@@ -56,7 +56,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | wait of a host controller's long poll `GET /v1/operator/hosts/me/events` (`MAX_EVENTS_WAIT_SECS`) | 60 s; a larger `wait` counts as 60 | the request ends before proxies cut it | — (`changed: false`) |
 | label of a token (`MAX_LABEL_CHARS`), command line and `POST /v1/tokens` | 200 characters, no control characters | it is copied into every transaction written with the token | `token.bad_label` (400; exit code 2) |
 | host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
-| characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | the whole input stands in the audit trail | `pane.keys_too_long` |
+| characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | bounds one input | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s; at the end of an explicit transaction 10 s per hook from its start (applying the transaction does not count) | one module must not block the instance | `module.timeout` |
 | all hooks of the end of an explicit transaction (`END_TIMEOUT`, `END_BUDGET_FACTOR` × `ORDER_TIMEOUT`) | 5 min; an end module code calls not past that code's own deadline; no end from code inside an end | a large end must not run without bound | `module.timeout`, `tx.nested_end` |
 | lock wait of a request of module code beside its open order (`SIDE_LOCK_TIMEOUT_SECS`) | 5 s | the open order waits for the request and would never free its rows | `order.retry` (409) |
@@ -1644,8 +1644,8 @@ old versions and hide the values instead. Only the operator redacts, with
 * **Not reached:** the database's own storage (PostgreSQL keeps old row versions until vacuum, and
   WAL archives, replicas and point-in-time recovery keep them for their retention; run `VACUUM` on
   the changed tables after a redaction), dumps and file copies taken before, the server's log and
-  access log output, earlier lines of the audit trail (`pane.keys` lines keep typed input word for
-  word), other objects holding the same value (a module may have copied it), what modules,
+  access log output, earlier lines of the audit trail (`pane.keys` lines written before 0.13 keep typed
+  input word for word), other objects holding the same value (a module may have copied it), what modules,
   workers and drones received earlier and stored, and copies outside the instance.
 * A backup taken before the redaction holds the old values; restoring it brings them back. Keep
   the redaction file outside the instance and redact again after such a restore. This includes
@@ -2235,7 +2235,7 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 
 ```json
 [
-  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Mail", "titleKey": "demo-page-main"},
+  {"module": "demo", "moduleTitle": "Demo", "name": "main", "level": "work", "title": "Mail", "titleKey": "demo-page-main", "icon": "/v1/ui/modules/demo/icons/mail.svg"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "demo", "moduleTitle": "Demo", "name": "people", "level": "useradmin", "title": "People"},
   {"frame": true, "name": "modules", "level": "tenantadmin", "title": "Modules"},
@@ -2247,6 +2247,9 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
   frame's pages first, then by module, a module's pages in the order it declares them.
 * `title` and `moduleTitle` are in the caller's language (`Accept-Language`, English where a text
   is missing); `titleKey` is only a hint. A page of the frame carries `"frame": true` and no module.
+* `icon`: the address of the page's icon, a file of the module's `ui/icons/` served without a token
+  under `/v1/ui/modules/{path}`; absent when the page declares none or the module does not carry
+  the file.
 * The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
   `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
@@ -2294,7 +2297,9 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
   and `enter` reaches the operation. The operation runs in the caller's identity. Inside its order
   the kernel looks the object up again and, for input, asks `write` again, so a right withdrawn
   in the meantime stops the input.
-* Looking needs `read` on that object, typing also `write`. Rights come from the object's rooms as
+* Looking needs `read` on that object, typing also `write` on the pane type the module declares
+  (`pane.type`, the part of the object of that type), not on the other types the object carries:
+  a part of another type the caller may not write does not stop the input. Rights come from the object's rooms as
   always; the module gives whoever started an agent `write` on its object.
 * **Typing takes a token of the caller's own:** the device cookie, and a token made in a browser
   session, get 403 `pane.token_required` at `POST …/pane/keys`, because page code of any module
@@ -2303,12 +2308,16 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
 * The two operations run only from these routes: through `POST /v1/modules/{m}/ops/{op}`, a
   function at a node or anywhere else they answer 409 `operation.pane_only` (a call from module
   code: `operation.direct_only`).
-* **Audit.** Every input stands word for word in the audit trail: a line `pane.keys` with the
-  caller as identity and `{"agent", "keys", "enter"}` as target, written in the operation's own
-  order (an input whose operation fails, or that is refused before, leaves no line). Each part of a
-  split input is a line of its own. A snapshot leaves a line `pane.show` with `{"agent"}` and no
-  content, written before the snapshot is taken, at most one a minute per caller and agent,
-  counted per server process. Inputs reach every backup: type no secrets into a pane.
+* **Audit.** Every input leaves a line `pane.keys` in the audit trail with the caller as identity
+  and `{"agent", "length", "enter"}` as target: the length of the input in characters, never its
+  text; the time is that of the line's transaction. It is written in the operation's own order (an
+  input whose operation fails, or that is refused before, leaves no line). Each part of a split
+  input is a line of its own. No other line or log of the kernel carries the input (an
+  `Idempotency-Key` stores a hash of the request); the module's operation gets it and decides what
+  it keeps, and its answer, stored for a repeat with the same key, is the module's. Lines written
+  before 0.13 keep the input word for word. A snapshot leaves a line `pane.show` with `{"agent"}`
+  and no content, written before the snapshot is taken, at most one a minute per caller and agent,
+  counted per server process.
 * `POST …/pane/keys` takes an `Idempotency-Key` like an operation; the answer is stored in the
   operation's order. The kernel checks the pane object and `write` before it looks at the key, so
   a repeat after the right was withdrawn answers `rights.denied`, not the stored answer.

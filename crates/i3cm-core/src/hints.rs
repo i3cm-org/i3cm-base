@@ -237,7 +237,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("icon.color", "colour the icon with currentColor or none; the frame gives the colour"),
     ("icon.element", "keep to the elements of plain vector icons (svg, g, path, circle, rect, …): no script, style, image or text"),
     ("icon.external", "refer only to elements of the same file (#id, url(#id))"),
-    ("icon.missing", "put the SVG file into the module's ui/icons/ and name it in icon, iconRule or icons"),
+    ("icon.missing", "put the SVG file into the module's ui/icons/ and name it in icon, iconRule or icons (or in the icon of a page)"),
     ("icon.not_svg", "keep only .svg files in ui/icons/"),
     ("icon.too_large", "simplify the icon to at most 32 KiB"),
     ("idempotency.bad_key", "send an Idempotency-Key of 1 to 255 visible ASCII characters"),
@@ -504,6 +504,7 @@ pub const HINTS: &[(&str, &str)] = &[
         "page.name",
         "give each page of a module its own name of lowercase letters, digits and dashes, not one the frame keeps for its own pages",
     ),
+    ("page.no_icon", "give the work page an icon: an SVG file of the module under ui/icons/"),
     ("page.no_main", "declare a work page named main: the module's link opens it"),
     ("page.no_template", "add <template data-page=\"<module>\" data-name=\"<page>\"> for the page to the module's template file"),
     (

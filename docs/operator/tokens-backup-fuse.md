@@ -53,11 +53,12 @@ content a link to the replacement's bytes; a restore from it applies the redacti
 ([api.md](../developer/api.md#the-rows-of-changes)). The reader's directory still holds the lines
 and files it fetched before the redaction, with the old values, until you remove them there.
 
-Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) stands
-word for word in the audit trail (action `pane.keys`) and so in every dump and every backup taken
-after it. Anyone who can read backups or the database reads those inputs. A password or token
-typed into a pane lies there: treat it as disclosed and rotate it; it leaves the backups only by
-restoring without it. A snapshot (`pane.show`) records who looked, not what they saw.
+Every input typed into an agent's pane (`i3cm sendkeys`, `POST /v1/agents/{a}/pane/keys`) leaves a
+line in the audit trail (action `pane.keys`) with who typed, when and how many characters, not the
+text. Lines written before 0.13 hold the input word for word, and so does every dump and backup
+taken while they exist: a password or token typed into a pane before 0.13 lies there; treat it as
+disclosed and rotate it. What the module behind the pane keeps of an input is its own. A snapshot
+(`pane.show`) records who looked, not what they saw.
 
 A module operation marked `secretResult` answers its secret once: the kernel does not keep the
 answer, and its idempotency store holds only a marker. For a redemption code of an agent account,

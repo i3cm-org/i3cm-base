@@ -253,14 +253,19 @@ fn test_cat() -> Catalog {
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
     // pages of every level; titles of the module and of one page in two languages
     t.pages = serde_json::from_value(json!([
-        {"name": "main", "level": "work", "title": "Leaves"},
-        {"name": "prefs", "level": "self", "title": "Prefs", "titleKey": "t-page-prefs"},
+        {"name": "main", "level": "work", "title": "Leaves", "icon": "leave.svg"},
+        {"name": "prefs", "level": "self", "title": "Prefs", "titleKey": "t-page-prefs", "icon": "unchecked.svg"},
         {"name": "people", "level": "useradmin", "title": "People", "requires": {"profiles": ["t:read-leave"]}},
         {"name": "setup", "level": "moduleadmin", "title": "Setup", "requires": {"may": {"art": "write", "type": "t:Team", "room": "tsub"}}},
         {"name": "tenant", "level": "tenantadmin", "title": "Tenant"},
         {"name": "health", "level": "operator", "title": "Health"}
     ]))
     .unwrap();
+    // the icon of the work page (a page naming a file the module does not carry lists none)
+    t.icons.insert(
+        "leave.svg".into(),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M1 1h2"/></svg>"#.into(),
+    );
     t.i18n.get_mut("en").unwrap().push_str("t-page-prefs = Preferences\nt-module-title = Test module\n");
     t.i18n.get_mut("de").unwrap().push_str("t-page-prefs = Einstellungen\n");
     // a carrier of another module
@@ -745,6 +750,9 @@ async fn ui_pages_follow_level_requires_and_language() {
     );
     let devices = v.as_array().unwrap().iter().find(|p| p["name"] == "devices").unwrap();
     assert_eq!(devices, &json!({"frame": true, "name": "devices", "level": "self", "title": "Devices"}));
+    // the icon of a page: the address it is served at
+    let main = v.as_array().unwrap().iter().find(|p| p["name"] == "main").unwrap();
+    assert_eq!(main["icon"], "/v1/ui/modules/t/icons/leave.svg", "{main}");
     // the same list again: 304 without a body; another language is another list
     let (st, tag2, _) = ui_pages(&env, &env.init.token, "en", Some(&tag)).await;
     assert_eq!((st, tag2.as_str()), (304, tag.as_str()));
