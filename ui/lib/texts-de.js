@@ -43,3 +43,30 @@ export const SEARCH_DE = {
   "Too many words: a search takes at most 32.": "Zu viele Wörter: Eine Suche nimmt höchstens 32.",
   "The search text is too long: at most 1 KiB.": "Der Suchtext ist zu lang: höchstens 1 KiB.",
 };
+
+// German texts of the building blocks that module code places too: <base-diagram>, <base-issue-list>,
+// <base-code-editor> and <base-source-workbench>.
+export const BLOCKS_DE = {
+  "Type diagram": "Typdiagramm", "No types shown.": "Keine Typen angezeigt.",
+  "Click the target type in the diagram (Escape cancels).": "Klicke den Zieltyp im Diagramm an (Escape bricht ab).",
+  "Show referenced types": "Referenzierte Typen zeigen", "Show referencing types": "Referenzierende Typen zeigen", "Hide": "Ausblenden", "Open": "Öffnen",
+  "Issues": "Probleme", "No errors": "Keine Fehler", "1 error": "1 Fehler", "{n} errors": "{n} Fehler", "1 warning": "1 Warnung", "{n} warnings": "{n} Warnungen",
+  "Nothing to report.": "Nichts zu melden.", "error": "Fehler", "warning": "Warnung", "info": "Hinweis",
+  "Source": "Quelle", "Module": "Modul", "File": "Datei", "Types": "Typen", "Type": "Typ", "Aspect": "Aspekt", "View": "Sicht",
+  "New module": "Neues Modul", "Save": "Speichern", "New file": "Neue Datei", "Delete file": "Datei löschen", "Set reference": "Referenz setzen",
+  "Show a type above and insert a reference to it": "Zeige oben einen Typ und füge eine Referenz auf ihn ein",
+  "No module yet: create one with New module.": "Noch kein Modul: Lege eines mit „Neues Modul“ an.",
+  "Discard unsaved changes?": "Ungespeicherte Änderungen verwerfen?", "Loading…": "Wird geladen…", "Checking…": "Wird geprüft…",
+  "Check failed: {e}": "Prüfung fehlgeschlagen: {e}",
+  "The server offers no check yet: the diagram shows the installed catalog.": "Der Server bietet noch keine Prüfung an: Das Diagramm zeigt den installierten Katalog.",
+  "Aspects": "Aspekte", "Profiles": "Profile", "Rooms": "Räume", "Operations": "Operationen", "Hooks": "Hooks", "Schedules": "Zeitpläne",
+  "Filters": "Filter", "Carriers": "Träger", "editing": "in Bearbeitung", "read only": "nur lesend",
+  "{name}: not in the sources of this module": "{name}: nicht in den Quellen dieses Moduls", "{module}: no sources ({e})": "{module}: keine Quellen ({e})",
+  "{name}: not found in the sources of {module}": "{name}: nicht gefunden in den Quellen von {module}", "{file} (read only)": "{file} (nur lesend)",
+  "Nothing to save.": "Nichts zu speichern.", "Saving…": "Wird gespeichert…", "Saved 1 file.": "1 Datei gespeichert.", "Saved {n} files.": "{n} Dateien gespeichert.",
+  "Save failed, nothing saved: {e}": "Speichern fehlgeschlagen, nichts gespeichert: {e}",
+  "Name of the module (as in module.ts):": "Name des Moduls (wie in module.ts):",
+  "{name}: a module name starts with a letter, then letters, digits, _ and -, at most 64 characters": "{name}: Ein Modulname beginnt mit einem Buchstaben, dann Buchstaben, Ziffern, _ und -, höchstens 64 Zeichen",
+  "Path of the new file, relative to i3cm/:": "Pfad der neuen Datei, relativ zu i3cm/:",
+  "{path}: not a path inside the module.": "{path}: kein Pfad innerhalb des Moduls.", "{path} exists.": "{path} gibt es schon.", "Delete {path}?": "{path} löschen?",
+};

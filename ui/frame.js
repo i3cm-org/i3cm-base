@@ -20,7 +20,8 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE } from "./lib/texts-de.js";
+import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
 import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
@@ -44,6 +45,7 @@ const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de
 const UI_DE = {
   ...CONSOLE_DE,
   ...SEARCH_DE,
+  ...BLOCKS_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -51,6 +53,7 @@ const UI_DE = {
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
+  "{n} shown": "{n} angezeigt", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
   "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
@@ -134,6 +137,8 @@ const UI_DE = {
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
+// building blocks without a `t` of their own (also where module code places them) use these texts
+setFrameTexts(T);
 // static texts of the page (elements marked data-t)
 for (const e of document.querySelectorAll("[data-t]")) e.textContent = T(e.dataset.t || e.textContent.trim());
 for (const e of document.querySelectorAll("[data-t-title]")) e.title = T(e.title);
@@ -274,7 +279,7 @@ function treeItem(aspect, entry, parentName, key) {
   const item = el("fluent-tree-item", {}, entry.displayName, entry.count != null ? el("span", { slot: "aside", class: "count" }, entry.count) : null);
   info.set(item, { aspect, entry, parentName, key });
   if (!entry.file) {
-    item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
+    item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, T("Loading…")));
     item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
   }
   return item;
@@ -305,7 +310,7 @@ const busyMark = (item, i) => { if (i.busy) item.setAttribute("aria-busy", "true
 /** "(empty)" under a tree item that shows no entries and whose list has ended. */
 function emptyMark(item, i) {
   item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
-  if (i.next == null && !entriesOf(item).length) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+  if (i.next == null && !entriesOf(item).length) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, T("(empty)")));
 }
 /**
  * Read the children of a tree item again, as many pages as were loaded, and match them with the
@@ -531,7 +536,7 @@ class BaseListView extends HTMLElement {
       this.items.push(it); this.ul.append(li);
     }
     this.foot.replaceChildren(
-      this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
+      this.items.length ? el("span", { class: "gv-info" }, T("{n} shown").replace("{n}", this.items.length)) : el("span", { class: "empty" }, T("No entries.")),
       r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
     // after "Load more" the focus goes to the first row added, else to the new "Load more"
     if (focused && focusFree(this.foot)) {
@@ -567,7 +572,7 @@ class BaseGridView extends HTMLElement {
   set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
-      this.info = el("span", { class: "gv-info" }, "Loading…"), el("span", { class: "spacer" }),
+      this.info = el("span", { class: "gv-info" }, T("Loading…")), el("span", { class: "spacer" }),
       el("fluent-button", { size: "small", onclick: () => this.export("xlsx") }, T("Download as XLSX")),
       el("fluent-button", { size: "small", onclick: () => this.export("csv") }, T("Download as CSV")));
     const page = el("div", { class: "lv-foot" },
@@ -592,13 +597,13 @@ class BaseGridView extends HTMLElement {
     const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
       (row.cells.length ? row.cells : [row.displayName]).map((c) => el("td", {}, fmt(c)))));
     this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
-    this.info.textContent = r.total ? `${this.offset + 1}–${this.offset + r.rows.length} of ${r.total}` : "0 rows";
+    this.info.textContent = r.total ? fill(T("{from}–{to} of {total}"), { from: this.offset + 1, to: this.offset + r.rows.length, total: r.total }) : T("0 rows");
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
     return r;
   }
   sortBy(i) { if (this.sort === i) this.desc = !this.desc; else { this.sort = i; this.desc = false; } this.offset = 0; this.fill(); }
   async export(format) {
-    this.info.textContent = `Exporting ${format.toUpperCase()}…`;
+    this.info.textContent = T("Exporting {format}…").replace("{format}", format.toUpperCase());
     try { await this.exporter(format); } catch (e) { alert(e.message); }
     this.fill();
   }
