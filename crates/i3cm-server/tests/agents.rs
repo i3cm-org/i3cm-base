@@ -640,6 +640,57 @@ fn a_delegated_account_never_reaches_administration() {
     });
 }
 
+/// On a room the carrier can read, module code acting for an invited agent still neither deletes
+/// the room with a block in it (the cascade would end the block) nor moves it: `grant.reserved`
+/// after the read check, for the cascade and for the room; the room, its block and its parent
+/// stay.
+#[test]
+fn a_delegated_order_neither_deletes_nor_moves_a_readable_room() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (_, pt) = e.person("eve", &["base:agentInviter", "agents:writer"]).await;
+        let (_, _agent, at) = e.invited(&pt, "own").await;
+        let (other, _) = e.person("blocked", &[]).await;
+        let mroom = e.module_room().await;
+        let open = e.room("open").await;
+        // the module's carrier reads the room
+        let carrier_account: Uuid =
+            e.sql_one("SELECT account FROM module_carrier WHERE tenant_id=$1 AND module='agents' LIMIT 1", &[&e.tenant]).await;
+        e.assign("base:reader", carrier_account, Some(open), false).await;
+        let block = e.assign("agents:keeper", other, Some(open), false).await;
+        let carrier = |ops: Value| {
+            let e = &e;
+            let at = at.clone();
+            async move { e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": ops}))).await }
+        };
+        let live = |id: Uuid| {
+            let e = &e;
+            async move { e.admin("GET", &format!("/v1/objects/{id}"), None).await.0 == 200 }
+        };
+        let parent = || {
+            let e = &e;
+            async move {
+                let q = "SELECT b_id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL";
+                e.sql_one::<Uuid>(q, &[&e.tenant, &open]).await
+            }
+        };
+        let before = parent().await;
+        for (ops, want) in
+            [(json!([{"op": "delete", "id": open}]), "base:Assignment"), (json!([{"op": "move", "id": open, "room": mroom}]), "base:Room")]
+        {
+            let (code, v) = carrier(ops.clone()).await;
+            assert_eq!(
+                (code, v["error_id"].as_str(), v["params"]["type"].as_str()),
+                (404, Some("grant.reserved"), Some(want)),
+                "{ops}: {v}"
+            );
+            assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "{ops}: {v}");
+        }
+        assert!(live(open).await && live(block).await, "the room and its block stay");
+        assert_eq!(parent().await, before, "the room was not moved");
+    });
+}
+
 /// an order of a delegated account ends no assignment, block or membership either: not by its own
 /// request, not through module code acting for it as a carrier, and not through a hook its write
 /// fires (the whole order is refused); the same writes by the person go through.
