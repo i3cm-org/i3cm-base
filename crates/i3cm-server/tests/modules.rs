@@ -9379,6 +9379,12 @@ fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
         assert!(e.notes().await.contains(&"after asking".to_string()));
         let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
         assert_eq!(code, 200, "nothing was deleted");
+        // asking needs no right to delete: a reader learns what stands in the way
+        let (_, tok) = person(&e, &format!("reader-{}", uuid::Uuid::new_v4().simple()), &["example:roomReader"]).await;
+        let body = json!({"action": "blockers", "ids": [parent]});
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(body)).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["blockers"], want, "{v}");
         // the referencing object deleted along: nothing in the way
         let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent, child]})).await;
         assert_eq!((code, v["answer"]["total"].as_i64()), (200, Some(0)), "{v}");
@@ -9387,6 +9393,25 @@ fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
         let (code, v) = e.op("steps", json!({"steps": [del.clone()]})).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
         assert_eq!(v["params"]["blockers"], want, "{v}");
+        // deleted earlier in the order (as in a `delete` hook): not deleted again, the answer
+        // names what still points at it, and the order goes on to release it
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [parent]}});
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [del.clone(), ask, {"order": {"ops": [{"op": "unlink", "id": child, "end": "parent", "target": parent}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["results"][1]["answer"]["blockers"], want, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 404);
+        let parent = e.note_in_room("parent again", json!({})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": child, "to": parent}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": parent}]}}});
         // the target deleted first, then the live holder lets go in the same order
         let (code, v) = e.op("steps", json!({"steps": [del, {"order": {"ops": [{"op": "unlink", "id": child, "end": "parent"}]}}]})).await;
         assert_eq!(code, 200, "{v}");

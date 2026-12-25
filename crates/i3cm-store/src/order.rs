@@ -3388,6 +3388,7 @@ impl Exec<'_> {
             }
             Op::Delete { id } => {
                 let id = self.resolve(id)?;
+                self.ctx.order.named_deletes.insert(id);
                 // the room tree before any object (the order moves take the locks in)
                 let first_types = types_of(self.tx, tenant, id, None).await?;
                 // what the module sync created for a module (its records, the rooms and carriers it
@@ -3984,7 +3985,31 @@ impl Exec<'_> {
                     self.touched.insert(a);
                     return Ok(());
                 }
-                self.lock_link(&def, a, b).await?;
+                // the live end lets go of a deleted one (what a `delete` hook does to release a
+                // reference), whichever side holds, at a lookup or a datum end: only the live
+                // object is written; the deleted one is held and gets no version
+                let tx = self.tx;
+                let deleted =
+                    |x: Uuid| async move { state_of(tx, tenant, x, None).await.map(|st| st.is_some_and(|st| st.deleted.is_some())) };
+                let (a_gone, b_gone) = (deleted(a).await?, deleted(b).await?);
+                let dead = match (a_gone, b_gone) {
+                    (true, false) => Some((a, b)),
+                    (false, true) => Some((b, a)),
+                    _ => None,
+                };
+                match dead {
+                    // in id order, as `lock` takes several objects
+                    Some((d, l)) if d < l => {
+                        self.hold(&[d], false).await?;
+                        self.lock(&[l]).await?;
+                    }
+                    Some((d, l)) => {
+                        self.lock(&[l]).await?;
+                        self.hold(&[d], false).await?;
+                    }
+                    None => self.lock_link(&def, a, b).await?,
+                }
+                let (a_gone, b_gone) = (dead.is_some() && a_gone, dead.is_some() && b_gone);
                 // the reference may have ended while this order waited for its ends
                 if self
                     .tx
@@ -4001,20 +4026,34 @@ impl Exec<'_> {
                 if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
                     return Err(membership_fixed());
                 }
-                let (_, pa) = self.live(a).await?;
-                // a live holder lets go of a deleted target at a lookup end (what a `delete` hook
-                // does to release a reference): it writes the holder only
-                let (_, pb) = if def.is_datum(Side::Target) { self.live(b).await? } else { self.live_or_deleted(b).await? };
+                let (_, pa) = if a_gone { self.live_or_deleted(a).await? } else { self.live(a).await? };
+                let (_, pb) = self.live_or_deleted(b).await?;
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
                 self.check_operator_holder(&def.name, a, b, &tb_types).await?;
-                let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
-                let r = self.hidden(a, r).await;
-                let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
-                r?;
+                if a_gone || b_gone {
+                    // the rights of the live end alone: write where its end is a datum, read at
+                    // a lookup end
+                    let (l, places, types, need, write) = if a_gone {
+                        (b, &pb, &tb_types, &def.target.type_name, def.is_datum(Side::Target))
+                    } else {
+                        (a, &pa, &ta, &def.holder.type_name, true)
+                    };
+                    let end3: End3<'_> = (l, places, types);
+                    let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
+                    let r = if ok { Ok(()) } else { Err(denied(if write { Art::Write } else { Art::Read }, need)) };
+                    self.hidden(l, r).await?;
+                } else {
+                    let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
+                    let r = self.hidden(a, r).await;
+                    let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+                    r?;
+                }
                 self.check_room_end(&def.name).await?;
-                self.not_frozen(a, None).await?;
-                if def.is_datum(Side::Target) {
+                if !a_gone {
+                    self.not_frozen(a, None).await?;
+                }
+                if def.is_datum(Side::Target) && !b_gone {
                     self.not_frozen(b, None).await?;
                 }
                 self.tx
@@ -4024,12 +4063,16 @@ impl Exec<'_> {
                     )
                     .await
                     .map_err(db)?;
-                if def.part_of {
+                if def.part_of && !a_gone {
                     self.sync_whole(a).await?;
                 }
                 self.unlinked.push(*id);
-                self.touched.insert(a);
-                if def.is_datum(Side::Target) {
+                if a_gone {
+                    self.ends.insert(a);
+                } else {
+                    self.touched.insert(a);
+                }
+                if def.is_datum(Side::Target) && !b_gone {
                     self.touched.insert(b)
                 } else {
                     self.ends.insert(b)
@@ -4525,13 +4568,18 @@ impl Exec<'_> {
             if self.detached.contains(&id) {
                 // references that need a type the object no longer has
                 for r in &self.m.catalog.references {
-                    for (side, col_this, need) in [(Side::Holder, "a_id", &r.holder.type_name), (Side::Target, "b_id", &r.target.type_name)]
+                    for (side, col_this, col_other, need) in
+                        [(Side::Holder, "a_id", "b_id", &r.holder.type_name), (Side::Target, "b_id", "a_id", &r.target.type_name)]
                     {
                         if need == ANY || self.m.set_is_a(&set, need) {
                             continue;
                         }
-                        let sql =
-                            format!("SELECT count(*) FROM {} WHERE tenant_id=$1 AND {col_this}=$2 AND valid_to IS NULL", ref_table(r));
+                        // a link to a deleted object stays open but does not hold the type
+                        let sql = format!(
+                            "SELECT count(*) FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{col_other} \
+                             AND s.valid_to IS NULL AND s.deleted_at IS NULL WHERE x.tenant_id=$1 AND x.{col_this}=$2 AND x.valid_to IS NULL",
+                            ref_table(r)
+                        );
                         let n: i64 = self.tx.query_one(&sql, &[&tenant, &id]).await.map_err(db)?.get(0);
                         if n > 0 {
                             let end = if side == Side::Holder { &r.holder.end } else { &r.target.end };

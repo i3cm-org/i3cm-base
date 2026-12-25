@@ -7388,6 +7388,35 @@ async fn references_protect_their_target() {
     o.ops.push(json!({"op": "unlink", "id": t8.to_string(), "end": "leader"}));
     env.admin.order(&o).await.unwrap();
     assert!(env.admin.get_object(t8, None).await.is_ok());
+    // the same at a datum end of the target (`@mutual`): the deleted person gets no version
+    let p9 = person("mascot").await;
+    let t9 = team("g", p9).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t9.to_string(), "to": p9.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p9);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"][0]["field"], "mascot", "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "mascot"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t9, None).await.is_ok());
+    // and the other way round: the holder deleted, the live target of a `@mutual` reference
+    // points back at it and lets go of it, naming the end and the deleted holder
+    let p10 = person("keeper").await;
+    let t10 = team("h", p10).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t10.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t10.to_string(), "to": p10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(t10);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"], json!([{"object": p10, "type": "base:Person", "field": "mascotOf", "target": t10}]), "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": p10.to_string(), "end": "mascotOf", "target": t10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(p10, None).await.is_ok());
     // referrer and target together
     let mut o = Order::new();
     o.delete(t).delete(p);

@@ -1666,11 +1666,29 @@ async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IRes
         }
         _ => return Ok(vec![]),
     };
+    // a deleted end gets no unlink hook: only the live object lets go (and is written)
+    let deleted = |x: Uuid| async move {
+        if on != "unlink" {
+            return Ok::<bool, BaseError>(false);
+        }
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                &[&ctx.tenant, &x],
+            )
+            .await
+            .map_err(|e| BaseError::internal(e.to_string()))?;
+        Ok(r.is_some())
+    };
     let mut out = vec![];
     for (r, a, b) in links {
         let Some(def) = model.ref_def(&r) else { continue };
-        out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
-        out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        if !deleted(a).await? {
+            out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
+        }
+        if !deleted(b).await? {
+            out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        }
     }
     Ok(out)
 }

@@ -271,6 +271,7 @@ impl Exec<'_> {
             }
             let mut e = json!({"object": b.object, "type": b.holder_type, "field": b.field});
             let readable = match targets.get(&b.target) {
+                _ if self.ctx.order.named_deletes.contains(&b.target) => true,
                 Some(v) => *v,
                 None => {
                     let v = self.readable_as_if_live(b.target).await?;

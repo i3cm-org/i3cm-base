@@ -18,8 +18,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   held by a person's own settings (which not even a tenant administrator reads); a dry run
   answers the same. The check covers every delete of the order, also those of hooks and called
   operations. Module code asks beforehand with the new host function `blockers` (WIT
-  `i3cm:module@0.13.0`), read-only, without aborting its order. A live holder may unlink a
-  target that is deleted already. References inside the deleted set, from deleted
+  `i3cm:module@0.13.0`), read-only, without aborting its order. A live object may unlink one
+  that is deleted already, whichever side holds the reference. References inside the deleted set, from deleted
   or frozen objects, placements and the kernel's own references (room tree, records of rights,
   sponsor and delegation, module references) do not count; references of hidden objects do.
   `GET /v1/objects/{id}/blockers` lists them all, paged with `after`, for a caller who may delete

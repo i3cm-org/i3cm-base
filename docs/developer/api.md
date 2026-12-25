@@ -1635,8 +1635,9 @@ ends are data.
     object: each `{"object", "type", "field", "target"}`, the referencing object, the type that
     declares its referencing end, that end's name, and the object of the set it points at, plus
     `transaction` for a pending reference of an open transaction. A reference is named only when
-    the caller may read the referencing object; its target only when the caller may read it (as
-    it was before the delete), otherwise `target` is `null`. `params.total` is the number of
+    the caller may read the referencing object; its target when the order's `delete` named it
+    (the caller gave that id: so too in a dry run, the blockers route and `blockers`) or the
+    caller may read it (as it was before the delete), otherwise `target` is `null`. `params.total` is the number of
     references the caller may see; `params.more_hidden` (always present) is `true` when there are
     others, without number or field. A tenant administrator sees more of them, but not those held by a person's own settings
     (`base:PersonSettings` in a personal room, which only that person reads): when one of the
@@ -1671,9 +1672,11 @@ ends are data.
   * **New references** to a deleted object are refused with 409 `object.deleted` (`object.not_found`
     for a caller who could not read it). Linking holds the target until the order ends and
     deleting locks the object it deletes, so a delete and a link to the same object run one after
-    the other: whichever comes second sees the other. Unlinking is no new reference: a live holder
-    may let go of a target that is deleted already, also one the same order deleted (the unlink
-    writes the holder only, at a lookup end).
+    the other: whichever comes second sees the other. Unlinking is no new reference: a live object
+    may let go of one that is deleted already, also one the same order deleted, whichever side
+    holds the reference and at a datum end too (name the live object as `id`). Only the live
+    object is written and needs the right (write at a datum end, read at a lookup end); the
+    deleted one gets no version.
   * Objects deleted by an earlier version of the kernel had their links ended; they stay so.
 * A **room** is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer

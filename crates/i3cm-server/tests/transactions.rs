@@ -820,6 +820,13 @@ async fn link_targets_are_held_against_delete_only() {
     assert!(err.to_string().contains("reference.type_lost"), "{err}");
     assert_eq!(err_id(err), "integrity.violated");
 
+    // a deleted holder keeps its link open, but it holds no type: the target may lose it
+    let item = e.item("mine 6").await;
+    let s = scheme("grey").await;
+    order(&e.admin, None, vec![link(item, s)]).await.unwrap();
+    order(&e.admin, None, vec![delete(item)]).await.unwrap();
+    order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
+
     // an object another transaction deletes is not linked to, in a transaction or outside
     let item = e.item("mine 6").await;
     let s = scheme("pink").await;

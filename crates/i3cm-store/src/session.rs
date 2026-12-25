@@ -830,12 +830,34 @@ impl Session {
     async fn blockers_trial(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
         let mut before = vec![];
         self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        // what is deleted already (earlier in the order or before it) is not deleted again: the
+        // answer lists what still points at it. The rest is deleted on trial as the guardian
+        // role: the answer is what stands in the way, the rights count when the real delete
+        // comes (blockers are still named by the caller's read rights below)
+        let mut trial = ctx.clone();
+        trial.subject.guardian = true;
+        let mut gone = BTreeSet::new();
         for id in ids {
-            self.apply_op(store, ctx, &Op::Delete { id: id.to_string() }).await?;
+            ctx.order.named_deletes.insert(*id);
+            let deleted = self
+                .client()
+                .query_opt(
+                    "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                    &[&ctx.tenant, id],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if deleted {
+                gone.insert(*id);
+            } else {
+                self.apply_op(store, &mut trial, &Op::Delete { id: id.to_string() }).await?;
+            }
         }
         let mut after = vec![];
         self.run_exec(store, ctx, ExecTask::Deleted(&mut after)).await?;
-        let only: BTreeSet<Uuid> = after.into_iter().filter(|x| !before.contains(x)).collect();
+        let mut only: BTreeSet<Uuid> = after.into_iter().filter(|x| !before.contains(x)).collect();
+        only.extend(gone);
         let mut out = None;
         // no ids: what the order's own deletes so far leave in the way
         let only = (!ids.is_empty()).then_some(&only);
