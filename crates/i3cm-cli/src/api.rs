@@ -309,14 +309,16 @@ impl Api {
                 Ok(v) => return Ok(v),
                 Err(f) => f,
             };
-            lost = match f.outcome(lost) {
+            match f.outcome(lost) {
                 Outcome::Refused => return Err(OrderError { message: f.message, uncertain: false }),
-                Outcome::Again => false,
-                Outcome::Unknown => true,
-            };
+                Outcome::Again => {}
+                // kept from then on, to be on the safe side: a request without an answer may still be in
+                // transit when the server asks to repeat a later one
+                Outcome::Unknown => lost = true,
+            }
             if !wait(ORDER_PAUSES, n, *since.get_or_insert_with(std::time::Instant::now)) {
                 let message = match (lost, f.error_id.as_deref()) {
-                    (false, _) => f.message,
+                    (false, _) => format!("{} (gave up repeating the order; it wrote nothing)", f.message),
                     (true, Some("idempotency.in_progress")) => {
                         format!("{} (the order is still running; wait before you check or repeat it)", f.message)
                     }
