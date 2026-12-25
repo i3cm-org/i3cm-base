@@ -1,5 +1,5 @@
 // Full-text search in the frame: the request of GET /v1/search and what a hit shows (pure, no DOM).
-//   searchPath({ q, after, limit, all })  the path of one page of hits
+//   searchPath({ q, after, limit, all, prefix, views })  the path of one page of hits
 //   searchHref(query, all), searchFromHash(hash)  the frame's address of the hits (`#s=<words>[&all=1]`)
 //   showSearchIn(parts, query, opts) shows the hits in the frame's page (testable without the frame)
 //   hitView(hit)                     title, type, icon, description, fields, views, snippet of a hit
@@ -13,10 +13,14 @@ import { objectHref } from "./i3cm-ui.js";
 export const SEARCH_PAGE = 20;
 
 /** The path of one page of hits; `after` is the marker of `I3cm-Next` from the previous page.
- *  `all` (asked for by the person, never by default) also searches types without a default view. */
-export function searchPath({ q, after = null, limit = SEARCH_PAGE, all = false }) {
+ *  `all` (asked for by the person, never by default) also searches types without a default view;
+ *  `prefix` lets the last word match as the start of a word (suggestions while typing); `views`
+ *  `declared` skips the view providers of the default views (faster, for suggestions). */
+export function searchPath({ q, after = null, limit = SEARCH_PAGE, all = false, prefix = false, views = null }) {
   const p = new URLSearchParams({ q: String(q ?? "").trim(), limit: String(limit) });
   if (all) p.set("all", "true");
+  if (prefix) p.set("prefix", "true");
+  if (views === "declared") p.set("views", "declared");
   if (after) p.set("after", after);
   return `/v1/search?${p}`;
 }
@@ -55,6 +59,12 @@ export function nextMarker(headers) {
 }
 
 const ICON_PATH = /^\/v1\/ui\/modules\/[A-Za-z0-9._~\/%-]+$/;
+/**
+ * An icon of a module: under /v1/ui/modules/, without an empty segment, a dot segment (`.` or `..`,
+ * also as `%2e`) or an encoded slash or backslash (a proxy may decode them and resolve the dots).
+ */
+const iconPath = (p) => ICON_PATH.test(p) && !/%(?:2f|5c)/i.test(p)
+  && p.slice("/v1/ui/modules/".length).split("/").every((seg) => seg !== "" && !/^(?:\.|%2e){1,2}$/i.test(seg));
 const VIEW_HREF = /^#a=[^&\s]+&n=[^\s]*$/;
 
 /**
@@ -73,7 +83,7 @@ export function hitView(hit) {
     href,
     title: entry?.displayName || hit?.displayName || (hit?.id ? String(hit.id).slice(0, 8) : ""),
     type: entry?.type || types[0] || "",
-    icon: typeof entry?.icon === "string" && ICON_PATH.test(entry.icon) ? entry.icon : null,
+    icon: typeof entry?.icon === "string" && iconPath(entry.icon) ? entry.icon : null,
     description: typeof entry?.description === "string" ? entry.description : "",
     fields: Array.isArray(entry?.fields) ? entry.fields.filter((f) => f && f.label != null && f.value != null).map((f) => ({ label: String(f.label), value: String(f.value) })) : [],
     views: Array.isArray(entry?.views) ? entry.views.filter((v) => typeof v?.href === "string" && VIEW_HREF.test(v.href)).map((v) => ({ label: String(v.label ?? v.aspect ?? ""), href: v.href })) : [],
