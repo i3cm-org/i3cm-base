@@ -8556,6 +8556,57 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
     });
 }
 
+/// h) Deleting a whole with the right on its original type alone: the delete hooks of every type
+/// it carries still run, those of a type attached later included (here one that refuses), and
+/// the whole goes once no hook refuses.
+#[test]
+fn deleting_a_whole_by_its_original_type_runs_the_hooks_of_all_its_types() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("whole-hooks", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Label", "on": "delete", "phase": "before", "op": "refuse"}));
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:docEnder", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read", "delete"], "types": ["example:Doc"], "room": "root"},
+                {"sign": "+", "art": ["read"], "types": ["example:Label", "example:Note"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("whole_hooks_test")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "l", "types": {"example:Doc": {"name": "labelled later"}}},
+            {"op": "create", "ref": "n", "types": {"example:Doc": {"name": "noted later"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (l, n) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "attach", "id": l, "type": "example:Label", "values": {"code": "late"}},
+            {"op": "attach", "id": n, "type": "example:Note", "values": {"title": "late note"}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, ender) = person(&e, &format!("de{}", rand_u128() % 100000), &["example:docEnder"]).await;
+        let del = |id: &str| {
+            let (e, ender, id) = (&e, ender.clone(), id.to_string());
+            async move { call(e, Method::POST, &ender, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": id}]}))).await }
+        };
+        // the right on the document passes; the label's hook refuses
+        let (code, v) = del(&l).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.refused")), "{v}");
+        // the note's and the document's hooks let it go
+        let (code, v) = del(&n).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 404);
+    });
+}
+
 /// An object the caller cannot read does not exist for it, whatever rights the caller has on its
 /// types: attach, detach and delete answer `object.not_found` as for an unknown id, before the
 /// rights and before the state errors (`type.already_attached`, `type.not_attached`), also for a

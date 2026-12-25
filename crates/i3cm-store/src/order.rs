@@ -3511,9 +3511,9 @@ impl Exec<'_> {
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
                 // groups, memberships and assignments end only with `grant` (an assignment with the
-                // limits of granting); other objects with delete on all types, or on each type the
-                // object carries (explicit ones; implied types go with them); a block at any of its
-                // rooms stops it
+                // limits of granting); other objects with the right on the whole as `whole_right`
+                // decides it (`*` or an original type in an own room; the other types go with
+                // it); a block at any of its rooms stops it
                 let now_types = types_of(self.tx, tenant, id, None).await?;
                 let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
                 if !granting.is_empty() {
@@ -3531,12 +3531,11 @@ impl Exec<'_> {
                             self.limits_checked.insert(g);
                         }
                     }
-                } else if self.check(Art::Delete, ANY, &path).is_err() {
-                    let types = types_of(self.tx, tenant, id, None).await?;
-                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        let r = self.check_on(Art::Delete, t, &path, id).await;
-                        self.hidden(id, r).await?;
-                    }
+                } else if let Some(t) =
+                    self.store.whole_right(self.tx, self.ctx, Art::Delete, id, self.new_objects.contains(&id), None).await?
+                {
+                    let r: Result<()> = Err(denied(Art::Delete, &t));
+                    self.hidden(id, r).await?;
                 }
                 if let Some(t) = self.blocked_types(Art::Delete, id, &path).await? {
                     let r = Err(denied(Art::Delete, &t));
@@ -3643,14 +3642,11 @@ impl Exec<'_> {
                     return Err(not_found(id));
                 }
                 self.lock_parts_as(&[id], false, true).await?;
-                let (_, path) = self.live(id).await?;
-                // freeze on all types, or on each type the object carries (explicit ones); the
-                // right on the whole covers its parts; a block on a part stops it
-                if self.check(Art::Freeze, ANY, &path).is_err() {
-                    let types = types_of(self.tx, tenant, id, None).await?;
-                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        self.check_on(Art::Freeze, t, &path, id).await?;
-                    }
+                self.live(id).await?;
+                // freeze on the whole as `whole_right` decides it (`*` or an original type in an
+                // own room); the right on the whole covers its parts; a block on a part stops it
+                if let Some(t) = self.store.whole_right(self.tx, self.ctx, Art::Freeze, id, self.new_objects.contains(&id), None).await? {
+                    return Err(denied(Art::Freeze, &t));
                 }
                 for x in self.with_parts(id).await? {
                     let (_, p) = self.live(x).await?;

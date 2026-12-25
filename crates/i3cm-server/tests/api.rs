@@ -94,6 +94,15 @@ fn test_cat() -> Catalog {
         serde_json::to_value(ty("t:Granting", json!([at("note", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
     granting["brings"] = json!(["base:Assignment"]);
     c.types.push(serde_json::from_value(granting).unwrap());
+    // deleting a whole: a case (its original type), a tag and a to-do (open work, `@noFreeze`)
+    // attached later, a facet on the case
+    c.types.push(ty("t:Case", json!([at("title", "string")]), &[]));
+    c.types.push(ty("t:Tag", json!([at("word", "string")]), &[]));
+    let mut todo: serde_json::Value =
+        serde_json::to_value(ty("t:Todo", json!([at("what", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
+    todo["noFreeze"] = json!(true);
+    c.types.push(serde_json::from_value(todo).unwrap());
+    c.types.push(ty("t:CaseMark", json!([at("mark", "string")]), &["t:Case"]));
     // a project with a room of its own and members; deadlines with a due date (today())
     c.types.push(ty("t:Project", json!([at("name", "string")]), &[]));
     c.types.push(ty("t:Deadline", json!([at("label", "string"), at("due", "date"), at("at", "datetime")]), &[]));
@@ -245,6 +254,15 @@ fn test_cat() -> Catalog {
                 {"name": "t:park-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete", "place", "remove"], "types": ["t:LeaveRequest", "base:Room", "base:Group", "base:GroupMembership"], "room": "park"},
                     {"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "park"}]},
                 {"name": "t:block-leave-root", "rights": [{"sign": "block", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
+                // deleting and freezing a whole through one of its types
+                {"name": "t:case-ender", "rights": [{"sign": "+", "art": ["read", "write", "delete", "freeze"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "t:Todo", "t:CaseMark"], "room": "root"}]},
+                {"name": "t:tag-ender", "rights": [{"sign": "+", "art": ["read", "delete", "freeze"], "types": ["t:Tag", "t:Todo"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
+                {"name": "t:mark-ender", "rights": [{"sign": "+", "art": ["read", "delete", "freeze"], "types": ["t:CaseMark"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
+                {"name": "t:case-ender-blind", "rights": [{"sign": "+", "art": ["delete"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:parker", "profiles": ["t:park-keeper"]})).unwrap());
@@ -3422,6 +3440,120 @@ async fn delete_with_rights_on_each_type() {
     cl.order(&del).await.unwrap();
 }
 
+/// A case created as `t:Case` with a tag or a to-do attached later, as the admin makes them.
+async fn case_with(env: &Env, later: &[(&str, Value)]) -> Uuid {
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "case"}}));
+    let id = env.admin.order(&o).await.unwrap().created["c"];
+    for (t, v) in later {
+        let mut o = Order::new();
+        o.attach(id, t, v.clone());
+        env.admin.order(&o).await.unwrap();
+    }
+    id
+}
+
+async fn end_whole(cl: &Client, id: Uuid, op: &str) -> std::result::Result<(), Option<String>> {
+    let mut o = Order::new();
+    if op == "freeze" {
+        o.freeze(id);
+    } else {
+        o.delete(id);
+    }
+    cl.order(&o).await.map(|_| ()).map_err(|e| e.error_id().map(str::to_string))
+}
+
+/// Deleting or freezing a whole (transition rule): the right in one of its own rooms on `*` or on
+/// a type the object has carried since its creation suffices; types attached later need no
+/// right and give none for the whole (only for detaching themselves). `_may` and the blockers
+/// of a delete follow the same rule.
+#[tokio::test]
+async fn delete_and_freeze_a_whole_by_its_original_type() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let (b, tag_ender) = env.person("tag-ender", &[]).await;
+    env.admin.assign("t:tag-ender", b).await.unwrap();
+    let may = |o: i3cm_client::ObjectView| o.may.unwrap();
+    // a) a foreign type attached later does not stop the delete or the freeze of the whole
+    let x = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    let m = may(case_ender.get_object(x, None).await.unwrap());
+    assert!(m.delete && m.freeze && !m.write, "{m:?}");
+    // g) per type: the case may be written, the tag not
+    assert_eq!(m.write_types, Some([("t:Case".to_string(), true), ("t:Tag".to_string(), false)].into()), "{m:?}");
+    // f) the blockers of a delete: asked with the right on the original type
+    case_ender.get_q_value(&format!("/objects/{x}/blockers"), &[]).await.unwrap();
+    // b) the right on the later type alone: neither, but it detaches that type
+    let m = may(tag_ender.get_object(x, None).await.unwrap());
+    assert!(!m.delete && !m.freeze, "{m:?}");
+    assert_eq!(m.write_types, Some([("t:Case".to_string(), false), ("t:Tag".to_string(), false)].into()), "{m:?}");
+    assert_eq!(end_whole(&tag_ender, x, "delete").await, Err(Some("rights.denied".into())));
+    assert_eq!(end_whole(&tag_ender, x, "freeze").await, Err(Some("rights.denied".into())));
+    let e = tag_ender.get_q_value(&format!("/objects/{x}/blockers"), &[]).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("rights.denied"), "{e:?}");
+    end_whole(&case_ender, x, "freeze").await.unwrap();
+    assert_eq!(
+        may(case_ender.get_object(x, None).await.unwrap()).write_types,
+        Some([("t:Case".to_string(), false), ("t:Tag".to_string(), false)].into())
+    );
+    end_whole(&case_ender, x, "delete").await.unwrap();
+    let y = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    let mut o = Order::new();
+    o.detach(y, "t:Tag");
+    tag_ender.order(&o).await.unwrap();
+    end_whole(&case_ender, y, "delete").await.unwrap();
+    // a type the object carries since its creation counts; detached and attached again, it is a
+    // later type
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "both"}, "t:Tag": {"word": "w"}}));
+    let z = env.admin.order(&o).await.unwrap().created["c"];
+    assert!(may(tag_ender.get_object(z, None).await.unwrap()).delete);
+    let mut o = Order::new();
+    o.detach(z, "t:Tag");
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(z, "t:Tag", json!({"word": "again"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(!may(tag_ender.get_object(z, None).await.unwrap()).delete);
+    assert_eq!(end_whole(&tag_ender, z, "delete").await, Err(Some("rights.denied".into())));
+    end_whole(&case_ender, z, "delete").await.unwrap();
+    // e) open work attached later (a to-do of another module): the right on the case deletes the
+    // whole; d) `@noFreeze` wins over the right: no freeze
+    let w = case_with(&env, &[("t:Todo", json!({"what": "call back"}))]).await;
+    let m = may(case_ender.get_object(w, None).await.unwrap());
+    assert!(m.delete && !m.freeze, "{m:?}");
+    assert_eq!(end_whole(&case_ender, w, "freeze").await, Err(Some("object.no_freeze".into())));
+    end_whole(&case_ender, w, "delete").await.unwrap();
+    // a type the caller may not read does not count, even with the right to delete it
+    let (c, blind) = env.person("case-ender-blind", &[]).await;
+    env.admin.assign("t:case-ender-blind", c).await.unwrap();
+    let v = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    assert_eq!(end_whole(&blind, v, "delete").await, Err(Some("rights.denied".into())));
+    assert!(!may(blind.get_object(v, None).await.unwrap()).delete);
+}
+
+/// c) A facet never counts for the whole: the right on it, attached later or from the start,
+/// detaches it, and deletes or freezes nothing else.
+#[tokio::test]
+async fn a_facet_right_never_ends_the_whole() {
+    let env = env().await;
+    let (a, marker) = env.person("mark-ender", &[]).await;
+    env.admin.assign("t:mark-ender", a).await.unwrap();
+    let later = case_with(&env, &[("t:CaseMark", json!({"mark": "m"}))]).await;
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "marked"}, "t:CaseMark": {"mark": "m"}}));
+    let born = env.admin.order(&o).await.unwrap().created["c"];
+    for x in [later, born] {
+        let m = marker.get_object(x, None).await.unwrap().may.unwrap();
+        assert!(!m.delete && !m.freeze, "{m:?}");
+        assert_eq!(end_whole(&marker, x, "delete").await, Err(Some("rights.denied".into())));
+        assert_eq!(end_whole(&marker, x, "freeze").await, Err(Some("rights.denied".into())));
+        let mut o = Order::new();
+        o.detach(x, "t:CaseMark");
+        marker.order(&o).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn client_save_returns_a_conflict_as_a_result_with_the_current_state() {
     let env = env().await;
@@ -4231,17 +4363,20 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     let (_, stranger) = env.person("wopi-nobody", &[]).await;
     assert_eq!(session(&stranger, doc, "edit").await.0, 404);
     // _may on an open object
-    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k), clone: Some(true) };
-    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
-    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false, true)));
-    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true, true)));
+    // `writeTypes` is looked at on its own below
+    let may =
+        |w, d, f, k| Some(i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k), clone: Some(true), write_types: None });
+    let may_of = |o: i3cm_client::ObjectView| o.may.map(|m| i3cm_client::May { write_types: None, ..m });
+    assert_eq!(may_of(reader.get_object(doc, None).await.unwrap()), may(false, false, false, false));
+    assert_eq!(may_of(writer.get_object(doc, None).await.unwrap()), may(true, false, false, true));
+    assert_eq!(may_of(env.admin.get_object(doc, None).await.unwrap()), may(true, true, true, true));
     // a second explicit type the writer may not write: no `write` (as PATCH needs it), but the
     // content (as the office and a content write need it), and an edit pass
     let mut o = Order::new();
     o.create("s", None, json!({"t:Scan": {"label": "stamped"}, "t:Stamp": {"ink": "red"}}));
     o.content("s", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("stamped.docx"));
     let stamped = env.admin.order(&o).await.unwrap().created["s"];
-    assert_eq!(writer.get_object(stamped, None).await.unwrap().may, Some(may(false, false, false, true)));
+    assert_eq!(may_of(writer.get_object(stamped, None).await.unwrap()), may(false, false, false, true));
     assert_eq!(session(&writer, stamped, "edit").await.1["mode"], "edit");
     // not on an earlier version
     let ver = env.admin.get_object(doc, None).await.unwrap().version;
@@ -4250,9 +4385,9 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     // whole, so the admin keeps `delete`; the writer gets a view pass too
     env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
     for c in [&reader, &writer] {
-        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
+        assert_eq!(may_of(c.get_object(doc, None).await.unwrap()), may(false, false, false, false));
     }
-    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(false, true, false, false)));
+    assert_eq!(may_of(env.admin.get_object(doc, None).await.unwrap()), may(false, true, false, false));
     assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
 }
 

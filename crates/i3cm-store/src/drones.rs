@@ -696,8 +696,10 @@ impl Store {
     /// `freeze` and `content` (its data stay); it may still be deleted as a whole, with its parts.
     /// `delete` is false where the object or one of its parts belongs to a frozen whole the delete
     /// does not take along, as the delete refuses it. Locks of others do not count (they are shown
-    /// on their own). One pass on one connection: the object's places, types and parts are read
-    /// once.
+    /// on their own). `writeTypes` names, per explicit type the view shows, whether the caller may
+    /// write that type part (a UI offers writing where `write` is false because of a type the
+    /// caller may not write). One pass on one connection: the object's places, types and parts
+    /// are read once ([`Self::whole_right`] reads places and types again for delete and freeze).
     pub async fn may_now(&self, ctx: &Ctx, id: Uuid) -> Result<May> {
         let c = self.client().await?;
         let c = &**c;
@@ -707,15 +709,15 @@ impl Store {
         if types.is_empty() || !self.hidden_seen(c, ctx, id, &path).await? {
             return Ok(May::default());
         }
-        // readable (as `readable_on` asks it, on the places and types read above)
-        let mut readable = false;
+        // readable (as `readable_on` asks it, on the places and types read above); the readable
+        // type parts tell which types the view shows
+        let mut readable: BTreeSet<String> = BTreeSet::new();
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
-                readable = true;
-                break;
+                readable.insert(t);
             }
         }
-        if !readable {
+        if readable.is_empty() {
             return Ok(May::default());
         }
         let clone = !types.keys().any(|t| self.model.not_clonable(t));
@@ -727,17 +729,24 @@ impl Store {
         };
         let mut all = vec![id];
         all.extend(parts.iter().copied());
-        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?
+        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts, None).await?
             && crate::order::frozen_whole_left(&self.model, c, ctx.tenant, &all).await?.is_none();
+        // per explicit type the view shows: may the caller write it (false on a frozen object)
+        let mut write_types = BTreeMap::new();
+        for t in explicit.iter().filter(|t| self.shows_as(t.as_str(), |p| readable.contains(p))) {
+            let w = !frozen && self.may_obj(c, ctx, Art::Write, t, &path, id).await?;
+            write_types.insert(t.to_string(), w);
+        }
         if frozen {
-            return Ok(May { delete, clone, ..May::default() });
+            return Ok(May { delete, clone, write_types, ..May::default() });
         }
         Ok(May {
-            write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[]).await?,
+            write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[], None).await?,
             delete,
-            freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts).await?,
+            freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts, None).await?,
             content,
             clone,
+            write_types,
         })
     }
 
@@ -752,9 +761,10 @@ impl Store {
 
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
-    /// it (each explicit type of the object and its parts, no block); `delete`: on all types
-    /// (`*`) or on each explicit type, as a delete needs; `freeze` likewise, and nothing on the
-    /// object or its parts may stop it; `derive` and `history`: on at least one type. With
+    /// it (each explicit type of the object and its parts, no block); `delete`: as a delete of
+    /// the whole needs it ([`Self::whole_right`]: `*` or an original type in an own room), and no
+    /// block on the object or its parts; `freeze` likewise, and nothing on the object or its
+    /// parts may stop it; `derive` and `history`: on at least one type. With
     /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
     pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
         self.may_on_with(c, ctx, id, art, only, CreateOn::Places).await
@@ -942,9 +952,9 @@ impl Store {
             }
             Art::Delete | Art::Freeze => {
                 let parts = self.parts_closure(c, ctx.tenant, id).await?;
-                self.may_whole(c, ctx, id, art, &path, &explicit, &parts).await
+                self.may_whole(c, ctx, id, art, &path, &explicit, &parts, except_own).await
             }
-            Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[]).await,
+            Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[], None).await,
             // remove: as a move checks it, on the object and its parts: remove on each explicit
             // type, and no block on any type (implied ones and supertypes included)
             _ => {
@@ -1000,8 +1010,9 @@ impl Store {
     }
 
     /// `write`, `delete` or `freeze` on the whole object `id` (lying at `path`), as
-    /// [`Self::may_on`] answers it: `explicit` the explicit types to ask the right on, `parts` the
-    /// object's parts (transitively; delete and freeze look at their blocks).
+    /// [`Self::may_on`] answers it: `explicit` the explicit types write asks the right on,
+    /// `parts` the object's parts (transitively; delete and freeze look at their blocks),
+    /// `except_own` as [`Self::whole_right`] takes it.
     #[allow(clippy::too_many_arguments)]
     async fn may_whole<C: GenericClient>(
         &self,
@@ -1012,6 +1023,7 @@ impl Store {
         path: &Places,
         explicit: &[&String],
         parts: &[Uuid],
+        except_own: Option<&str>,
     ) -> Result<bool> {
         match art {
             Art::Delete => {
@@ -1027,18 +1039,10 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Delete, t, path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                Ok(self.whole_right(c, ctx, Art::Delete, id, false, except_own).await?.is_none())
             }
             // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
-            // be frozen, freeze on all types or on each explicit type)
+            // be frozen, the right on the whole as `whole_right` decides it)
             Art::Freeze => {
                 for &x in std::iter::once(&id).chain(parts) {
                     let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
@@ -1050,15 +1054,7 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Freeze, t, path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                Ok(self.whole_right(c, ctx, Art::Freeze, id, false, except_own).await?.is_none())
             }
             // write: every explicit type of the object (ask "write@ns:Type" for one of them)
             _ => {
@@ -1070,6 +1066,89 @@ impl Store {
                 Ok(true)
             }
         }
+    }
+
+    /// The right to delete or freeze (`art`) the whole object `id`, the one place every path asks
+    /// it (an order's `delete` and `freeze`, `_may.delete`, `_may.freeze`, `may(id, "delete")`,
+    /// `may(id, "freeze")` and the blockers of a delete). `None`: allowed; else the type a
+    /// refusal names (`rights.denied`).
+    ///
+    /// Transition rule until profiles are free of types: the right counts in the object's own
+    /// rooms only (its own placements, not those through its whole or a filing rule), on `*` or
+    /// on one of the object's original types the caller may read. An original type is an
+    /// explicit type the object has carried without a break since its creation (its type row from
+    /// the object's first version on, never detached); a facet (`@requires`, `@requiresAll`,
+    /// `@imprintsOn`) and a failure type never count. The right on a type attached later only
+    /// detaches that type. Blocks, `@noFreeze`, frozen wholes and locks are checked by the
+    /// callers, as before. `fresh`: the object was created in the running order (its types count
+    /// as readable). `except_own`: the explicit types of that module do not count (see
+    /// [`Self::may_on_except`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn whole_right<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        fresh: bool,
+        except_own: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
+            return Ok(Some(ANY.to_string()));
+        };
+        let own: Vec<Vec<Uuid>> = st
+            .places
+            .iter()
+            .zip(&st.origins)
+            .filter(|(_, o)| o.is_empty() || o.iter().any(|x| crate::read::placement_origin(x) == "own"))
+            .map(|(p, _)| p.clone())
+            .collect();
+        if ctx.subject.may(art, ANY, &own) {
+            return Ok(None);
+        }
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let explicit: Vec<&String> = types
+            .iter()
+            .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
+            .map(|(t, _)| t)
+            .collect();
+        // carried since the first version and never detached (a detach writes a row with
+        // `deleted_at`; one row per change of the type, so this reads a handful of rows)
+        crate::read::trip();
+        let original: BTreeSet<String> = c
+            .query(
+                "SELECT t.type_name FROM object_type t JOIN object o ON o.tenant_id=t.tenant_id AND o.id=t.object_id \
+                 WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.valid_from=o.created_txn AND t.deleted_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=t.tenant_id AND d.object_id=t.object_id \
+                 AND d.type_name=t.type_name AND d.deleted_at IS NOT NULL)",
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let counting: Vec<&String> = explicit
+            .iter()
+            .copied()
+            .filter(|t| original.contains(*t))
+            .filter(|t| !self.model.is_facet(t) && !self.model.is_failure_type(t) && t.as_str() != i3cm_core::catalog::FAILURE)
+            .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .collect();
+        for t in &counting {
+            if !self.may_obj(c, ctx, art, t, &own, id).await? {
+                continue;
+            }
+            if fresh {
+                return Ok(None);
+            }
+            for a in self.model.ancestors(t) {
+                if self.may_obj_raw(c, ctx, Art::Read, &a.name, &st.places, id).await? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(counting.first().or(explicit.first()).map(|t| t.to_string()).unwrap_or_else(|| ANY.to_string())))
     }
 
     /// The parts of an object, transitively ("part of"), without the object itself.
@@ -2030,7 +2109,7 @@ mod secret_tests {
 }
 
 /// What a caller may do with an object now (see [`Store::may_now`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct May {
     pub write: bool,
     pub delete: bool,
@@ -2042,4 +2121,7 @@ pub struct May {
     /// the structural types of the base). Says nothing about a target room.
     #[serde(default)]
     pub clone: bool,
+    /// Per explicit type the caller can see on the object: may it write that type part now.
+    #[serde(rename = "writeTypes", default)]
+    pub write_types: BTreeMap<String, bool>,
 }
