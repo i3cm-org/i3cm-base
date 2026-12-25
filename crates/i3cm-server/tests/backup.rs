@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-static DB_URLS: OnceLock<(String, String, String)> = OnceLock::new();
+static DB_URLS: OnceLock<(String, String, String, String)> = OnceLock::new();
 static PG_STOP: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
 unsafe extern "C" {
@@ -30,9 +30,11 @@ extern "C" fn stop_pg() {
     }
 }
 
-/// The database written to, the one restored into, and one for the bridge (its own operator
-/// tenant with a deployment).
-fn urls() -> (String, String, String) {
+/// The database written to, the one restored into, one for the bridge (its own operator
+/// tenant with a deployment), and one for a scope over all tenants (it writes a line into the
+/// audit of every tenant of its database, which would change the history of other tests'
+/// tenants while they read it).
+fn urls() -> (String, String, String, String) {
     DB_URLS
         .get_or_init(|| {
             std::thread::spawn(|| {
@@ -42,11 +44,12 @@ fn urls() -> (String, String, String) {
                     let src = db.database("backup_src").await.unwrap();
                     let dst = db.database("backup_dst").await.unwrap();
                     let bridge = db.database("backup_bridge").await.unwrap();
+                    let scopes = db.database("backup_scopes").await.unwrap();
                     let st = db.pg.settings();
                     *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                     unsafe { atexit(stop_pg) };
                     Box::leak(Box::new(db));
-                    (src, dst, bridge)
+                    (src, dst, bridge, scopes)
                 })
             })
             .join()
@@ -1326,7 +1329,8 @@ async fn the_right_backup_is_reserved() {
 /// once the scope is gone; `allTenants` takes in a new tenant.
 #[tokio::test]
 async fn scopes_tokens_and_running_answers() {
-    let (store, base) = served(&urls().0).await;
+    // a database of its own: `allTenants` below reaches every tenant of the database
+    let (store, base) = served(&urls().3).await;
     let o = ops(&store).await;
     let t = tenant(&store, &base).await;
     // tokens: 90 days at most, also for a drone that gets the profile later
