@@ -2146,10 +2146,11 @@ text. Read at an earlier version (`?at=`), an object lists its derived texts as 
 Deleting or freezing a whole object (`delete`, `freeze`) is a right at the object's rooms. This
 is a transition rule until profiles name no types for it (a later release):
 
-* The caller needs `delete` (`freeze`) in one of the object's own rooms (its own placements, not
-  those through its whole or a placement rule) on `*`, or on one **original type**: an explicit
-  type the object has carried without a break since its creation (its type from the object's
-  first version on, never detached) and that the caller may read.
+* The caller needs `delete` (`freeze`) in one of the object's rooms (every live placement, its
+  own ones and those through its whole or a placement rule, as before) on `*`, or on one
+  **original type**: an explicit type the object has carried without a break since its creation
+  (its type from the object's first version on, never detached) and that the caller may read.
+  A refusal (`rights.denied`) names in `params.type` only a type the caller may read, else `*`.
 * A type attached later never counts: the right on it detaches that type, nothing more. So nobody
   gains the right to delete an object by attaching a type of their own to it first. Facets
   (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count either, also when

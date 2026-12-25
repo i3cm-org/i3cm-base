@@ -3516,7 +3516,7 @@ impl Exec<'_> {
                 let (_, path) = self.live(id).await?;
                 // groups, memberships and assignments end only with `grant` (an assignment with the
                 // limits of granting); other objects with the right on the whole as `whole_right`
-                // decides it (`*` or an original type in an own room; the other types go with
+                // decides it (`*` or an original type in a room of it; the other types go with
                 // it); a block at any of its rooms stops it
                 let now_types = types_of(self.tx, tenant, id, None).await?;
                 let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
@@ -3647,8 +3647,8 @@ impl Exec<'_> {
                 }
                 self.lock_parts_as(&[id], false, true).await?;
                 self.live(id).await?;
-                // freeze on the whole as `whole_right` decides it (`*` or an original type in an
-                // own room); the right on the whole covers its parts; a block on a part stops it
+                // freeze on the whole as `whole_right` decides it (`*` or an original type in a
+                // room of it); the right on the whole covers its parts; a block on a part stops it
                 if let Some(t) = self.store.whole_right(self.tx, self.ctx, Art::Freeze, id, self.new_objects.contains(&id), None).await? {
                     return Err(denied(Art::Freeze, &t));
                 }

@@ -762,7 +762,7 @@ impl Store {
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: as a delete of
-    /// the whole needs it ([`Self::whole_right`]: `*` or an original type in an own room), and no
+    /// the whole needs it ([`Self::whole_right`]: `*` or an original type in a room of it), and no
     /// block on the object or its parts; `freeze` likewise, and nothing on the object or its
     /// parts may stop it; `derive` and `history`: on at least one type. With
     /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
@@ -1071,11 +1071,11 @@ impl Store {
     /// The right to delete or freeze (`art`) the whole object `id`, the one place every path asks
     /// it (an order's `delete` and `freeze`, `_may.delete`, `_may.freeze`, `may(id, "delete")`,
     /// `may(id, "freeze")` and the blockers of a delete). `None`: allowed; else the type a
-    /// refusal names (`rights.denied`).
+    /// refusal names (`rights.denied`): a counting or explicit type the caller may read, else `*`.
     ///
-    /// Transition rule until profiles are free of types: the right counts in the object's own
-    /// rooms only (its own placements, not those through its whole or a filing rule), on `*` or
-    /// on one of the object's original types the caller may read. An original type is an
+    /// Transition rule until profiles are free of types: the right counts in every live room of
+    /// the object (its own placements and those through its whole or a placement rule, as
+    /// before), on `*` or on one of the object's original types the caller may read. An original type is an
     /// explicit type the object has carried without a break since its creation (its type row from
     /// the object's first version on, never detached); a facet (`@requires`, `@requiresAll`,
     /// `@imprintsOn`) and a failure type never count. The right on a type attached later only
@@ -1096,14 +1096,9 @@ impl Store {
         let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
             return Ok(Some(ANY.to_string()));
         };
-        let own: Vec<Vec<Uuid>> = st
-            .places
-            .iter()
-            .zip(&st.origins)
-            .filter(|(_, o)| o.is_empty() || o.iter().any(|x| crate::read::placement_origin(x) == "own"))
-            .map(|(p, _)| p.clone())
-            .collect();
-        if ctx.subject.may(art, ANY, &own) {
+        // every live placement counts: modules place objects by rule and parts through their
+        // whole only
+        if ctx.subject.may(art, ANY, &st.places) {
             return Ok(None);
         }
         let types = types_of(c, ctx.tenant, id, None).await?;
@@ -1136,7 +1131,7 @@ impl Store {
             .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
             .collect();
         for t in &counting {
-            if !self.may_obj(c, ctx, art, t, &own, id).await? {
+            if !self.may_obj(c, ctx, art, t, &st.places, id).await? {
                 continue;
             }
             if fresh {
@@ -1148,7 +1143,19 @@ impl Store {
                 }
             }
         }
-        Ok(Some(counting.first().or(explicit.first()).map(|t| t.to_string()).unwrap_or_else(|| ANY.to_string())))
+        // the refusal names only a type the caller may read (one of another module it cannot
+        // read stays unnamed: `*`)
+        for t in counting.iter().chain(explicit.iter()) {
+            if fresh {
+                return Ok(Some(t.to_string()));
+            }
+            for a in self.model.ancestors(t) {
+                if self.may_obj_raw(c, ctx, Art::Read, &a.name, &st.places, id).await? {
+                    return Ok(Some(t.to_string()));
+                }
+            }
+        }
+        Ok(Some(ANY.to_string()))
     }
 
     /// The parts of an object, transitively ("part of"), without the object itself.

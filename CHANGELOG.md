@@ -79,9 +79,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   [Deleting](docs/developer/api.md#references-rights-and-deletion).
 
 - **Deleting or freezing a whole through its original type (transition rule).** Deleting or
-  freezing a whole object needs `delete` (`freeze`) in one of its own rooms (its own placements,
-  not those through its whole or a placement rule) on `*` or on one type the object has carried
-  without a break since its creation and that the caller may read. Types attached later, facets
+  freezing a whole object needs `delete` (`freeze`) in one of its rooms (as before: its own
+  placements and those through its whole or a placement rule) on `*` or on one type the object
+  has carried without a break since its creation and that the caller may read. Types attached later, facets
   (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a right on them
   only detaches them. The rights on the other types are no longer needed. Blocks, `@noFreeze`,
   locks and the `delete` hooks of all types of the object stop it as before. The same rule
@@ -146,9 +146,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   type the object carried; it can still detach that type. A type that was detached and attached
   again counts as attached later. Modules that must keep a part they attach (open work,
   bookkeeping) refuse in their `delete` hook; modules whose profiles give `delete` on a type
-  objects are created with check where they give it. The right counts in the object's own rooms
-  only: a part that lies only in its whole's rooms is deleted on its own through the rights its
-  whole passes on, or with its whole.
+  objects are created with check where they give it. A refusal names in `params.type` only a
+  type the caller may read, else `*`.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 

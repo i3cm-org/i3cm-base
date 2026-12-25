@@ -263,6 +263,8 @@ fn test_cat() -> Catalog {
                     {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
                 {"name": "t:case-ender-blind", "rights": [{"sign": "+", "art": ["delete"], "types": ["t:Case"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // deletes pages where it is assigned (a page may lie there only through its scan)
+                {"name": "t:page-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Page"]}]},
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:parker", "profiles": ["t:park-keeper"]})).unwrap());
@@ -3509,7 +3511,7 @@ async fn end_whole(cl: &Client, id: Uuid, op: &str) -> std::result::Result<(), O
     cl.order(&o).await.map(|_| ()).map_err(|e| e.error_id().map(str::to_string))
 }
 
-/// Deleting or freezing a whole (transition rule): the right in one of its own rooms on `*` or on
+/// Deleting or freezing a whole (transition rule): the right in one of its rooms on `*` or on
 /// a type the object has carried since its creation suffices; types attached later need no
 /// right and give none for the whole (only for detaching themselves). `_may` and the blockers
 /// of a delete follow the same rule.
@@ -3576,6 +3578,35 @@ async fn delete_and_freeze_a_whole_by_its_original_type() {
     let v = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
     assert_eq!(end_whole(&blind, v, "delete").await, Err(Some("rights.denied".into())));
     assert!(!may(blind.get_object(v, None).await.unwrap()).delete);
+    // the refusal names no type the caller cannot read: not the case, the tag it reads
+    let e = blind.post_value("/orders", &json!({"ops": [{"op": "delete", "id": v.to_string()}]})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+}
+
+/// The rooms that count for deleting a whole are all of its live placements, as before the
+/// transition rule: a page that lies in a room only through its scan is deleted by who may delete
+/// pages there.
+#[tokio::test]
+async fn delete_a_whole_in_a_room_it_lies_in_through_its_whole() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "ra"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "rb"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"}
+    ]);
+    let v = env.admin.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let uuid = |k: &str| -> Uuid { v["created"][k].as_str().unwrap().parse().unwrap() };
+    let (ra, page) = (uuid("a"), uuid("p"));
+    let view = env.admin.get_q_value(&format!("/objects/{page}"), &[]).await.unwrap();
+    assert!(view["placements"].as_array().unwrap().contains(&json!({"room": ra.to_string(), "origin": "whole"})), "{view}");
+    let (u, uc) = env.person("page-ender", &[]).await;
+    env.admin.assign_in("t:page-ender", u, ra).await.unwrap();
+    assert!(uc.get_object(page, None).await.unwrap().may.unwrap().delete);
+    end_whole(&uc, page, "delete").await.unwrap();
 }
 
 /// c) A facet never counts for the whole: the right on it, attached later or from the start,
