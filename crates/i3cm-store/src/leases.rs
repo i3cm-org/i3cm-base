@@ -272,6 +272,7 @@ impl Store {
                             i3cm_core::paths::Origin::Catalog,
                             after,
                             100,
+                            None,
                             "en",
                         )
                         .await?;

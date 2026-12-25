@@ -156,6 +156,15 @@ struct Page {
     offset: Option<i64>,
 }
 
+/// The search slot of a listing: `q` (words of the full-text search, blank is absent) and
+/// `prefix` (the last word also matches as the start of a word).
+#[derive(Deserialize, Default)]
+struct SearchSlot {
+    q: Option<String>,
+    #[serde(default)]
+    prefix: bool,
+}
+
 #[derive(Deserialize)]
 struct Transitive {
     #[serde(default)]
@@ -1495,10 +1504,22 @@ async fn ends(
     Path((id, end)): Path<(Uuid, String)>,
     Query(p): Query<Page>,
     Query(at): Query<At>,
+    Query(slot): Query<SearchSlot>,
 ) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) =
-        s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s
+        .ends_page_q(
+            &r.ctx,
+            id,
+            &end,
+            at.at,
+            p.limit.unwrap_or(100).clamp(1, 1000),
+            p.offset.unwrap_or(0).max(0),
+            slot.q.as_deref(),
+            slot.prefix,
+            &r.lang,
+        )
+        .await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end): unreadable targets are left out after paging, so a short page is not the end
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -2361,9 +2382,25 @@ async fn room_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
     Ok(Json(serde_json::to_value(s.room_children(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
 }
 
-async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Response> {
+async fn room_objects(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(p): Query<Page>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) = s.room_objects_page(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s
+        .room_objects_page_q(
+            &r.ctx,
+            id,
+            p.limit.unwrap_or(100).clamp(1, 1000),
+            p.offset.unwrap_or(0).max(0),
+            slot.q.as_deref(),
+            slot.prefix,
+            &r.lang,
+        )
+        .await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end), as for the ends of an object
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -2518,21 +2555,31 @@ async fn aspects(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(Value::Array(s.aspect_list(&r.ctx, &r.lang))))
 }
 
-async fn aspect_children(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
+async fn aspect_children(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<NodeQ>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    Ok(Json(
-        serde_json::to_value(
-            s.aspect_children_paged(
-                &r.ctx,
-                &a,
-                &q.node,
-                &r.lang,
-                i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
-            )
-            .await?,
+    let (nodes, next) = s
+        .aspect_children_q(
+            &r.ctx,
+            &a,
+            &q.node,
+            &r.lang,
+            i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
+            slot.q.as_deref(),
+            slot.prefix,
         )
-        .unwrap_or_default(),
-    ))
+        .await?;
+    // the node to go on after, absent at the end of the listing
+    let mut resp = Json(serde_json::to_value(nodes).unwrap_or_default()).into_response();
+    if let Some(n) = next.and_then(|n| axum::http::HeaderValue::from_bytes(n.as_bytes()).ok()) {
+        resp.headers_mut().insert("i3cm-next", n);
+    }
+    Ok(resp)
 }
 
 async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
@@ -2663,7 +2710,13 @@ struct TabQ {
 
 /// One tab of an object node: JSON paged (`offset`, `limit`, default 100), or every row as
 /// `format=csv` / `format=xlsx` for download. Sorting by column index, done by the server.
-async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<TabQ>) -> R<Response> {
+async fn aspect_tab(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<TabQ>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
     let format = q.format.as_deref().unwrap_or("json");
     let page = match format {
@@ -2671,7 +2724,7 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
         "csv" | "xlsx" => i3cm_store::aspect::Page { offset: 0, limit: None, after: None },
         _ => return Err(BaseError::invalid("tab.bad_format", "format is json, csv or xlsx").with("format", format).into()),
     };
-    let t = s.aspect_tab(&r.ctx, &a, &q.node, &q.tab, q.sort.map(|c| (c, q.desc)), page, &r.lang).await?;
+    let t = s.aspect_tab_q(&r.ctx, &a, &q.node, &q.tab, q.sort.map(|c| (c, q.desc)), page, slot.q.as_deref(), slot.prefix, &r.lang).await?;
     if format == "json" {
         return Ok(Json(serde_json::to_value(t).unwrap_or_default()).into_response());
     }

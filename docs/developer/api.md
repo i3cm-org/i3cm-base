@@ -39,6 +39,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
+| the search slot `q` of a list (`MAX_TERMS`, `MAX_QUERY_BYTES`) | as a search query: 32 words, 1 KiB | the same query as a search | `search.too_many_terms` / `search.query_too_long` |
+| nodes read per request of the children with a search slot (`aspect::MAX_CHILDREN_SCAN`) | 5,000 | bounds a request that finds few nodes in a long listing | a short page with `I3cm-Next` |
 | objects per request for default views (`MAX_DEFAULT_VIEWS`) | 200 | one answer stays small; the queries do not grow with the objects | `objects.too_many` |
 | time of the view providers of one request together (`PROVIDER_BUDGET`) | 2 s | a slow module must not hold up a list | — (the declared view, `provider.state` `timeout`) |
 | view providers running at once per process (`provider_slots`) | a quarter of the database pool, at least 1 | a call holds a connection beside the request's; lists must not drain the pool | — (`timeout`, `provider.error` `defaultView.provider_busy`) |
@@ -865,7 +867,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted, and restored once deleted objects can be restored; a delete counts as `state` only, not as `attributes`, though the rows of the object's types carry the mark), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)) |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)). `q` and `prefix`: the [search slot](#search-slot-of-lists) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `DELETE …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket`, `POST /v1/tickets/release` | uploads and tickets (see [Uploads](#uploads)) |
@@ -879,7 +881,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
 | `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
-| `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree |
+| `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree; `/objects` pages with `limit` and `offset` (the next offset in `I3cm-Next`) and takes the [search slot](#search-slot-of-lists) `q` and `prefix` |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
@@ -887,7 +889,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/objects/{id}/fail` | report a failed attempt of processing work (see [Failures of processing work](#failures-of-processing-work)) |
 | `GET /v1/failures` | the open failures the caller may see |
 | `POST /v1/failures/{id}/{type}/retry`, `POST /v1/failures/{id}/{type}/discard` | resolve a failure |
-| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language |
+| `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language. `q` and `prefix`: the [search slot](#search-slot-of-lists), with every form of the list; this is also the list a reference picker takes its candidates from |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
 | `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
@@ -900,7 +902,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
-| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
+| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
@@ -911,7 +913,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `PUT /v1/aspects/{aspect}/file?node=&name=` | write a file of a node: the content or text behind it (one order) |
 | `PUT /v1/aspects/{aspect}/index?node=` | write the index of an object: changed values in the front matter become an update (one order) |
 | `POST /v1/aspects/{aspect}/drop?node=&name=` | a new file in a folder whose sub node declares `dropType`: creates an object with the bytes as content, linked over the folder's reference end |
-| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (`desc=true` descending; numbers, integer and decimal attributes and amounts by value, other values (also number-like text) as lower-case text, empty cells last in both directions; in a group tab a plain attribute of the entry type sorts in the database); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here. A group without an object the caller can read is `404 aspect.no_group`, the same as a group that does not exist, on every route that takes the node (details, tabs, `path`, `entry`, `index`, `children`). Pages of a tab may hold fewer rows than `limit` while `total` is higher (an object that can no longer be shown is left out), so page by `offset` until `offset ≥ total`. A group export reads every row one by one and keeps them in memory; it may take a while for large groups |
+| `GET /v1/aspects/{aspect}/tab?node=&tab=&offset=&limit=&sort=&desc=&format=` | one tab of an object node or a group node: `{key, label, columns, total, rows: [{node, displayName, type, cells}]}`, paged (default 100, at most 1000), sorted by the server by column index `sort` (`desc=true` descending; numbers, integer and decimal attributes and amounts by value, other values (also number-like text) as lower-case text, empty cells last in both directions; in a group tab a plain attribute of the entry type sorts in the database); `format=csv` or `format=xlsx` returns **all** rows as a download (CSV: UTF-8 with BOM, RFC 4180; a tab without columns exports the display names; a group tab exports at most 20,000 rows, `aspect.tab_too_large` beyond). The node details of a group list its tabs with empty `rows`; read them here. A group without an object the caller can read is `404 aspect.no_group`, the same as a group that does not exist, on every route that takes the node (details, tabs, `path`, `entry`, `index`, `children`). Pages of a tab may hold fewer rows than `limit` while `total` is higher (an object that can no longer be shown is left out), so page by `offset` until `offset ≥ total`. A group export reads every row one by one and keeps them in memory; it may take a while for large groups. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the rows whose object it finds count, for `total`, sorting, paging and the export alike; a group whose rows it leaves out answers an empty page (a group without any readable object stays `aspect.no_group`) |
 | `GET /v1/aspects/{aspect}/index?node=&name=` | the index of a node (Markdown, see below) |
 | `GET /v1/aspects/{aspect}/entry?node=&name=` | the node itself with the metadata of a listing |
 | `POST /v1/aspects/{aspect}/files` | several files at once: `{"items": [{"node", "name"}, {"node", "index": true, "name"}]}`, answers `[{"data": "<base64>"}, …]` |
@@ -1018,6 +1020,12 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   numbers, dates and date-times with each other) and literals must be valid values of the attribute,
   otherwise the filter is refused (`path.bad_filter`); a date compared with a point in time counts
   as midnight UTC, a date-time literal needs RFC 3339 (`2026-11-28T10:00:00+01:00`);
+* `name.startsWith('ab')`: a text attribute (`string`, `enum`, formatted text; not a list) starts
+  with the text, ignoring case (`lower()` of PostgreSQL on both sides; unlike FHIRPath's
+  `startsWith`, which compares case); `%`, `_` and `\` are plain characters; the argument is one
+  text literal (`path.bad_filter` otherwise); an absent value does not start with anything. An
+  attribute marked `@indexed` or `@unique` has an index for it (`lower(<attribute>)`), so
+  `name.startsWith('ab')` on a large type reads only the matching rows;
 * `exists()`, `empty()` on attributes and reference ends; `and`, `or`, `not()` (also `not(x)`); the
   logic is two-valued: a comparison with an absent value is false, so its `not()` is true;
 * list attributes: `list = v` is true when the list contains `v`, `list != v` when it does not
@@ -1117,7 +1125,7 @@ in the transaction of their order: what is committed is found, what an open orde
 | `q` | the words, in web search syntax: `rechnung mai`, `"exact phrase"`, `-excluded`, `a or b`; at most 32 words, counted as the index splits them (punctuation separates words: `a/b/c` is three, a phrase counts each word; `search.too_many_terms`), at most 1 KiB (`search.query_too_long`); empty is `search.missing_query` |
 | `types` | comma separated; a supertype stands for its subtypes; default: all types of the active modules |
 | `room` | only objects placed in this room or a room below it |
-| `where` | a filter in the [filter language](#filters) over the attributes of the one type in `types` (`types=wiki:Page&where=status = 'open'`); without exactly one type `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). It holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
+| `where` | a filter in the [filter language](#filters) over the attributes of the types in `types` (`types=wiki:Page&where=status = 'open'`, `types=wiki:Page,dms:Document&where=@wiki:open`); without `types` `search.where_needs_type`; at most 4 KiB (`search.where_too_long`). The filter is checked against each type named, as in a list of that type: a named filter fits its type and its subtypes, an attribute the types that have it. A type it does not fit (the check refuses it: an attribute, text or end it lacks, a named filter of another type, a literal that does not fit) is left out of the search, with the warning `search.where_skipped` naming it; when it fits none of them, the error of the first type is the answer. A hit counts when it was found in the type part of a type named that the filter fits (or of a subtype of it) and the object passes the filter there. The filter holds only for objects whose part of that type the caller may read (as in a list of the type): a hit through a subtype part the caller may read, while the part of the type named is not readable, does not pass the filter |
 | `cfg` | search with one configuration of the tenant instead of all (`search.unknown_config` for another) |
 | `prefix` | `true`: the last word also matches as the start of a word (search while typing) |
 | `all` | `true`: the index rows of types without a [default view](#default-views) count too. Without it a row counts only where the object carries a type with a default view that is the row's type part or a subtype of it: a word only in a type without one is not found, even if the object has another type with a default view. With `types`, only the named types (and subtypes) that have a default view are searched; naming only types without one gives no hits, with the warning `search.no_default_view`, unless `all=true`. `total` counts the same way. Module code searches with `all=true` unless it says otherwise |
@@ -1148,7 +1156,8 @@ The answer:
 * `rebuilding: true` (else absent) while another rebuild of the tenant's index is open: after a
   module was activated, upgraded or synced, or the configurations changed. Objects it has not
   reached yet may be found as they were indexed before, or not at all.
-* `warnings`: `config.fallback` when a configuration of the tenant cannot be used and another
+* `warnings`: `search.where_skipped` (with `where`) naming the types of `types` the filter does
+  not fit, which were left out; `config.fallback` when a configuration of the tenant cannot be used and another
   stands in (`german_compound` without its dictionary: `german`); `config.unknown` when PostgreSQL
   does not know a configuration of the list: it is left out (`simple` stands in when none is
   left); `search.no_default_view` (with `types`) when `types` names only types without a default
@@ -1170,6 +1179,50 @@ default); the index of the tenant is rebuilt in the background, `complete` stays
 `rebuilding` is `true` meanwhile.
 
 Without the PostgreSQL extension `btree_gin` the route answers `503 search.unavailable`.
+
+### Search slot of lists
+
+The lists take the words of a search as a filter: `q` (and `prefix`) on
+
+* `GET /v1/types/{type}/objects` (with `attr`, `where` and every paging of the list; this is the
+  list a reference picker reads its candidates from, there is no other route for them),
+* `GET /v1/rooms/{id}/objects`,
+* `GET /v1/objects/{id}/ends/{end}`,
+* `GET /v1/aspects/{aspect}/tab` (a tab of an object and of a group, the exports too),
+* `GET /v1/aspects/{aspect}/children` (object nodes only; groups and files are not found; see
+  below for its paging).
+
+The answer is the list as without `q`, cut down to the objects the full-text search finds with
+these words: the same order, the same pages and paging parameters; `total` and offsets count
+what is left, the children's `I3cm-Next` stays a cursor. `q` is in web search syntax with the limits of `GET /v1/search` (32
+words, 1 KiB: `search.too_many_terms`, `search.query_too_long`); `prefix=true` lets the last word
+match as the start of a word (search while typing); `prefix` takes `true` or `false` only
+(anything else is a `400` of the query string). An absent or blank `q` is the list as before;
+`prefix` alone does nothing.
+
+An object is found when one of its index rows matches, in a type part the caller may read (as
+in the search: a word only in a part the caller cannot read does not find it), with every
+configuration of the tenant. Rows of every type of an active module count, with or without a
+default view, as in a search with `all=true`; the lists take no `all` parameter.
+What the index holds decides what is found: the display name, the attributes marked
+`@searchable` and the texts. A column of a list or tab is found by its words when it is such an
+attribute of the row's object (or part of its display name); other columns are not searched, and
+neither are the names of referenced objects. The index holds the current state: an end read at a
+version (`at`, the datum end of a frozen object) is filtered by what its objects hold now.
+Without `btree_gin` a list with `q` answers `503 search.unavailable`.
+
+A list with `q` keeps the body it has without it, so it carries none of what a search adds to
+its answer: no `complete` or `progress` while the first build of the index runs, no `rebuilding`,
+no `truncated` for an object whose text was too long for its index row, no `warnings` about
+configurations. Objects the index has not reached yet are missing from the list without notice;
+`GET /v1/search` tells.
+
+The children of a node (`GET /v1/aspects/{aspect}/children`) are read with `q` page by page of
+the listing until the page is full, the listing ends or 5,000 nodes were read
+(`MAX_CHILDREN_SCAN`). With `q` a request reads at most 5,000 nodes, so a page may be short or
+empty and still carry `I3cm-Next`; page as without `q`. Nodes listed with `q` carry no
+`pathName`.
+
 
 ## QR codes
 

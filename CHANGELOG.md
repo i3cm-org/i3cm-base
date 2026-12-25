@@ -155,6 +155,32 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   at a room the caller cannot read (`rights.denied`, `object.not_in_room`, ...) is now
   `room.unknown` (park rooms keep `park.write_reserved`). Give the profile `read` (or `write`, which covers it) on the object. Module code
   that matches these error ids from `order()` must adapt. Kernel orders are not affected.
+- **Search slot on lists.** `q` (and `prefix`) on `GET /v1/types/{type}/objects` (every form,
+  with `attr` and `where`), `GET /v1/rooms/{id}/objects`, `GET /v1/objects/{id}/ends/{end}`,
+  `GET /v1/aspects/{aspect}/tab` and `GET /v1/aspects/{aspect}/children`: the list cut down to
+  the objects the full-text search finds through a type part the caller may read, in the order
+  and paging of the list; a blank `q` is absent, the limits of `GET /v1/search` hold. See
+  [api.md](docs/developer/api.md#search-slot-of-lists).
+- **`startsWith()` in the filter language.** `name.startsWith('ab')` on a text attribute, ignoring
+  case; `%`, `_` and `\` are plain characters. Attributes marked `@indexed` or `@unique` get an
+  index on `lower(<attribute>)` for it.
+- **`where` over several types in `GET /v1/search`.** The filter is checked against each type of
+  `types`; a type it does not fit is left out with the warning `search.where_skipped`, and when it
+  fits none the error of the first type is the answer. `search.where_needs_type` now means only
+  that `types` is missing (before, it also refused more than one type).
+- **Rust client:** `ends_matching`, `room_objects_matching`, `aspect_children_query` (with
+  `I3cm-Next`), and `q`, `prefix` and `where_` in `ListQuery`.
+- **Fixed: aspect children page by key everywhere.** In the built-in views `after` had no effect
+  for the objects of a type (`_type`, `g:<type>`) and the objects at a reference end
+  (`f:<id>:<end>`): every page started at the beginning, and a search with `q` read only the
+  first 200 nodes and answered as complete. Every listing of `GET /v1/aspects/{aspect}/children`
+  now answers `I3cm-Next`, an opaque cursor, also without `q`: page with
+  `after=<I3cm-Next>` until it is absent, since objects the caller cannot read are left out after
+  paging and a short or empty page is not the end. At a reference end the cursor is the place of
+  a link, so a link ended between two pages does not cut the list short. An object with more than
+  200 files no longer ends a search before its sub nodes. A cursor the listing does not hold is
+  `400 after.unknown`; `offset` is ignored when `after` is given, with `q` as without. `#` in a
+  group key is escaped in its node (`%23`).
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

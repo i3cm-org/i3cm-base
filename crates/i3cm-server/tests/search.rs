@@ -49,7 +49,9 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `s`: wiki pages (display name from the title, a searchable
 /// status, a code that is not searchable; a text, a derived text and a text left out of the
 /// search), sub-pages extending pages (a searchable attribute of their own), notes as parts of a
-/// page, and memos attached to pages.
+/// page, memos attached to pages and plain links between pages; a view of the pages with a tab
+/// of their notes, one grouped by status, and one with 250 files before the notes of a page;
+/// named filters.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -66,12 +68,10 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": texts}))
         .unwrap()
     };
-    c.types.push(ty(
-        "s:Page",
-        json!([at("title", None), at("status", Some("B")), at("code", None)]),
-        &[],
-        &["s:body", "s:render", "s:secret"],
-    ));
+    // `code` is indexed: the prefix comparison of the filter language has an index for it
+    let mut code = at("code", None);
+    code["indexed"] = json!(true);
+    c.types.push(ty("s:Page", json!([at("title", None), at("status", Some("B")), code]), &[], &["s:body", "s:render", "s:secret"]));
     let mut sub: i3cm_core::catalog::TypeDef = ty("s:SubPage", json!([at("sub", Some("B"))]), &[], &[]);
     sub.extends = Some("s:Page".into());
     c.types.push(sub);
@@ -94,14 +94,30 @@ fn model() -> Model {
             "target": {"type": "s:Page", "end": "notes", "min": 0, "max": null}, "partOf": true, "ordered": false}))
         .unwrap(),
     );
+    // more files than a block of the search reads, all of one object
+    let many_files: Vec<Value> = (0..250).map(|i| json!({"name": format!("f{i:03}.md"), "path": "_texts.`s:body`"})).collect();
+    // a plain link between pages (not a part: the rights of each page decide)
+    c.references.push(
+        serde_json::from_value(json!({"name": "s:Page.related", "holder": {"type": "s:Page", "end": "related", "min": 0, "max": null},
+            "target": {"type": "s:Page", "end": "relatedBy", "min": 0, "max": null}, "partOf": false, "ordered": false}))
+        .unwrap(),
+    );
     let plus = |art: &[&str], types: &[&str], room: &str| json!({"sign": "+", "art": art, "types": types, "room": room});
     let block = |art: &[&str], types: &[&str]| json!({"sign": "block", "art": art, "types": types, "room": "root"});
     c.modules.push(
         serde_json::from_value(json!({"name": "s", "requires": ["base"], "rooms": ["sa", "sb"], "mandatory": true,
             "i18n": {"en": "s-Page-name = { $title }\ns-Note-name = { $title }\n"},
-            "filters": [{"name": "s:latest", "type": "s:Page", "where": "status = 'open'", "first": {"n": 1, "per": ["code"], "order": ["title desc"]}}],
+            "filters": [{"name": "s:drafts", "type": "s:Page", "where": "status = 'draft'"},
+                {"name": "s:latest", "type": "s:Page", "where": "status = 'open'", "first": {"n": 1, "per": ["code"], "order": ["title desc"]}}],
             "aspects": [{"name": "s:pages", "entry": {"type": "s:Page", "groupBy": []},
-                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}], "tabs": [], "functions": [], "filesFirst": true}}}],
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [{"name": "body.md", "path": "_texts.`s:body`"}],
+                    "tabs": [{"label": "notes", "path": "notes", "columns": [{"label": "title", "path": "title"}]}], "functions": [], "filesFirst": true}}},
+                {"name": "s:bystatus", "entry": {"type": "s:Page", "groupBy": ["status"],
+                    "groupTabs": [[{"label": "pages", "columns": [{"label": "status", "path": "status"}, {"label": "code", "path": "code"}]}]]},
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [], "files": [], "tabs": [], "functions": [], "filesFirst": true}}},
+                {"name": "s:many", "entry": {"type": "s:Page", "groupBy": []},
+                "nodes": {"s:Page": {"attributes": [], "subNodes": [{"label": "notes", "path": "notes"}], "files": many_files,
+                    "tabs": [], "functions": [], "filesFirst": true}}}],
             "profiles": [
                 {"name": "s:reader", "rights": [plus(&["read"], &["s:Page", "s:SubPage", "s:Note", "s:Memo"], "root")]},
                 {"name": "s:subpage-reader", "rights": [plus(&["read"], &["s:SubPage"], "root")]},
@@ -670,4 +686,488 @@ async fn an_open_rebuild_of_some_types_is_visible() {
     let page = e.admin.search(&q("bittern")).await.unwrap();
     assert!(page.body.get("rebuilding").is_none(), "{}", page.body);
     assert_eq!(page.body["hits"].as_array().unwrap().len(), 1);
+}
+
+/// The ids of a list of summaries.
+fn sids(v: &[i3cm_client::Summary]) -> Vec<Uuid> {
+    v.iter().map(|s| s.id).collect()
+}
+
+fn sorted(mut v: Vec<Uuid>) -> Vec<Uuid> {
+    v.sort();
+    v
+}
+
+/// The search slot of the lists: `q` (with `prefix`) narrows the list of a type, the objects of
+/// a room and the objects at an end to what the full-text search finds, in the order and paging
+/// of the list, with the rights of the caller; without words a list is as before; the limits of
+/// the search hold.
+#[tokio::test]
+async fn lists_take_a_search_slot() {
+    let e = env().await;
+    let sa = e.rooms["sa"];
+    let apple = e.page(Some(sa), json!({"title": "apple tree", "status": "draft"}), Some("The zucchini grows.")).await;
+    let pear = e.page(Some(sa), json!({"title": "pear tree", "status": "final"}), Some("The zucchini grows too.")).await;
+    let plum = e.page(None, json!({"title": "plum", "status": "draft"}), None).await;
+    let list = |q: Option<&str>, prefix: bool| i3cm_client::ListQuery { q: q.map(str::to_string), prefix, ..Default::default() };
+    // the list of a type
+    let all = sids(&e.admin.list("s:Page", &list(None, false)).await.unwrap());
+    assert_eq!(sorted(all.clone()), sorted(vec![apple, pear, plum]));
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("apple"), false)).await.unwrap()), vec![apple], "the display name");
+    assert_eq!(
+        sids(&e.admin.list("s:Page", &list(Some("draft"), false)).await.unwrap()),
+        sorted(vec![apple, plum]),
+        "a searchable attribute"
+    );
+    let both = sids(&e.admin.list("s:Page", &list(Some("zucchini"), false)).await.unwrap());
+    assert_eq!(both, sorted(vec![apple, pear]), "a text, in the order of the list");
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("zucc"), false)).await.unwrap()), Vec::<Uuid>::new());
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("zucc"), true)).await.unwrap()), both, "prefix: the start of a word");
+    assert_eq!(sids(&e.admin.list("s:Page", &list(Some("  "), false)).await.unwrap()), all, "blank is absent");
+    // paging as without `q`: by key and by offset
+    let first = sids(&e.admin.list("s:Page", &i3cm_client::ListQuery { limit: Some(1), ..list(Some("zucchini"), false) }).await.unwrap());
+    assert_eq!(first, vec![both[0]]);
+    let next = i3cm_client::ListQuery { limit: Some(1), after: Some(both[0]), ..list(Some("zucchini"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &next).await.unwrap()), vec![both[1]]);
+    let off = i3cm_client::ListQuery { limit: Some(1), offset: Some(1), ..list(Some("zucchini"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &off).await.unwrap()), vec![both[1]]);
+    // with `where`, and with an attribute
+    let w = i3cm_client::ListQuery { where_: Some("status = 'draft'".into()), ..list(Some("tree"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &w).await.unwrap()), vec![apple]);
+    let by_attr = i3cm_client::ListQuery { attr: Some("status".into()), eq: Some("final".into()), ..list(Some("tree"), false) };
+    assert_eq!(sids(&e.admin.list("s:Page", &by_attr).await.unwrap()), vec![pear]);
+    // the objects of a room
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "pear", false, 100, 0).await.unwrap()), vec![pear]);
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "plum", false, 100, 0).await.unwrap()), Vec::<Uuid>::new(), "another room");
+    let in_room = sids(&e.admin.room_objects_matching(sa, "tre", true, 100, 0).await.unwrap());
+    assert_eq!(sorted(in_room.clone()), sorted(vec![apple, pear]));
+    assert_eq!(sids(&e.admin.room_objects_matching(sa, "tre", true, 1, 1).await.unwrap()), vec![in_room[1]], "paged by offset");
+    // the objects at an end
+    let mut o = Order::new();
+    o.create("a", None, json!({"s:Note": {"title": "kiwi note"}}))
+        .link("s:Note.page", "a", apple)
+        .create("b", None, json!({"s:Note": {"title": "mango note"}}))
+        .link("s:Note.page", "b", apple);
+    let created = e.admin.order(&o).await.unwrap().created;
+    let (kiwi, mango) = (created["a"], created["b"]);
+    assert_eq!(sorted(sids(&e.admin.ends(apple, "notes", 100, 0).await.unwrap())), sorted(vec![kiwi, mango]));
+    assert_eq!(sids(&e.admin.ends_matching(apple, "notes", "mango", false, 100, 0).await.unwrap()), vec![mango]);
+    assert_eq!(sids(&e.admin.ends_matching(apple, "notes", "no", true, 100, 0).await.unwrap()).len(), 2, "note, as a word start");
+    assert_eq!(sids(&e.admin.ends_matching(kiwi, "page", "apple", false, 100, 0).await.unwrap()), vec![apple]);
+    // the limits of the search
+    let err = e.admin.list("s:Page", &list(Some(&"a".repeat(2000)), false)).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.query_too_long"));
+    let err = e.admin.room_objects_matching(sa, &vec!["w"; 40].join(" "), false, 100, 0).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.too_many_terms"));
+    let err = e.admin.ends_matching(apple, "notes", &vec!["w"; 40].join("/"), false, 100, 0).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.too_many_terms"));
+}
+
+/// The search slot of a list finds an object only through a type part the caller may read: a
+/// word in a part it cannot read does not let the object through, nor does a room it cannot see.
+#[tokio::test]
+async fn the_search_slot_follows_the_rights() {
+    let e = env().await;
+    let (sa, sb) = (e.rooms["sa"], e.rooms["sb"]);
+    let p = e.page(Some(sa), json!({"title": "harbour"}), None).await;
+    let other = e.page(Some(sb), json!({"title": "harbour two"}), None).await;
+    let mut o = Order::new();
+    o.attach(p, "s:Memo", json!({"memo": "osprey"}));
+    e.admin.order(&o).await.unwrap();
+    let list = |q: &str| i3cm_client::ListQuery { q: Some(q.into()), ..Default::default() };
+    let reader = e.user("s:page-reader", None).await;
+    assert_eq!(sids(&reader.list("s:Page", &list("harbour")).await.unwrap()), sorted(vec![p, other]));
+    assert_eq!(sids(&reader.list("s:Page", &list("osprey")).await.unwrap()), Vec::<Uuid>::new(), "a memo it cannot read");
+    assert_eq!(sids(&reader.room_objects_matching(sa, "osprey", false, 100, 0).await.unwrap()), Vec::<Uuid>::new());
+    let full = e.user("s:reader", None).await;
+    assert_eq!(sids(&full.list("s:Page", &list("osprey")).await.unwrap()), vec![p]);
+    assert_eq!(sids(&full.room_objects_matching(sa, "osprey", false, 100, 0).await.unwrap()), vec![p]);
+    let sa_reader = e.user("s:sa-reader", None).await;
+    assert_eq!(sids(&sa_reader.list("s:Page", &list("harbour")).await.unwrap()), vec![p], "a room it cannot see");
+    assert_eq!(sids(&sa_reader.room_objects_matching(sb, "harbour", false, 100, 0).await.unwrap()), Vec::<Uuid>::new());
+}
+
+/// The columns of a tab that are `@searchable` attributes are found by its search slot (a tab of
+/// an object and a tab of a group); a column that is not searchable is not, and a group whose
+/// rows the slot leaves out answers an empty page.
+#[tokio::test]
+async fn tab_columns_that_are_searchable_are_found() {
+    let e = env().await;
+    let p = e.page(None, json!({"title": "Orchard", "status": "draft", "code": "zx81"}), None).await;
+    let meadow = e.page(None, json!({"title": "Meadow", "status": "draft", "code": "zx82"}), None).await;
+    let mut o = Order::new();
+    o.create("a", None, json!({"s:Note": {"title": "kiwi note"}}))
+        .link("s:Note.page", "a", p)
+        .create("b", None, json!({"s:Note": {"title": "mango note"}}))
+        .link("s:Note.page", "b", p);
+    e.admin.order(&o).await.unwrap();
+    let nodes = e.admin.aspect_children("s:pages", "").await.unwrap();
+    let node = nodes.iter().find(|n| n.display_name == "Orchard").unwrap().node.clone();
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[]).await.unwrap();
+    assert_eq!(tab["total"], 2, "{tab}");
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "kiwi")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(1), json!(["kiwi note"])), "{tab}");
+    let tab = e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "man"), ("prefix", "true")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(1), json!(["mango note"])), "{tab}");
+    let tab =
+        e.admin.aspect_tab("s:pages", &node, "notes", &[("q", "note"), ("sort", "0"), ("desc", "true"), ("limit", "1")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][0].clone()), (json!(2), json!(["mango note"])), "sorted and paged");
+    // a tab of a group: `status` is searchable, `code` is not
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[]).await.unwrap();
+    assert_eq!(tab["total"], 2, "{tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "meadow")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"][0]["cells"][1].clone()), (json!(1), json!(["zx82"])), "{tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "draft")]).await.unwrap();
+    assert_eq!(tab["total"], 2, "the searchable column: {tab}");
+    let tab = e.admin.aspect_tab("s:bystatus", "g:draft", "pages", &[("q", "zx81")]).await.unwrap();
+    assert_eq!((tab["total"].clone(), tab["rows"].clone()), (json!(0), json!([])), "a column without @searchable: {tab}");
+    let err = e.admin.aspect_tab("s:bystatus", "g:none", "pages", &[("q", "draft")]).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("aspect.no_group"));
+    let _ = meadow;
+}
+
+/// `startsWith` compares the start of a text attribute, ignoring case; `%` and `_` are plain
+/// characters; an indexed text attribute has an index for it.
+#[tokio::test]
+async fn starts_with_compares_the_start_ignoring_case() {
+    let e = env().await;
+    let mut ids_by = std::collections::BTreeMap::new();
+    for code in ["Kx1", "kY2", "a_b", "axb", "zk"] {
+        ids_by.insert(code, e.page(None, json!({"title": format!("p {code}"), "code": code}), None).await);
+    }
+    let w = |f: &str| i3cm_client::ListQuery { where_: Some(f.into()), ..Default::default() };
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('k')")).await.unwrap());
+    assert_eq!(got, sorted(vec![ids_by["Kx1"], ids_by["kY2"]]));
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('KY')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["kY2"]]);
+    let got = sids(&e.admin.list("s:Page", &w("code.startsWith('a_')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["a_b"]], "`_` is no wildcard");
+    let got = sids(&e.admin.list("s:Page", &w("not(code.startsWith('k')) and code.startsWith('z')")).await.unwrap());
+    assert_eq!(got, vec![ids_by["zk"]]);
+    let err = e.admin.list("s:Page", &w("code.startsWith(1)")).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("path.bad_filter"));
+    // with the search slot and in the search
+    let both = i3cm_client::ListQuery { q: Some("p".into()), ..w("code.startsWith('k')") };
+    assert_eq!(sids(&e.admin.list("s:Page", &both).await.unwrap()), sorted(vec![ids_by["Kx1"], ids_by["kY2"]]));
+    let s = SearchQuery { types: Some("s:Page".into()), where_: Some("code.startsWith('kx')".into()), ..q("p") };
+    assert_eq!(ids(&e.admin, s).await, vec![ids_by["Kx1"]]);
+    let c = sql().await;
+    let n: i64 = c.query_one("SELECT count(*) FROM pg_indexes WHERE indexname = 't_s_page_code_p'", &[]).await.unwrap().get(0);
+    assert_eq!(n, 1, "the index of the indexed attribute");
+}
+
+/// `where` with several types: it holds for the types it fits (a named filter for its type and
+/// subtypes), the others are left out with a warning; fitting none is the error of the filter;
+/// without types it is still refused.
+#[tokio::test]
+async fn where_over_several_types() {
+    let e = env().await;
+    let draft = e.page(None, json!({"title": "heron draft", "status": "draft"}), None).await;
+    let fin = e.page(None, json!({"title": "heron final", "status": "final"}), None).await;
+    let mut o = Order::new();
+    o.create("s", None, json!({"s:SubPage": {"title": "heron sub", "status": "draft", "sub": "heron"}})).create(
+        "n",
+        None,
+        json!({"s:Note": {"title": "heron note"}}),
+    );
+    let created = e.admin.order(&o).await.unwrap().created;
+    let (sub, note) = (created["s"], created["n"]);
+    let by = |types: &str, w: &str| SearchQuery { types: Some(types.into()), where_: Some(w.into()), ..q("heron") };
+    let page = e.admin.search(&by("s:Page,s:Note", "@s:drafts")).await.unwrap();
+    let got: Vec<Uuid> = page.body["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap().parse().unwrap()).collect();
+    assert_eq!(sorted(got), sorted(vec![draft, sub]), "{}", page.body);
+    let w = page.body["warnings"].as_array().unwrap();
+    assert!(w.iter().any(|x| x["id"] == "search.where_skipped" && x["types"] == json!(["s:Note"])), "{}", page.body);
+    // (a hit through the sub-type part: the word is in its own searchable attribute)
+    assert_eq!(ids(&e.admin, by("s:SubPage,s:Note", "@s:drafts")).await, vec![sub], "a subtype of the filter's type");
+    let err = e.admin.search(&by("s:Note", "@s:drafts")).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("filter.wrong_type"));
+    let err = e.admin.search(&SearchQuery { where_: Some("@s:drafts".into()), ..q("heron") }).await.unwrap_err();
+    assert_eq!(err.error_id(), Some("search.where_needs_type"));
+    // an attribute both types have: each type part by its own value
+    let got = sorted(ids(&e.admin, by("s:Page,s:Note", "title.startsWith('heron n') or title.startsWith('heron f')")).await);
+    assert_eq!(got, sorted(vec![fin, note]));
+}
+
+/// The search slot of a tree: the children of a node that it finds, paged with `after` (the last
+/// node of a page) and `limit` as without it, and with `offset` counting what it finds.
+#[tokio::test]
+async fn tree_children_take_a_search_slot() {
+    let e = env().await;
+    let mut kites = vec![];
+    for i in 0..9 {
+        let word = if i % 3 == 0 { "kite" } else { "stone" };
+        let p = e.page(None, json!({"title": format!("{word} {i}")}), None).await;
+        if word == "kite" {
+            kites.push(p);
+        }
+    }
+    let all = e.admin.aspect_children("s:pages", "").await.unwrap();
+    assert_eq!(all.len(), 9);
+    let get_next = |query: Vec<(&'static str, String)>| {
+        let c = &e.admin;
+        async move {
+            let q: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            c.aspect_children_query("s:pages", "", &q).await.unwrap()
+        }
+    };
+    let get = |query: Vec<(&'static str, String)>| {
+        let f = get_next(query);
+        async move { f.await.0 }
+    };
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    // in the order of the listing
+    let order: Vec<Uuid> = all.iter().filter_map(|n| n.id).filter(|id| kites.contains(id)).collect();
+    let found = get(vec![("q", "kite".into())]).await;
+    assert_eq!(ids_of(&found), order);
+    let found = get(vec![("q", "ki".into()), ("prefix", "true".into())]).await;
+    assert_eq!(ids_of(&found), order, "prefix");
+    // page by page with `after`
+    let (first, next) = get_next(vec![("q", "kite".into()), ("limit", "2".into())]).await;
+    assert_eq!(ids_of(&first), order[..2].to_vec());
+    assert_eq!(next.as_deref(), Some(first[1].node.as_str()), "a full page names where to go on");
+    let (second, next) = get_next(vec![("q", "kite".into()), ("limit", "2".into()), ("after", first[1].node.clone())]).await;
+    assert_eq!(ids_of(&second), order[2..].to_vec());
+    assert_eq!(next, None, "the end of the listing");
+    let by_offset = get(vec![("q", "kite".into()), ("limit", "2".into()), ("offset", "1".into())]).await;
+    assert_eq!(ids_of(&by_offset), order[1..3].to_vec());
+    assert!(get(vec![("q", "nothing".into())]).await.is_empty());
+}
+
+/// The children of a node read with `q` (or without) page by page: every entry once, in order.
+/// Follows `I3cm-Next` until it is absent; answers the entries and every `I3cm-Next` given.
+async fn children_pages(
+    c: &Client,
+    aspect: &str,
+    node: &str,
+    words: Option<&str>,
+    limit: usize,
+) -> (Vec<i3cm_client::AspectNode>, Vec<String>) {
+    let mut all = vec![];
+    let mut after: Option<String> = None;
+    let mut cursors = vec![];
+    for _ in 1..100 {
+        let mut q: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(w) = words {
+            q.push(("q", w.to_string()));
+        }
+        if let Some(a) = &after {
+            q.push(("after", a.clone()));
+        }
+        let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (page, next) = c.aspect_children_query(aspect, node, &q).await.unwrap();
+        assert!(page.len() <= limit);
+        all.extend(page);
+        match next {
+            Some(n) => {
+                assert_ne!(after.as_deref(), Some(n.as_str()), "the cursor moves on");
+                cursors.push(n.clone());
+                after = Some(n);
+            }
+            None => return (all, cursors),
+        }
+    }
+    panic!("the listing of {node} does not end");
+}
+
+/// `count` notes titled `<word> <i>` in `room`, linked to `page` (in that order) when given.
+async fn notes(e: &Env, room: Option<Uuid>, word: &str, count: usize, page: Option<Uuid>) -> Vec<Uuid> {
+    let mut out = vec![];
+    for start in (0..count).step_by(50) {
+        let mut o = Order::new();
+        let names: Vec<String> = (start..(start + 50).min(count)).map(|i| format!("n{i}")).collect();
+        for (i, n) in names.iter().enumerate() {
+            o.create(n, room, json!({"s:Note": {"title": format!("{word} {}", start + i)}}));
+            if let Some(p) = page {
+                o.link("s:Note.page", n.as_str(), p);
+            }
+        }
+        let created = e.admin.order(&o).await.unwrap().created;
+        out.extend(names.iter().map(|n| created[n.as_str()]));
+    }
+    out
+}
+
+/// In the built-in view by type, the objects of a type and the objects at a reference end page by
+/// key: `after` goes on where the last page ended (no repeat, no gap), `I3cm-Next` names it until
+/// the real end, and a search with `q` finds a hit beyond the first 200 nodes.
+#[tokio::test]
+async fn built_in_lists_page_by_key() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder"}), None).await;
+    let ns = notes(&e, None, "pebble", 250, Some(holder)).await;
+    let by_id = sorted(ns.clone());
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    // the objects of a type, by key in id order
+    let (all, pages) = children_pages(&e.admin, "_type", "g:s:Note", None, 100).await;
+    assert_eq!(ids_of(&all), by_id, "every note once, in id order");
+    assert_eq!(pages.len(), 2, "three pages");
+    // `after` as the last node of the previous page (the client's own cursor) goes on as well
+    let q = [("limit", "100"), ("after", all[99].node.as_str())];
+    let (second, _) = e.admin.aspect_children_query("_type", "g:s:Note", &q).await.unwrap();
+    assert_eq!(ids_of(&second), by_id[100..200].to_vec());
+    // the objects at an end, by key in the order of the end
+    let at_end = sids(&e.admin.ends(holder, "notes", 1000, 0).await.unwrap());
+    assert_eq!(sorted(at_end.clone()), by_id);
+    let node = format!("f:{holder}:notes");
+    let (all, pages) = children_pages(&e.admin, "_type", &node, None, 100).await;
+    assert_eq!(ids_of(&all), at_end, "every note at the end once, in its order");
+    assert_eq!(pages.len(), 2, "three pages");
+    // a hit beyond the first 200 nodes, in both lists
+    let far = by_id[230];
+    let mut o = Order::new();
+    o.update(far, json!({"s:Note": {"title": "falcon"}}));
+    e.admin.order(&o).await.unwrap();
+    let (found, _) = children_pages(&e.admin, "_type", "g:s:Note", Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![far]);
+    let (found, _) = children_pages(&e.admin, "_type", &node, Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![far]);
+    // full pages of hits go on after the last hit, not from the start
+    let (found, pages) = children_pages(&e.admin, "_type", "g:s:Note", Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), by_id.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
+    assert!(pages.len() >= 2);
+    let (found, _) = children_pages(&e.admin, "_type", &node, Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), at_end.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
+}
+
+/// `count` pages titled `<word> <i>` in `room`, linked from `holder` (in that order).
+async fn related(e: &Env, room: Uuid, word: &str, count: usize, holder: Uuid) -> Vec<Uuid> {
+    let mut out = vec![];
+    for start in (0..count).step_by(50) {
+        let mut o = Order::new();
+        let names: Vec<String> = (start..(start + 50).min(count)).map(|i| format!("p{i}")).collect();
+        for (i, n) in names.iter().enumerate() {
+            o.create(n, Some(room), json!({"s:Page": {"title": format!("{word} {}", start + i)}}));
+            o.link("s:Page.related", holder, n.as_str());
+        }
+        let created = e.admin.order(&o).await.unwrap().created;
+        out.extend(names.iter().map(|n| created[n.as_str()]));
+    }
+    out
+}
+
+/// Objects at an end the caller cannot read are left out after paging: a block of them does not
+/// end the listing, with `q` or without.
+#[tokio::test]
+async fn unreadable_objects_at_an_end_do_not_end_the_listing() {
+    let e = env().await;
+    let (sa, sb) = (e.rooms["sa"], e.rooms["sb"]);
+    let holder = e.page(Some(sa), json!({"title": "holder"}), None).await;
+    let hidden = related(&e, sb, "pebble", 220, holder).await;
+    let seen = related(&e, sa, "pebble", 30, holder).await;
+    let reader = e.user("s:sa-reader", Some(sa)).await;
+    let at_end = sids(&e.admin.ends(holder, "related", 1000, 0).await.unwrap());
+    assert_eq!(at_end.len(), hidden.len() + seen.len());
+    assert_eq!(sids(&reader.ends(holder, "related", 1000, 0).await.unwrap()).len(), seen.len(), "the reader sees only some");
+    let readable: Vec<Uuid> = at_end.iter().copied().filter(|id| seen.contains(id)).collect();
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let node = format!("f:{holder}:related");
+    let (all, pages) = children_pages(&reader, "_type", &node, None, 100).await;
+    assert_eq!(ids_of(&all), readable, "empty pages first, then the readable notes");
+    // a cursor is a place in the list, never an object the reader cannot read
+    for c in &pages {
+        assert!(hidden.iter().all(|h| !c.contains(&h.to_string())), "{c}");
+    }
+    assert_eq!(pages.len(), 2, "three pages");
+    let (found, cursors) = children_pages(&reader, "_type", &node, Some("pebble"), 100).await;
+    assert_eq!(ids_of(&found), readable, "the search reads on past a block of unreadable notes");
+    for c in &cursors {
+        assert!(hidden.iter().all(|h| !c.contains(&h.to_string())), "{c}");
+    }
+    let (found, _) = children_pages(&reader, "_type", &node, Some("pebble"), 10).await;
+    assert_eq!(ids_of(&found), readable, "and pages on after its hits");
+}
+
+/// The 250 files of a page come before its notes, all with the node of the page: the search
+/// reads on past them and finds the notes, and paging without `q` names each file once.
+#[tokio::test]
+async fn many_files_before_the_children() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder"}), Some("body")).await;
+    let ns = notes(&e, None, "pebble", 3, Some(holder)).await;
+    let mut o = Order::new();
+    o.update(ns[1], json!({"s:Note": {"title": "falcon"}}));
+    e.admin.order(&o).await.unwrap();
+    let node = format!("o:{holder}");
+    let (all, _) = children_pages(&e.admin, "s:many", &node, None, 100).await;
+    let files: Vec<&str> = all.iter().filter(|n| n.file).map(|n| n.display_name.as_str()).collect();
+    assert_eq!(files, (0..250).map(|i| format!("f{i:03}.md")).collect::<Vec<_>>(), "every file once, in order");
+    let kids: Vec<Uuid> = all.iter().filter(|n| !n.file).map(|n| n.id.unwrap()).collect();
+    assert_eq!(sorted(kids.clone()), sorted(ns.clone()), "then the notes");
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let (found, _) = children_pages(&e.admin, "s:many", &node, Some("falcon"), 100).await;
+    assert_eq!(ids_of(&found), vec![ns[1]]);
+    let (found, pages) = children_pages(&e.admin, "s:many", &node, Some("pebble"), 1).await;
+    assert_eq!(ids_of(&found), kids.iter().copied().filter(|id| *id != ns[1]).collect::<Vec<_>>());
+    assert!(!pages.is_empty());
+}
+
+/// The cursor of a reference end is the position of a link: the next page starts after it also
+/// when that link is gone in between (no page cut short, nothing repeated), a link made twice to
+/// the same object is listed as often as it is made, and `offset` counts only without `after`.
+#[tokio::test]
+async fn the_cursor_of_an_end_is_a_position() {
+    let e = env().await;
+    let sa = e.rooms["sa"];
+    let holder = e.page(Some(sa), json!({"title": "holder"}), None).await;
+    let linked = related(&e, sa, "pebble", 30, holder).await;
+    let node = format!("f:{holder}:related");
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let at_end = e.admin.ends(holder, "related", 1000, 0).await.unwrap();
+    assert_eq!(sids(&at_end), linked);
+    let (first, next) = e.admin.aspect_children_query("_type", &node, &[("limit", "10")]).await.unwrap();
+    assert_eq!(ids_of(&first), linked[..10].to_vec());
+    let next = next.expect("a cursor after a full page");
+    // the link the cursor stands on ends, and the one after it
+    let mut o = Order::new();
+    o.unlink("s:Page.related", at_end[9].link.unwrap()).unlink("s:Page.related", at_end[10].link.unwrap());
+    e.admin.order(&o).await.unwrap();
+    let (second, _) = e.admin.aspect_children_query("_type", &node, &[("limit", "10"), ("after", next.as_str())]).await.unwrap();
+    assert_eq!(ids_of(&second), linked[11..21].to_vec(), "on after the place of the gone link");
+    // with `q` the same, and `offset` is not added to `after`
+    let q = [("limit", "10"), ("after", next.as_str()), ("q", "pebble"), ("offset", "3")];
+    let (second_q, _) = e.admin.aspect_children_query("_type", &node, &q).await.unwrap();
+    assert_eq!(ids_of(&second_q), linked[11..21].to_vec());
+    let q = [("limit", "10"), ("after", next.as_str()), ("offset", "3")];
+    assert_eq!(ids_of(&e.admin.aspect_children_query("_type", &node, &q).await.unwrap().0), linked[11..21].to_vec());
+    // a second link to an object already linked, if the reference allows it
+    let mut o = Order::new();
+    o.link("s:Page.related", holder, linked[0]);
+    let twice = e.admin.order(&o).await.is_ok();
+    let at_end = sids(&e.admin.ends(holder, "related", 1000, 0).await.unwrap());
+    assert_eq!(at_end.len(), 28 + usize::from(twice));
+    let (all, _) = children_pages(&e.admin, "_type", &node, None, 1).await;
+    assert_eq!(ids_of(&all), at_end, "each link once, one per page");
+    // a cursor that names no place of the list
+    for bad in ["o:00000000-0000-0000-0000-000000000000", "l:x:1", "nonsense"] {
+        let err = e.admin.aspect_children_query("_type", &node, &[("after", bad)]).await.unwrap_err();
+        assert_eq!(err.error_id(), Some("after.unknown"), "{bad}");
+    }
+}
+
+/// A complete level (the children of an object) answers `after.unknown` for a cursor it does not
+/// hold instead of starting again; a group key with `#` is escaped in its node.
+#[tokio::test]
+async fn unknown_cursors_and_escaped_keys() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder", "status": "a#1"}), Some("body")).await;
+    notes(&e, None, "pebble", 3, Some(holder)).await;
+    let node = format!("o:{holder}");
+    let (all, _) = children_pages(&e.admin, "s:many", &node, None, 100).await;
+    assert_eq!(all.len(), 253);
+    for bad in [format!("o:{holder}#999"), format!("o:{}", Uuid::new_v4()), "f:x".into()] {
+        for q in [None, Some("pebble")] {
+            let mut query = vec![("after", bad.as_str())];
+            if let Some(w) = q {
+                query.push(("q", w));
+            }
+            let err = e.admin.aspect_children_query("s:many", &node, &query).await.unwrap_err();
+            assert_eq!(err.error_id(), Some("after.unknown"), "{bad} {q:?}");
+        }
+    }
+    let groups = e.admin.aspect_children("s:bystatus", "").await.unwrap();
+    let g = groups.iter().find(|n| n.display_name == "a#1").expect("the group");
+    assert_eq!(g.node, "g:a%231");
+    let below = e.admin.aspect_children("s:bystatus", &g.node).await.unwrap();
+    assert_eq!(below.iter().filter_map(|n| n.id).collect::<Vec<_>>(), vec![holder]);
 }

@@ -589,6 +589,18 @@ pub fn config_index_name(table: &str) -> String {
     format!("{CONFIG_INDEX_PREFIX}{}", &hex::encode(h)[..24])
 }
 
+/// Name of the prefix index (`startsWith`) of an attribute: `<table>_<attribute>_p` while that
+/// fits the 63 bytes of a PostgreSQL identifier, else `prefix_` and a hash of table and
+/// attribute, so a long name is never cut into the name of another index.
+pub fn prefix_index_name(table: &str, attr: &str) -> String {
+    let plain = format!("{table}_{}_p", ident(attr));
+    if plain.len() <= 63 {
+        return plain;
+    }
+    let h = <sha2::Sha256 as sha2::Digest>::digest(format!("{table}\0{attr}").as_bytes());
+    format!("prefix_{}", &hex::encode(h)[..24])
+}
+
 /// The configuration types (strict subtypes of `base:ModuleConfig`) with their table and index.
 pub fn config_indexes(m: &Model) -> Vec<(String, String, String)> {
     m.catalog
@@ -780,6 +792,15 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     col(&a.name)
                 ));
             }
+            // the prefix comparison of the filter language (`name.startsWith('ab')`, ignoring
+            // case) on an indexed or unique text attribute
+            if (a.indexed || a.unique) && !a.list && Col::of(&a.vt) == Col::Text {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {tb} (tenant_id, lower({}) text_pattern_ops) WHERE valid_to IS NULL AND deleted_at IS NULL",
+                    prefix_index_name(&tb, &a.name),
+                    col(&a.name)
+                ));
+            }
         }
     }
     for r in &m.catalog.references {
@@ -928,6 +949,15 @@ pub fn statements(script: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_index_names_stay_whole_and_apart() {
+        assert_eq!(prefix_index_name("t_s_page", "code"), "t_s_page_code_p");
+        let table = format!("t_{}_{}", "n".repeat(30), "t".repeat(25));
+        let (a, b) = (prefix_index_name(&table, &"a".repeat(40)), prefix_index_name(&table, &format!("{}b", "a".repeat(39))));
+        assert!(a.len() <= 63 && b.len() <= 63, "{a} {b}");
+        assert_ne!(a, b, "long names that share their start");
+    }
 
     #[test]
     fn configuration_index_names_stay_whole() {

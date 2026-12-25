@@ -109,6 +109,19 @@ fn placed_by(o: usize, n: Option<usize>) -> String {
     )
 }
 
+/// A text for `LIKE` that matches only itself: `\`, `%` and `_` escaped with `\` (the default
+/// escape character of `LIKE`).
+pub(crate) fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Creation time of the entry object `x`.
 const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
 
@@ -1219,6 +1232,18 @@ impl Store {
             }
             Filter::Cmp(Operand::Content("sha256"), "=", Operand::Lit(v))
             | Filter::Cmp(Operand::Lit(v), "=", Operand::Content("sha256")) => self.content_hash_sql(q, std::slice::from_ref(v), params)?,
+            Filter::Prefix(o, p) => {
+                // `lower(col) LIKE 'ab%'`: the pattern is a parameter, so a custom plan sees it
+                // and the index on `lower(col)` (`text_pattern_ops`) of an indexed attribute serves
+                // it; `%`, `_` and `\` in the text are matched as themselves
+                let lhs = self.operand_sql(q, o, None, params)?;
+                params.push(Box::new(like_escape(p)));
+                let cond = format!("lower({lhs}) LIKE (lower(${}::text) || '%')", params.len());
+                match path_attr(o) {
+                    Some(a) => self.over_path(&a, &cond)?,
+                    None => format!("({cond})"),
+                }
+            }
             Filter::Cmp(a, op, b) => {
                 let l = self.operand_sql(q, a, Some(b), params)?;
                 let r = self.operand_sql(q, b, Some(a), params)?;
