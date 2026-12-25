@@ -1654,6 +1654,9 @@ ends are data.
     (`base:AgentAccount.sponsor`) and the person and agent of a delegation
     (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
     references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
+  * **Order of the end steps:** after the operations and their hooks come the `commit` hooks, then
+    the freezing of what the order freezes (`freeze` and `@autoFreeze`), then the transaction
+    hooks, and last the check of references: a holder the same order freezes no longer protects.
   * **The refusal** names up to 100 references in `params.blockers`, sorted by field and object:
     each `{"object", "type", "field", "target"}`, the referencing object, the type that declares its
     referencing end, that end's name, and the object of the set it points at, plus `transaction` for
