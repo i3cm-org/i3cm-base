@@ -1294,8 +1294,9 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
   `{id, aspect, type, node, attrs}`, for an aspect of any module or of none: the only condition is
   that the caller can read the node, and that is the server's answer. A node the caller cannot
   read (403, 404, or an answer without a node) gives `context` null and the notice "This object is
-  not available to you." above the page; another failure is named in the error bar. The page is
-  shown in every case.
+  not available to you." above the page. A node that has no details (400 `aspect.bad_node`: a
+  folder, a group, the root of an aspect) gives `context` null without a notice; another failure is
+  named in the error bar. The page is shown in every case.
 * **Listed, but no template:** a page the server lists whose template the frame did not find shows
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the

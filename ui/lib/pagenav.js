@@ -226,8 +226,9 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      *   "frame"          a frame page this frame has code for
      *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
      *   "missing"        a listed module page without template
-     *   "module"         the template, `context` (node of `a`/`n`), `notice: "unreadable"` for a
-     *                    node the caller cannot read, `failure` for any other failure of reading it
+     *   "module"         the template, `context` (node of `a`/`n`, null for a node without details
+     *                    such as a folder), `notice: "unreadable"` for a node the caller cannot read,
+     *                    `failure` for any other failure of reading it
      */
     async resolve({ p, a = null, n = null } = {}, { push = false } = {}) {
       const seq = ++opens, s = session;
@@ -256,7 +257,9 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       if (stale()) return { stale: true };
       const template = templateOf(templates(), page.module, page.name);
       // the node of the address, of any aspect the caller can read: a node the caller cannot read
-      // (403, 404, an answer without a node) gives no context and a notice; another failure is named
+      // (403, 404, an answer without a node) gives no context and a notice; a node that has no
+      // details (400 aspect.bad_node: a folder, a group, the root) gives no context and no notice;
+      // another failure is named
       let context = null, notice = null, failure = null;
       if (template && withNode) {
         try {
@@ -265,6 +268,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
         } catch (e) {
           if (stale() || e?.status === 401) return { stale: true };
           if (e?.status === 403 || e?.status === 404) notice = "unreadable";
+          else if (e?.status === 400 && e?.error_id === "aspect.bad_node") { /* no details: no context */ }
           else failure = e;
         }
         if (stale()) return { stale: true };
