@@ -1820,7 +1820,7 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   answer. The root of a shown aspect, a folder and a file have no details (the kernel answers
   400 `aspect.bad_node`), so nothing is asked: the context is
   `{id: null, aspect, type: null, node, attrs: {}}`, `node` being the entry of the listing
-  (`{node, displayName, …}`; a file with `file: true` and `name`, the name as the frame takes it,
+  (`{node, displayName, …}`; a folder the tree lists is taken as it is, whatever its id; a file with `file: true` and `name`, the name as the frame takes it,
   `name`, else `displayName`). A node the person cannot read (403, 404, an answer without a
   node) gives `null` and the notice "This object is not available to you." above the page;
   400 `aspect.bad_node` gives `null` without a notice; another failure is named in the error
@@ -1854,9 +1854,10 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 * **`select(aspect, node)`:** selects the node from code, in the tree and as `context`, and
   resolves to whether the tree shows it. It writes no address and dispatches no `select`. An
   aspect the building block does not show changes nothing (false).
-* **`context`:** the property holds the context of the building block's last selection; `null`
-  before the first (also when the start opened the tree to the node of the address, whose
-  context the frame gave the page).
+* **`context`:** the property always holds the context of the node selected, `null` while none
+  is: after the start the context the frame gave the page for the node of the address, after a
+  selection, Back, Forward or `select()` the one set then. A further building block of the page
+  holds the context of its own selection.
 * **Detail `pane`:** beside the tree, in a region named "Details", the title of the node and the
   module's node template, chosen by `data-aspect` and `data-type` (see
   [Frame and modules](#frame-and-modules)), filled as in the detail pane. It is read again when a component in it reports a change (`i3cm-changed`). The

@@ -13,7 +13,7 @@ const NODE = { node: { id: "o1", type: "wiki:Page", displayName: "Start", node: 
 /** A building block over a fake api, history, location and tree; `log` records what reaches the page. */
 const FOLDER = "f:0b1e2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d:files";
 
-function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", routes = {}, drives = () => true, mark } = {}) {
+function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", routes = {}, drives = () => true, mark, given } = {}) {
   const location = { hash, pathname: "/", search: "" };
   const history = {
     state: null, entries: [],
@@ -29,7 +29,7 @@ function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", rout
   };
   const nav = aspectTreeNav({
     api, history, location, key: () => "wiki/main", aspects, detail, tree,
-    apply: (r) => log.applied.push(r), selected: (c) => log.selected.push(c), open: (id) => log.opened.push(id), drives,
+    apply: (r) => log.applied.push(r), selected: (c) => log.selected.push(c), open: (id) => log.opened.push(id), drives, ...(given ? { given } : {}),
   });
   /** Go back to an entry: its address and state, then popstate as the browser does. */
   const back = (h, state = { [STATE_KEY]: "wiki/main" }) => { location.hash = h; history.state = state; return nav.popstate(); };
@@ -384,4 +384,32 @@ test("start reads the address when it runs: a preset a is taken", async () => {
   await s.nav.start();
   assert.deepEqual(s.log.shown, ["wiki:recent"]);
   assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&a=wiki:recent"]], "only the mark");
+});
+
+test("a folder from the listing is a place whatever its id; from code or an address only well-formed", async () => {
+  const s = setup();
+  await s.nav.start();
+  const c = await s.nav.choose("wiki:pages", { node: "f:legacy-7:files", displayName: "Files" });
+  assert.deepEqual(c, placeContext("wiki:pages", { node: "f:legacy-7:files", displayName: "Files" }));
+  assert.equal(s.api.calls.length, 0);
+  await s.nav.select("wiki:pages", "f:legacy-7:files");
+  assert.equal(s.api.calls.length, 1, "without an entry the node is read");
+});
+
+test("context after the start is the frame's context of the node of the address; null without a node; Back sets it anew", async () => {
+  const frame = { id: "o1", aspect: "wiki:pages", type: "wiki:Page", node: NODE.node, attrs: { title: "Start" } };
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", given: () => frame });
+  await s.nav.start();
+  assert.equal(s.nav.context, frame);
+  assert.equal(s.api.calls.length, 0, "detail none: not read again");
+  await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
+  assert.equal(s.nav.context.node.node, "");
+  await s.back("#p=wiki/main&a=wiki:pages&n=o:o1");
+  assert.equal(s.nav.context.id, "o1");
+  const none = setup({ hash: "#p=wiki/main&a=wiki:pages", given: () => frame });
+  await none.nav.start();
+  assert.equal(none.nav.context, null, "no node selected");
+  const other = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", given: () => frame, drives: () => false });
+  await other.nav.start();
+  assert.equal(other.nav.context, null, "a further block selected nothing");
 });

@@ -1042,6 +1042,8 @@ function adminBar({ group, title }) {
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
 function showPage(ns, t, context = null) {
   const page = pageArea(ns);
+  // the context of the node of the address, for a building block of the page (<base-aspect-tree>)
+  page.i3cmContext = context;
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
@@ -1158,7 +1160,7 @@ class BaseAspectTree extends HTMLElement {
       },
       selected: (context) => this.dispatchEvent(new CustomEvent("select", { detail: context })),
       open: (oid) => { location.hash = objectHref(oid); },
-      drives,
+      drives, given: () => page()?.i3cmContext ?? null,
     });
     const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
     if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));

@@ -90,12 +90,13 @@ export function addressStep(hash, target, { person = false } = {}) {
  *              components `context` (when `setContext`) and draw the detail
  *   selected(context)  dispatch `select` on the building block
  *   open(id)   detail "page": open the object of an object node
+ *   given()    the context the frame gave the page for the node of its address (at the start)
  *   drives()   whether this block owns the page's address (the first block of the page); another
  *              block writes and reads no address and leaves the page's context alone
  * A selection overtaken by a newer one is not applied; a newer selection, `clear`, a switch of the
  * aspect and Back or Forward end every expansion still running (its `live()` turns false).
  */
-export function aspectTreeNav({ api, history, location, key, aspects, detail = "pane", tree, apply = () => {}, selected = () => {}, open = () => {}, drives = () => true }) {
+export function aspectTreeNav({ api, history, location, key, aspects, detail = "pane", tree, apply = () => {}, selected = () => {}, open = () => {}, drives = () => true, given = () => null }) {
   const names = aspects.map((a) => a.name);
   let shown = names[0] ?? null, drawn = false, current = null, context = null, seq = 0, gen = 0;
 
@@ -123,12 +124,15 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     const read = !!target && (setContext || event || detail === "pane" || !own());
     if (read) {
       try {
-        r = target.file ? { ...r, context: placeContext(target.aspect, target.entry ?? { node: target.node, file: true, name: target.file }) }
+        // a file, and a folder the kernel listed (whatever the shape of its id), are places
+        const place = target.file || (target.entry && String(target.node).startsWith("f:"));
+        r = place ? { ...r, context: placeContext(target.aspect, target.entry ?? { node: target.node, file: true, name: target.file }) }
           : await readNodeContext(api, target.aspect, target.node, target.entry ?? null, { readable: names });
       } catch { return undefined; } // the session ended
     }
     if (n !== seq) return undefined;
-    if (read || !target) context = r.context;
+    // not read: the node of the address, whose context the frame gave the page
+    context = read || !target ? r.context : given() ?? null;
     apply({ ...r, target, setContext });
     if (event) selected(r.context);
     return r.context;
@@ -138,7 +142,7 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
   return {
     get aspect() { return shown; },
     get current() { return current; },
-    /** The context of the block's selection (null before the first). */
+    /** The context of the node selected (null while none is). */
     get context() { return context; },
     /** Whether this block owns the entry of the history shown (Back and Forward between its nodes). */
     owns: () => own() && !!key() && history.state?.[STATE_KEY] === key() && pageOf(location.hash) === key(),
