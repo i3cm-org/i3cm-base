@@ -156,6 +156,15 @@ struct Page {
     offset: Option<i64>,
 }
 
+/// The search slot of a listing: `q` (words of the full-text search, blank is absent) and
+/// `prefix` (the last word also matches as the start of a word).
+#[derive(Deserialize, Default)]
+struct SearchSlot {
+    q: Option<String>,
+    #[serde(default)]
+    prefix: bool,
+}
+
 #[derive(Deserialize)]
 struct Transitive {
     #[serde(default)]
@@ -260,13 +269,19 @@ struct Mods {
 /// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
 /// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
 /// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
-/// controller's long poll `GET /v1/operator/hosts/me/events`), `host-trust-audit` (changed trusted
+/// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
+/// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
+/// list), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
-/// modules with their state and color start for module code), `redact` (`i3cm-server redact` and
+/// modules with their state and color start for module code), `module-transactions` (WIT 0.13.0:
+/// explicit transactions, `fail` and `may-with` for module code, module operations by route inside a
+/// transaction with `?transaction=`), `pane-typed` (typing into an agent's pane needs `write` on
+/// the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
+/// length, never the text), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code).
@@ -279,6 +294,7 @@ pub const FEATURES: &[&str] = &[
     "cli-out",
     "db-url-file",
     "events",
+    "failures",
     "host-objects",
     "host-trust-audit",
     "install-objects",
@@ -286,7 +302,9 @@ pub const FEATURES: &[&str] = &[
     "keys-reload",
     "module-agents",
     "module-list",
+    "module-transactions",
     "operator-tenant",
+    "pane-typed",
     "redact",
     "solo-http",
     "tenant-time",
@@ -1175,10 +1193,19 @@ async fn schedule_run(State(m): State<Mods>, h: HeaderMap, Path((name, op)): Pat
     Ok(Json(rt.run_schedule_now(&r.ctx, &name, &op).await?))
 }
 
+/// `?transaction=<id>` of a module operation called by route: the operation runs as a request of
+/// that explicit transaction of the caller.
+#[derive(Deserialize, Default)]
+struct OpQuery {
+    #[serde(default)]
+    transaction: Option<String>,
+}
+
 async fn module_op(
     State(m): State<Mods>,
     h: HeaderMap,
     Path((name, op)): Path<(String, String)>,
+    Query(q): Query<OpQuery>,
     body: Option<Json<Value>>,
 ) -> R<Response> {
     let r = auth(&m.store, &h).await?;
@@ -1191,10 +1218,21 @@ async fn module_op(
     if let Value::Object(o) = &mut params {
         o.remove("_context");
     }
-    let idem =
-        files::idem_start(&m.store, &r.ctx, &h, &format!("op:{name}/{op}"), &serde_json::to_vec(&params).unwrap_or_default()).await?;
+    let idem = files::idem_start(
+        &m.store,
+        &r.ctx,
+        &h,
+        &format!("op:{name}/{op}{}", q.transaction.as_deref().map(|t| format!("?transaction={t}")).unwrap_or_default()),
+        &serde_json::to_vec(&params).unwrap_or_default(),
+    )
+    .await?;
     let (rt, mut ctx) = (rt.clone(), r.ctx.clone());
     presented_locks(&h, &mut ctx);
+    ctx.order.transaction = match q.transaction.as_deref() {
+        Some(t) if !t.is_empty() => Some(i3cm_store::transactions::parse_id(t)?),
+        _ => None,
+    };
+    let store = m.store.clone();
     // the answer is recorded in the operation's own transaction
     if let files::Idem::Key(k) = &idem {
         ctx.order.idem = Some(k.clone());
@@ -1202,11 +1240,16 @@ async fn module_op(
     // an answer with a secret is not kept for a repeat
     let secret = rt.secret_result(&name, &op);
     files::idem_run_secret(m.store.clone(), r.ctx, idem, secret, async move {
-        match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
+        let res = match rt.run_op(&ctx, &name, &op, &params, Some("api")).await {
             Err(e) if e.error_id == "order.retry" => rt.run_op(&ctx, &name, &op, &params, Some("api")).await,
             other => other,
+        };
+        // a request of an explicit transaction: an error that is not a temporary conflict
+        // aborts the transaction
+        if let (Err(e), Some(t)) = (&res, ctx.order.transaction) {
+            store.after_tx_error(&ctx, t, e).await;
         }
-        .map_err(ApiError::from)
+        res.map_err(ApiError::from)
     })
     .await
 }
@@ -1234,7 +1277,20 @@ async fn object(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Quer
     let r = auth(&s, &h).await?;
     let v = s.get_object_at(&r.ctx, id, at.at, at.via()?, &r.lang).await?;
     let etag = format!("\"{}\"", v.version);
-    Ok(([(header::ETAG, etag)], Json(serde_json::to_value(v).unwrap_or_default())).into_response())
+    let mut o = serde_json::to_value(v).unwrap_or_default();
+    // what the caller may do with the object now (only on a read of the current state); best
+    // effort: when it cannot be told, the field is left out (unknown) and the read stands
+    if at.at.is_none()
+        && let Some(m) = o.as_object_mut()
+    {
+        match s.may_now(&r.ctx, id).await {
+            Ok(may) => {
+                m.insert("_may".into(), json!(may));
+            }
+            Err(e) => tracing::warn!(object = %id, error = %e, "_may left out"),
+        }
+    }
+    Ok(([(header::ETAG, etag)], Json(o)).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -1448,10 +1504,22 @@ async fn ends(
     Path((id, end)): Path<(Uuid, String)>,
     Query(p): Query<Page>,
     Query(at): Query<At>,
+    Query(slot): Query<SearchSlot>,
 ) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) =
-        s.ends_page_at(&r.ctx, id, &end, at.at, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s
+        .ends_page_q(
+            &r.ctx,
+            id,
+            &end,
+            at.at,
+            p.limit.unwrap_or(100).clamp(1, 1000),
+            p.offset.unwrap_or(0).max(0),
+            slot.q.as_deref(),
+            slot.prefix,
+            &r.lang,
+        )
+        .await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end): unreadable targets are left out after paging, so a short page is not the end
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -2025,20 +2093,22 @@ async fn object_locks(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>
 }
 
 /// A failed attempt of processing work (`base:Failure`): the kernel counts it.
+/// An `Idempotency-Key` makes a repeat (a lost answer) get the first answer instead of counting
+/// again.
 async fn fail_attempt(
     State(s): State<Store>,
     h: HeaderMap,
     Path(id): Path<Uuid>,
     Json(b): Json<i3cm_store::failures::FailRequest>,
-) -> R<Json<Value>> {
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    match s.fail(&r.ctx, id, &b).await {
-        Ok(a) => Ok(Json(serde_json::to_value(a).unwrap_or_default())),
-        Err(e) => {
-            s.note_drone_error(&r.ctx, &e).await;
-            Err(e.into())
-        }
-    }
+    let idem = files::idem_start(&s, &r.ctx, &h, &format!("fail:{id}"), &serde_json::to_vec(&b).unwrap_or_default()).await?;
+    let (store, ctx) = (s.clone(), r.ctx.clone());
+    // drone errors are noted by the run, as for orders
+    files::idem_run(s.clone(), r.ctx, idem, async move {
+        store.fail(&ctx, id, &b).await.map(|a| serde_json::to_value(a).unwrap_or_default()).map_err(ApiError::from)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2312,9 +2382,25 @@ async fn room_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
     Ok(Json(serde_json::to_value(s.room_children(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
 }
 
-async fn room_objects(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<Page>) -> R<Response> {
+async fn room_objects(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(p): Query<Page>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    let (v, next) = s.room_objects_page(&r.ctx, id, p.limit.unwrap_or(100).clamp(1, 1000), p.offset.unwrap_or(0).max(0), &r.lang).await?;
+    let (v, next) = s
+        .room_objects_page_q(
+            &r.ctx,
+            id,
+            p.limit.unwrap_or(100).clamp(1, 1000),
+            p.offset.unwrap_or(0).max(0),
+            slot.q.as_deref(),
+            slot.prefix,
+            &r.lang,
+        )
+        .await?;
     // the body stays the list; the offset of the next page comes in `I3cm-Next` (absent at the
     // real end), as for the ends of an object
     let mut resp = Json(serde_json::to_value(v).unwrap_or_default()).into_response();
@@ -2469,21 +2555,31 @@ async fn aspects(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(Value::Array(s.aspect_list(&r.ctx, &r.lang))))
 }
 
-async fn aspect_children(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
+async fn aspect_children(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<NodeQ>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
-    Ok(Json(
-        serde_json::to_value(
-            s.aspect_children_paged(
-                &r.ctx,
-                &a,
-                &q.node,
-                &r.lang,
-                i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
-            )
-            .await?,
+    let (nodes, next) = s
+        .aspect_children_q(
+            &r.ctx,
+            &a,
+            &q.node,
+            &r.lang,
+            i3cm_store::aspect::Page { offset: q.offset.unwrap_or(0).max(0), limit: q.limit, after: q.after.clone() },
+            slot.q.as_deref(),
+            slot.prefix,
         )
-        .unwrap_or_default(),
-    ))
+        .await?;
+    // the node to go on after, absent at the end of the listing
+    let mut resp = Json(serde_json::to_value(nodes).unwrap_or_default()).into_response();
+    if let Some(n) = next.and_then(|n| axum::http::HeaderValue::from_bytes(n.as_bytes()).ok()) {
+        resp.headers_mut().insert("i3cm-next", n);
+    }
+    Ok(resp)
 }
 
 async fn aspect_path(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<NodeQ>) -> R<Json<Value>> {
@@ -2614,7 +2710,13 @@ struct TabQ {
 
 /// One tab of an object node: JSON paged (`offset`, `limit`, default 100), or every row as
 /// `format=csv` / `format=xlsx` for download. Sorting by column index, done by the server.
-async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>, Query(q): Query<TabQ>) -> R<Response> {
+async fn aspect_tab(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(a): Path<String>,
+    Query(q): Query<TabQ>,
+    Query(slot): Query<SearchSlot>,
+) -> R<Response> {
     let r = auth(&s, &h).await?;
     let format = q.format.as_deref().unwrap_or("json");
     let page = match format {
@@ -2622,7 +2724,7 @@ async fn aspect_tab(State(s): State<Store>, h: HeaderMap, Path(a): Path<String>,
         "csv" | "xlsx" => i3cm_store::aspect::Page { offset: 0, limit: None, after: None },
         _ => return Err(BaseError::invalid("tab.bad_format", "format is json, csv or xlsx").with("format", format).into()),
     };
-    let t = s.aspect_tab(&r.ctx, &a, &q.node, &q.tab, q.sort.map(|c| (c, q.desc)), page, &r.lang).await?;
+    let t = s.aspect_tab_q(&r.ctx, &a, &q.node, &q.tab, q.sort.map(|c| (c, q.desc)), page, slot.q.as_deref(), slot.prefix, &r.lang).await?;
     if format == "json" {
         return Ok(Json(serde_json::to_value(t).unwrap_or_default()).into_response());
     }

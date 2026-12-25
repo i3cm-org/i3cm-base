@@ -305,6 +305,9 @@ CREATE TABLE IF NOT EXISTS pickup (ticket_hash text PRIMARY KEY, tenant_id uuid 
 CREATE INDEX IF NOT EXISTS pickup_blob ON pickup (tenant_id, sha256, size);
 CREATE INDEX IF NOT EXISTS pickup_expiry ON pickup (expires_at);
 CREATE INDEX IF NOT EXISTS pickup_issuer ON pickup (tenant_id, issued_by) WHERE staged;
+-- a ticket an order of an explicit transaction took: removed at its end, valid again after a rollback or abort
+ALTER TABLE pickup ADD COLUMN IF NOT EXISTS held_tx uuid;
+CREATE INDEX IF NOT EXISTS pickup_held ON pickup (tenant_id, held_tx) WHERE held_tx IS NOT NULL;
 -- upload sessions in parts (volatile)
 CREATE TABLE IF NOT EXISTS upload_session (id text PRIMARY KEY, tenant_id uuid NOT NULL, token_id text NOT NULL, issued_by uuid NOT NULL, bytes bigint NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
 CREATE INDEX IF NOT EXISTS upload_session_issuer ON upload_session (tenant_id, issued_by);
@@ -514,7 +517,8 @@ CREATE TABLE IF NOT EXISTS failure_attempt (tenant_id uuid NOT NULL, object_id u
 -- the processing type a lock by filter took the object for: an expired lock counts an attempt
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_type text;
 -- the named filter of that lock: the expiry counts only while the object still stands in it
--- (`work_type` '' once the expiry was counted)
+-- (`work_type` '' once the expiry was counted, '!' before the type once `fail` of its holder
+-- counted the attempt: a repeat of that report is the same attempt)
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS work_filter text;
 "#;
 
@@ -583,6 +587,18 @@ pub const CONFIG_INDEX_PREFIX: &str = "config_one_";
 pub fn config_index_name(table: &str) -> String {
     let h = <sha2::Sha256 as sha2::Digest>::digest(table.as_bytes());
     format!("{CONFIG_INDEX_PREFIX}{}", &hex::encode(h)[..24])
+}
+
+/// Name of the prefix index (`startsWith`) of an attribute: `<table>_<attribute>_p` while that
+/// fits the 63 bytes of a PostgreSQL identifier, else `prefix_` and a hash of table and
+/// attribute, so a long name is never cut into the name of another index.
+pub fn prefix_index_name(table: &str, attr: &str) -> String {
+    let plain = format!("{table}_{}_p", ident(attr));
+    if plain.len() <= 63 {
+        return plain;
+    }
+    let h = <sha2::Sha256 as sha2::Digest>::digest(format!("{table}\0{attr}").as_bytes());
+    format!("prefix_{}", &hex::encode(h)[..24])
 }
 
 /// The configuration types (strict subtypes of `base:ModuleConfig`) with their table and index.
@@ -697,10 +713,38 @@ END $$",
     ]
 }
 
+/// The statement that gives the current rows of a type table the deletion mark of their object
+/// where the object is deleted and the row is not marked (objects deleted before deleting marked
+/// the rows of their types). It changes the rows in place, without a version, and finds nothing
+/// to do once it ran: the schema runs it once per table. No transaction carries the change, so a
+/// backup begun before does not get it: the restore applies the same rule (`mark_deleted`).
+pub fn deleted_rows_backfill(tb: &str) -> String {
+    format!(
+        "UPDATE {tb} x SET deleted_at = s.deleted_at FROM object_state s \
+         WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NOT NULL \
+         AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+    )
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
     for tb in VERSIONED {
         out.extend(tx_ddl(tb));
+    }
+    // `@identifying` values (defining type, attribute): deleted objects still hold them, found
+    // through an index of the deleted rows
+    let mut identifying: std::collections::BTreeSet<(String, String)> = m
+        .catalog
+        .types
+        .iter()
+        .flat_map(|t| t.attributes.iter().filter(|a| a.identifying && !a.list).map(move |a| (t.name.clone(), a.name.clone())))
+        .collect();
+    for t in &m.catalog.types {
+        for a in &t.identifying {
+            if let Some(d) = m.defining_type(&t.name, a) {
+                identifying.insert((d.name.clone(), a.clone()));
+            }
+        }
     }
     for t in &m.catalog.types {
         let tb = type_table(t);
@@ -708,6 +752,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS {tb} (tenant_id uuid NOT NULL, object_id uuid NOT NULL, valid_from bigint NOT NULL, valid_to bigint, deleted_at timestamptz, PRIMARY KEY (tenant_id, object_id, valid_from))"
         ));
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
+        // once, before the indexes below: rows of objects deleted by an earlier version (which
+        // left the rows of the types unmarked) get the mark of the object
+        out.push(deleted_rows_backfill(&tb));
         // default order of lists (and keyset paging over it)
         out.push(format!(
             "CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"
@@ -730,10 +777,27 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     col(&a.name)
                 ));
                 out.extend(reserve_ddl(&tb, &a.name, sql));
-            } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
+            }
+            if identifying.contains(&(t.name.clone(), a.name.clone())) && Col::of(&a.vt) != Col::Json {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {tb}_{}_d ON {tb} (tenant_id, {}) WHERE valid_to IS NULL AND deleted_at IS NOT NULL",
+                    ident(&a.name),
+                    col(&a.name)
+                ));
+            }
+            if !a.unique && a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
                     ident(&a.name),
+                    col(&a.name)
+                ));
+            }
+            // the prefix comparison of the filter language (`name.startsWith('ab')`, ignoring
+            // case) on an indexed or unique text attribute
+            if (a.indexed || a.unique) && !a.list && Col::of(&a.vt) == Col::Text {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {tb} (tenant_id, lower({}) text_pattern_ops) WHERE valid_to IS NULL AND deleted_at IS NULL",
+                    prefix_index_name(&tb, &a.name),
                     col(&a.name)
                 ));
             }
@@ -885,6 +949,15 @@ pub fn statements(script: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_index_names_stay_whole_and_apart() {
+        assert_eq!(prefix_index_name("t_s_page", "code"), "t_s_page_code_p");
+        let table = format!("t_{}_{}", "n".repeat(30), "t".repeat(25));
+        let (a, b) = (prefix_index_name(&table, &"a".repeat(40)), prefix_index_name(&table, &format!("{}b", "a".repeat(39))));
+        assert!(a.len() <= 63 && b.len() <= 63, "{a} {b}");
+        assert_ne!(a, b, "long names that share their start");
+    }
 
     #[test]
     fn configuration_index_names_stay_whole() {

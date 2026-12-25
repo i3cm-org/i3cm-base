@@ -109,6 +109,19 @@ fn placed_by(o: usize, n: Option<usize>) -> String {
     )
 }
 
+/// A text for `LIKE` that matches only itself: `\`, `%` and `_` escaped with `\` (the default
+/// escape character of `LIKE`).
+pub(crate) fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Creation time of the entry object `x`.
 const CREATED_AT: &str = "(SELECT ob.created_at FROM object ob WHERE ob.tenant_id=x.tenant_id AND ob.id=x.object_id)";
 
@@ -882,9 +895,10 @@ impl Store {
                     v.as_i64().ok_or_else(|| BaseError::invalid("path.bad_filter", "the content size is compared with a whole number"))?;
                 params.push(Box::new(n));
             }
-            Some(Operand::Content(_)) => {
+            Some(Operand::Content(f)) => {
                 let s = v.as_str().ok_or_else(|| BaseError::invalid("path.bad_filter", "this content field is compared with a text"))?;
-                params.push(Box::new(s.to_string()));
+                // hashes are stored as lowercase hex digits
+                params.push(Box::new(if *f == "sha256" { s.to_ascii_lowercase() } else { s.to_string() }));
             }
             _ => return Err(BaseError::invalid("path.bad_filter", "a comparison needs an attribute or a content field")),
         }
@@ -1005,6 +1019,28 @@ impl Store {
             parts.push(self.readable_part(q, &o, params)?);
         }
         Ok(Some(format!("({})", parts.join(" OR "))))
+    }
+
+    /// `_content.sha256 = '…'` or `_content.sha256 in (…)`: the objects whose current content has
+    /// one of these hashes. The set is looked up from the hashes (index `content_blob` on
+    /// `(tenant_id, sha256)`), not tested per object, so finding the duplicates of a content
+    /// reads only the few objects that carry it, however many objects the type has.
+    fn content_hash_sql(&self, q: &mut FilterSql, vals: &[serde_json::Value], params: &mut Vec<Param>) -> Result<String> {
+        let guard = self.content_guard(q, params)?;
+        let mut items = vec![];
+        for v in vals {
+            items.push(self.lit_param(Some(&Operand::Content("sha256")), v, params)?);
+        }
+        params.push(Box::new(q.ctx.tenant));
+        let cond = format!(
+            "x.object_id IN (SELECT cn.object_id FROM content cn WHERE cn.tenant_id=${} AND cn.valid_to IS NULL AND cn.sha256 IN ({}))",
+            params.len(),
+            items.join(", ")
+        );
+        Ok(match guard {
+            Some(g) => format!("({g} AND {cond})"),
+            None => format!("({cond})"),
+        })
     }
 
     /// An attribute of the entry object (own, inherited, host or attached), guarded if asked.
@@ -1175,6 +1211,7 @@ impl Store {
                     if *yes { "" } else { "NOT " }
                 )
             }
+            Filter::In(Operand::Content("sha256"), vals) => self.content_hash_sql(q, vals, params)?,
             Filter::In(o, vals) => {
                 let lhs = self.operand_sql(q, o, None, params)?;
                 let mut items = vec![];
@@ -1188,6 +1225,20 @@ impl Store {
                 } else {
                     format!("{lhs} IN ({})", items.join(", "))
                 };
+                match path_attr(o) {
+                    Some(a) => self.over_path(&a, &cond)?,
+                    None => format!("({cond})"),
+                }
+            }
+            Filter::Cmp(Operand::Content("sha256"), "=", Operand::Lit(v))
+            | Filter::Cmp(Operand::Lit(v), "=", Operand::Content("sha256")) => self.content_hash_sql(q, std::slice::from_ref(v), params)?,
+            Filter::Prefix(o, p) => {
+                // `lower(col) LIKE 'ab%'`: the pattern is a parameter, so a custom plan sees it
+                // and the index on `lower(col)` (`text_pattern_ops`) of an indexed attribute serves
+                // it; `%`, `_` and `\` in the text are matched as themselves
+                let lhs = self.operand_sql(q, o, None, params)?;
+                params.push(Box::new(like_escape(p)));
+                let cond = format!("lower({lhs}) LIKE (lower(${}::text) || '%')", params.len());
                 match path_attr(o) {
                     Some(a) => self.over_path(&a, &cond)?,
                     None => format!("({cond})"),

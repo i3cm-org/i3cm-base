@@ -329,9 +329,9 @@ impl Store {
         let l = self.blob_limits();
         let r = c
             .query_one(
-                "SELECT (coalesce((SELECT sum(size) FROM pickup WHERE tenant_id=$1 AND staged AND expires_at > now()), 0) \
+                "SELECT (coalesce((SELECT sum(size) FROM pickup WHERE tenant_id=$1 AND staged AND held_tx IS NULL AND expires_at > now()), 0) \
                        + coalesce((SELECT sum(bytes) FROM upload_session WHERE tenant_id=$1 AND expires_at > now()), 0))::bigint, \
-                        (coalesce((SELECT sum(size) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND staged AND expires_at > now()), 0) \
+                        (coalesce((SELECT sum(size) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND staged AND held_tx IS NULL AND expires_at > now()), 0) \
                        + coalesce((SELECT sum(bytes) FROM upload_session WHERE tenant_id=$1 AND issued_by=$2 AND expires_at > now()), 0))::bigint",
                 &[&tenant, &account],
             )
@@ -762,14 +762,21 @@ impl Store {
 
     /// Take a ticket in an order's transaction: the row goes (`DELETE … RETURNING`), so of two
     /// orders one gets it; a rolled back order leaves it valid. A ticket that expires while the
-    /// order runs still counts for it (`now()` is the start of the transaction).
+    /// order runs still counts for it (`now()` is the start of the transaction). Within an
+    /// explicit transaction (`i3cm.tx`) the row stays, held by it (`held_tx`): its end removes
+    /// the row, a rollback or abort gives the ticket back.
     pub(crate) async fn take_ticket<C: GenericClient>(&self, c: &C, tenant: Uuid, ticket: &str) -> Result<Picked> {
         if !ticket.starts_with("tk_") || ticket.len() > 200 {
             return Err(ticket_invalid());
         }
         let r = c
             .query_opt(
-                "DELETE FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND expires_at > now() RETURNING sha256, size, media_type, filename",
+                "WITH x AS (SELECT nullif(current_setting('i3cm.tx', true), '')::uuid AS tx), \
+                 held AS (UPDATE pickup p SET held_tx = x.tx FROM x WHERE x.tx IS NOT NULL AND p.ticket_hash=$1 AND p.tenant_id=$2 \
+                   AND p.held_tx IS NULL AND p.expires_at > now() RETURNING p.sha256, p.size, p.media_type, p.filename), \
+                 gone AS (DELETE FROM pickup p USING x WHERE x.tx IS NULL AND p.ticket_hash=$1 AND p.tenant_id=$2 \
+                   AND p.held_tx IS NULL AND p.expires_at > now() RETURNING p.sha256, p.size, p.media_type, p.filename) \
+                 SELECT * FROM held UNION ALL SELECT * FROM gone",
                 &[&ticket_hash(ticket), &tenant],
             )
             .await
@@ -785,7 +792,7 @@ impl Store {
         }
         let r = c
             .query_opt(
-                "SELECT sha256, size, media_type, filename FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND expires_at > now()",
+                "SELECT sha256, size, media_type, filename FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND held_tx IS NULL AND expires_at > now()",
                 &[&ticket_hash(ticket), &tenant],
             )
             .await
@@ -842,7 +849,7 @@ impl Store {
         let limit = self.blob_limits().tickets_per_account;
         let n: i64 = c
             .query_one(
-                "SELECT count(*) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND NOT staged AND expires_at > now()",
+                "SELECT count(*) FROM pickup WHERE tenant_id=$1 AND issued_by=$2 AND NOT staged AND held_tx IS NULL AND expires_at > now()",
                 &[&ctx.tenant, &ctx.me()],
             )
             .await
@@ -883,9 +890,13 @@ impl Store {
         let hash = ticket_hash(ticket);
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        // an order taking the ticket holds its row: this waits and then finds it gone
+        // an order taking the ticket holds its row: this waits and then finds it gone (or held
+        // by an open transaction, which counts as attached)
         let row = tx
-            .query_opt("SELECT issued_by FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 FOR UPDATE", &[&hash, &ctx.tenant])
+            .query_opt(
+                "SELECT issued_by FROM pickup WHERE ticket_hash=$1 AND tenant_id=$2 AND held_tx IS NULL FOR UPDATE",
+                &[&hash, &ctx.tenant],
+            )
             .await
             .map_err(db)?;
         let released = match row {

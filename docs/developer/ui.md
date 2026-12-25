@@ -213,7 +213,8 @@ A module may bring its own web components and further code for the browser:
   text, the note stays English. With `images: "text"`, every image is shown as its alternative
   text, so no image is requested when the fragment is added to the page; an image without
   alternative text leaves nothing, and any other value of `images` is an error. Without it, images
-  on the page's own origin outside the API are shown. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+  on the page's own origin outside the API are shown. Example:
+  `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
   [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
   code; links show their label, images their alternative text, tables their source, `[[target]]`
@@ -773,6 +774,23 @@ In the frame (`ui/frame.js`):
   a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
   of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
   again, as it is now.
+* **Delete:** beside "Edit" the Details tab offers "Delete…" once `GET /v1/objects/{id}` has
+  answered, unless it answers `_may.delete: false` or a deleted object (a missing `_may`, as from
+  kernels before 0.13, or a read that failed counts as unknown: the button is shown and the server
+  decides). "Delete…" first sends `DELETE /v1/objects/{id}?dry_run=true` and shows what the
+  delete would do, from `_written` of the answer (`ui/lib/deleting.js`): the parts deleted with
+  the object, the references that end and the changes the caller cannot read. "Delete" sends the
+  delete; the focus starts on "Cancel", Escape cancels, and "Cancel" is disabled while the delete
+  runs. A refusal, in the dry run or in the delete, shows the error with its `hint` (a module that
+  still holds the object says so there, e.g. with 409). After the delete the frame reads the tree
+  again; while the object is still shown, it shows the entry above it in the tree with the note
+  "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
+  that has no entry in the tree leaves an empty pane titled "Deleted." and an address without a
+  node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
+  deleted the object already: the frame says so and does not ask. An answer that cannot be read
+  is checked with `GET /v1/objects/{id}`, in the dry run and in the delete: only a 404 or a
+  deleted object counts as deleted, anything else is shown as an error. "Edit" closes an open
+  confirmation and is disabled while the delete runs.
 * **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
   of other components, and an action (`<base-action>`) of the node's template does not show the
   node again, so the form keeps its edits and its lock; only the form's own save shows the
@@ -1028,14 +1046,15 @@ needs of a declared page only its template (next section) and its entry in the l
 ```ts
 // i3cm/module.ts (excerpt; the profile and the type are declared by the module)
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main" },
+  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main", icon: "overview.svg" },
   { name: "settings", level: "self", title: "Settings", requires: { profiles: ["user"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
     requires: { may: { art: "write", type: "example:Config", room: "example" } } },
 ];
 ```
 
-`title` is required, `titleKey` (a text of the module's `.ftl` files) optional. There is no field
+`title` is required, `titleKey` (a text of the module's `.ftl` files) optional; `icon` (a file of
+the module's `ui/icons/`) is required on `work` pages. There is no field
 for the order: within a level a module's pages are listed in the order it declares them.
 
 ### The template of a page
@@ -1092,7 +1111,7 @@ declares them:
 ```json
 [
   {"module": "example", "moduleTitle": "Example", "name": "main", "level": "work",
-   "title": "Overview", "titleKey": "example-page-main"},
+   "title": "Overview", "titleKey": "example-page-main", "icon": "/v1/ui/modules/example/icons/overview.svg"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "example", "moduleTitle": "Example", "name": "settings", "level": "self",
    "title": "Settings"},
@@ -1107,6 +1126,9 @@ declares them:
 * `title`: the title as the server resolved it; `titleKey`: the key of that text in the module's
   texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
   the module name).
+* `icon` (from 0.13): the address of the page's icon (`GET /v1/ui/modules/{path}` with the path
+  `<ns>/icons/<file>`, served without a token); absent when the page declares none or names a file the module does not carry.
+  Show it as a CSS mask in the colour of the text, as the icons of default views.
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
   (`self`, every account but drones) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
   server lists them so that one rule decides who sees a page, with their titles.
@@ -1587,7 +1609,7 @@ New fields of a page (`PageDef`):
 
 | Field | | Meaning |
 |---|---|---|
-| `icon` | optional (from 0.12.x) | The icon of a `work` page in the sidebar. `typecat` warns when a `work` page has none and refuses it from 0.13. |
+| `icon` | required on `work` pages (from 0.13), optional on others | The icon of a `work` page in the sidebar. `typecat` refuses a `work` page without one (`page.no_icon`) and an `icon` that is no checked file of the module's `ui/icons/` (`icon.missing`); the server never refuses a module for it. |
 | `instances` | optional (from 0.13) | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
 | `view` | optional (from 0.13) | `{ tree }` or `{ list }` instead of a template (see [Building blocks](#building-blocks)). |
 | `in` | optional (from 0.12.x) | On a `self` page: the frame page whose section the page becomes (see [Administration and My settings](#administration-and-my-settings)). |
@@ -1651,8 +1673,8 @@ object page and the search hits. Only app windows have none.
 
   The addition "<title> · <moduleTitle>" of today's header ends with the switch.
 * **Icon:** the `icon` of the `work` page. Without one the frame takes the module's icon.
-  `typecat` warns about a `work` page without `icon` from 0.12.x (`page.no_icon`) and refuses it
-  from 0.13; the server never refuses a module for it.
+  `typecat` refuses a `work` page without `icon` (`page.no_icon`, from 0.13); the server never
+  refuses a module for it.
 * **Collapsed:** only the icons, each with its title as tooltip and `aria-label`.
 * **What is shown:** the sidebar marks the work view shown. An object page marks the work view it
   was opened from, a direct link none.

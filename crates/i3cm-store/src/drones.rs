@@ -681,6 +681,66 @@ impl Store {
         Ok(true)
     }
 
+    /// What the caller may do with object `id` now (`_may` of `GET /v1/objects/{id}`): `write`,
+    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `content`
+    /// whether an office session on it may edit (the right to write its content part, as a
+    /// content write checks it). Effective, not only the right: a deleted object, or one the
+    /// caller cannot read, answers false for all four. A frozen object answers false for `write`,
+    /// `freeze` and `content` (its data stay); it may still be deleted as a whole, with its parts.
+    /// `delete` is false where the object or one of its parts belongs to a frozen whole the delete
+    /// does not take along, as the delete refuses it. Locks of others do not count (they are shown
+    /// on their own). One pass on one connection: the object's places, types and parts are read
+    /// once.
+    pub async fn may_now(&self, ctx: &Ctx, id: Uuid) -> Result<May> {
+        let c = self.client().await?;
+        let c = &**c;
+        let frozen = crate::read::frozen_version(c, ctx.tenant, id).await?.is_some();
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(May::default()) };
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        if types.is_empty() || !self.hidden_seen(c, ctx, id, &path).await? {
+            return Ok(May::default());
+        }
+        // readable (as `readable_on` asks it, on the places and types read above)
+        let mut readable = false;
+        for t in self.model.table_types(&types.keys().cloned().collect()) {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
+                readable = true;
+                break;
+            }
+        }
+        if !readable {
+            return Ok(May::default());
+        }
+        let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let parts = self.parts_closure(c, ctx.tenant, id).await?;
+        let content = match self.content_part(&types) {
+            Some(t) => self.may_obj(c, ctx, Art::Write, &t, &path, id).await?,
+            None => false,
+        };
+        let mut all = vec![id];
+        all.extend(parts.iter().copied());
+        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?
+            && crate::order::frozen_whole_left(&self.model, c, ctx.tenant, &all).await?.is_none();
+        if frozen {
+            return Ok(May { delete, ..May::default() });
+        }
+        Ok(May {
+            write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[]).await?,
+            delete,
+            freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts).await?,
+            content,
+        })
+    }
+
+    /// The type part of an object (types `types`) that holds its content, as a content write
+    /// picks it; none when it has no content type.
+    pub(crate) fn content_part(&self, types: &BTreeMap<String, bool>) -> Option<String> {
+        self.model
+            .table_types(&types.keys().cloned().collect())
+            .into_iter()
+            .find(|t| self.model.type_def(t).is_some_and(|d| d.content.is_some()))
+    }
+
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
     /// it (each explicit type of the object and its parts, no block); `delete`: on all types
@@ -701,6 +761,25 @@ impl Store {
         art: Art,
         only: Option<&str>,
         on: CreateOn,
+    ) -> Result<bool> {
+        self.may_on_except(c, ctx, id, art, only, on, None).await
+    }
+
+    /// As [`Self::may_on_with`]; for `write`, `delete` and `freeze` on the whole object,
+    /// `except_own` leaves the explicit types of that module (the module that asks) out of the
+    /// check: a module asks whether the caller may change a foreign object that carries a facet
+    /// of the module the caller holds no right on. Blocks on the other types still count; an
+    /// object with no other explicit type gives false.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn may_on_except<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        art: Art,
+        only: Option<&str>,
+        on: CreateOn,
+        except_own: Option<&str>,
     ) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
@@ -833,7 +912,15 @@ impl Store {
             }
             return self.may_obj(c, ctx, art, t, &path, id).await;
         }
-        let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let explicit: Vec<&String> = types
+            .iter()
+            .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
+            .map(|(t, _)| t)
+            .collect();
+        // nothing of the object beside the module's own types: nothing to ask the right of
+        if except_own.is_some() && explicit.is_empty() {
+            return Ok(false);
+        }
         match art {
             // read: any type of the object is visible; derive and history alike on any of its types
             Art::Read | Art::Derive | Art::History => {
@@ -844,61 +931,11 @@ impl Store {
                 }
                 Ok(false)
             }
-            Art::Delete => {
-                // a block on the object or one of its parts, with or without condition, stops it
-                // (as a delete checks it)
-                if self.blocked_on(c, ctx, Art::Delete, id, &path).await?.is_some() {
-                    return Ok(false);
-                }
-                for x in self.parts_closure(c, ctx.tenant, id).await? {
-                    if let Some(p) = Self::live_places(c, ctx.tenant, x).await?
-                        && self.blocked_on(c, ctx, Art::Delete, x, &p).await?.is_some()
-                    {
-                        return Ok(false);
-                    }
-                }
-                if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, &path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Delete, t, &path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+            Art::Delete | Art::Freeze => {
+                let parts = self.parts_closure(c, ctx.tenant, id).await?;
+                self.may_whole(c, ctx, id, art, &path, &explicit, &parts).await
             }
-            // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
-            // be frozen, freeze on all types or on each explicit type)
-            Art::Freeze => {
-                for x in std::iter::once(id).chain(self.parts_closure(c, ctx.tenant, id).await?) {
-                    let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
-                    if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
-                        return Ok(false);
-                    }
-                    let tx = self.freeze_types(c, ctx.tenant, x).await?;
-                    if self.model.no_freeze(tx.keys()).is_some() {
-                        return Ok(false);
-                    }
-                }
-                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, &path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Freeze, t, &path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            // write: every explicit type of the object (ask "write@ns:Type" for one of them)
-            Art::Write => {
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Write, t, &path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+            Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[]).await,
             // remove: as a move checks it, on the object and its parts: remove on each explicit
             // type, and no block on any type (implied ones and supertypes included)
             _ => {
@@ -951,6 +988,79 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// `write`, `delete` or `freeze` on the whole object `id` (lying at `path`), as
+    /// [`Self::may_on`] answers it: `explicit` the explicit types to ask the right on, `parts` the
+    /// object's parts (transitively; delete and freeze look at their blocks).
+    #[allow(clippy::too_many_arguments)]
+    async fn may_whole<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        art: Art,
+        path: &Places,
+        explicit: &[&String],
+        parts: &[Uuid],
+    ) -> Result<bool> {
+        match art {
+            Art::Delete => {
+                // a block on the object or one of its parts, with or without condition, stops it
+                // (as a delete checks it)
+                if self.blocked_on(c, ctx, Art::Delete, id, path).await?.is_some() {
+                    return Ok(false);
+                }
+                for &x in parts {
+                    if let Some(p) = Self::live_places(c, ctx.tenant, x).await?
+                        && self.blocked_on(c, ctx, Art::Delete, x, &p).await?.is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
+                if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, path) {
+                    return Ok(true);
+                }
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Delete, t, path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
+            // be frozen, freeze on all types or on each explicit type)
+            Art::Freeze => {
+                for &x in std::iter::once(&id).chain(parts) {
+                    let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
+                    if self.blocked_on(c, ctx, Art::Freeze, x, &p).await?.is_some() {
+                        return Ok(false);
+                    }
+                    let tx = self.freeze_types(c, ctx.tenant, x).await?;
+                    if self.model.no_freeze(tx.keys()).is_some() {
+                        return Ok(false);
+                    }
+                }
+                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, path) {
+                    return Ok(true);
+                }
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Freeze, t, path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // write: every explicit type of the object (ask "write@ns:Type" for one of them)
+            _ => {
+                for t in explicit {
+                    if !self.may_obj(c, ctx, Art::Write, t, path, id).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
     }
 
     /// The parts of an object, transitively ("part of"), without the object itself.
@@ -1903,4 +2013,15 @@ mod secret_tests {
             assert!(!secret_key(k), "{k}");
         }
     }
+}
+
+/// What a caller may do with an object now (see [`Store::may_now`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct May {
+    pub write: bool,
+    pub delete: bool,
+    pub freeze: bool,
+    /// May write the content (an office session edits): the right on the type part that holds
+    /// the content, which a content write checks; `write` asks every explicit type.
+    pub content: bool,
 }

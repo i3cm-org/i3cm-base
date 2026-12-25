@@ -958,7 +958,7 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Numbered> {
         return Ok(Numbered::default());
     }
     let commit_ts: bool = c.query_one("SELECT current_setting('track_commit_timestamp') = 'on'", &[]).await.map_err(db)?.get(0);
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = async {
         // the tenant's write turn: writers of the tenant wait meanwhile (see `session::clock`)
         c.execute("INSERT INTO tenant_clock (tenant_id, seq) VALUES ($1, 0) ON CONFLICT DO NOTHING", &[&tenant]).await.map_err(db)?;
@@ -1015,7 +1015,7 @@ async fn renumber<C: GenericClient>(c: &C, tenant: Uuid) -> Result<Numbered> {
 /// written before 0.12 (see [`before_012`]). Returns how many were added.
 async fn backfill<C: GenericClient>(c: &C, model: &Model, tenant: Uuid) -> Result<u64> {
     let have = tables(c).await?;
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = c
         .execute(
             &format!("INSERT INTO object_change (tenant_id, object_id, txn, kind) SELECT $1, x.o, x.t, x.k FROM ({}) x WHERE x.t IS NOT NULL AND {} ON CONFLICT DO NOTHING", change_sources(model, &have), before_012(&have)),

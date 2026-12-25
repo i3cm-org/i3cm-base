@@ -4,8 +4,10 @@ export const module = { name: "example", requires: ["base"], version: "1.1.0" };
 export const rooms: string[] = ["example"];
 export const profiles: ProfileDef[] = [
   { name: "writer", rights: [
-    { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Template"], room: "root" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Note", "example:Doc", "example:Template", "example:Review"], room: "root" },
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["example:Label"], room: "root" } ] },
+  /** Sees and resolves the failed review work: the generated failure type, named like any type. */
+  { name: "failures", rights: [ { sign: "+", art: ["read", "delete"], types: ["example:ReviewFailure"], room: "root" } ] },
   { name: "roomReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"], room: "example" } ] },
   /** Writes the module's configuration, which lies in the room `example`. */
   { name: "configurator", rights: [
@@ -57,6 +59,8 @@ export const operations: OperationDef[] = [
   { name: "onUpdate", hookOnly: true },
   /** Calls the operation it is given (`op`, `params`). */
   { name: "callAny" },
+  /** Runs its `steps` in turn: `{op, params}` calls an operation, `{order}` runs an order itself. */
+  { name: "steps" },
   /** Answers its parameters (a user function of the `notes` aspect). */
   { name: "echo" },
   { name: "findOpen" },
@@ -97,6 +101,8 @@ export const operations: OperationDef[] = [
   { name: "modules" },
   /** 0.12: now, today and wall-clock times in the tenant's time zone (`tenant-time`). */
   { name: "tenantTime" },
+  /** 0.13: explicit transactions, failures and `may-with` of module code, one action per call. */
+  { name: "tx", impersonates: ["system"] },
   /** Reads an object by id; run by a hook, it refuses the order and says whether it could read. */
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */

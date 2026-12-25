@@ -621,9 +621,10 @@ fn a_delegated_account_never_reaches_administration() {
             assert_eq!(code, 200, "{what}: {v}");
         }
 
-        // nobody adds it to a group, not even the tenant administrator
+        // nobody adds it to a group, not even the tenant administrator, who cannot read the agent's
+        // account: to the administrator it does not exist
         let (code, v) = e.add_member(&e.token, g, agent).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
 
         // the person's own room stays closed to it
         let c = e.store.client().await.unwrap();
@@ -636,6 +637,194 @@ fn a_delegated_account_never_reaches_administration() {
         assert!(!v.to_string().contains(&prefs), "{v}");
         let (code, v) = e.call("GET", &at, &format!("/v1/objects/{prefs}"), None).await;
         assert_eq!(code, 404, "{v}");
+    });
+}
+
+/// On a room the carrier can read, module code acting for an invited agent still neither deletes
+/// the room with a block in it (the cascade would end the block) nor moves it: `grant.reserved`
+/// after the read check, for the cascade and for the room; the room, its block and its parent
+/// stay.
+#[test]
+fn a_delegated_order_neither_deletes_nor_moves_a_readable_room() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (_, pt) = e.person("eve", &["base:agentInviter", "agents:writer"]).await;
+        let (_, _agent, at) = e.invited(&pt, "own").await;
+        let (other, _) = e.person("blocked", &[]).await;
+        let mroom = e.module_room().await;
+        let open = e.room("open").await;
+        // the module's carrier reads the room
+        let carrier_account: Uuid =
+            e.sql_one("SELECT account FROM module_carrier WHERE tenant_id=$1 AND module='agents' LIMIT 1", &[&e.tenant]).await;
+        e.assign("base:reader", carrier_account, Some(open), false).await;
+        let block = e.assign("agents:keeper", other, Some(open), false).await;
+        let carrier = |ops: Value| {
+            let e = &e;
+            let at = at.clone();
+            async move { e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": ops}))).await }
+        };
+        let live = |id: Uuid| {
+            let e = &e;
+            async move { e.admin("GET", &format!("/v1/objects/{id}"), None).await.0 == 200 }
+        };
+        let parent = || {
+            let e = &e;
+            async move {
+                let q = "SELECT b_id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL";
+                e.sql_one::<Uuid>(q, &[&e.tenant, &open]).await
+            }
+        };
+        let before = parent().await;
+        for (ops, want) in
+            [(json!([{"op": "delete", "id": open}]), "base:Assignment"), (json!([{"op": "move", "id": open, "room": mroom}]), "base:Room")]
+        {
+            let (code, v) = carrier(ops.clone()).await;
+            assert_eq!(
+                (code, v["error_id"].as_str(), v["params"]["type"].as_str()),
+                (404, Some("grant.reserved"), Some(want)),
+                "{ops}: {v}"
+            );
+            assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "{ops}: {v}");
+        }
+        assert!(live(open).await && live(block).await, "the room and its block stay");
+        assert_eq!(parent().await, before, "the room was not moved");
+    });
+}
+
+/// an order of a delegated account ends no assignment, block or membership either: not by its own
+/// request, not through module code acting for it as a carrier, and not through a hook its write
+/// fires (the whole order is refused); the same writes by the person go through.
+#[test]
+fn a_delegated_account_ends_no_rights() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (_, pt) = e.person("eve", &["base:agentInviter", "agents:writer"]).await;
+        let (_, _agent, at) = e.invited(&pt, "own").await;
+        let (other, _) = e.person("blocked", &[]).await;
+        let mroom = e.module_room().await;
+        let live = |id: Uuid| {
+            let e = &e;
+            async move { e.admin("GET", &format!("/v1/objects/{id}"), None).await.0 == 200 }
+        };
+
+        // (a) a block at the module's room: the agent neither deletes it itself nor through the carrier
+        let block = e.assign("agents:keeper", other, Some(mroom), false).await;
+        let (code, v) = e.order(&at, json!([{"op": "delete", "id": block}])).await;
+        assert_eq!(code, 404, "{v}");
+        let end = |id: Uuid| json!({"order": [{"op": "delete", "id": id}]});
+        let (_, v) = e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(end(block))).await;
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+        assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "{v}");
+        assert!(live(block).await, "the block stays");
+        // nor a membership or a group
+        let g = e.group("crew", &[]).await;
+        let (code, v) = e.add_member(&e.token, g, other).await;
+        assert_eq!(code, 200, "{v}");
+        let m = Env::created(&v, "m");
+        for id in [m, g] {
+            let (_, v) = e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(end(id))).await;
+            assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+            assert!(live(id).await, "{id} stays");
+        }
+
+        // nor by detaching the membership type, unlinking the holder (by the link's id or by the
+        // end) or in a request of an explicit transaction
+        let carrier = |ops: Value| {
+            let e = &e;
+            let at = at.clone();
+            async move { e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": ops}))).await }
+        };
+        let holder_link: Uuid = e
+            .sql_one(
+                "SELECT id FROM r_base_assignment_holder WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &block],
+            )
+            .await;
+        for (what, ops) in [
+            ("detach", json!([{"op": "detach", "id": m, "type": "base:GroupMembership"}])),
+            ("unlink", json!([{"op": "unlink", "reference": "base:Assignment.holder", "id": holder_link}])),
+            ("unlink by end", json!([{"op": "unlink", "id": block, "end": "holder"}])),
+        ] {
+            let (_, v) = carrier(ops).await;
+            assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{what}: {v}");
+        }
+        let (code, t) = e.call("POST", &at, "/v1/transactions", Some(json!({}))).await;
+        assert_eq!(code, 200, "{t}");
+        let (_, v) = e
+            .call("POST", &at, &format!("/v1/modules/agents/ops/orderAsSystem?transaction={}", t["id"].as_str().unwrap()), Some(end(block)))
+            .await;
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "in a transaction: {v}");
+        assert!(live(block).await && live(m).await, "the block and the membership stay");
+
+        // nor through the cascade of a delete: a room with a block in it, an account with a token
+        let shelf = e.room("shelf").await;
+        let shelf_block = e.assign("agents:keeper", other, Some(shelf), false).await;
+        // the carrier cannot read `shelf`: it does not exist for it, before the cascade is looked at
+        let (_, v) = carrier(json!([{"op": "delete", "id": shelf}])).await;
+        let shelf_s = shelf.to_string();
+        assert_eq!((v["error_id"].as_str(), v["params"]["id"].as_str()), (Some("object.not_found"), Some(shelf_s.as_str())), "{v}");
+        assert!(live(shelf).await && live(shelf_block).await, "the room and its block stay");
+        let (bot, _) = e.agent("bot").await;
+        let (_, v) = carrier(json!([{"op": "delete", "id": bot}])).await;
+        assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("token")), "{v}");
+        assert!(live(bot).await, "the account and its token stay");
+
+        // no room moves (it would leave the blocks of its old ancestors); a document moves. The
+        // carrier cannot read `shelf`: a move or an unlink by end of an unreadable object answers
+        // `object.not_found` before any other check
+        let parent = |room: Uuid| {
+            let e = &e;
+            async move {
+                let q = "SELECT b_id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL";
+                e.sql_one::<Uuid>(q, &[&e.tenant, &room]).await
+            }
+        };
+        let before = parent(shelf).await;
+        for (ops, want) in [
+            (json!([{"op": "move", "id": shelf, "room": mroom}]), ("object.not_found", None, Some(0))),
+            (
+                json!([{"op": "unlink", "id": shelf, "end": "parent"}, {"op": "link", "reference": "base:Room.parent", "from": shelf, "to": mroom}]),
+                ("object.not_found", None, Some(0)),
+            ),
+        ] {
+            let (code, v) = carrier(ops.clone()).await;
+            assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (404, Some(want.0), want.1), "{ops}: {v}");
+            if let Some(i) = want.2 {
+                assert_eq!(v["params"]["op_index"].as_u64(), Some(i), "{ops}: {v}");
+            }
+            let (code, v) = e.order(&at, ops).await;
+            assert_eq!(code, 404, "the agent's own request: {v}");
+            assert_eq!(parent(shelf).await, before, "the room was not moved");
+        }
+        let (code, v) = e.doc(&at, None, "moving").await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(&at, json!([{"op": "move", "id": id_of(&v), "room": shelf}])).await;
+        assert_eq!(code, 200, "a document moves: {v}");
+
+        // (b) detaching `agents:Archived` fires a hook whose carrier lifts the block: refused, and
+        // the detach is undone with it
+        let (code, v) = e
+            .order(
+                &at,
+                json!([{"op": "create", "ref": "d", "types": {"agents:Doc": {"title": format!("lift:{block}")}, "agents:Archived": {"reason": "old"}}}]),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let doc = id_of(&v);
+        let (code, v) = e.order(&at, json!([{"op": "detach", "id": doc, "type": "agents:Archived"}])).await;
+        assert_ne!(code, 200, "{v}");
+        assert_eq!(v["error_id"].as_str(), Some("grant.reserved"), "{v}");
+        assert!(live(block).await, "the block stays");
+        let (code, v) = e.admin("GET", &format!("/v1/objects/{doc}"), None).await;
+        assert!(code == 200 && v.to_string().contains("agents:Archived"), "the detach rolled back: {v}");
+
+        // (c) the person: the hook lifts the block, and the carrier ends a membership
+        let (code, v) = e.order(&pt, json!([{"op": "detach", "id": doc, "type": "agents:Archived"}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!live(block).await, "the block is lifted");
+        let (code, v) = e.call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(end(m))).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!live(m).await, "the membership ended");
     });
 }
 
@@ -1267,6 +1456,17 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
                 &e.token,
                 json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake-{n}"), "origin": "module:crew"}}}]),
             )
+            .await;
+        refused_with(code, &v, 409, "base.managed");
+        // the guard that compares with the stored account comes after the read check: who cannot
+        // read the account learns nothing of it; the guard that needs only the order stays first
+        let (_, nt) = e.person(&format!("nobody-{n}"), &[]).await;
+        let (code, v) = e
+            .call("PATCH", &nt, &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"origin": "module:other"}}})))
+            .await;
+        refused_with(code, &v, 404, "object.not_found");
+        let (code, v) = e
+            .order(&nt, json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake2-{n}"), "origin": "module:crew"}}}]))
             .await;
         refused_with(code, &v, 409, "base.managed");
     });

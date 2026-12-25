@@ -5,7 +5,8 @@
 // `i3cm:module@0.9.0`, with `search`; `--features v10` against `i3cm:module@0.10.0`, with `search`,
 // `qr` and `may` with a fallback room; `--features v11` against `i3cm:module@0.11.0`, with the
 // agent accounts of the module as well; `--features v12` against `i3cm:module@0.12.0`, with
-// `modules` and `tenant-time` as well.
+// `modules` and `tenant-time` as well; `--features v13` against `i3cm:module@0.13.0`, with
+// explicit transactions and `fail` as well.
 #[cfg(not(any(feature = "v06", feature = "v09", feature = "v10")))]
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 #[cfg(feature = "v06")]
@@ -16,10 +17,12 @@ wit_bindgen::generate!({ path: "../wit-0.9", world: "module" });
 wit_bindgen::generate!({ path: "../wit-0.10", world: "module" });
 #[cfg(all(feature = "v11", not(feature = "v12")))]
 wit_bindgen::generate!({ path: "../wit-0.11", world: "module" });
-#[cfg(feature = "v12")]
+#[cfg(all(feature = "v12", not(feature = "v13")))]
 wit_bindgen::generate!({ path: "../wit-0.12", world: "module" });
+#[cfg(feature = "v13")]
+wit_bindgen::generate!({ path: "../wit-0.13", world: "module" });
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct Example;
 
@@ -158,6 +161,9 @@ impl Guest for Example {
                 let error = |e: String| serde_json::from_str::<Value>(&e).map(|v| v["error_id"].clone()).unwrap_or(Value::Null);
                 Ok(json!({ "settings": settings.clone().unwrap_or(Value::Null), "error": settings.err().map(error), "asSystem": carrier.err().map(error) }).to_string())
             }
+            // 0.13: explicit transactions and failures of module code (see `tx`)
+            #[cfg(feature = "v13")]
+            "tx" => tx(conn, &args),
             // 0.12: the installed modules, passed on as the kernel answers
             #[cfg(feature = "v12")]
             "modules" => Ok(json!({ "modules": serde_json::from_str::<Value>(&conn.modules()?).map_err(|e| e.to_string())? }).to_string()),
@@ -292,6 +298,19 @@ impl Guest for Example {
             "callGreet" => conn.call("example:greet", &json!({ "name": "nested" }).to_string()),
             "echo" => Ok(json!({ "params": args, "me": conn.me() }).to_string()),
             "callAny" => conn.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
+            // each step in turn: a call (`op`, `params`) or an order of this frame (`order`)
+            "steps" => {
+                let mut out = vec![];
+                for s in args["steps"].as_array().cloned().unwrap_or_default() {
+                    let r = if s["order"].is_null() {
+                        conn.call(s["op"].as_str().unwrap_or_default(), &s["params"].to_string())?
+                    } else {
+                        conn.order(&s["order"].to_string())?
+                    };
+                    out.push(serde_json::from_str::<Value>(&r).unwrap_or(Value::Null));
+                }
+                Ok(json!({ "results": out }).to_string())
+            }
             // as the module's carrier, calls the operation it is given (`op`, `params`)
             "callAsSystem" => conn.impersonate("system")?.call(args["op"].as_str().unwrap_or_default(), &args["params"].to_string()),
             // a pane provider (kernel tests, module `panes`): a snapshot and the input it got
@@ -390,6 +409,19 @@ impl Guest for Example {
             }
             // runs "order" as the module's carrier
             "orderAsSystem" => conn.impersonate("system")?.order(&args["order"].to_string()),
+            // hook after a detach of `agents:Archived`: the carrier deletes the object the
+            // document's title names after `lift:` (an assignment, say)
+            "liftBlock" => {
+                if args["op"]["op"] != "detach" {
+                    return Ok("{}".into());
+                }
+                let v: Value = serde_json::from_str(&conn.get(args["id"].as_str().unwrap_or_default())?).map_err(|e| e.to_string())?;
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "agents:Doc")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string();
+                if let Some(target) = title.strip_prefix("lift:") {
+                    conn.impersonate("system")?.order(&json!([{ "op": "delete", "id": target }]).to_string())?;
+                }
+                Ok("{}".into())
+            }
             // the ids of the notes the carrier finds (one page)
             "queryAsSystem" => {
                 let sys = conn.impersonate("system")?;
@@ -419,6 +451,11 @@ impl Guest for Example {
                 let part = note["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).cloned().unwrap_or(Value::Null);
                 let attrs = &part["attributes"];
                 let title = attrs["title"].as_str().unwrap_or("");
+                // titles with "spin hook" run into the order's deadline inside the hook
+                #[allow(clippy::empty_loop)]
+                if title.contains("spin hook") {
+                    loop {}
+                }
                 if title.contains("fail") {
                     return Err(json!({ "error_id": "example.after_failed", "description": "after hook failed", "params": {} }).to_string());
                 }
@@ -657,9 +694,7 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
     };
     let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     match args["action"].as_str().unwrap_or_default() {
-        "create" => {
-            Ok(json!({ "account": h.create_agent_account(&s("name"), &s("room"))? }).to_string())
-        }
+        "create" => Ok(json!({ "account": h.create_agent_account(&s("name"), &s("room"))? }).to_string()),
         "code" => h.issue_redeem_code(&s("account"), args["ttl"].as_u64().unwrap_or(60) as u32),
         "switch" => {
             if args["active"].as_bool() == Some(true) {
@@ -682,6 +717,112 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
             Ok(json!({ "caught": first }).to_string())
         }
         other => Err(format!("unknown agent action {other}")),
+    }
+}
+
+/// One step with explicit transactions (0.13), on the caller's handle, or as the carrier
+/// `system` with `carrier: true`: `begin` (`request`), `write` (`transaction`, a note with
+/// `title`, or `title` of the note `id`), `end` (`transaction`, `request`), `rollback`, `lock`
+/// (`transaction`, `request`), `endThenSpin`, `ownError` (`order`, `read`, `same`), `list`
+/// (`request`), `fail` (`id`, `request`), `may` (`id`, `art`, `options`: `may` and `may-with`), `here` (a note with `title` in the open order, with
+/// `transaction` named or not), `loop` (`items` of `{id, title, expect}`: one transaction per
+/// object, each error caught and reported, the operation succeeds), `orderThenFail` (a note in
+/// the open order, then `fail` on it).
+#[cfg(feature = "v13")]
+fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
+    let sys;
+    let h: &Connection = if args["carrier"].as_bool() == Some(true) {
+        sys = conn.impersonate("system")?;
+        &sys
+    } else {
+        conn
+    };
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    let req = |k: &str| if args[k].is_null() { String::new() } else { args[k].to_string() };
+    let write = |t: &str, id: &str, title: &str| {
+        let ops = if id.is_empty() {
+            json!([{ "op": "create", "ref": "n", "types": { "example:Note": { "title": title } } }])
+        } else {
+            json!([{ "op": "update", "id": id, "types": { "example:Note": { "title": title } } }])
+        };
+        let mut o = json!({ "ops": ops });
+        if !t.is_empty() {
+            o["transaction"] = json!(t);
+        }
+        h.order(&o.to_string())
+    };
+    match args["action"].as_str().unwrap_or_default() {
+        "begin" => h.begin_transaction(&req("request")),
+        "write" => write(&s("transaction"), &s("id"), &s("title")),
+        "end" => h.end_transaction(&s("transaction"), &req("request")),
+        "rollback" => h.rollback_transaction(&s("transaction")),
+        "lock" => h.transaction_lock(&s("transaction"), &req("request")),
+        // a transaction ended, then the run spins into the order's deadline
+        "endThenSpin" => {
+            let t: Value = serde_json::from_str(&h.begin_transaction("")?).map_err(|e| e.to_string())?;
+            let t = t["id"].as_str().unwrap_or_default().to_string();
+            write(&t, "", &s("title"))?;
+            h.end_transaction(&t, "")?;
+            let open: Value = serde_json::from_str(&h.begin_transaction("")?).map_err(|e| e.to_string())?;
+            write(open["id"].as_str().unwrap_or_default(), "", &format!("{}-open", s("title")))?;
+            write("", "", &format!("{}-order", s("title")))?;
+            #[allow(clippy::empty_loop)]
+            loop {}
+        }
+        // an order that fails, a read after it, then an error of the module's own (or, with
+        // `same`, the kernel's error passed on)
+        "ownError" => {
+            let failed = h.order(&args["order"].to_string()).err().unwrap_or_default();
+            let read = h.get(&s("read")).is_ok();
+            if args["same"].as_bool() == Some(true) {
+                return Err(failed);
+            }
+            Err(json!({ "error_id": "example.own", "description": "the module's own error", "params": { "read": read }, "status": 422 })
+                .to_string())
+        }
+        "list" => h.transactions(&req("request")),
+        "fail" => h.fail(&s("id"), &req("request")),
+        "may" => {
+            Ok(json!({ "may": h.may(&s("id"), &s("art"), None)?, "mayWith": h.may_with(&s("id"), &s("art"), &req("options"))? })
+                .to_string())
+        }
+        "here" => write(&s("transaction"), "", &s("title")),
+        "loop" => {
+            let mut out = vec![];
+            for it in args["items"].as_array().cloned().unwrap_or_default() {
+                let id = it["id"].as_str().unwrap_or_default().to_string();
+                let step = (|| -> Result<Value, String> {
+                    let t: Value = serde_json::from_str(&h.begin_transaction("")?).map_err(|e| e.to_string())?;
+                    let t = t["id"].as_str().unwrap_or_default().to_string();
+                    write(&t, &id, it["title"].as_str().unwrap_or_default())?;
+                    let mut expect = serde_json::Map::new();
+                    expect.insert(id.clone(), it["expect"].clone());
+                    let end = json!({ "expect": expect });
+                    h.end_transaction(&t, &end.to_string())?;
+                    Ok(json!({ "id": id, "ok": true }))
+                })();
+                out.push(step.unwrap_or_else(|e| {
+                    let e: Value = serde_json::from_str(&e).unwrap_or(Value::String(e));
+                    json!({ "id": id, "ok": false, "error": e["error_id"] })
+                }));
+            }
+            Ok(json!({ "results": out }).to_string())
+        }
+        "orderThenFail" => {
+            let created: Value = serde_json::from_str(&write("", "", &s("title"))?).map_err(|e| e.to_string())?;
+            let id = created["n"].as_str().unwrap_or_default().to_string();
+            let e = h.fail(&id, &req("request")).err();
+            Ok(json!({ "id": id, "error": e }).to_string())
+        }
+        // the open order changes the object, then the transaction tries to use it
+        "writeThenUse" => {
+            write("", &s("id"), &s("title"))?;
+            let t = s("transaction");
+            let order = write(&t, &s("id"), &format!("{}-tx", s("title"))).err();
+            let lock = h.transaction_lock(&t, &json!({ "objects": [s("id")] }).to_string()).err();
+            Ok(json!({ "order": order, "lock": lock }).to_string())
+        }
+        other => Err(format!("unknown tx action {other}")),
     }
 }
 
