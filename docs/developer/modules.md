@@ -101,8 +101,10 @@ read them like any object, and only those of its own module: in an order of the 
 operation the person runs, a hook in the person's order) a handle reads the person's settings of
 its module, never those of other modules, and hooks of a module do not run on other modules'
 settings. Settings lie only in the person's own room (`settings.not_personal` elsewhere), so no
-ordinary object carries them; were one to, only that facet is left out: the hooks of the modules
-of its other types run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+ordinary object gets them (none can be made any more; one from an earlier version keeps them);
+were one to, only that facet would be left out; the hooks of the modules of its other types would
+run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach
+the personal room. A hook on the settings type sees the values of the order it runs in
 (`PUT /v1/settings/{module}` runs the module's hooks).
 
 The configuration lies in a room the module declares under the root (not in its park room, where
@@ -474,7 +476,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module, switched-off ones included and deleted ones not (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
 | `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
 | `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
-| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
+| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid; refused in an order of an invited agent (404 `grant.reserved`, `reason: delegated`, `type: token`) |
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
@@ -511,15 +513,16 @@ hooks they set off (filter and transaction hooks at the end, as for any request 
 transaction). What they write stays pending until `end-transaction` makes it valid or
 `rollback-transaction` (or the deadline) throws it away; the open order does not see it. The
 answer is `{local name: id, "conflicts": []}`: unique values of a transaction are checked at its
-end. `expectVersions` of such an order are checked at the end, as in `POST /v1/orders`.
+end. `expectVersions` of such an order join the transaction's expected versions and are checked
+at its end, as in `POST /v1/orders` (the first one given per object counts).
 
 A transaction is a **unit of its own**. Unlike an `order` or `call` in the open order, a failure of
 `begin-transaction`, of an `order` naming a transaction, of `end-transaction`, of
 `rollback-transaction`, of `transaction-lock`, of `transactions` or of `fail` comes back to module
 code as an error it may catch, and does not abort the open order: the operation goes on, and an operation (or a schedule run) that returns normally
 succeeds with what it did itself. The error still has its effect on the transaction: an error of a
-request that is not a temporary conflict aborts the transaction, a failed end aborts it
-(see [transactions.md](transactions.md#failures)). So a schedule that works through several
+request that is not a temporary conflict aborts the transaction, a failed end aborts it, unless
+it answers `order.retry` (repeat `end-transaction`; see [transactions.md](transactions.md#failures)). So a schedule that works through several
 objects with one transaction each catches the failed end of one and goes on with the next; the
 others are committed. Conversely, the transaction does not follow the open order: what `begin`,
 a request, a lock or the end did stays when the operation fails afterwards (a transaction that
@@ -557,9 +560,17 @@ runs as a request of that transaction of the caller (who opened it through `POST
 the whole operation, with every `order` its code makes in the open order (naming that id or none)
 and the hooks it sets off, is pending until the caller ends the transaction. So a drone can let
 module operations work inside its transaction. An operation that fails inside it aborts the
-transaction, unless the error is a temporary conflict. Module code cannot end, roll back or lock
-for the transaction it runs in (`tx.in_use`, an error it may catch); an `order` naming another transaction runs beside it as
-above.
+transaction, unless the error is a temporary conflict. `expectVersions` of every `order` the
+operation makes there join the transaction's expected versions and are checked at its end
+against the valid versions (the first one given per object counts), not when the order runs.
+Module code cannot end, roll back or lock for the transaction it runs in (`tx.in_use`, an error
+it may catch); an `order` naming another transaction runs beside it as above.
+
+A hook that runs in the end of a transaction and makes a side request (an `order` naming another
+transaction, `fail`) on an object the end holds locked (see
+[transactions.md](transactions.md#end)) waits for it up to 5 seconds, holding a slot for side
+requests, and then gets `order.retry`. A side request during the end also means that the end,
+should it then run into a lock itself, aborts the transaction instead of leaving it open.
 
 ### Errors of module code
 
@@ -806,8 +817,13 @@ export const filters: Record<string, FilterDef> = {
   carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
   or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
   (`base` and the bundled modules have no such operation today); this includes the operations that make agent
-  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
-  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
+  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses to let such an operation create
+  or end assignments, memberships or tokens for an invited agent anyway (`grant.reserved`, see the
+  hook point below). Operations that end assignments, memberships or tokens through a carrier
+  fail for an invited agent: mark them `humanOnly` (409 `operation.human_only` instead of a
+  rolled-back order). `operation.grants_without_human` warns only about carriers whose profiles
+  carry `grant`, not about `revoke-tokens`. An `after` hook that ends rights makes every write of
+  an invited agent that fires it fail; keep such work out of hooks on types agents write. An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
   [agents a person invites](api.md#agents-a-person-invites).
 * An operation marked `secretResult: true` answers a secret (a redemption code from
@@ -823,18 +839,33 @@ export const filters: Record<string, FilterDef> = {
 * Hooks run in the identity of the frame whose write fired them: a person's own order runs them
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
-  rights checks them (`may`, `get`) before it impersonates. Hooks get `{"phase", "on", "type",
+  rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
+  an order started by an invited agent stays such an order in every hook it fires and in every
+  carrier handle reached from there, at any depth. In it, nothing ends an assignment (blocks
+  included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
+  cascade would end one; nothing ends tokens: `revoke-tokens`, or a delete of an account with a
+  valid token (`type: token`); and no room moves (`type: base:Room`). Each is refused with 404
+  `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one), whatever the carrier's own `grant`, and the
+  whole order is rolled back. Example: the agent detaches a facet, and an `after` hook lifts a
+  block through the carrier: the agent's order answers 404 `grant.reserved` and its detach is
+  undone. An unlink by end of an object the carrier cannot read, a room included, answers 404
+  `object.not_found` before any other check. The same order of the person goes through. Still allowed: `deactivate-account` (it only
+  reduces access, and the sponsor can reverse it). Schedules, generators and workers run as the
+  carrier without this mark, also when an agent's order queued their work: what they end is the
+  module's responsibility, so a module must not let an agent's input decide which rights a
+  schedule ends. The kernel's own work
+  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
-  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
-  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
-  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
-  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
-  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
-  write.
+  Every write of module code runs the object hooks (`before`, `after`, `commit` (deprecated) and
+  `transaction`) like a write of a client: also what an `after` or filter hook writes, what a
+  handle of a carrier (`impersonate`) writes, and what an operation called with `call` writes,
+  each step one level deeper, up to depth 16. Hooks on `attach` and `detach` (and the `create` and
+  `delete` hooks an attach or detach runs) follow the same rule: in phase `before` they only read
+  and may refuse, in phase `after` they may write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
@@ -1132,6 +1163,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
+| `grant.reserved` | 404 | `revoke-tokens` in an order of an invited agent (`reason: delegated`, `type: token`) |
 | `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |

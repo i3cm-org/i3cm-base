@@ -190,7 +190,20 @@ tokio::task_local! {
 /// row the order holds would never come free: every transaction the side request begins waits at
 /// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`.
 pub async fn side_request<F: std::future::Future>(f: F) -> F::Output {
+    let _ = SIDE_SEEN.try_with(|s| s.store(true, std::sync::atomic::Ordering::SeqCst));
     SIDE.scope((), f).await
+}
+
+tokio::task_local! {
+    /// Set while the end of an explicit transaction runs: marked once module code starts a side
+    /// request inside it (see [`watch_side_requests`]).
+    static SIDE_SEEN: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Run `f` and note in `seen` whether a side request ran inside it: a side request commits on a
+/// connection of its own, so what it did stays even when `f` rolls back.
+pub(crate) async fn watch_side_requests<F: std::future::Future>(seen: std::sync::Arc<std::sync::atomic::AtomicBool>, f: F) -> F::Output {
+    SIDE_SEEN.scope(seen, f).await
 }
 
 /// Whether a side request runs in this task.

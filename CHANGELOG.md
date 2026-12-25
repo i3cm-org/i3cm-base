@@ -19,6 +19,82 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
   determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
   client has it as `ObjectView::may`.
+- **The fixes of 0.12.10** (FUSE writes, `unlink` by `end`, start-up signature warning), see
+  below.
+- **A failure that comes back after a retry is open again.** When work reached a final failure
+  again after an administrator retried its first failure (or discarded it and the work was
+  attached again), the kernel attached the failure type anew, but it kept `resolution`,
+  `resolvedAt`, `resolvedBy` and the old `tool` and `toolVersion` of the first failure. Such a
+  failure did not show in `GET /v1/failures`, retry and discard answered 404
+  `failure.not_found`, the object could be frozen, `fail` answered 409 `failure.open` and a lock
+  by filter left the object out: the work was stuck. A failure is now attached with the values of
+  its own attempt only and is resolved like the first. As before, while a failure hangs on an
+  object its processing type cannot be detached (409 `integrity.violated` with
+  `type.precondition`); `discard` detaches both.
+- **Behaviour change: a type attached again starts empty.** Attaching a type to an object that
+  carried it before and had it detached copied the attribute values of the earlier attachment
+  for every attribute the `attach` did not name. Now detaching removes the values: the type starts
+  as on its first attach, with the values given and every other attribute empty (required
+  attributes must be given, `value.required`). The earlier values stay in the object's versions.
+  Implied types that went with the detach come back empty as well. A module that relied on
+  getting the values back must pass them in `attach` (read them before the detach, or from
+  `GET /v1/objects/{id}/versions`).
+- **Fix: writing the content or a text of one object twice in a transaction.** Two orders of one
+  explicit transaction that set the content (or the same text) of the same object failed with 409
+  `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
+  existing objects and even for the same bytes. One order with two `content` (or `text`)
+  operations on one object failed the same way without a transaction. The later write now
+  replaces the version the order or transaction wrote: the order or the end makes one version
+  with the last content and text, as for attributes.
+- **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
+  transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
+  The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
+  While held it attaches nowhere else (`ticket.invalid`) and a release answers
+  `released: false`; it no longer counts against the limits of uploaded bytes (account and
+  tenant) and of tickets.
+- **Security, behaviour change: an invited agent's order can no longer end rights.** Module code
+  acting for an agent a person invited (a delegated account) could already create no assignment,
+  membership or token, but it could end them: an `after` hook fired by the agent's write could,
+  through a carrier with `grant`, delete an assignment, for example lift a block the agent could
+  never have set. Now an order started by an invited agent, in every hook it fires and every
+  carrier handle reached from there, refuses to end an assignment (blocks included), group or
+  membership: `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end
+  tokens: `revoke-tokens`, and a delete of an account that still has a valid token
+  (`type: token`); and to move a room (`move`, or ending or linking the parent of a room that
+  exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
+  Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
+  own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
+  cannot read the object it deletes; an unlink by end of an object the caller cannot read (also a
+  room, and also for module code) answers `object.not_found` before any other check; the whole
+  order is rolled back, a detach that fired the hook included. The same order of the person, and the kernel's own work (an administrator deleting
+  an account, expiry, sweeps), are not affected. For module authors: an operation that ends
+  assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
+  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
+  ends rights makes every write of an invited agent that fires it fail: keep such work out of
+  hooks on types agents write.
+- **Fix: expected versions of module code inside a transaction were never checked.** An `order`
+  of module code with `expectVersions` that ran inside the caller's transaction (an operation
+  called with `?transaction=<id>`) put them only on that one order, which does not check them
+  inside a transaction; the end never saw them either. They now join the transaction's expected
+  versions and are checked at its end against the valid versions, like those of `begin`, of an
+  order of the transaction and of `end`: an object another order changed meanwhile refuses the end
+  with 409 `version.changed` and aborts the transaction. The first expected version per object
+  counts. An `order` naming another transaction brings only its own expected versions to it. In
+  module code running inside the end (transaction hooks) they are checked right away.
+- **Fix: two transactions ending at the same time no longer both pass their checks.** The end
+  locked only the transaction's own row before its checks and hooks, so two ends (or an end and
+  an order) could each check a state the other was changing: transaction A linked to an object
+  whose type that link needs while transaction B detached that type, both ended at once, both
+  passed, and the link pointed at an object without the required type. The end now locks, before
+  its checks and hooks and in id order until it commits, for update the objects the transaction
+  wrote; shared both ends of the links it creates or removes, the objects it only links to or
+  holds, and the objects of its expected versions. Orders and other ends on those objects wait
+  for it; the later one checks the state the earlier one left and is refused
+  (`integrity.violated`) where it no longer fits. An end that runs into a lock (its locks not free
+  within the lock wait, two ends waiting for each other, an object committed meanwhile) answers
+  409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
+  `order.retry` at an end aborted the transaction; it still does when module code made a side
+  request during the end.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every
@@ -39,12 +115,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
   another module's settings to an ordinary object there, and the hooks of the object's own modules
-  (before, after, delete, content, links, transaction) no longer ran on it. Hooks now leave out only
-  the settings facet of another module, never an object's other types; a `leave` decides on the
-  types the object had before the order, and its `old` state leaves out other modules' settings.
-  Placement rules do not carry settings out of the personal room either, and a catalog where a
-  type brings settings or settings imprint on another type is refused (`type.settings_implied`,
-  also in typecat).
+  (before, after, commit, delete, content, links, transaction) no longer ran on it. Hooks now leave
+  out only the settings facet of another module, never an object's other types; a `leave` decides
+  on the types the object had before the order, and its `old` state leaves out other modules'
+  settings. Placement rules do not carry settings out of the personal room either, and a catalog
+  where a type brings settings or settings imprint on another type is refused
+  (`type.settings_implied`, also in typecat).
 - **Explicit transactions for module code (WIT `i3cm:module@0.13.0`).** `begin-transaction`,
   `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the routes of
   `/v1/transactions`, for the module and the handle's account (the person, or the carrier after
@@ -102,9 +178,28 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
   outcome is not known (no answer, a gateway or internal error) or the server asks for it
   (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times.
+- **`renderMarkdown(md, { images: "text" })`** in the UI library shows every image as its
+  alternative text, so no image is requested when the fragment is added to the page; any other
+  value of `images` is an error (ui.md).
+- **Correction to the notes of 0.12.10:** the command-line client tries a call answered with
+  `order.retry`, `tenant.busy` or `server.busy` (409) up to five times in all, the first included,
+  waiting 25 ms to 400 ms between tries. `tenant.syncing` comes as 503 with `Retry-After`; the
+  client waits for it, for at most a minute per call, as before.
 
 ### Upgrade notes
 
+- **Stuck failures are reopened when the server starts.** Failures a server of an earlier
+  version attached anew with the resolution of the failure before them (live failure rows whose
+  `failedAt` lies after their `resolvedAt`) get `resolution`, `resolvedAt` and `resolvedBy`
+  cleared at every start of the server, each logged as a warning naming tenant, object and type;
+  they show in the failure list again (their `tool` and `toolVersion` may still be those of the
+  earlier failure). The repair corrects the current version in place: it writes no new version
+  and no change event, so subscribers and filter feeds do not see it; `GET /v1/failures` does. A
+  discarded failure on a result object (resolved after it failed) stays as it is. A failure
+  attached anew in the same second as the resolution before it is not caught. During a rolling
+  upgrade, instances of the earlier version can still create such rows until they are restarted;
+  the next start of an instance of this version reopens them. The operator has nothing to do; an
+  administrator retries or discards the reopened failures as usual.
 - **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
   on; check a proxy of your own.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a
@@ -128,6 +223,78 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`"counted": false`); to report another attempt, take the lock anew.
 - Transactions module code opens on a person's handle count against that person's open
   transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
+- Modules that created or attached settings outside a person's own room now get 409
+  `settings.not_personal`; create them through `PUT /v1/settings/{module}` or in the personal room.
+- `unlink` by `end` with write but no read on the named object now answers `object.not_found`.
+- The FUSE mount of the command-line client does not start on a kernel without atomic `O_TRUNC`.
+- `close` on a file in the FUSE mount no longer reports a refused send; scripts that need to know
+  call `fsync` on the writing descriptor or read `/.i3cm-errors`.
+- During a rolling upgrade an instance of the previous version still uses up a ticket a
+  transaction holds when an order hands it in there. This is harmless: the transaction commits
+  normally.
+
+## 0.12.10 (2026-12-24)
+
+- **FUSE mount: a shell redirection into a new file no longer loses its content.** `echo x > f`
+  closes a duplicate of the descriptor before it writes; the mount sent the file on that first
+  close, stored it empty and dropped the new file, so the write failed with `ENOENT` (a document
+  with 0 bytes remained). The mount now sends a written file at the release of its last write
+  handle (or on `fsync`), never on a `flush`. `O_TRUNC` arrives with the open (atomic `O_TRUNC`;
+  the mount does not start on a kernel without it), so an existing file is no longer stored
+  empty in between; only `truncate` by path with no write handle open is sent at once. A new
+  file's object, once created, is written again by later sends instead of being created twice,
+  and its name keeps reading right after the redirection. A refused send fails `fsync`, is tried once more at the last close
+  and is logged in `/.i3cm-errors`; `close` does not report it (the kernel releases after `close`
+  returns). Unsent buffers are sent when the mount ends.
+- **FUSE mount: writing a new file again right after it was stored** (`echo a > f; echo b > f`,
+  `>>`, or a write after `fsync`) writes the content of the object the first send created,
+  through the object itself; before, the second send went to a name the view need not have and
+  was refused (`aspect.no_file`), and opening the name failed with an I/O error until the
+  listing was read again.
+- **Security: ending the links at an empty end checks rights and changes nothing.** An `unlink`
+  with `id` and `end` at an end without links answered 200 to anyone who knew the id and gave the
+  object a new version, so it could break other writers' `expectVersions` and tell existing ids
+  from missing ones. It now needs the rights of ending a link there (write where the object's end
+  is a datum, read at a lookup end); an object the caller cannot read is `object.not_found`, as a
+  missing one, also for an unknown end name. For a caller with the rights it is a no-op without a
+  new version. Ending the links at an end by `end` now needs read on the object also where the end
+  holds links (before, write without read was enough there).
+- **No false "package has no signature" warning at start.** The start-up check of an installed
+  module re-read its kept package without the signature it had just verified, and logged it as
+  an unsigned package accepted because the instance allows unsigned packages, also where that
+  switch is off. The package is now unpacked without a second trust check; the warning comes only
+  for a package that really is unsigned on an instance that allows it.
+- **The command-line client repeats a conflict the server asks to repeat** (`order.retry`,
+  `tenant.busy`, `server.busy`, `tenant.syncing` with 409) up to five times, waiting 25 ms to
+  800 ms between tries. Many files copied into one folder at once no longer lose one to
+  `order.retry`.
+- **Settings lie only in a person's own room.** Creating an object with a subtype of
+  `base:PersonSettings`, or attaching one, anywhere else is refused with 409
+  `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
+  another module's settings to an ordinary object there, and the hooks of the object's own modules
+  (before, after, commit, delete, content, links) no longer ran on it. Hooks now leave out only the
+  settings facet of another module, never an object's other types; a `leave` decides on the types
+  the object had before the order, and its `old` state leaves out other modules' settings.
+  Placement rules do not carry settings out of the personal room either, and a catalog where a
+  type brings settings or settings imprint on another type is refused (`type.settings_implied`,
+  also in typecat).
+
+### Upgrade notes
+
+- **Settings on ordinary objects (report only).** Objects that already carry settings outside a
+  personal room keep them; the server does not repair them. The operator lists them with this
+  query (tenant and object; a module or the tenant administrator then detaches the settings type
+  or deletes the object):
+
+  ```sql
+  SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s
+  JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id
+    AND st.valid_to IS NULL AND st.deleted_at IS NULL
+  JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL
+  WHERE s.valid_to IS NULL AND s.deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
+                    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
+  ```
 
 ## 0.13.0-alpha.1 (2026-12-24)
 

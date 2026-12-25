@@ -30,7 +30,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active | a leaked token is useless soon | `upload.token_expired` |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
-| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired | protects the storage | 409 `upload.staging_full` |
+| bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired (a ticket given back by a rollback counts again) | protects the storage | 409 `upload.staging_full` |
 | tickets for existing content not yet attached per account: those from `POST /v1/objects/{id}/content/ticket` and those module code hands out for stored content; tickets of uploads do not count here (they count in bytes, above) | 1 000 | protects from forgotten tickets | 409 `ticket.too_many` |
 | content as base64 in an order of a client (`MAX_INLINE_CONTENT`) | 1 MiB (transition; module code is not limited yet) | files go through uploads | `content.inline_too_large` |
 | stored answer of an idempotent request (`IDEMPOTENCY_TTL`) | 24 hours | covers retries after network errors | — (a later repeat runs again) |
@@ -212,7 +212,8 @@ An order with `"transaction": "<id>"` belongs to an explicit transaction opened 
 `POST /v1/transactions/{id}/end` makes all of it valid at once (one version per object, under the
 end's `txn`) or `rollback` throws it away. Only such orders join a transaction; the single-object
 shortcuts, uploads and FUSE do not. `lock.held`, `value.reserved`, `order.retry` and `tenant.busy`
-refuse only the one order; at `end` they abort the transaction like any other error, and any other
+refuse only the one order; at `end` they abort the transaction like any other error, except
+`order.retry` when the end runs into a lock: the transaction stays open, repeat the end. Any other
 error of an order aborts it as well. Transaction hooks run once, at the end. Inside a
 transaction `expectVersions` are checked against the valid versions at the end, also for objects
 it does not write. Several orders of one transaction on the same object leave one version (the last
@@ -292,6 +293,12 @@ belongs together goes into one order, or into an [explicit transaction](#explici
   {"op": "delete", "id": "<id>"}
 ]}
 ```
+
+`attach` writes the values given and leaves every other attribute of the type empty, also when
+the object carried the type before and it was detached: a detach removes the type's values, and
+attaching it again never brings back those of the earlier attachment (they stay in the object's
+versions; required attributes must be given, `value.required`; see
+[types](types.md#when-requires-is-checked)).
 
 **Like another object.** Instead of `room`, `create` takes `"sameRoomsAs": "<id>"` or
 `"sameRoomsAs": {"of": "<id>", "fallback": "<room id>"}` (other keys are refused); `<id>` is an
@@ -517,6 +524,13 @@ hooks run and may refuse.
   resolved failure no longer keeps the object from being frozen.
 * Both mark the log `resolvedAt` and set the attempts back in the same transaction; no open
   failure of the type is 404 `failure.not_found`.
+* Work that reaches a final failure again after a retry (or after a discard and a new attach of
+  the order subtype) gets a fresh failure: the kernel attaches the failure type with only the
+  values of the new attempt (`tool` and `toolVersion` are empty unless the new attempt reports
+  them; `resolution`, `resolvedAt`, `resolvedBy` are empty), so it is open, listed, keeps the
+  object from being frozen and is resolved like the first.
+* While the failure hangs, the processing type cannot be detached (409 `integrity.violated` with
+  `type.precondition`: the failure type requires it); `discard` detaches both.
 
 ### Workers
 
@@ -695,7 +709,8 @@ Bytes go to the server first and are attached afterwards. An account asks for an
 files to `url` (`/upload/{tenant}`) with `Authorization: Upload <token>`. Each finished file is
 answered with `sha256`, `size` and a pickup ticket `tk_…`; an order attaches it with the `content`
 operation (`"ticket": "tk_…"`). Nothing else comes into being with an upload: no object, no
-assignment. If the order fails, the ticket stays valid.
+assignment. If the order fails, the ticket stays valid; an order of an explicit transaction holds
+it until the end, and a rollback or abort of the transaction makes it valid again.
 
 ```sh
 T=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" $SERVER/v1/upload-tokens)
@@ -720,7 +735,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
   tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
   rights on the object decide (409 `ticket.invalid` for an unknown, used, released or expired
-  ticket, also one of another tenant). Only a hash of the ticket is stored. A checksum alone attaches nothing.
+  ticket, one an open transaction holds, also one of another tenant). Only a hash of the ticket
+  is stored. A checksum alone attaches nothing.
 * A file in one request (`?single=1`) is at most 64 MiB (`upload.part_too_large` above that);
   larger files go through a session.
 * `mediaType` (query, or `complete` body) and the file name (header `X-Filename`, percent-encoded
@@ -755,8 +771,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
     from an upload (the account that asked for the upload token) or from `content/ticket`. It then
     counts no longer against `upload.staging_full` or `ticket.too_many`. The answer is
     `{"released": true}`. A ticket that is gone already answers `{"released": false}` and touches
-    nothing: attached by an order, released before, expired, unknown or of another tenant. Releasing
-    a ticket an order attached never touches the stored content. A ticket issued to another account
+    nothing: attached by an order (also one of a transaction still open), released before,
+    expired, unknown or of another tenant. Releasing a ticket an order attached never touches the
+    stored content. A ticket issued to another account
     is 404 `rights.denied`; a body without a `tk_…` ticket is 400 `request.invalid`. A released
     ticket attaches nothing (409 `ticket.invalid`). Its bytes are removed by the collector when
     nothing else names them.
@@ -1449,7 +1466,11 @@ ends are data.
   something is `order.retry` (see [Orders](#orders)). Repeat it with the same `Idempotency-Key`.
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
-  object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
+  object (`reference.not_found` if there is none). This form needs read on the named object, besides
+  the rights of each link it ends; without read the answer is `object.not_found`, as for a missing
+  object, also for an unknown end name. At an end without links it needs the rights of ending a link
+  there (write at a datum end, read at a lookup end) and changes nothing: the object gets no new
+  version. The form with `reference` and the link `id` stays.
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
@@ -1875,8 +1896,22 @@ orders and their audit lines record the person (the column `on_behalf_of` of `tx
 `txn_audit`; no route shows it yet). It never breaks a lock of someone else, takes a lock only
 with the right the lock protects (`delete` for a delete lock, `write` otherwise; an agent invited
 read only takes none), and gets an upload token only with a right to write or create somewhere
-(never in read mode). Module code acting for it as a carrier
-(`impersonate`) creates no assignment, membership or token (`grant.reserved`), and an operation
+(never in read mode). Its orders create no assignment, group, membership or token, and end none
+either (a block is an assignment too): a `delete`, `detach` or `unlink` of one, and a delete
+whose cascade would end one (a room with an assignment in it, a group with its memberships, an
+account with its assignments, or an account that still has a valid token), are refused; so is
+moving a room (`move`, or ending or linking the parent of a room that exists), since the room
+would leave the blocks of its old ancestors behind; other objects move as before. The agent's
+own request gets `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
+cannot read the object it deletes. An unlink by end of an object the caller cannot read, a room
+included, answers `object.not_found` before any other check, also for module code. Module code acting for it as a carrier (`impersonate`), also
+in a hook its write fired at any depth, gets `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one),
+whatever the carrier's own `grant`, and the whole order is rolled back: when the agent's detach
+fires an `after` hook that lifts a block through the carrier, the agent's order answers 404
+`grant.reserved` and its detach is undone. `revoke-tokens` of a module is refused the same way
+(`type: token`). The same order of the person goes through. Module code may still switch an
+agent account of the module off (`deactivate-account`): that only reduces access, and its
+sponsor can reverse it. An operation
 marked `humanOnly` refuses it (`operation.human_only`). A delegated account is refused with 404
 `rights.denied` (`reason: delegated`), whatever its rights, at every route under these paths:
 tokens, devices, invitations (redeeming excepted), agent invitations, assignments, drones, workers,
@@ -1931,7 +1966,7 @@ idempotency store, a URL or a log.
 | `invitation.inactive` | 401 | redeeming while the person or the agent is deactivated |
 | `invitation.used` | 401 | redeeming again (counted in `attemptsAfterUse`) |
 | `rights.denied` | 404 | no `base:agentInviter` (invite, renew, add, also after losing it), not a person, someone else's invitation, a pair the person does not hold (or not with the same `profileRooms`), a delegated account at a refused route (`reason: delegated`), a read agent starting an operation that is no data source (`reason: readOnlyAgent`), a lock or upload token without the right for it, releasing a pickup ticket or upload session of another account, an assignment for a delegated account by anyone but its person or a tenant administrator, another person's list without being a tenant administrator |
-| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account creating rights |
+| `grant.reserved` | 404 | an excluded profile (administration, guardian, `grant`, `assign: "person"`; also through an included profile), a park room or the person's own room (also as a fixed room of the profile), `profileRooms` away from the root (`reason` names which), a membership of a delegated account, module code acting for a delegated account (also in a hook its order fired) creating or ending an assignment, group, membership or token, or moving a room (`reason: delegated`) |
 
 ### Agent accounts of a module
 
@@ -2109,12 +2144,11 @@ Errors: `settings.no_type` (404: the module is unknown, not active or declares n
 `settings.not_person` (409: the caller is an agent or a drone; they have no settings),
 `version.changed` (409: `expectVersion` does not match), and those of an `update` (values that do
 not fit the type, a hook refusing). In orders of the person: a second object of the same type in
-the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409),
-settings created or attached anywhere but in the person's own room `settings.not_personal` (409,
-also for the administrator: settings never lie on an ordinary object), an assignment there
-`grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
-room's boundary `room.park_boundary`. Anyone else writing there gets `rights.denied` and learns
-nothing about the room.
+the room is `settings.exists` (409), any other type there `personal.type_not_allowed` (409), an
+assignment there `grant.reserved`, and `place`, `move`, a room `move` or a part-of link across the
+room's boundary `room.park_boundary`. Settings created or attached outside the person's own room
+are refused with `settings.not_personal` (409), also for the administrator. Anyone else writing in
+the personal room gets `rights.denied` and learns nothing about the room.
 
 Nobody else reaches the settings through the kernel: not another person, not the tenant
 administrator or the guardian role, not a right at the root, not the look into park rooms
@@ -2123,8 +2157,8 @@ root take them from the person: unlike park rooms, the personal room is not cove
 code sees a person's settings only of its own module: a handle of module code reads the settings
 of the person whose order it runs in for its own module only, and hooks of a module do not run on
 the settings of other modules (neither type hooks nor filter hooks). That leaves out the settings
-only: an object that carried other types as well (it cannot be made through the API) would still
-run the hooks of their modules.
+only: an object that carried other types as well (none can be made any more; one from an earlier
+version keeps them) would still run the hooks of their modules.
 
 Values follow the limits of any attribute of the type; there is one settings object per person
 and module. The settings end with the account: deleting it (also as a part of another object)

@@ -1316,9 +1316,67 @@ impl Exec<'_> {
         if self.allowed_on(art, t, places, id).await? { Ok(()) } else { Err(denied(art, t)) }
     }
 
+    /// The refusal of a change to who holds which rights in an order of a delegated account:
+    /// `rights.denied` for the agent's own request, `grant.reserved` where module code acts for
+    /// it (as a carrier after `impersonate`, also in a hook its write fired), whatever rights the
+    /// carrier holds. `what` names the type or reference.
+    fn delegated_refusal(&self, what: &str) -> BaseError {
+        match &self.ctx.delegated {
+            Some(d) if d.agent == self.ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
+            _ => BaseError::not_found(
+                "grant.reserved",
+                "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
+            )
+            .with("type", what.to_string())
+            .with("reason", "delegated"),
+        }
+    }
+
+    /// In an order of a delegated account: refused when any of `ids` is an assignment (a block
+    /// as well), a group or a membership, or an account with a valid token (`type` `token`)
+    /// (`grant.reserved`, see [`Self::delegated_refusal`]).
+    /// Objects this order created are left out (it cannot have created such objects). The error
+    /// names the type only: an object of a cascade may be one the actor cannot read.
+    async fn check_delegated_ending(&self, ids: &[Uuid]) -> Result<()> {
+        if self.ctx.delegated.is_none() || self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let mut accounts = vec![];
+        for id in ids.iter().filter(|i| !self.new_objects.contains(i)) {
+            let types = types_of(self.tx, self.tenant(), *id, None).await?;
+            if let Some(t) = GRANT_TYPES.iter().find(|g| self.m.set_is_a(types.keys(), g)) {
+                return Err(self.delegated_refusal(t));
+            }
+            if self.m.set_is_a(types.keys(), "base:Account") {
+                accounts.push(*id);
+            }
+        }
+        // an account that goes takes its valid tokens with it: ending them is refused alike
+        if !accounts.is_empty()
+            && self
+                .tx
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM {} t WHERE t.tenant_id=$1 AND t.account = ANY($2) AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now()) LIMIT 1",
+                        crate::credentials::TOKENS
+                    ),
+                    &[&self.tenant(), &accounts],
+                )
+                .await
+                .map_err(db)?
+                .is_some()
+        {
+            return Err(self.delegated_refusal("token"));
+        }
+        Ok(())
+    }
+
     /// The guards around agents a person invited (delegated accounts):
-    /// - an order of one creates no assignment, group or membership: `rights.denied` for its own
-    ///   request, `grant.reserved` where module code acts for it as a carrier (`impersonate`);
+    /// - an order of one creates no assignment, group or membership, and ends none either
+    ///   (delete, detach, unlink, also through the cascade of a delete): `rights.denied` for its
+    ///   own request, `grant.reserved` where module code acts for it as a carrier
+    ///   (`impersonate`), also in a hook its write fired; an account with a valid token does
+    ///   not end either, and no room moves (it would leave the blocks of its old ancestors);
     /// - an assignment for a delegated account is made by the kernel or a tenant administrator only
     ///   (`rights.denied` for anyone else), never of an excluded profile or at a park room or a
     ///   person's own room (`grant.reserved`), and for an agent invited read only with the mask
@@ -1332,17 +1390,7 @@ impl Exec<'_> {
     async fn check_delegated(&self, op: &Op) -> Result<()> {
         let kernel = self.ctx.subject.kernel();
         let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g));
-        let refused = |what: &str| -> BaseError {
-            match &self.ctx.delegated {
-                Some(d) if d.agent == self.ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
-                _ => BaseError::not_found(
-                    "grant.reserved",
-                    "an order of an agent a person invited creates no assignment, membership or token, also not through module code",
-                )
-                .with("type", what.to_string())
-                .with("reason", "delegated"),
-            }
-        };
+        let refused = |what: &str| self.delegated_refusal(what);
         // `origin` and `deactivatedBy` of an agent account are the kernel's to set: a create
         // leaves them empty, an update or attach leaves them as they are
         if !kernel {
@@ -1419,7 +1467,39 @@ impl Exec<'_> {
                     }
                 }
             }
-            Op::Attach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => return Err(refused(type_name)),
+            Op::Attach { type_name, .. } | Op::Detach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => {
+                return Err(refused(type_name));
+            }
+            // a room that moves leaves the assignments and blocks of its old ancestors behind: an
+            // order of a delegated account moves no room (by `move`, or by ending or linking the
+            // parent of a room that exists); other objects move as before
+            Op::Move { id, .. } if self.ctx.delegated.is_some() && !kernel => {
+                if let Ok(obj) = self.resolve(id)
+                    && !self.new_objects.contains(&obj)
+                    && types_of(self.tx, self.tenant(), obj, None).await?.contains_key(ROOM)
+                {
+                    return Err(refused(ROOM));
+                }
+            }
+            Op::Unlink { reference: Some(reference), .. } if self.ctx.delegated.is_some() && !kernel && reference == ROOM_PARENT => {
+                return Err(refused(ROOM));
+            }
+            Op::Link { reference, from, .. }
+                if self.ctx.delegated.is_some()
+                    && !kernel
+                    && reference == ROOM_PARENT
+                    && self.resolve(from).is_ok_and(|f| !self.new_objects.contains(&f)) =>
+            {
+                return Err(refused(ROOM));
+            }
+            // ending a link of an assignment or membership (an unlink by an end comes back here
+            // with each link it ends)
+            Op::Unlink { reference: Some(reference), .. }
+                if self.ctx.delegated.is_some()
+                    && [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER].contains(&reference.as_str()) =>
+            {
+                return Err(refused(reference));
+            }
             // the sponsor of an agent is the kernel's to end as well (named by the reference or by
             // one of its ends: `sponsor` on the agent, `sponsored` on the person)
             Op::Unlink { reference, end, .. }
@@ -2309,17 +2389,32 @@ impl Exec<'_> {
     ) -> Result<()> {
         let tenant = self.ctx.tenant;
         let media_type = &normalize_media_type(media_type);
-        self.tx
-            .execute("UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id, &self.txn])
-            .await
-            .map_err(db)?;
-        self.tx
+        // a version this order (or an earlier request of its transaction) wrote is replaced in
+        // place: the object keeps one version per order, with the last content
+        let replaced = self
+            .tx
             .execute(
-                "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[&tenant, &id, &sha256, &media_type, &size, filename, &self.txn],
+                "UPDATE content SET sha256=$4, media_type=$5, size=$6, filename=$7 WHERE tenant_id=$1 AND object_id=$2 AND valid_from=$3 AND valid_to IS NULL",
+                &[&tenant, &id, &self.txn, &sha256, &media_type, &size, filename],
             )
             .await
             .map_err(db)?;
+        if replaced == 0 {
+            self.tx
+                .execute(
+                    "UPDATE content SET valid_to=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                    &[&tenant, &id, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+            self.tx
+                .execute(
+                    "INSERT INTO content (tenant_id, object_id, sha256, media_type, size, filename, valid_from) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&tenant, &id, &sha256, &media_type, &size, filename, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+        }
         let src = match (staged, self.store.files_opt()) {
             (Some(st), Some(fs)) => Some(fs.root().join("staging").join(st).join("data")),
             _ => None,
@@ -2829,8 +2924,14 @@ impl Exec<'_> {
                         .map_err(db)?
                         .is_some();
                     if exists {
-                        // re-attach after an earlier detach: values given now must be complete
-                        self.version_type_row(id, t, v, Some(false)).await?;
+                        // re-attach after an earlier detach: the type starts as on a first
+                        // attach, with the values given now and nothing else; the values of the
+                        // earlier attachment stay only in the object's versions
+                        let mut fresh = v.clone();
+                        for a in &self.m.require_type(t)?.attributes {
+                            fresh.entry(a.name.clone()).or_insert(Value::Null);
+                        }
+                        self.version_type_row(id, t, &fresh, Some(false)).await?;
                     } else {
                         self.insert_type_row(id, t, v).await?;
                     }
@@ -2875,6 +2976,13 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.last", "the last type cannot be detached; delete the object instead"));
                 }
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                // an order of a delegated account takes no group or membership type away, also
+                // not as an implied one
+                if self.ctx.delegated.is_some()
+                    && let Some(t) = cur.keys().filter(|t| !closure.contains(*t)).find(|t| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g)))
+                {
+                    return Err(self.delegated_refusal(t).with("id", id.to_string()));
+                }
                 self.check_pending_targets(id, &cur.keys().cloned().collect(), &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
@@ -2954,6 +3062,10 @@ impl Exec<'_> {
                 // them, unchecked, with what lies there
                 first.extend(self.personal_rooms_of(&first.clone()).await?);
                 self.lock(&first).await?;
+                // an order of a delegated account ends no assignment (a block neither), group or
+                // membership, also not through the cascade of a delete
+                let r = self.check_delegated_ending(&first).await;
+                self.hidden(id, r).await?;
                 self.lock_parts(&[id], true).await?;
                 // what lies in those rooms, read under the lock of the rooms: settings created in
                 // the meantime (an order holds the room while it creates there) are seen
@@ -3058,6 +3170,12 @@ impl Exec<'_> {
                 self.check_delete_locks(&ending).await?;
                 if !cascade.is_empty() {
                     self.lock(&cascade).await?;
+                }
+                // once more on what really ends, read under all locks (the early check above ran
+                // on the set before the parts and own rooms were locked)
+                let r = self.check_delegated_ending(&ending).await;
+                self.hidden(id, r).await?;
+                if !cascade.is_empty() {
                     self.check_cascade(&cascade).await?;
                 }
                 let mut todo = vec![id];
@@ -3317,14 +3435,25 @@ impl Exec<'_> {
                     }
                     self.not_frozen(id, Some(text_type)).await?;
                 }
-                let ended = self
+                // a version this order (or an earlier request of its transaction) wrote goes: the
+                // object keeps one version of the text per order, with the last content
+                let dropped = self
                     .tx
                     .execute(
-                        "UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL",
+                        "DELETE FROM text_part WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_from=$4 AND valid_to IS NULL",
                         &[&tenant, &id, text_type, &self.txn],
                     )
                     .await
                     .map_err(db)?;
+                let ended = dropped
+                    + self
+                        .tx
+                        .execute(
+                            "UPDATE text_part SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND text_type=$3 AND valid_to IS NULL",
+                            &[&tenant, &id, text_type, &self.txn],
+                        )
+                        .await
+                        .map_err(db)?;
                 let Some(content) = content else {
                     // `content: null` ends the text; ending a text that is not there is an error
                     if ended == 0 {
@@ -3354,6 +3483,12 @@ impl Exec<'_> {
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
+                // an object the caller cannot read is not found, whatever the end, before anything
+                // else is checked or locked: no answer (managed, a lock, a retry) may tell an
+                // existing object from a missing one, and such a caller takes no row lock
+                if set.is_empty() || (!self.new_objects.contains(&obj) && !self.store.readable_on(self.tx, self.ctx, obj).await?) {
+                    return Err(not_found(obj));
+                }
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
@@ -3386,9 +3521,11 @@ impl Exec<'_> {
                     hold.extend(others)
                 }
                 let strict = def.target.min > 0 || def.target.max.is_some();
-                self.lock(&lock).await?;
+                // locked without a version: each link ended below gives the versions it changes,
+                // an empty end none
+                self.lock_placing(&lock).await?;
                 self.hold(&hold, strict).await?;
-                let (_, _) = self.live(obj).await?;
+                let (_, places) = self.live(obj).await?;
                 let rows = self
                     .tx
                     .query(
@@ -3397,13 +3534,27 @@ impl Exec<'_> {
                     )
                     .await
                     .map_err(db)?;
-                if rows.is_empty() && want.is_some() {
-                    return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
+                if rows.is_empty() {
+                    // the rights of ending a link at this end, so that an empty end answers as a
+                    // populated one would: write where the object's end is a datum, read at a
+                    // lookup end (where ending a link needs nothing of the object itself)
+                    let (need, write) =
+                        if st.from_holder { (&def.holder.type_name, true) } else { (&def.target.type_name, def.is_datum(Side::Target)) };
+                    let end3: End3<'_> = (obj, &places, &set);
+                    let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
+                    let art = if write { Art::Write } else { Art::Read };
+                    let r = if ok { Ok(()) } else { Err(denied(art, need)) };
+                    self.hidden(obj, r).await?;
+                    if want.is_some() {
+                        return Err(BaseError::not_found("reference.not_found", "no such link at this end").with("end", end.clone()));
+                    }
+                    // nothing to end: no change, no new version
+                    return Ok(());
                 }
                 // an end linked meanwhile (before the object was locked) is locked as well
                 let late: Vec<Uuid> = rows.iter().map(|r| r.get::<_, Uuid>(1)).filter(|o| !all.contains(o)).collect();
                 if others_datum {
-                    self.lock(&late).await?
+                    self.lock_placing(&late).await?
                 } else {
                     self.hold(&late, strict).await?
                 }

@@ -305,6 +305,9 @@ CREATE TABLE IF NOT EXISTS pickup (ticket_hash text PRIMARY KEY, tenant_id uuid 
 CREATE INDEX IF NOT EXISTS pickup_blob ON pickup (tenant_id, sha256, size);
 CREATE INDEX IF NOT EXISTS pickup_expiry ON pickup (expires_at);
 CREATE INDEX IF NOT EXISTS pickup_issuer ON pickup (tenant_id, issued_by) WHERE staged;
+-- a ticket an order of an explicit transaction took: removed at its end, valid again after a rollback or abort
+ALTER TABLE pickup ADD COLUMN IF NOT EXISTS held_tx uuid;
+CREATE INDEX IF NOT EXISTS pickup_held ON pickup (tenant_id, held_tx) WHERE held_tx IS NOT NULL;
 -- upload sessions in parts (volatile)
 CREATE TABLE IF NOT EXISTS upload_session (id text PRIMARY KEY, tenant_id uuid NOT NULL, token_id text NOT NULL, issued_by uuid NOT NULL, bytes bigint NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL);
 CREATE INDEX IF NOT EXISTS upload_session_issuer ON upload_session (tenant_id, issued_by);

@@ -126,6 +126,38 @@ fn no_nul(s: &str) -> String {
 }
 
 impl Store {
+    /// At every start (cheap when there are none): a failure attached anew by an earlier version
+    /// kept the resolution of the failure before it, so no list, retry, discard or lock by filter
+    /// reached it. A live failure whose `failedAt` lies after its `resolvedAt` is such a one: its
+    /// resolution is cleared in its current version, each repair logged. A failure resolved after
+    /// it failed (a discarded failure on a result object) stays as it is.
+    pub(crate) async fn repair_reattached_failures<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<()> {
+        for d in self.model.catalog.types.iter().filter(|d| d.failure_of.is_some()) {
+            let tb = type_table(d);
+            let have: bool = c.query_one("SELECT to_regclass($1) IS NOT NULL", &[&tb]).await.map_err(db)?.get(0);
+            if !have {
+                continue;
+            }
+            let rows = c
+                .query(
+                    &format!(
+                        "UPDATE {tb} SET \"resolution\"=NULL, \"resolvedAt\"=NULL, \"resolvedBy\"=NULL \
+                         WHERE valid_to IS NULL AND deleted_at IS NULL AND \"resolution\" IS NOT NULL \
+                           AND \"resolvedAt\" IS NOT NULL AND \"failedAt\" > \"resolvedAt\" \
+                         RETURNING tenant_id, object_id"
+                    ),
+                    &[],
+                )
+                .await
+                .map_err(db)?;
+            for r in rows {
+                tracing::warn!(tenant = %r.get::<_, Uuid>(0), object = %r.get::<_, Uuid>(1), r#type = %d.name,
+                    "a failure attached anew carried the resolution of an earlier one: the resolution is cleared, the failure is open again");
+            }
+        }
+        Ok(())
+    }
+
     fn processing_def(&self, ctx: &Ctx, t: &str) -> Result<(TypeDef, String)> {
         let d = self
             .model
@@ -420,6 +452,13 @@ impl Store {
         v.insert("final".into(), Value::Bool(a.is_final));
         v.insert("processingType".into(), Value::String(def.name.clone()));
         v.insert("context".into(), Value::String(context));
+        // every attribute of the failure type is named: an earlier failure of the same type on
+        // this object (retried or discarded) leaves nothing behind, above all no resolution
+        if let Some(fdef) = self.model.type_def(ft) {
+            for at in &fdef.attributes {
+                v.entry(at.name.clone()).or_insert(Value::Null);
+            }
+        }
         k.order.locks = locks;
         if let Claim::Fail { holder } = &claim {
             k.order.holder = Some(*holder);

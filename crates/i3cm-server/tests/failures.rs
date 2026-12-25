@@ -65,7 +65,8 @@ fn failure_attributes() -> Value {
     ])
 }
 
-/// The kernel catalog plus a module `w`: documents (`w:Doc`), the order subtype `w:Unpack`
+/// The kernel catalog plus a module `w`: documents (`w:Doc`) with the facet `w:Note`, the order
+/// subtype `w:Unpack`
 /// (2 attempts, context `w:unpack`) and the result type `w:Render` (1 attempt), each with its
 /// generated failure type, as typecat writes them.
 fn model() -> Model {
@@ -80,6 +81,13 @@ fn model() -> Model {
     let mut doc = base("w:Doc", "Doc");
     doc["attributes"] = title.clone();
     c.types.push(ty(doc));
+    let mut note = base("w:Note", "Note");
+    note["attributes"] = json!([
+        {"name": "label", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false},
+        {"name": "kind", "vt": {"kind": "string"}, "required": true, "list": false, "indexed": false, "unique": false}
+    ]);
+    note["requires"] = json!({"mode": "any", "types": ["w:Doc"]});
+    c.types.push(ty(note));
     let mut unpack = base("w:Unpack", "Unpack");
     unpack["requires"] = json!({"mode": "any", "types": ["w:Doc"]});
     unpack["retries"] = json!(2);
@@ -570,4 +578,131 @@ async fn fail_with_an_idempotency_key_counts_once() {
     assert_eq!((a["attempts"].clone(), b["attempts"].clone()), (json!(1), json!(1)), "{a} {b}");
     let list = env.admin.get_q_value("/failures", &[]).await.unwrap();
     assert!(list["failures"].as_array().unwrap().is_empty(), "one attempt of two allowed: {list}");
+}
+
+fn open_failures(list: &Value) -> Vec<String> {
+    list["failures"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// Work that fails finally again after a retry gets a fresh failure: open, listed, kept from
+/// being frozen, left out by a lock by filter, and resolved by retry and discard as the first.
+#[tokio::test]
+async fn failing_again_after_a_retry_opens_a_fresh_failure() {
+    let env = env().await;
+    let d = env.doc().await;
+    let (_, drone) = env.user("w:drone").await;
+    let fin = |m: &str| json!({"type": "w:Unpack", "message": m, "final": true, "tool": "unzip", "toolVersion": "6.0"});
+    assert_eq!(fail(&drone, d, fin("first")).await.unwrap()["failed"], true);
+    let r = env.admin.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "retried");
+    // the second final failure names no tool: nothing of the first one stays
+    let a = fail(&drone, d, json!({"type": "w:Unpack", "message": "second", "final": true})).await.unwrap();
+    assert_eq!(a["failed"], true, "{a}");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.has_type("w:UnpackFailure"));
+    assert_eq!(v.attr("message").and_then(Value::as_str), Some("second"));
+    for k in ["resolution", "resolvedAt", "resolvedBy", "tool", "toolVersion"] {
+        assert!(v.attr(k).is_none_or(Value::is_null), "{k} of the earlier failure stayed: {:?}", v.attr(k));
+    }
+    let list = env.admin.get_q_value("/failures", &[]).await.unwrap();
+    assert_eq!(open_failures(&list), vec![d.to_string()], "{list}");
+    assert!(!locked(&lock_filter(&drone).await).contains(&d.to_string()), "an open failure is left out");
+    let mut o = Order::new();
+    o.freeze(d);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "object.no_freeze");
+    // retry works again, and so does discard on the next final failure
+    let r = env.admin.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "retried");
+    assert!(open_failures(&env.admin.get_q_value("/failures", &[]).await.unwrap()).is_empty());
+    let l = lock_filter(&drone).await;
+    assert!(locked(&l).contains(&d.to_string()), "found again after the retry");
+    assert_eq!(fail(&drone, d, fin("third")).await.unwrap()["failed"], true, "under the drone's own lock");
+    drone.post_value(&format!("/locks/{}/release", l["lock"].as_str().unwrap()), &json!({"ids": [d]})).await.unwrap();
+    assert_eq!(open_failures(&env.admin.get_q_value("/failures", &[]).await.unwrap()), vec![d.to_string()]);
+    let r = env.admin.post_value(&format!("/failures/{d}/w:Unpack/discard"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "discarded");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(!v.has_type("w:UnpackFailure") && !v.has_type("w:Unpack"));
+    // the work attached anew after a discard fails with a fresh failure as well
+    let mut o = Order::new();
+    o.attach(d, "w:Unpack", json!({}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(fail(&drone, d, fin("fourth")).await.unwrap()["failed"], true);
+    assert_eq!(open_failures(&env.admin.get_q_value("/failures", &[]).await.unwrap()), vec![d.to_string()]);
+    // the processing type stays while its failure hangs: the failure type requires it
+    let mut o = Order::new();
+    o.detach(d, "w:Unpack");
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "integrity.violated");
+    let r = env.admin.post_value(&format!("/failures/{d}/w:Unpack/discard"), &json!({})).await.unwrap();
+    assert_eq!(r["resolution"], "discarded");
+}
+
+/// A facet attached anew after a detach starts with the values given now: the values of the
+/// earlier attachment stay only in the object's versions.
+#[tokio::test]
+async fn a_facet_attached_anew_starts_empty() {
+    let env = env().await;
+    let d = env.doc().await;
+    let mut o = Order::new();
+    o.attach(d, "w:Note", json!({"label": "first", "kind": "k"}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(d, None).await.unwrap().attr("label").and_then(Value::as_str), Some("first"));
+    let mut o = Order::new();
+    o.detach(d, "w:Note");
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(d, "w:Note", json!({"kind": "k"}));
+    env.admin.order(&o).await.unwrap();
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.has_type("w:Note"));
+    assert!(v.attr("label").is_none_or(Value::is_null), "the earlier value stayed: {:?}", v.attr("label"));
+    // and within one order: detach and attach anew with a value
+    let mut o = Order::new();
+    o.detach(d, "w:Note");
+    o.attach(d, "w:Note", json!({"label": "second", "kind": "k"}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(d, None).await.unwrap().attr("label").and_then(Value::as_str), Some("second"));
+    // a required attribute is not brought back either: attaching anew without it is refused
+    let mut o = Order::new();
+    o.detach(d, "w:Note");
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(d, "w:Note", json!({"label": "third"}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "value.required");
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(!v.has_type("w:Note"), "the refused order changed nothing");
+}
+
+/// A failure an earlier version attached anew with the resolution of the failure before it is
+/// opened again at the next start; a failure resolved after it failed stays resolved.
+#[tokio::test]
+async fn the_start_repairs_a_failure_attached_anew_with_an_old_resolution() {
+    let env = env().await;
+    let (_, drone) = env.user("w:drone").await;
+    let d = env.doc().await;
+    assert_eq!(fail(&drone, d, json!({"type": "w:Unpack", "message": "m", "final": true})).await.unwrap()["failed"], true);
+    // what an earlier version left: the new failure with the resolution of the one before
+    env.sql(
+        "UPDATE t_w_unpackfailure SET \"resolution\"='retried', \"resolvedAt\"=\"failedAt\" - interval '1 hour', \"resolvedBy\"='x' \
+         WHERE object_id=$1 AND valid_to IS NULL",
+        d,
+    )
+    .await;
+    assert!(open_failures(&env.admin.get_q_value("/failures", &[]).await.unwrap()).is_empty(), "stuck");
+    // a discarded failure on a result object, resolved after it failed
+    let mut o = Order::new();
+    o.create("r", None, json!({"w:Render": {"title": "r"}}));
+    let r = drone.order(&o).await.unwrap().created["r"];
+    assert_eq!(fail(&drone, r, json!({"type": "w:Render", "message": "m"})).await.unwrap()["failed"], true);
+    env.sql("UPDATE t_w_renderfailure SET \"failedAt\"=\"failedAt\" - interval '1 hour' WHERE object_id=$1 AND valid_to IS NULL", r).await;
+    env.admin.post_value(&format!("/failures/{r}/w:Render/discard"), &json!({})).await.unwrap();
+    let _again = Store::connect(&db_url(), model(), 2).await.unwrap();
+    assert_eq!(open_failures(&env.admin.get_q_value("/failures", &[]).await.unwrap()), vec![d.to_string()]);
+    let v = env.admin.get_object(d, None).await.unwrap();
+    assert!(v.attr("resolution").is_none_or(Value::is_null));
+    let x = env.admin.post_value(&format!("/failures/{d}/w:Unpack/retry"), &json!({})).await.unwrap();
+    assert_eq!(x["resolution"], "retried");
+    assert!(!env.admin.get_object(d, None).await.unwrap().has_type("w:UnpackFailure"));
+    let v = env.admin.get_object(r, None).await.unwrap();
+    assert_eq!(v.attr("resolution").and_then(Value::as_str), Some("discarded"), "resolved after it failed: stays");
 }

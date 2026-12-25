@@ -42,7 +42,7 @@ of the person's rights.
 4. **Read mode** is a mask on the assignment (`mask: "read"`, stored as `room_grant.read_only`), not a
    profile of its own: only `read` of the profile's plus rights acts. A read agent runs only data
    sources, and an assignment for it needs the mask (`agent.read_only`).
-5. Orders of a delegated account, also module code acting for it through `impersonate`, never create
+5. Orders of a delegated account, also module code acting for it through `impersonate`, never create or end
    assignments, memberships or tokens (`rights.denied` for its own request, `grant.reserved` under a
    carrier). Nobody adds it to a group. Only its person, a tenant administrator and the kernel make
    or end its assignments; the person adds only pairs they hold now with the same `profileRooms`,
@@ -108,7 +108,7 @@ of the person's rights.
 - A working profile that also carries `grant` gives an agent nothing; administrators assign a
   profile without `grant` instead.
 - Modules that hand out rights through a carrier should mark such operations `humanOnly`; typecat
-  warns (`operation.grants_without_human`) and the kernel refuses them for delegated accounts anyway.
+  warns (`operation.grants_without_human`) and the kernel refuses them for delegated accounts anyway, for creating or ending rights.
 - `room_grant` gains `read_only`, `txn`/`txn_audit` gain `on_behalf_of`; a backup that writes the
   rows of `txn` should carry `onBehalfOf`, and a restore must accept rows without it.
 - Room locks for agents and creating tokens from module code are not offered; both stay refused.
