@@ -3,43 +3,82 @@
 // out at the end of the listing. It leaves out objects the caller cannot read after paging, so a
 // short or even empty page is not the end. The value is opaque (for the files of an object it is
 // `<node>#<k>`) and goes back unchanged as `after`.
+//
+// A cursor is `{ after }` (a key) or `{ offset }` (the position in the listing), null for the
+// first page.
 
 /**
- * The `after` of the next page, or null at the end: the header `I3cm-Next` unchanged when the
- * server sends it (also after a short or empty page); without it (a server that does not send
- * it) the node of the last row when the page is full, else null. With the header, the rows are
- * never used to make a cursor.
+ * The cursor of the next page, or null at the end. `pos` is the number of rows of the listing
+ * read before this page.
+ * * With the header `I3cm-Next`: `{ after: <its value> }` unchanged, also after a short or empty
+ *   page; the rows are never used to make the cursor.
+ * * Without it (a server that does not send it): null after a short page. After a full page
+ *   `{ after: <node of the last row> }`, unless that row is a file or its node occurs more than
+ *   once in the page (the files of an object all carry the node of the object, so the node does
+ *   not say where to go on): then `{ offset: pos + rows }`.
  */
-export function nextAfter(headers, rows, pageSize) {
+export function nextCursor(headers, rows, pageSize, pos = 0) {
   const h = headers?.get?.("I3cm-Next");
-  if (h != null && h !== "") return String(h);
+  if (h != null && h !== "") return { after: String(h) };
   if (!Array.isArray(rows) || !(pageSize > 0) || rows.length < pageSize) return null;
-  const node = rows[rows.length - 1]?.node;
-  return node == null || node === "" ? null : String(node);
+  const last = rows[rows.length - 1];
+  const node = last?.node;
+  const ambiguous = node == null || node === "" || !!last?.file || rows.filter((r) => r?.node === node).length > 1;
+  return ambiguous ? { offset: pos + rows.length } : { after: String(node) };
 }
 
+const keyOf = (c) => (c == null ? "" : c.after != null ? `a:${c.after}` : `o:${c.offset}`);
+
 /**
- * Read pages one after the other, starting after `after` (null: from the start).
- * `page(after)` resolves to `{ rows, headers }` of one page of `pageSize`. Reading stops at the end
- * of the list, when `until(rows)` holds for the rows read so far, after `maxPages` pages, or when
- * the server names a cursor that was used before (it would loop; that is taken as the end).
- * Resolves to `{ rows, next }`: `next` is the `after` to go on with, null at the end.
+ * Read pages one after the other, starting at `cursor` (null: from the start); `pos` is the number
+ * of rows of the listing read before it. `page(cursor)` resolves to `{ rows, headers }` of one page
+ * of `pageSize`. Reading stops at the end of the list, when `until(rows)` holds for the rows read
+ * so far, after `maxPages` pages, or when the server names a cursor that was used before (it would
+ * loop; that is taken as the end). Resolves to `{ rows, next }`: `next` is the cursor to go on
+ * with, null at the end.
  */
-export async function readPages(page, { after = null, pageSize, maxPages = 20, until = () => false } = {}) {
+export async function readPages(page, { cursor = null, pos = 0, pageSize, maxPages = 20, until = () => false } = {}) {
   if (typeof page !== "function") throw new TypeError("readPages(page): page is a function");
   if (!(Number.isInteger(maxPages) && maxPages > 0)) throw new TypeError("readPages: maxPages is a positive integer");
   const rows = [];
-  const seen = new Set(after == null ? [] : [after]);
-  let next = after;
+  const seen = new Set([keyOf(cursor)]);
+  let next = cursor;
   for (let n = 0; n < maxPages; n++) {
     const r = await page(next);
     const got = Array.isArray(r?.rows) ? r.rows : [];
+    next = nextCursor(r?.headers, got, pageSize, pos + rows.length);
     rows.push(...got);
-    next = nextAfter(r?.headers, got, pageSize);
     if (next == null) break;
-    if (seen.has(next)) { next = null; break; }
-    seen.add(next);
+    if (seen.has(keyOf(next))) { next = null; break; }
+    seen.add(keyOf(next));
     if (until(rows)) break;
   }
   return { rows, next };
+}
+
+/**
+ * The paging of a list shown page by page (the frame's `<base-list-view>`). `source(offset, limit,
+ * next)` answers a list (paged by offset: more while a page is full) or `{ items, next }` (paged by
+ * key: `next` comes back as the third argument, more while it is not null). `more()` resolves to
+ * `{ items, more }`, or to null when `reset()` was called while it waited (that answer is dropped:
+ * it neither adds rows nor changes `next`; an error that comes then is dropped too).
+ */
+export function listPager(source, pageSize) {
+  let gen = 0, count = 0, next = null;
+  return {
+    get count() { return count; },
+    reset() { gen++; count = 0; next = null; },
+    async more() {
+      const g = gen;
+      let r;
+      try { r = await source(count, pageSize, next); }
+      catch (e) { if (g !== gen) return null; throw e; }
+      if (g !== gen) return null;
+      let items, more;
+      if (Array.isArray(r)) { items = r; more = r.length === pageSize; }
+      else { items = Array.isArray(r?.items) ? r.items : []; next = r?.next ?? null; more = next != null; }
+      count += items.length;
+      return { items, more };
+    },
+  };
 }

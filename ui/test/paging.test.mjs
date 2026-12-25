@@ -1,39 +1,51 @@
-// Paging by key: the cursor of the next page and reading pages one after the other.
+// Paging by key: the cursor of the next page, reading pages one after the other, and the paging of
+// a list shown page by page.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nextAfter, readPages } from "../lib/paging.js";
+import { nextCursor, readPages, listPager } from "../lib/paging.js";
 
 const h = (o = {}) => new Map(Object.entries(o));
 const rows = (from, n) => Array.from({ length: n }, (_, i) => ({ node: `n${from + i}` }));
 
-test("nextAfter: the header I3cm-Next unchanged, also after a short or empty page", () => {
-  assert.equal(nextAfter(h({ "I3cm-Next": "n7" }), rows(0, 3), 50), "n7");
-  assert.equal(nextAfter(h({ "I3cm-Next": "n7" }), [], 50), "n7");
-  assert.equal(nextAfter(h({ "I3cm-Next": "o:1#3" }), rows(0, 2), 2), "o:1#3");
-  assert.equal(nextAfter(h({ "I3cm-Next": "a b/&#?" }), [], 2), "a b/&#?");
+test("nextCursor: the header I3cm-Next unchanged, also after a short or empty page", () => {
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "n7" }), rows(0, 3), 50), { after: "n7" });
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "n7" }), [], 50), { after: "n7" });
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "o:1#3" }), rows(0, 2), 2), { after: "o:1#3" });
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "a b/&#?" }), [], 2), { after: "a b/&#?" });
 });
 
-test("nextAfter: with the header the rows never make the cursor", () => {
-  assert.equal(nextAfter(h({ "I3cm-Next": "x" }), rows(0, 2), 2), "x");
+test("nextCursor: with the header the rows never make the cursor, not even for files", () => {
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "x" }), rows(0, 2), 2, 40), { after: "x" });
+  const files = [{ node: "o:1", file: true }, { node: "o:1", file: true }];
+  assert.deepEqual(nextCursor(h({ "I3cm-Next": "o:1#2" }), files, 2, 40), { after: "o:1#2" });
 });
 
-test("nextAfter: without the header the last node of a full page, else the end", () => {
-  assert.equal(nextAfter(h(), rows(0, 2), 2), "n1");
-  assert.equal(nextAfter(h(), rows(0, 1), 2), null);
-  assert.equal(nextAfter(h(), [], 2), null);
-  assert.equal(nextAfter(undefined, rows(0, 2), 2), "n1");
-  assert.equal(nextAfter(h({ "I3cm-Next": "" }), rows(0, 1), 2), null);
-  assert.equal(nextAfter(h(), [{ node: "a" }, {}], 2), null);
-  assert.equal(nextAfter(h(), "no list", 2), null);
+test("nextCursor: without the header the last node of a full page, else the end", () => {
+  assert.deepEqual(nextCursor(h(), rows(0, 2), 2), { after: "n1" });
+  assert.equal(nextCursor(h(), rows(0, 1), 2), null);
+  assert.equal(nextCursor(h(), [], 2), null);
+  assert.deepEqual(nextCursor(undefined, rows(0, 2), 2), { after: "n1" });
+  assert.equal(nextCursor(h({ "I3cm-Next": "" }), rows(0, 1), 2), null);
+  assert.equal(nextCursor(h(), "no list", 2), null);
 });
 
-/** A server of pages by cursor: `pages[after ?? ""]` is `{ rows, next }`. */
+test("nextCursor: without the header an offset where the last node does not say where to go on", () => {
+  // the last row is a file
+  assert.deepEqual(nextCursor(h(), [{ node: "n0" }, { node: "o:1", file: true }], 2, 10), { offset: 12 });
+  // the node of the last row occurs more than once in the page
+  assert.deepEqual(nextCursor(h(), [{ node: "o:1" }, { node: "o:1" }], 2), { offset: 2 });
+  // the last row has no node
+  assert.deepEqual(nextCursor(h(), [{ node: "a" }, {}], 2, 4), { offset: 6 });
+});
+
+/** A server of pages by cursor: `pages[key]` is `{ rows, next }`, key "" for the first page. */
 function server(pages) {
   const calls = [];
-  const page = async (after) => {
-    calls.push(after);
-    const p = pages[after ?? ""];
-    if (!p) throw new Error(`no page after ${after}`);
+  const page = async (c) => {
+    const k = c == null ? "" : c.after ?? `@${c.offset}`;
+    calls.push(k);
+    const p = pages[k];
+    if (!p) throw new Error(`no page ${k}`);
     return { rows: p.rows, headers: h(p.next != null ? { "I3cm-Next": p.next } : {}) };
   };
   return { page, calls };
@@ -44,21 +56,28 @@ test("readPages follows I3cm-Next past short and empty pages to its absence", as
   const r = await readPages(s.page, { pageSize: 3 });
   assert.deepEqual(r.rows.map((x) => x.node), ["n0", "n6", "n7"]);
   assert.equal(r.next, null);
-  assert.deepEqual(s.calls, [null, "n1", "n5"]);
+  assert.deepEqual(s.calls, ["", "n1", "n5"]);
 });
 
-test("readPages starts after the given cursor and stops when until holds", async () => {
+test("readPages starts at the given cursor and stops when until holds", async () => {
   const s = server({ a: { rows: [], next: "b" }, b: { rows: rows(0, 2), next: "c" }, c: { rows: rows(2, 2), next: "d" } });
-  const r = await readPages(s.page, { after: "a", pageSize: 2, until: (rs) => rs.length > 0 });
+  const r = await readPages(s.page, { cursor: { after: "a" }, pageSize: 2, until: (rs) => rs.length > 0 });
   assert.equal(r.rows.length, 2);
-  assert.equal(r.next, "c");
+  assert.deepEqual(r.next, { after: "c" });
   assert.deepEqual(s.calls, ["a", "b"]);
 });
 
 test("readPages: until with the end reached gives next null", async () => {
   const s = server({ "": { rows: rows(0, 2) } });
-  const r = await readPages(s.page, { pageSize: 5, until: () => true });
+  assert.equal((await readPages(s.page, { pageSize: 5, until: () => true })).next, null);
+});
+
+test("readPages: until holds and the cursor repeats: the end, not the repeated cursor", async () => {
+  const s = server({ "": { rows: rows(0, 2), next: "a" }, a: { rows: rows(2, 2), next: "a" } });
+  const r = await readPages(s.page, { pageSize: 2, until: (rs) => rs.length >= 4 });
+  assert.equal(r.rows.length, 4);
   assert.equal(r.next, null);
+  assert.deepEqual(s.calls, ["", "a"]);
 });
 
 test("readPages without the header goes on after the last node of a full page", async () => {
@@ -66,25 +85,47 @@ test("readPages without the header goes on after the last node of a full page", 
   const r = await readPages(s.page, { pageSize: 2 });
   assert.equal(r.rows.length, 5);
   assert.equal(r.next, null);
-  assert.deepEqual(s.calls, [null, "n1", "n3"]);
+  assert.deepEqual(s.calls, ["", "n1", "n3"]);
+});
+
+test("readPages without the header reads every file of an object once, by offset", async () => {
+  // a server that does not send I3cm-Next and, given `after=<node>`, skips only the first row with
+  // that node: following the node would repeat files and never reach the rest
+  const listing = [{ node: "g:1" }, ...Array.from({ length: 120 }, (_, k) => ({ node: "o:1", name: `f${k}`, file: true }))];
+  const calls = [];
+  const page = async (c) => {
+    calls.push(c);
+    let from = 0;
+    if (c?.offset != null) from = c.offset;
+    else if (c?.after != null) from = listing.findIndex((r) => r.node === c.after) + 1;
+    return { rows: listing.slice(from, from + 50), headers: h() };
+  };
+  const r = await readPages(page, { pageSize: 50 });
+  assert.equal(r.rows.length, 121);
+  assert.equal(new Set(r.rows.map((x) => x.name ?? x.node)).size, 121);
+  assert.equal(r.next, null);
+  assert.deepEqual(calls, [null, { offset: 50 }, { offset: 100 }]);
+  // on from a position already read (the next click of "Load more")
+  const s = await readPages(page, { cursor: { offset: 50 }, pos: 50, pageSize: 50, until: (rs) => rs.length > 0 });
+  assert.deepEqual(s.next, { offset: 100 });
+  assert.equal(s.rows[0].name, "f49");
 });
 
 test("readPages stops after maxPages and names the cursor to go on with", async () => {
   let n = 0;
   const page = async () => ({ rows: [], headers: h({ "I3cm-Next": `c${++n}` }) });
-  const r = await readPages(page, { pageSize: 50, maxPages: 20 });
+  assert.deepEqual(await readPages(page, { pageSize: 50, maxPages: 20 }), { rows: [], next: { after: "c20" } });
   assert.equal(n, 20);
-  assert.deepEqual(r, { rows: [], next: "c20" });
 });
 
-test("readPages stops when a cursor comes again (also the one it started after)", async () => {
+test("readPages stops when a cursor comes again (also the one it started at)", async () => {
   const s = server({ "": { rows: rows(0, 1), next: "a" }, a: { rows: rows(1, 1), next: "a" } });
   const r = await readPages(s.page, { pageSize: 5 });
   assert.equal(r.rows.length, 2);
   assert.equal(r.next, null);
-  assert.deepEqual(s.calls, [null, "a"]);
+  assert.deepEqual(s.calls, ["", "a"]);
   const t = server({ x: { rows: [], next: "x" } });
-  assert.deepEqual(await readPages(t.page, { after: "x", pageSize: 5 }), { rows: [], next: null });
+  assert.deepEqual(await readPages(t.page, { cursor: { after: "x" }, pageSize: 5 }), { rows: [], next: null });
   assert.deepEqual(t.calls, ["x"]);
 });
 
@@ -92,4 +133,49 @@ test("readPages passes errors on and checks its arguments", async () => {
   await assert.rejects(readPages(async () => { throw new Error("boom"); }, { pageSize: 2 }), /boom/);
   await assert.rejects(readPages(null, { pageSize: 2 }), TypeError);
   await assert.rejects(readPages(async () => ({ rows: [] }), { pageSize: 2, maxPages: 0 }), TypeError);
+});
+
+test("listPager: a source answering a list pages by offset, more while a page is full", async () => {
+  const calls = [];
+  const p = listPager(async (offset, limit, next) => { calls.push([offset, limit, next]); return rows(offset, offset ? 1 : 2); }, 2);
+  assert.deepEqual(await p.more(), { items: rows(0, 2), more: true });
+  assert.deepEqual(await p.more(), { items: rows(2, 1), more: false });
+  assert.deepEqual(calls, [[0, 2, null], [2, 2, null]]);
+  assert.equal(p.count, 3);
+});
+
+test("listPager: a source answering { items, next } gets next back, more while it is set", async () => {
+  const calls = [];
+  const answers = [{ items: rows(0, 1), next: { after: "n0" } }, { items: [], next: { after: "n9" } }, { items: rows(1, 1), next: null }];
+  const p = listPager(async (...a) => { calls.push(a); return answers.shift(); }, 50);
+  assert.deepEqual(await p.more(), { items: rows(0, 1), more: true });
+  assert.deepEqual(await p.more(), { items: [], more: true });
+  assert.deepEqual(await p.more(), { items: rows(1, 1), more: false });
+  assert.deepEqual(calls, [[0, 50, null], [1, 50, { after: "n0" }], [1, 50, { after: "n9" }]]);
+});
+
+test("listPager: an answer that comes after reset is dropped and changes nothing", async () => {
+  const waiting = [];
+  const calls = [];
+  const p = listPager((...a) => { calls.push(a); return new Promise((res, rej) => waiting.push({ res, rej })); }, 2);
+  const old = p.more();
+  p.reset();
+  const fresh = p.more();
+  waiting[0].res({ items: rows(0, 2), next: { after: "stale" } });
+  assert.equal(await old, null);
+  waiting[1].res({ items: rows(5, 1), next: { after: "n5" } });
+  assert.deepEqual(await fresh, { items: rows(5, 1), more: true });
+  assert.equal(p.count, 1);
+  const after = p.more();
+  assert.deepEqual(calls[2], [1, 2, { after: "n5" }]);
+  waiting[2].res([]);
+  await after;
+  // an error of a dropped answer is dropped too; one of the current answer is passed on
+  const stale = p.more();
+  p.reset();
+  waiting[3].rej(new Error("old"));
+  assert.equal(await stale, null);
+  const now = p.more();
+  waiting[4].rej(new Error("now"));
+  await assert.rejects(now, /now/);
 });
