@@ -588,9 +588,14 @@ should it then run into a lock itself, aborts the transaction instead of leaving
 An operation or hook refuses with a JSON error object
 `{"error_id": "<ns>.<what>", "description", "params", "hint", "status"}`. Give every error a `hint`
 with the next step in the caller's terms. `status` (0.6.5) chooses the HTTP status: 400 (default),
-404, 409 or 422; other values answer 400. Errors of kernel functions come back as the same object
-with their `status`; returned unchanged by an operation, they keep it (`lock.held` stays 409,
-`rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
+404, 409 or 422; every other value answers 400, 403 included (for operations and for hooks of every
+phase alike; a module hides what a caller may not see with 404, as the kernel does). Errors of
+kernel functions come back as the same object with their `status`; returned unchanged by an
+operation or hook, they keep it (`lock.held` stays 409, `rights.denied` 404). An error object the
+module writes itself with an id of the kernel gets that id's status when the id is one of those
+that answer 409 or 404 (`lock.held`, `version.changed`, `rights.denied`, `object.not_found` and
+the like, whatever `status` says); 401 only for a kernel id `auth.…` with `status` 401; any other
+status of a kernel id (403, 429, 500, 503) follows the rule above and answers 400. Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
 When an `order` or `call` of module code fails, the whole order is discarded at its end, whatever
