@@ -19,7 +19,7 @@ import "./components/search-slot.js";
 import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
+import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
@@ -34,6 +34,7 @@ import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
+import { aspectTreeNav, treeAspects, treeDetail } from "./lib/aspect-tree.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -49,7 +50,7 @@ const UI_DE = {
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
-  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
+  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.", "View": "Sicht",
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
@@ -181,6 +182,8 @@ document.title = config.appName;
 // People sign in through an invitation: the device token is an HTTP-only cookie the frame never
 // sees. A pasted token (operators, tests) is kept in memory only, for this page.
 let token = null;
+/** The aspects the person may read (GET /v1/aspects, the source of the frame's tree). */
+let aspectList = [];
 const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
 // A tenant still brought to the installed module versions after a deploy answers 503 with
 // Retry-After: the call is repeated after that time, for at most a minute (lib/api-call.js).
@@ -236,7 +239,7 @@ function clearSession() {
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
-  $("#tree").replaceChildren(); $("#user").textContent = "";
+  $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
   closeMenu(); hidePage();
@@ -400,6 +403,12 @@ async function expand(item, more = false) {
   const i = info.get(item);
   if (i.loaded && !more) return null;
   i.loaded = true;
+  // the read running, so that one who needs its entries can wait for it (`<base-aspect-tree>`)
+  const run = expandRead(item, i, more);
+  i.reading = run;
+  try { return await run; } finally { if (i.reading === run) i.reading = null; }
+}
+async function expandRead(item, i, more) {
   i.busy = (i.busy ?? 0) + 1; busyMark(item, i);
   let first = null;
   try {
@@ -456,7 +465,7 @@ const activation = treeActivation($("#tree"), {
 $("#tree").addEventListener("change", (ev) => {
   const item = ev.target?.closest?.("fluent-tree-item") ?? null;
   if (!item) return;
-  if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return; }
+  if (!personSelected(item)) return;
   if (!item.selected) return;
   const i = info.get(item);
   if (i?.page) { if (!activation.activated(item)) selectInTree(treeShown?.isConnected ? treeShown : null); return; }
@@ -467,12 +476,21 @@ $("#tree").addEventListener("change", (ev) => {
 /** Select one tree entry (or none) as the frame, with the groups above it expanded; this opens nothing. */
 function selectInTree(target) {
   treeShown = target;
+  markSelected($("#tree"), target);
+}
+/** Select one entry of `tree` (or none) without the person: the `change` it causes is ignored (frameSet). */
+function markSelected(tree, target) {
   const set = (item, value) => { if (item.selected !== value) { frameSet.set(item, value); item.selected = value; } };
   // the property, not the attribute: the component reflects it later
-  for (const item of $("#tree").querySelectorAll("fluent-tree-item")) if (item !== target && item.selected) set(item, false);
+  for (const item of tree.querySelectorAll("fluent-tree-item")) if (item !== target && item.selected) set(item, false);
   if (!target) return;
   for (let p = target.parentElement; p?.localName === "fluent-tree-item"; p = p.parentElement) p.expanded = true;
   set(target, true);
+}
+/** Whether a selection in `tree` is the person's: not one the frame set itself (that mark is taken). */
+function personSelected(item) {
+  if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return false; }
+  return true;
 }
 /** The tree entry selected (null: none). */
 const selectedInTree = () => [...$("#tree").querySelectorAll("fluent-tree-item")].find((item) => item.selected) ?? null;
@@ -837,7 +855,7 @@ const nav = pageNav({
   history, location, loadModule, templates: pageTemplates, framePages: Object.keys(FRAME_PAGES),
   changed: () => { if (!$("#app").hidden) pagesChanged(); },
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
-  warn: warnDropped, unauthorized: () => resetSession(),
+  warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -1029,6 +1047,8 @@ function adminBar({ group, title }) {
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
 function showPage(ns, t, context = null) {
   const page = pageArea(ns);
+  // the context of the node of the address, for a building block of the page (<base-aspect-tree>)
+  page.i3cmContext = context;
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
@@ -1055,6 +1075,170 @@ function hidePage() {
   pageBar = null;
   $("#detail").hidden = false;
   markCurrent();
+}
+
+// ---- building block <base-aspect-tree> for the templates of pages ------------------------------
+/** The building block of the page shown that drives the address (the first on the page), or null. */
+const pageTree = () => ($("#page").hidden ? null : $("#page-content").querySelector("base-aspect-tree"));
+let treeSeq = 0;
+/**
+ * <base-aspect-tree aspect="<ns>:<aspect> …|*" detail="pane|page|none">: the trees of aspects in a
+ * page, made of the frame's tree code (entries, paging, "Load more", busy marks). The decisions
+ * (aspects, address, context) are in lib/aspect-tree.js. A selection sets `context` on the page's
+ * components and dispatches `select`; `select(aspect, node)` selects from code.
+ */
+class BaseAspectTree extends HTMLElement {
+  constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
+  connectedCallback() {
+    window.addEventListener("popstate", this.onPop);
+    if (!this.nav) this.build();
+  }
+  disconnectedCallback() { window.removeEventListener("popstate", this.onPop); }
+  /** The context last given to the page's components (undefined before the first selection). */
+  get context() { return this.nav?.context; }
+  /** Select a node from code (in the tree, as context); no address, no `select` event. Resolves to whether the tree shows it. */
+  select(aspect, node) { return this.nav ? this.nav.select(aspect, node) : Promise.resolve(false); }
+  /** Whether this block owns the history entry shown (Back or Forward between its nodes: it selects the node itself). */
+  owns() { return !!this.nav?.owns(); }
+  build() {
+    const aspects = treeAspects(this.getAttribute("aspect"), aspectList);
+    const detail = treeDetail(this.getAttribute("detail"));
+    if (this.hasAttribute("room")) console.warn("i3cm: <base-aspect-tree room> is not supported yet; the tree shows every room the person may read");
+    this.dataset.detail = detail;
+    const trees = new Map();
+    const box = el("div", { class: "at-tree" });
+    const id = `at-${++treeSeq}`;
+    const chooser = aspects.length > 1 ? el("select", { id, class: "of-input" }, aspects.map((a) => el("option", { value: a.name }, a.displayName || a.name))) : null;
+    // a section with a name is a region of the page
+    this.pane = detail === "pane" ? el("section", { class: "at-pane", "aria-label": T("Details") }, el("p", { class: "empty" }, T("Select an entry in the tree."))) : null;
+    this.replaceChildren(el("div", { class: "at-nav" }, chooser ? el("div", { class: "at-choose" }, el("label", { for: id }, T("View")), chooser) : null, box), this.pane ?? "");
+    if (!aspects.length) { box.replaceChildren(el("p", { class: "empty" }, T("No entries."))); return; }
+    const treeOf = (name) => {
+      if (trees.has(name)) return trees.get(name);
+      const a = aspects.find((x) => x.name === name);
+      const root = aspectItem(a);
+      const tree = el("fluent-tree", { size: "small", "aria-label": a.displayName || a.name }, root);
+      tree.addEventListener("change", (ev) => {
+        const item = ev.target?.closest?.("fluent-tree-item") ?? null;
+        if (!item || !personSelected(item) || !item.selected) return;
+        const i = info.get(item);
+        if (!i || i.more || !i.entry) return;
+        this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
+      });
+      // a gesture of the person: a selection the frame set on this entry earlier is forgotten
+      treeActivation(tree, { pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item) });
+      const t = { tree, root };
+      trees.set(name, t);
+      return t;
+    };
+    // the tree being opened to a node is busy (as an entry is while it loads)
+    const busy = (tree, d) => {
+      tree.marking = (tree.marking ?? 0) + d;
+      if (tree.marking > 0) tree.setAttribute("aria-busy", "true"); else tree.removeAttribute("aria-busy");
+    };
+    // only the first building block of the page drives its address; another is shown on its own
+    const drives = () => pageTree() === this;
+    if (!drives()) console.warn("i3cm: a further <base-aspect-tree> on this page writes and reads no address and sets no context of the page");
+    const page = () => this.closest(".page-body");
+    this.nav = aspectTreeNav({
+      api, history, location, key: () => nav.shown, aspects, detail,
+      tree: {
+        show: (name) => {
+          box.replaceChildren(treeOf(name).tree);
+          if (chooser && chooser.value !== name) chooser.value = name;
+        },
+        clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
+        mark: async (target, live) => {
+          const t = treeOf(target.aspect);
+          busy(t.tree, 1);
+          try { return await this.mark(t, target, trees, live); }
+          finally { busy(t.tree, -1); }
+        },
+      },
+      apply: (r) => {
+        if (r.setContext) {
+          setPageContext(this, page(), r.context);
+          if (page()) {
+            pageNotice("#page-notice", r.notice ? T("This object is not available to you.") : null);
+            barMessage("open", r.failure ? describeFailure(r.failure, T) : null);
+          }
+        }
+        if (this.pane) this.drawPane(r, aspects);
+      },
+      selected: (context) => this.dispatchEvent(new CustomEvent("select", { detail: context })),
+      open: (oid) => { location.hash = objectHref(oid); },
+      drives, given: () => page()?.i3cmContext ?? null,
+    });
+    const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
+    if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));
+    // a component in the pane wrote: the node is read again (an operation's answer stays shown)
+    this.pane?.addEventListener("i3cm-changed", () => this.nav.again().catch(failed("reading the node")));
+    // the address is read after the page's components were connected, so one of them may preset
+    // `a` (replaceState) in its connectedCallback
+    queueMicrotask(() => { if (this.isConnected) this.nav.start().catch(failed("start")); });
+  }
+  /**
+   * Select `target` in its tree: the chain of nodes above it (GET /v1/aspects/{a}/path) is expanded
+   * entry by entry, reading on with "Load more" (at most 20 pages per level) where an entry is
+   * not on the pages read; true when the tree shows the node, else nothing is selected.
+   */
+  async mark({ tree, root }, { aspect, node, file }, trees, live) {
+    const done = (item) => {
+      if (!live()) return false;
+      for (const t of trees.values()) if (t.tree !== tree) markSelected(t.tree, null);
+      markSelected(tree, item);
+      item?.scrollIntoView?.({ block: "nearest" });
+      return !!item;
+    };
+    let steps = [];
+    if (node !== "") {
+      try { steps = (await (await api(`/v1/aspects/${encodeURIComponent(aspect)}/path?${q({ node })}`)).json()).map((c) => c?.node); }
+      catch { return done(null); }
+      if (!live()) return false;
+      if (steps.at(-1) !== node) steps.push(node);
+    }
+    let item = root;
+    for (const step of steps) {
+      item = await childEntry(item, (e) => !e.file && e.node === step);
+      if (!live()) return false;
+      if (!item) return done(null);
+    }
+    if (file != null) {
+      item = await childEntry(item, (e) => !!e.file && (e.name || e.displayName) === file);
+      if (!live()) return false;
+    }
+    return done(item);
+  }
+  /** The detail in the pane: the title and the module's template of the node (data-aspect, data-type). */
+  drawPane(r, aspects) {
+    const { target, detail } = r;
+    if (!target) { this.pane.replaceChildren(el("p", { class: "empty" }, T("Select an entry in the tree."))); return; }
+    const a = aspects.find((x) => x.name === target.aspect);
+    const title = detail?.node?.displayName || target.entry?.displayName || target.file || (target.node === "" ? a?.displayName || target.aspect : target.node);
+    const summary = detail ? moduleSummary(target.aspect, detail.node?.type ?? target.entry?.type, detail) : null;
+    setScope(this.pane, scopeOf({ aspect: target.aspect }));
+    this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
+    if (summary) wireModules(this.pane, summary.i3cmContext);
+  }
+}
+customElements.define("base-aspect-tree", BaseAspectTree);
+/** The entry below a tree item that `hit` takes, its children read (and read on, page by page) as needed. */
+async function childEntry(item, hit, maxMore = 20) {
+  const i = info.get(item);
+  if (!i || i.more) return null;
+  await (i.reading ?? expand(item));
+  for (let k = 0; ; k++) {
+    const kid = entriesOf(item).find((c) => hit(info.get(c).entry));
+    if (kid) return kid;
+    if (!i.loaded || i.next == null || k >= maxMore) return null;
+    await (i.reading ?? expand(item, true));
+  }
+}
+/** Give the components of a page `context` anew (not those in the building block's own pane). */
+function setPageContext(block, scope, context) {
+  if (!scope) return;
+  wire(scope, (e) => (block.contains(e) ? {} : { context }));
+  for (const e of scope.querySelectorAll("base-action")) if (!block.contains(e)) e.context = context ? { id: context.id, attrs: context.attrs } : { id: null, attrs: {} };
 }
 
 // ---- detail pane with tabs -----------------------------------------------------------------
@@ -1529,6 +1713,7 @@ async function start() {
   const r = await nav.start({ modules: async (mods, aspects) => { applyModules(mods); await Promise.all([...moduleNames(aspects)].map(loadModule)); } });
   if (!r) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
+  aspectList = r.aspects;
   $("#tree").replaceChildren(...r.aspects.map(aspectItem));
   renderPages();
   $("#new").hidden = false;
@@ -1547,6 +1732,8 @@ window.addEventListener("hashchange", () => {
   if (inv) return redeemInvite(inv);
   // before the app runs the start opens the address
   if ($("#app").hidden) return;
+  // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
+  if (pageTree()?.owns()) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
   const sh = searchFromHash(location.hash);
@@ -1578,6 +1765,7 @@ async function refreshModules() {
     applyModules(mods);
     const aspects = await (await api("/v1/aspects")).json();
     if (gone()) return;
+    aspectList = aspects;
     const tree = $("#tree"), admin = tree.querySelector(":scope > .admin-node");
     const shown = new Set([...tree.children].map((c) => info.get(c)).filter((i) => i && !i.page && i.entry?.node === "").map((i) => i.aspect));
     for (const a of aspects) if (!shown.has(a.name)) tree.insertBefore(aspectItem(a), admin);
