@@ -13,7 +13,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   page may frame an app on another origin while an office is configured. They do not join
   `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its meaning
   and stays in `frame-src`; an origin named in both appears once; it still takes exactly one
-  origin.
+  origin. `compose.ui.yaml` passes the variable on (empty by default). The WOPI origin check of
+  the server stays with the office origin.
 - **The UI image checks origins more strictly.** `I3CM_OFFICE_ORIGIN` and every entry of
   `I3CM_FRAME_ORIGINS` must be `http://` or `https://`, a host (a name, `*.` before a name, or an
   IPv6 address in brackets), an optional port or `:*` and at most a trailing `/`. Before, the
@@ -21,8 +22,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   header (a `$name` taken from the request, a line break), as well as a path. Such a value now
   stops the start of the container with a message naming the variable; the values
   `i3cm-server offers` writes pass unchanged.
-  `compose.ui.yaml` passes the variable on (empty by default). The WOPI origin check of the server
-  stays with the office origin.
 
 ## 0.13.0-alpha.3 (2026-12-25)
 
