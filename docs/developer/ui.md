@@ -2022,7 +2022,25 @@ frame can already use.
 The header holds a search field (`<base-search>`, `ui/components/search.js`): a form with
 `role="search"` and a label ("Search objects"). Enter searches with the words typed; `/` moves the
 focus to the field when no other field has it, Escape clears the field (and leaves it when it is
-empty). There is no search while typing.
+empty).
+
+While the person types, the field suggests objects: from 3 characters on, about 150 ms after the
+last key press, it asks `GET /v1/search?q=<words>&limit=8&prefix=true&views=declared` (the last
+word also matches as the start of a word; view providers do not run) and shows up to eight hits
+below the field, each with its title and type, and the room where the hit names one. The field
+is then an ARIA combobox (a text input with `enterkeyhint="search"`, `role="combobox"`,
+`aria-expanded`, `aria-controls`, `aria-activedescendant`) with a listbox of options, each named
+by title, type and room. The arrow keys move through the suggestions, and typing drops the
+highlight; Enter on one, or a click, opens its object like a hit (event `open`, the stable
+address `#a=_id&n=o:<id>`). Enter without a highlighted suggestion shows all hits as before, also
+while the suggestions are still waiting for their delay. Escape closes the suggestions and clears
+the field; a second Escape leaves it. Searching, choosing, Escape and a new value forget the
+suggestions; leaving the field closes them, cancels the request still running and keeps them for
+a return with the arrow keys. An answer that arrives late, or after the field lost the focus, is
+dropped. A suggestion that fails stays quiet and is not repeated after a 503 (Enter shows the
+error with the hits). Hits without a valid id are left out. A polite live region says how many
+there are ("8 of 37 hits" when more are found than offered). Keys of an input method that is
+still composing are left to it. Typing adds no entry to the browser's history.
 
 The hits take the place of the detail pane, beside the tree, like a page, at the address `#s=<words>`, so
 Back from an object returns to them and the address can be kept. `<base-search-results>` asks
@@ -2061,6 +2079,39 @@ snippet's marks are found by splitting at `**`, so a text that itself contains `
 in the wrong places (text only, never mark-up). The texts are English and German, like the rest
 of the frame (a test checks that each has a German entry). The reference picker of the object
 form does not search yet.
+
+### The search slot
+
+`<base-search-slot>` (`ui/components/search-slot.js`) is the search field above a list, a tree or
+a picker. It searches while the person types: from 2 characters on, about 150 ms after the last
+key press; Enter (which submits no form) and setting `value` search at once. A new text cancels
+the request still running (`AbortController`), and an answer that arrives late is dropped. The
+slot shows no hits itself; the list that holds it does. Below the field one polite live region,
+which stays for the element's life, says how many hits there are ("3 hits", "More than 20 hits"
+when the answer has a further page, "No hits for “…”") or why the search failed.
+
+| Property, method or attribute | Meaning |
+|---|---|
+| `search` | `(text, signal) => Promise<{items, more}>`: the list's own route; `more` says there is a further page. Without it the slot only reports the text |
+| `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
+| `t` | the frame's texts |
+| `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
+| `value` | the text; setting it searches it at once |
+| `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
+
+Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
+`{text, items, more}`), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
+too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
+Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
+the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
+`clear` each time. Keys of an input method that is still composing are left to it. The logic without the
+DOM (when a text is asked, the debounce, the hit count, what Escape does) is in
+`ui/lib/search-slot.js`.
+
+Today the slot can search with `GET /v1/search`, which takes `types`, `room` and `where`
+([api.md](api.md#full-text-search)). Planned: the frame's lists, trees and pickers each get a
+slot; it searches on the server within the condition of the list and the person's rights and is
+paged like the list.
 
 ## Running it
 
