@@ -1091,10 +1091,11 @@ async function askDelete(id, here, slot, button, editButton = null) {
   // the button takes the focus once it is enabled again (Fluent updates `disabled` after a frame)
   const close = () => { slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
-  const refused = (e) => {
+  // `ran`: the delete itself was sent (a refusal of the mere check is dropped once the view is gone)
+  const refused = (e, ran = false) => {
     cancel.disabled = false; if (editButton) editButton.disabled = false;
-    // the view was shown again meanwhile: the refusal is not lost
-    if (!slot.isConnected) { barMessage("open", describeFailure(e, T)); return; }
+    // the view was shown again meanwhile: the refusal of a delete that was sent is not lost
+    if (!slot.isConnected) { if (ran) barMessage("open", describeFailure(e, T)); return; }
     slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
     cancel.focus();
   };
@@ -1118,9 +1119,9 @@ async function askDelete(id, here, slot, button, editButton = null) {
     go.disabled = true; cancel.disabled = true; if (editButton) editButton.disabled = true;
     let done;
     try { done = await readAnswer(await api(path, { method: "DELETE" })); }
-    catch (e) { refused(e); return; }
+    catch (e) { refused(e, true); return; }
     // an answer that cannot be read is checked as in the dry run
-    if (done === undefined && !(await objectGone(path))) { refused(new Error(T("The answer of the server could not be read, and the object is not known to be gone."))); return; }
+    if (done === undefined && !(await objectGone(path))) { refused(new Error(T("The answer of the server could not be read, and the object is not known to be gone.")), true); return; }
     deleted(id, here, done ?? null);
   } }, T("Delete"));
   const n = ++deleteSeq;
