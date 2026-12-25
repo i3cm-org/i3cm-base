@@ -249,6 +249,15 @@ A module may bring its own web components and further code for the browser:
   `api` (`ApiError`) are passed on. Offset paging can repeat or skip rows when the list changes
   while it is read. Example:
   `const { items, truncated } = await fetchAll(this.api, "/v1/types/ns%3ATask/objects?attr=due");`
+* **Children of a node:** `GET /v1/aspects/{aspect}/children` is paged by key, and `fetchAll` is
+  not for it. Read the next page with `after=<I3cm-Next>`, the value of the header passed back
+  unchanged (encoded as a query value): it is opaque, for the files of an object it looks like
+  `<node>#<k>`, so never build it from the rows. The header is absent at the end of the listing.
+  The server leaves out objects the caller cannot read after paging, so a short or even empty page
+  is not the end: go on while `I3cm-Next` is sent. A server that does not send the header ends
+  the list with a page shorter than `limit`; after a full page go on with `after=` the `node` of
+  its last row. `offset` only still works for short lists. Stop when the same cursor comes twice,
+  and cap the pages one user action reads.
 * **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
@@ -302,7 +311,11 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open` (detail:
   the item). Set `source = async (offset, limit) => items` (an item is
   `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`); setting it
-  loads the first page. `pageSize` is 50; the attribute `label` is the accessible name.
+  loads the first page; "Load more" is offered while a page is full. A list paged by key answers
+  `{ items, next }` instead: `next` comes back as the third argument
+  (`source(offset, limit, after)`, `after` null for the first page) and "Load more" is offered
+  while it is not null, also after a short page. `pageSize` is 50; the attribute `label` is the
+  accessible name.
 * `<base-action>`: a button that runs an operation of a module (see Actions).
 * `<base-grid-view>`: columns, server-side paging (25 rows, "Previous" and "Next") and sorting by
   clicking a column header (ascending, descending), fires `open` for a row. It **always** offers
@@ -922,15 +935,16 @@ or `truncated` is set.
     above the others when an object was deleted or there was an unplaced change.
 
   The tree is refreshed even when another node is shown by the time the operation answers.
-* **Refreshing a tree entry:** its children are read again, as many pages as were loaded
-  ("Load more" included), and matched with the entries there:
+* **Refreshing a tree entry:** its children are read again, following `I3cm-Next` until as many
+  entries as were loaded ("Load more" included) are read again or the list ends, and matched with
+  the entries there:
   * entries are matched by object id; entries without one by node, else name;
   * labels and counts are updated in place (a count can appear or go), new entries are added;
   * entries that are gone are removed, unless the node shown is that entry or lies below it;
   * the entries follow the server's order; an entry is moved only when it is out of place and
     keeps what is below it;
   * "Load more" goes when the list ends, appears when the list grew past a page, and shows the
-    number loaded; it reads on from what is loaded at the time of the click (a click while the
+    number loaded; it reads on after what is loaded at the time of the click (a click while the
     entry loads or is matched does nothing, and an entry already shown is not added twice);
   * expanded children and the selection stay;
   * an entry that is still loading is marked and refreshed once more when its load ends.
@@ -1320,6 +1334,11 @@ places `<base-aspect-tree>`, and an object opens on the object page (see
 
 Left, a tree: the built-in views and every aspect at the top, children loaded when a node is
 expanded, 50 at a time with "Load more", and Administration at the end (see [Pages](#pages)).
+The children are paged by key: "Load more" (in the tree and in Contents) reads on with
+`after=<I3cm-Next>` and is offered while the server sends the header, also after a short page; a
+page left empty (its entries may not be read) is followed by the next one, at most 20 pages per
+click. A server that does not send `I3cm-Next` is read on after the last node of a full page. A
+relative link of an index is looked up in at most 20 pages of children per step.
 Right, the selected entry, the module template if there is one, and tabs; or a page, which takes
 the place of this detail pane while the tree stays:
 
