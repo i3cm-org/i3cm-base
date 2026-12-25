@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
+  objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
+  restore gives them the mark of their object. Without it a tenant whose deleted object had a
+  unique value (or was a module's configuration) that is in use again was refused with
+  `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
+
 ## 0.12.8 (2026-12-19)
 
 - **typecat: hook ends as the kernel resolves them:** `typecat check` (also with `--server none`)

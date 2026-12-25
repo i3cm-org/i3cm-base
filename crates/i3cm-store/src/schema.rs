@@ -517,7 +517,8 @@ fn config_index_ddl(m: &Model, t: &TypeDef) -> Option<String> {
 /// The statement that gives the current rows of a type table the deletion mark of their object
 /// where the object is deleted and the row is not marked (objects deleted before deleting marked
 /// the rows of their types). It changes the rows in place, without a version, and finds nothing
-/// to do once it ran: the schema runs it once per table.
+/// to do once it ran: the schema runs it once per table. No transaction carries the change, so a
+/// backup begun before does not get it: the restore applies the same rule (`mark_deleted`).
 pub fn deleted_rows_backfill(tb: &str) -> String {
     format!(
         "UPDATE {tb} x SET deleted_at = s.deleted_at FROM object_state s \

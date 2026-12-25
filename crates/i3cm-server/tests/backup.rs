@@ -75,6 +75,19 @@ fn model() -> Model {
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": {"mediaType": null}, "textTypes": []}))
         .unwrap(),
     );
+    // a unique value and a configuration, both free again once their object is deleted
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Card", "ns": "f", "local": "Card", "abstract": false, "extends": null,
+            "attributes": [{"name": "number", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": true}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "f:Config", "ns": "f", "local": "Config", "abstract": false, "extends": "base:ModuleConfig",
+            "attributes": [{"name": "greeting", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
     // a note with two texts, for the redaction of texts
     c.types.push(
         serde_json::from_value(json!({"name": "f:Note", "ns": "f", "local": "Note", "abstract": false, "extends": null,
@@ -1585,4 +1598,85 @@ async fn a_restored_tenant_rejoins_its_scope_with_an_audit_line() {
     assert!(lines.iter().any(|a| a.contains(&drone.to_string()) && a.contains("named in its scope")), "{lines:?}");
     let (st, _) = call(&base, "GET", &format!("/v1/backup/tenants/{}/changes", t.id), None, &token).await;
     assert_eq!(st, 200);
+}
+
+async fn create(admin: &Client, ty: &str, attrs: Value) -> Uuid {
+    let mut o = Order::new();
+    o.create("x", None, Value::Object([(ty.to_string(), attrs)].into_iter().collect()));
+    admin.order(&o).await.unwrap().created["x"]
+}
+
+/// Delete objects as an earlier version did, without the mark on the rows of their types
+/// (`tables`), let a backup read them, then mark the rows as the upgrade does: in place, which
+/// the backup never sees.
+async fn deleted_before_the_upgrade(src: &Store, t: &Tenant, ids: &[Uuid], tables: &[&str], base: &str, token: &str, dir: &Path) {
+    let mut o = Order::new();
+    for id in ids {
+        o.delete(*id);
+    }
+    t.admin.order(&o).await.unwrap();
+    let c = src.client().await.unwrap();
+    for tb in tables {
+        let n =
+            c.execute(&format!("UPDATE {tb} SET deleted_at=NULL WHERE object_id = ANY($1) AND valid_to IS NULL"), &[&ids]).await.unwrap();
+        assert_eq!(n, ids.len() as u64, "{tb}");
+    }
+    fetch(base, token, dir, 1000).await;
+    for tb in tables {
+        c.execute(&i3cm_store::schema::deleted_rows_backfill(tb), &[]).await.unwrap();
+    }
+}
+
+/// A unique value held by an object deleted before the upgrade and given to another one after it:
+/// a backup that spans the upgrade restores both, and values nobody took again are free.
+#[tokio::test]
+async fn a_backup_from_before_the_upgrade_restores_values_used_again() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    let used = create(&t.admin, "f:Card", json!({"number": "1"})).await;
+    let free = create(&t.admin, "f:Card", json!({"number": "2"})).await;
+    let live = create(&t.admin, "f:Card", json!({"number": "3"})).await;
+    deleted_before_the_upgrade(&src, &t, &[used, free], &["t_f_card"], &base, &token, &dir).await;
+    let again = create(&t.admin, "f:Card", json!({"number": "1"})).await;
+    fetch(&base, &token, &dir, 1000).await;
+    let last = seq_of(&src, t.id).await;
+
+    let (dst, dbase) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
+    let unmarked: Vec<Uuid> = dst
+        .client()
+        .await
+        .unwrap()
+        .query("SELECT object_id FROM t_f_card WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL", &[&t.id])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(unmarked.len() == 2 && unmarked.contains(&again) && unmarked.contains(&live), "{unmarked:?}");
+    create(&Client::new(&dbase, t.admin.token()), "f:Card", json!({"number": "2"})).await;
+}
+
+/// The same for the one live configuration of a module (`config.exists`): deleted before the
+/// upgrade, made anew after it.
+#[tokio::test]
+async fn a_backup_from_before_the_upgrade_restores_a_configuration_made_anew() {
+    let (src, base) = served(&urls().0).await;
+    let t = tenant(&src, &base).await;
+    let (_d, token) = reader(&src, &base, &[t.id]).await;
+    let dir = tmp("dir");
+    let old = create(&t.admin, "f:Config", json!({"greeting": "a"})).await;
+    deleted_before_the_upgrade(&src, &t, &[old], &["t_f_config", "t_base_moduleconfig"], &base, &token, &dir).await;
+    create(&t.admin, "f:Config", json!({"greeting": "b"})).await;
+    fetch(&base, &token, &dir, 1000).await;
+    let last = seq_of(&src, t.id).await;
+
+    let (dst, _) = served(&urls().1).await;
+    let r = dst.restore(&opts(&dir, &[&t.name], &[], None, Phase::Rows)).await.unwrap();
+    assert_eq!(r["failed"], 0, "{r:#}");
+    assert_same(&dump(&src, t.id, last).await, &dump(&dst, t.id, last).await);
 }
