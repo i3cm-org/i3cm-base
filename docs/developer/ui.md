@@ -1894,7 +1894,7 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   thus: the address, `select`, then `context`, for every node, the root, a folder and a file
   included, and for Back and Forward: in a `select` listener `context` of the page's components
   is still the one before. With `pane` and `page` `select` follows `context`. When a newer choice
-  overtakes the reading of a node, only the newer context is set (each choice dispatched its
+  overtakes the reading of a node, only the newer context is set (with `none` each choice dispatched its
   `select`); when the reading fails, the failure is shown and `context` is null.
 * **One per page:** only the first building block of a page reads and writes the address, marks
   history entries and sets the page's `context`. A further one logs a warning in the console and
