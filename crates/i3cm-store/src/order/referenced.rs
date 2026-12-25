@@ -58,6 +58,13 @@ pub const NAMED_MAX: usize = 100;
 /// Blockers an answer counts at most: `total` stops there and `total_capped` says so.
 pub const COUNT_MAX: usize = 1000;
 
+/// Holders one answer looks at at most (each costs a rights check); beyond, the answer is
+/// `total_capped` and has no next page.
+pub const HOLDERS_MAX: usize = 2 * COUNT_MAX;
+
+/// References per table and direction the blockers route reads at most.
+pub const ROUTE_ROWS_MAX: usize = 10 * COUNT_MAX;
+
 /// One reference in the way of a delete: `object` holds it in `field` (an end of `reference`
 /// declared by `holder_type`)
 /// and points at `target`, which the order deletes; `transaction`: it is pending in that open
@@ -398,6 +405,12 @@ impl Exec<'_> {
             let seen = match holders.get(&b.object) {
                 Some(v) => *v,
                 None => {
+                    if holders.len() >= HOLDERS_MAX {
+                        // the rest is not looked at: no next page, the count is a lower bound
+                        p.capped = true;
+                        p.next = None;
+                        break;
+                    }
                     let v = self.new_objects.contains(&b.object) || self.store.readable_on(self.tx, self.ctx, b.object).await?;
                     holders.insert(b.object, v);
                     if !v {
@@ -495,7 +508,7 @@ impl Exec<'_> {
     pub(crate) async fn blockers_answer(&self, after: Option<&str>, limit: usize, only: Option<&BTreeSet<Uuid>>) -> Result<Value> {
         let set = self.deleted_in_order().await?;
         let only: Option<Vec<Uuid>> = only.map(|o| o.iter().copied().collect());
-        let (all, more) = self.blockers_of(&set, only.as_deref(), None).await?;
+        let (all, more) = self.blockers_of(&set, only.as_deref(), Some(ROUTE_ROWS_MAX)).await?;
         let p = self.blocker_page(&all, more, after, limit).await?;
         let mut v = json!({"blockers": p.refs, "total": p.total, "more_hidden": p.hidden.any, "next": p.next});
         if p.capped {
