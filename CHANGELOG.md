@@ -8,23 +8,26 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **Deleting keeps links; live references protect their target.** A delete puts the mark on the
   object and leaves its links standing; the objects at their other ends get no new version (the
-  wholes of a deleted part still do). Only the kernel's records of rights end with what they
-  belong to (assignments, memberships, settings of an account or group). In exchange the kernel
-  refuses at the end of the order, after the `delete` hooks, with 409 `object.referenced` when a
-  live reference from an object outside the deleted set points at an object in it. The refusal
-  names up to 100 references the caller may read in `params.blockers` (`object`, `type`,
-  `field`, `target` or `null`, `transaction` for a pending reference of an open transaction),
-  their number in `total`, `more_hidden` for others, and `hidden_settings` when one of those is
-  held by a person's own settings (which not even a tenant administrator reads); a dry run
-  answers the same. The check covers every delete of the order, also those of hooks and called
-  operations. Module code asks beforehand with the new host function `blockers` (WIT
-  `i3cm:module@0.13.0`), read-only, without aborting its order. A live object may unlink one
-  that is deleted already, whichever side holds the reference. References inside the deleted set, from deleted
-  or frozen objects, placements and the kernel's own references (room tree, records of rights,
-  sponsor and delegation, module references) do not count; references of hidden objects do.
-  `GET /v1/objects/{id}/blockers` lists them all, paged with `after`, for a caller who may delete
-  the object. A new link to a deleted object is refused with 409 `object.deleted`. Rights and
-  filter paths no longer lead through deleted objects. See
+  wholes of a deleted part still do). Only the kernel's records of rights end with what they belong
+  to (assignments, memberships, settings of an account or group). In exchange the kernel refuses at
+  the end of the order, after the `delete` hooks, with 409 `object.referenced` when a live reference
+  from an object outside the deleted set points at an object in it. The refusal names up to 100
+  references the caller may read in `params.blockers` (`object`, `type`, `field`, `target` or
+  `null`, `transaction` for a pending reference of an open transaction), their number in `total`
+  (counted up to 1000, `total_capped: true` beyond), `more_hidden` for others, and `hidden_settings`
+  when one of those is held by a person's own settings (which not even a tenant administrator
+  reads); a dry run answers the same. The check covers every delete of the order, also those of
+  hooks and called operations. Module code asks beforehand with the new host function `blockers`
+  (WIT `i3cm:module@0.13.0`), read-only, without aborting its order; a live id the handle cannot
+  read answers `object.not_found`, an id the order deleted already needs no read right, and a trial
+  refusal that would name what the handle cannot read answers `blockers.unavailable`. A live object
+  may unlink one that is deleted already, whichever side holds the reference. References inside the
+  deleted set, from deleted or frozen objects, placements and the kernel's own references (room
+  tree, records of rights, sponsor and delegation, module references) do not count; references of
+  hidden objects do. `GET /v1/objects/{id}/blockers` lists them all, paged with `after`, for a
+  caller who may delete the object; it takes the row locks of the delete and answers its other
+  refusals. A new link to a deleted object is refused with 409 `object.deleted`. Rights and filter
+  paths no longer lead through deleted objects. See
   [Deleting](docs/developer/api.md#references-rights-and-deletion).
 
 ### Upgrade notes

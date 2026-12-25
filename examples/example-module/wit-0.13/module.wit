@@ -287,10 +287,15 @@ interface host {
     /// "transaction"?}], "total", "more_hidden", "hidden_settings"?}`: at most 100 blockers the
     /// identity may read (`target` null when it may not read the target), `total` the number it
     /// may see, `more_hidden` whether there are others. Read-only and without the right to
-    /// delete: an id deleted already in this order is not deleted again, the others are tried as
-    /// the guardian role would and undone, without hooks; the order goes on unchanged. A trial
-    /// refused for another reason (`object.frozen`, `room.not_empty`, a park or personal room the
-    /// guardian role does not reach, …) answers that error; the order goes on unchanged then too.
+    /// delete: an id deleted already in this order needs no read right and is not deleted again;
+    /// any other id the identity cannot read answers `object.not_found`, as an unknown id does.
+    /// The others are tried as the guardian role would and undone, without hooks; the order goes
+    /// on unchanged. A trial refused for another reason (`object.frozen`, `room.not_empty`, a park
+    /// or personal room the guardian role does not reach, …) answers that error; the order goes on
+    /// unchanged then too. A refusal that would name an object the identity cannot read (a lock's
+    /// holders, a part, an account) answers `blockers.unavailable` instead, naming no ids, and
+    /// `room.not_empty` comes without its counts. `total` is counted up to 1000
+    /// (`"total_capped": true` beyond).
     /// An empty list answers what the order's own deletes so far leave in the way.
     blockers: func(ids: list<string>) -> result<string, string>;
     /// Open an explicit transaction (0.13.0) for this module and the handle's account (the
