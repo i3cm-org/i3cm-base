@@ -691,7 +691,11 @@ a fallback room a placement rule chose), `whole` (it lies there because its whol
 [Placement rules and assurances](#placement-rules-and-assurances); it ends with the rule).
 A room with both appears twice (in no particular order); `rooms` stays as it is.
 `content` is `{"sha256", "size", "mediaType", "filename"}` when the object has content; `texts`
-names the text types it has. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
+names the text types it has. `sha256` is the content hash: the SHA-256 of the bytes as 64
+lowercase hex digits, the same value as the `ETag` of `GET /v1/objects/{id}/content` (in quotes)
+and as `sha256` of an upload. It belongs to the current content (with `?at=`, to that version's);
+filter on it with `_content.sha256` (see [Filters](#filters)), for example to find the objects
+that carry the same content before storing it once more. Lists (`GET /v1/types/{type}/objects`, `…/ends/{end}`,
 `GET /v1/rooms/{id}/objects`) answer an array of summaries
 `[{"id", "displayName", "types": ["ns:Type"]}]`, with `value` when listed by `attr`.
 `GET /v1/rooms/{id}/objects` pages with `limit` (1 to 1000, default 100) and `offset`; the header
@@ -1004,7 +1008,12 @@ hooks. It translates into SQL; what does not translate is refused when the catal
 * texts and content: `_texts.<text type>.exists()` / `.empty()`, `_content.exists()`,
   `_content.mediaType in (…)`, `_content.size > n`, `_content.sha256 = '…'`; media types are stored
   in lower case without parameters (`Text/Plain; charset=UTF-8` is stored as `text/plain`), so
-  compare with that form;
+  compare with that form; `_content.sha256` is the hash of the current content (64 hex digits, see
+  [Objects](#objects-bodies-and-answers); upper case is read as lower case). `_content.sha256 = '…'` and
+  `_content.sha256 in ('…', '…')` look the objects up by the hash (an index over tenant and hash),
+  so finding the duplicates of a content reads only the objects that carry it, however many
+  objects the type has (`GET /v1/types/{type}/objects?where=_content.sha256%20%3D%20'…'`); an
+  earlier version's hash does not find the object;
 * `_frozen = true` / `_frozen = false` (also `!=`): the object is frozen or not;
 * `_freezable = true` / `_freezable = false` (also `!=`): no type of the object or of a part of it,
   at any depth, is marked `@noFreeze` (a facet for work still to do, or a structural type), or one

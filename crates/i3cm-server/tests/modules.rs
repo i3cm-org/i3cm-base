@@ -7399,6 +7399,53 @@ async fn v12_env() -> Env {
     Env::with_dir(&cat, &db_url(), &dir).await
 }
 
+/// A second module `second` running the example's code (0.12.0), with settings of its own and its
+/// `mySettings` as a data source, so the example can call it with `call-data`.
+async fn nested_settings_env() -> Env {
+    let cat = catalog_variant("nested-settings", |cat| {
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [],
+            "operations": [{"name": "mySettings", "impersonates": ["second:system"], "dataSource": true}],
+            "hooks": [], "schedules": [], "carriers": [{"name": "second:system", "profiles": []}], "filters": [], "mandatory": true, "developmentOnly": false}));
+    });
+    let dir = std::env::temp_dir().join(format!("i3cm-nested-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
+    std::fs::copy(v12_component(), dir.join("second.wasm")).unwrap();
+    static URL: OnceLock<String> = OnceLock::new();
+    Env::with_dir(&cat, URL.get_or_init(|| db_named("nested_settings_test")), &dir).await
+}
+
+/// A module called from another module's code in a person's request reads that person's settings
+/// of its own module, as when the person calls it directly (each frame narrows the person's own
+/// profile from the request, not from the calling module's frame).
+#[test]
+fn a_module_called_from_another_reads_the_persons_settings() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = nested_settings_env().await;
+        e.activate().await;
+        let (_, t) = person(&e, &format!("nested-{}", rand_u128()), &["example:writer"]).await;
+        let (code, v) = call(&e, Method::PUT, &t, "/v1/settings/second", Some(json!({"values": {"flag": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].clone();
+        let (code, direct) = call(&e, Method::POST, &t, "/v1/modules/second/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{direct}");
+        assert_eq!((&direct["settings"]["id"], &direct["settings"]["values"]["flag"]), (&id, &json!(true)), "called directly: {direct}");
+        let (code, nested) =
+            call(&e, Method::POST, &t, "/v1/modules/example/ops/dataCall", Some(json!({"op": "second:mySettings", "params": {}}))).await;
+        assert_eq!(code, 200, "{nested}");
+        assert_eq!(nested["error"], Value::Null, "called from the example: {nested}");
+        assert_eq!(nested["settings"], direct["settings"], "called from the example: {nested}");
+        // the example itself still sees only its own settings
+        let (code, own) = call(&e, Method::POST, &t, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{own}");
+        assert_eq!((own["settings"]["type"].as_str(), own["settings"]["version"].as_i64()), (Some("example:Settings"), Some(0)), "{own}");
+    });
+}
+
 /// Module code reads the time in the tenant's zone with `tenant-time` (0.12.0): the zone, now and
 /// today as `today()` has it in a filter, and wall-clock times in the zone as instants, across
 /// both changes of summer time (a time in the gap moves forward, a doubled time is the earlier).

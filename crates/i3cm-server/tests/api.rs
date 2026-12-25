@@ -2834,6 +2834,105 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(bad.error_id, "path.bad_filter", "{bad:?}");
 }
 
+/// The hash of an object's current content: `content.sha256` of the object (the SHA-256 of the
+/// bytes in lowercase hex), the `ETag` of the content, and `_content.sha256` in filters, with
+/// `=` and `in`, upper case accepted. An earlier version's hash no longer finds the object.
+/// Finding the duplicates of a content looks the hash up instead of testing every object of
+/// the type, and content of an unreadable type part stays hidden.
+#[tokio::test]
+async fn content_hash_is_read_and_filtered() {
+    let env = env().await;
+    let c = env.store.client().await.unwrap();
+    let tenant = env.init.tenant;
+    let m = &env.store.model;
+    let scan = i3cm_store::schema::type_table(m.require_type("t:Scan").unwrap());
+    let sub = env.rooms["tsub"];
+    // many scans with contents of their own, so a walk over the type would show
+    let n: i64 = 4000;
+    let txn: i64 = c.query_one("SELECT max(id) FROM txn WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0);
+    let sql = format!(
+        "WITH objs AS (SELECT gen_random_uuid() id, g FROM generate_series(0, $3::bigint - 1) g),
+              o AS (INSERT INTO object (tenant_id, id, created_txn) SELECT $1, id, $4 FROM objs RETURNING id),
+              s AS (INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) SELECT $1, id, $2, $4 FROM objs RETURNING object_id),
+              p AS (INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) SELECT $1, id, $2, '', $4 FROM objs RETURNING object_id),
+              ty AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, id, 't:Scan', false, $4 FROM objs RETURNING object_id),
+              sc AS (INSERT INTO {scan} (tenant_id, object_id, valid_from, label) SELECT $1, id, $4, 'bulk' FROM objs RETURNING object_id),
+              cn AS (INSERT INTO content (tenant_id, object_id, sha256, media_type, size, valid_from)
+                     SELECT $1, id, encode(sha256(('bulk ' || g)::bytea), 'hex'), 'text/plain', 8, $4 FROM objs RETURNING object_id)
+         SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM cn)"
+    );
+    c.query_one(&sql, &[&tenant, &sub, &n, &txn]).await.unwrap();
+    let same = b"the same scan, twice".to_vec();
+    let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&same));
+    let other = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"another scan"));
+    let mut o = Order::new();
+    for (r, bytes) in [("a", &same[..]), ("b", &same[..]), ("c", &b"another scan"[..]), ("d", &same[..])] {
+        o.create(r, Some(sub), json!({"t:Scan": {"label": r}}));
+        o.content(r, bytes, "text/plain", Some("scan.txt"));
+    }
+    o.create("r", Some(sub), json!({"t:Receipt": {"amount": 1}}));
+    o.content("r", &same, "text/plain", None);
+    let made = env.admin.order(&o).await.unwrap();
+    let id = |r: &str| made.created[r];
+    // d gets another content: its earlier hash no longer finds it
+    env.admin.put_content(id("d"), b"d changed".to_vec(), "text/plain", None).await.unwrap();
+    c.batch_execute("ANALYZE").await.unwrap();
+    // read: the object's content and the ETag of the bytes
+    let v = env.admin.get_q_value(&format!("/objects/{}", id("a")), &[]).await.unwrap();
+    assert_eq!(v["content"]["sha256"].as_str(), Some(hash.as_str()), "{v}");
+    assert_eq!(v["content"]["size"].as_i64(), Some(same.len() as i64), "{v}");
+    let admin_ctx = env.store.ctx(tenant, env.init.admin_account).await.unwrap();
+    let q = |ctx: i3cm_store::Ctx, t: &'static str, e: String| {
+        let (c, store) = (&c, &env.store);
+        async move {
+            let mut ids: Vec<Uuid> = store.query_in(c, &ctx, t, &e, None, 50, "en").await.unwrap().0.iter().map(|v| v.id).collect();
+            ids.sort();
+            ids
+        }
+    };
+    let sorted = |mut v: Vec<Uuid>| {
+        v.sort();
+        v
+    };
+    let dupes = sorted(vec![id("a"), id("b"), id("r")]);
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{hash}'")).await, dupes, "a subtype's object counts");
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("'{hash}' = _content.sha256")).await, dupes);
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{}'", hash.to_uppercase())).await, dupes, "upper case");
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 in ('{hash}', '{other}')")).await,
+        sorted(vec![id("a"), id("b"), id("c"), id("r")])
+    );
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{hash}' and label = 'a'")).await,
+        vec![id("a")],
+        "with other conditions"
+    );
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("not(_content.sha256 = '{hash}') and label in ('a', 'c', 'd')")).await,
+        sorted(vec![id("c"), id("d")])
+    );
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{}'", "0".repeat(64))).await, Vec::<Uuid>::new());
+    // over the list endpoint as well
+    let list = env
+        .admin
+        .get_q_value("/types/t:Scan/objects", &[("where", &format!("_content.sha256 = '{hash}'")), ("limit", "10")])
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().map(Vec::len), Some(3), "{list}");
+    // the content of the supertype part is not the receipt reader's to see
+    let (u, _) = env.person("hash-receipt-reader", &[]).await;
+    env.admin.assign("t:read-receipt", u).await.unwrap();
+    let ctx = env.store.ctx(tenant, u).await.unwrap();
+    assert_eq!(q(ctx.clone(), "t:Receipt", format!("_content.sha256 = '{hash}'")).await, Vec::<Uuid>::new(), "no oracle");
+    assert_eq!(q(admin_ctx.clone(), "t:Receipt", format!("_content.sha256 = '{hash}'")).await, vec![id("r")]);
+    // the hash is looked up: few scans read, however many there are
+    let (sql, params) = env.store.query_sql(&admin_ctx, "t:Scan", &format!("_content.sha256 = '{hash}'"), None, 50).unwrap().unwrap();
+    let (text, _, rows) = explain(&c, &sql, &params, &[&scan, "content"]).await;
+    eprintln!("duplicates of a content, {n} scans:\n{text}\nrows read: {scan} {}, content {}", rows[0], rows[1]);
+    assert!(rows[0] < 100.0, "the scans are not walked: {} rows of {n}\n{text}", rows[0]);
+    assert!(rows[1] < 100.0, "the contents are looked up by hash: {} rows of {n}\n{text}", rows[1]);
+}
+
 /// Rows visited over the plan nodes that read `table` (an `EXPLAIN (ANALYZE, FORMAT JSON)`
 /// plan): rows returned plus rows removed by the node's filter, times its loops.
 fn rows_read(plan: &Value, table: &str) -> f64 {
