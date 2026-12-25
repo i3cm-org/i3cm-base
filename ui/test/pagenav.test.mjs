@@ -578,18 +578,28 @@ test("nodeContext: null without a node; single values unwrapped", () => {
   assert.deepEqual(nodeContext("a", { node: { id: "1" }, attributes: [{ key: "k", values: [] }] }).attrs, { k: undefined });
 });
 
-test("node context of the root (n=) and of a folder: made without a request, no notice", async () => {
-  const s = setup();
+test("node context of the root (n=) of a readable aspect and of a folder: made without a request; other places are read", async () => {
+  const FOLDER = "f:0b1e2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d:files";
+  const s = setup({ routes: startRoutes(LIST, {
+    "GET /v1/aspects/tasks%3Amine/node?node=f%3Agarbage": { status: 400, body: { error_id: "aspect.bad_node" } },
+  }) });
   await s.nav.start();
   const before = s.fetch.calls.length;
-  const root = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "" }, { push: true });
-  assert.deepEqual(root.context, { id: null, aspect: "mail:inbox", type: null, node: { node: "" }, attrs: {} });
-  assert.deepEqual(s.history.entries.at(-1), ["push", "#p=tasks/main&a=mail:inbox&n="], "the root keeps n=");
-  const folder = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "f:1:files" });
-  assert.deepEqual(folder.context, { id: null, aspect: "mail:inbox", type: null, node: { node: "f:1:files" }, attrs: {} });
+  const root = await s.nav.resolve({ p: "tasks/main", a: "tasks:mine", n: "" }, { push: true });
+  assert.deepEqual(root.context, { id: null, aspect: "tasks:mine", type: null, node: { node: "" }, attrs: {} });
+  assert.deepEqual(s.history.entries.at(-1), ["push", "#p=tasks/main&a=tasks:mine&n="], "the root keeps n=");
+  const folder = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: FOLDER });
+  assert.deepEqual(folder.context, { id: null, aspect: "mail:inbox", type: null, node: { node: FOLDER }, attrs: {} });
   assert.equal(folder.notice, null);
   assert.equal(folder.failure, null);
   assert.equal(s.fetch.calls.length, before, "the kernel has no details for them");
+  // the root of an aspect not in GET /v1/aspects: read, and not readable
+  const other = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "" });
+  assert.deepEqual([other.context, other.notice], [null, "unreadable"]);
+  // a malformed folder: read; aspect.bad_node is no context, no notice, no failure
+  const bad = await s.nav.resolve({ p: "tasks/main", a: "tasks:mine", n: "f:garbage" });
+  assert.deepEqual([bad.context, bad.notice, bad.failure], [null, null, null]);
+  assert.equal(s.fetch.calls.length, before + 2);
   const none = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox" });
   assert.equal(none.context, null, "without n there is no node");
 });

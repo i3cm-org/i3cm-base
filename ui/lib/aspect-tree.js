@@ -82,58 +82,76 @@ export function addressStep(hash, target, { person = false } = {}) {
  *   key()      the key of the page shown (the frame's nav.shown)
  *   aspects    the aspects shown ([{name, displayName}], treeAspects)
  *   detail     "pane" | "page" | "none"
- *   tree       { show(aspect), mark(target) => Promise<boolean>, clear() }: the trees of the frame;
- *              `show` puts the tree of an aspect in view, `mark` selects a node in it (expanding
- *              the path as far as it can; no events), `clear` selects nothing
+ *   tree       { show(aspect), mark(target, live) => Promise<boolean>, clear() }: the trees of
+ *              the frame; `show` puts the tree of an aspect in view, `mark` selects a node in it
+ *              (expanding the path as far as it can; no events) and selects nothing once `live()`
+ *              is false, `clear` selects nothing
  *   apply(r)   `{target, context, detail, notice, failure, setContext}`: give the page's
  *              components `context` (when `setContext`) and draw the detail
  *   selected(context)  dispatch `select` on the building block
  *   open(id)   detail "page": open the object of an object node
- * A selection overtaken by a newer one is not applied.
+ *   drives()   whether this block owns the page's address (the first block of the page); another
+ *              block writes and reads no address and leaves the page's context alone
+ * A selection overtaken by a newer one is not applied; a newer selection, `clear`, a switch of the
+ * aspect and Back or Forward end every expansion still running (its `live()` turns false).
  */
-export function aspectTreeNav({ api, history, location, key, aspects, detail = "pane", tree, apply = () => {}, selected = () => {}, open = () => {} }) {
+export function aspectTreeNav({ api, history, location, key, aspects, detail = "pane", tree, apply = () => {}, selected = () => {}, open = () => {}, drives = () => true }) {
   const names = aspects.map((a) => a.name);
-  let shown = names[0] ?? null, drawn = false, current = null, context, seq = 0;
+  let shown = names[0] ?? null, drawn = false, current = null, context = null, seq = 0, gen = 0;
 
   const mark = () => ({ ...(history.state && typeof history.state === "object" ? history.state : {}), [STATE_KEY]: key() });
   const pageOf = (hash) => { const k = parsePageKey(readAddress(hash).p); return k ? pageKey(k) : null; };
   const showAspect = (aspect) => { if (aspect !== shown || !drawn) { shown = aspect; drawn = true; tree.show(aspect); } };
+  /** Select `target` in its tree; an expansion that fails or is overtaken selects nothing (false). */
+  const markTo = (target) => { const g = ++gen; return Promise.resolve().then(() => tree.mark(target, () => g === gen)).then((x) => !!x && g === gen, () => false); };
+  const clearTree = () => { ++gen; tree.clear(); };
+  const write = (target) => {
+    if (!drives()) return;
+    const step = addressStep(location.hash, target, { person: true });
+    if (step) history[step.method](mark(), "", step.hash);
+  };
 
   /**
-   * Read and apply the context of `target` (null: none). `setContext` false: only draw the detail
-   * (the frame gave the page its context); then the node is read only for the pane. `event`:
-   * dispatch `select`. Resolves to the context, or undefined when overtaken or the session ended.
+   * Read and apply the context of `target` (null: none). `setContext` false: the page's context is
+   * left as it is (the frame gave it, or this block does not drive the page); the node is still
+   * read for the pane and for `select`. `event`: dispatch `select`. Resolves to the context, or
+   * undefined when overtaken or the session ended. Independent of the expansion of the tree.
    */
   async function take(target, { setContext = true, event = false } = {}) {
     const n = ++seq;
     let r = { context: null, detail: null, notice: null, failure: null };
-    if (target && (setContext || detail === "pane")) {
+    const read = !!target && (setContext || event || detail === "pane" || !own());
+    if (read) {
       try {
         r = target.file ? { ...r, context: placeContext(target.aspect, target.entry ?? { node: target.node, file: true, name: target.file }) }
-          : await readNodeContext(api, target.aspect, target.node, target.entry ?? null);
+          : await readNodeContext(api, target.aspect, target.node, target.entry ?? null, { readable: names });
       } catch { return undefined; } // the session ended
     }
     if (n !== seq) return undefined;
-    if (setContext) context = r.context;
+    if (read || !target) context = r.context;
     apply({ ...r, target, setContext });
     if (event) selected(r.context);
     return r.context;
   }
+  const own = () => drives();
 
   return {
     get aspect() { return shown; },
     get current() { return current; },
-    /** The context last given to the page's components (undefined before the first). */
+    /** The context of the block's selection (null before the first). */
     get context() { return context; },
     /** Whether this block owns the entry of the history shown (Back and Forward between its nodes). */
-    owns: () => !!key() && history.state?.[STATE_KEY] === key() && pageOf(location.hash) === key(),
+    owns: () => own() && !!key() && history.state?.[STATE_KEY] === key() && pageOf(location.hash) === key(),
     /**
-     * The start: the entry is marked; without `a` the first aspect is shown, nothing selected, and
-     * `a` completes the address (replaceState). `a` of an aspect shown: its tree, the node of `n`
-     * selected. `a` of another aspect: the first aspect, nothing selected, the page's context as it is.
+     * The start, reading the address as it is now: the entry is marked; without `a` the first
+     * aspect is shown, nothing selected, and `a` completes the address (replaceState). `a` of an
+     * aspect shown: its tree, the node of `n` selected. `a` of another aspect: the first aspect,
+     * nothing selected, the page's context as it is. A block that does not drive the page shows
+     * its first aspect and reads no address.
      */
     async start() {
       if (!names.length) return;
+      if (!own()) { showAspect(names[0]); return; }
       const at = addressTarget(location.hash);
       if (at.aspect == null) {
         showAspect(names[0]);
@@ -146,26 +164,26 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       if (at.node == null) return;
       current = at;
       // the frame read the node for the page already; the pane draws it
-      await Promise.all([tree.mark(at), take(at, { setContext: false })]);
+      await Promise.all([markTo(at), take(at, { setContext: false })]);
     },
     /** The person selected a node in the tree of `aspect` (entry of the listing). */
     async choose(aspect, entry) {
-      const target = { aspect, node: entry.node ?? "", file: entry.file ? entry.name ?? entry.displayName ?? "" : null, entry };
+      const target = { aspect, node: entry.node ?? "", file: entry.file ? entry.name || entry.displayName || "" : null, entry };
+      // the tree shows the person's selection: an expansion still running stops
+      ++gen;
       if (detail === "page" && objectOf(target)) { open(objectOf(target)); return undefined; }
-      const step = addressStep(location.hash, target, { person: true });
-      if (step) history[step.method](mark(), "", step.hash);
+      write(target);
       current = target;
-      return take(target, { event: true });
+      return take(target, { setContext: own(), event: true });
     },
     /** The person chose another aspect in the selector: its tree, nothing selected, context null. */
     async switchTo(aspect) {
       if (!names.includes(aspect) || aspect === shown) return undefined;
       showAspect(aspect);
-      tree.clear();
+      clearTree();
       current = null;
-      const step = addressStep(location.hash, { aspect, node: null }, { person: true });
-      if (step) history[step.method](mark(), "", step.hash);
-      return take(null, { event: true });
+      write({ aspect, node: null });
+      return take(null, { setContext: own(), event: true });
     },
     /**
      * Back or Forward: an entry this block owns selects the node of its address and sets the
@@ -176,10 +194,8 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       const at = addressTarget(location.hash);
       current = at.aspect != null && at.node != null ? at : null;
       let marked = null;
-      if (at.aspect != null && names.includes(at.aspect)) {
-        showAspect(at.aspect);
-        if (current) marked = tree.mark(current); else tree.clear();
-      } else tree.clear();
+      if (current && names.includes(at.aspect)) { showAspect(at.aspect); marked = markTo(current); }
+      else { if (at.aspect != null && names.includes(at.aspect)) showAspect(at.aspect); clearTree(); }
       // a node of an aspect not shown is still the node the page is about
       await Promise.all([marked, take(current, { event: true })]);
       return true;
@@ -190,10 +206,10 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       const target = { aspect, node: String(node ?? ""), file: file ?? null };
       showAspect(aspect);
       current = target;
-      const [found] = await Promise.all([tree.mark(target), take(target)]);
-      return !!found;
+      const [found] = await Promise.all([markTo(target), take(target, { setContext: own() })]);
+      return found;
     },
-    /** The node selected read again (after an operation of the detail). */
-    again: () => take(current),
+    /** The node selected read again (after a write in the detail). */
+    again: () => take(current, { setContext: own() }),
   };
 }

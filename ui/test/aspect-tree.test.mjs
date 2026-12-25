@@ -4,14 +4,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
-import { placeContext, readNodeContext, nodeHasDetails } from "../lib/pagenav.js";
+import { placeContext, readNodeContext, placeNode, isFolderNode } from "../lib/pagenav.js";
 import { fakeApi } from "../lib/testing.js";
 
 const ASPECTS = [{ name: "wiki:pages", displayName: "Pages" }, { name: "wiki:recent", displayName: "Recent" }, { name: "tasks:mine", displayName: "Mine" }];
 const NODE = { node: { id: "o1", type: "wiki:Page", displayName: "Start", node: "o:o1" }, attributes: [{ key: "title", values: ["Start"] }] };
 
 /** A building block over a fake api, history, location and tree; `log` records what reaches the page. */
-function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", routes = {} } = {}) {
+const FOLDER = "f:0b1e2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d:files";
+
+function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", routes = {}, drives = () => true, mark } = {}) {
   const location = { hash, pathname: "/", search: "" };
   const history = {
     state: null, entries: [],
@@ -19,15 +21,15 @@ function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", rout
     replaceState(s, _, h) { this.entries.push(["replace", h]); this.state = s; location.hash = h; },
   };
   const api = fakeApi({ "GET /v1/aspects/wiki%3Apages/node?node=o%3Ao1": { body: NODE }, ...routes });
-  const log = { shown: [], marked: [], cleared: 0, applied: [], selected: [], opened: [] };
+  const log = { shown: [], marked: [], lives: [], cleared: 0, applied: [], selected: [], opened: [] };
   const tree = {
     show: (a) => log.shown.push(a),
-    mark: async (t) => { log.marked.push(`${t.aspect}|${t.node}${t.file ? `|${t.file}` : ""}`); return true; },
+    mark: async (t, live) => { log.marked.push(`${t.aspect}|${t.node}${t.file ? `|${t.file}` : ""}`); log.lives.push(live); return mark ? mark(t, live) : true; },
     clear: () => { log.cleared++; },
   };
   const nav = aspectTreeNav({
     api, history, location, key: () => "wiki/main", aspects, detail, tree,
-    apply: (r) => log.applied.push(r), selected: (c) => log.selected.push(c), open: (id) => log.opened.push(id),
+    apply: (r) => log.applied.push(r), selected: (c) => log.selected.push(c), open: (id) => log.opened.push(id), drives,
   });
   /** Go back to an entry: its address and state, then popstate as the browser does. */
   const back = (h, state = { [STATE_KEY]: "wiki/main" }) => { location.hash = h; history.state = state; return nav.popstate(); };
@@ -78,18 +80,35 @@ test("objectOf: object nodes by id or o:, nothing for groups, folders, the root 
   assert.equal(objectOf({ node: "o:abc", file: "a.md" }), null);
 });
 
-test("context of the root and of a folder: no request, {id: null, aspect, type: null, node, attrs: {}}", async () => {
+test("context of the root of a readable aspect and of a folder: no request, {id: null, aspect, type: null, node, attrs: {}}", async () => {
   const api = fakeApi({});
-  assert.equal(nodeHasDetails(""), false);
-  assert.equal(nodeHasDetails("f:1:files"), false);
-  assert.equal(nodeHasDetails("g:2026"), true);
-  assert.equal(nodeHasDetails("o:1"), true);
-  const root = await readNodeContext(api, "wiki:pages", "", { node: "", displayName: "Pages" });
+  assert.equal(isFolderNode(FOLDER), true);
+  for (const n of ["f:1:files", "f:garbage", `f:${FOLDER.slice(2, -6)}:`, "g:2026", "o:1", ""]) assert.equal(isFolderNode(n), false, n);
+  assert.equal(placeNode("wiki:pages", "", ["wiki:pages"]), true);
+  assert.equal(placeNode("wiki:pages", "", [{ name: "wiki:pages" }]), true, "names or the entries of GET /v1/aspects");
+  assert.equal(placeNode("wiki:other", "", ["wiki:pages"]), false, "the root of an aspect not known to be readable is read");
+  assert.equal(placeNode("wiki:pages", "", undefined), false);
+  assert.equal(placeNode("x", FOLDER), true);
+  assert.equal(placeNode("x", "g:2026", ["x"]), false);
+  const root = await readNodeContext(api, "wiki:pages", "", { node: "", displayName: "Pages" }, { readable: ["wiki:pages"] });
   assert.deepEqual(root.context, { id: null, aspect: "wiki:pages", type: null, node: { node: "", displayName: "Pages" }, attrs: {} });
-  const folder = await readNodeContext(api, "wiki:pages", "f:1:files");
-  assert.deepEqual(folder.context, placeContext("wiki:pages", { node: "f:1:files" }));
+  const folder = await readNodeContext(api, "wiki:pages", FOLDER);
+  assert.deepEqual(folder.context, placeContext("wiki:pages", { node: FOLDER }));
   assert.equal(folder.notice, null);
   assert.equal(api.calls.length, 0, "the kernel has no details for them (aspect.bad_node)");
+});
+
+test("readNodeContext: a malformed folder or the root of an unknown aspect is read; 400 aspect.bad_node is context null without notice or failure", async () => {
+  const api = fakeApi({
+    "GET /v1/aspects/a/node?node=f%3Agarbage": { status: 400, body: { error_id: "aspect.bad_node" } },
+    "GET /v1/aspects/nope/node?node=": { status: 404, body: { error_id: "aspect.unknown" } },
+    "GET /v1/aspects/a/node?node=x": { status: 400, body: { error_id: "request.invalid" } },
+  });
+  assert.deepEqual(await readNodeContext(api, "a", "f:garbage"), { context: null, detail: null, notice: null, failure: null });
+  const root = await readNodeContext(api, "nope", "", null, { readable: ["a"] });
+  assert.deepEqual([root.context, root.notice], [null, "unreadable"]);
+  assert.equal((await readNodeContext(api, "a", "x")).failure.error_id, "request.invalid", "another 400 is a failure");
+  assert.equal(api.calls.length, 3);
 });
 
 test("readNodeContext: an object gives its context; unreadable gives the notice; another failure is named; 401 is thrown", async () => {
@@ -115,6 +134,7 @@ test("start without a: the first aspect, nothing selected, a completes the addre
   assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&v=2&a=wiki:pages"]]);
   assert.equal(s.history.state[STATE_KEY], "wiki/main");
   assert.deepEqual(s.log.applied, [], "the page's context (null) stays");
+  assert.equal(s.nav.context, null, "null before the first selection");
   assert.deepEqual(s.log.selected, []);
   assert.equal(s.nav.current, null);
 });
@@ -134,9 +154,8 @@ test("start with the pane: the node is read for the pane, the page's context is 
   const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", detail: "pane" });
   await s.nav.start();
   assert.equal(s.api.calls.length, 1);
-  assert.equal(s.log.applied[0].setContext, false);
+  assert.equal(s.log.applied[0].setContext, false, "the page's context is the frame's");
   assert.deepEqual(s.log.applied[0].detail, NODE);
-  assert.equal(s.nav.context, undefined);
 });
 
 test("start with an aspect the block does not show: the first aspect, nothing selected, the address stays", async () => {
@@ -164,8 +183,8 @@ test("the person selects: pushState, v and q dropped, context set, select dispat
 test("the person selects a folder and the root: context without a request", async () => {
   const s = setup();
   await s.nav.start();
-  const folder = await s.nav.choose("wiki:pages", { node: "f:o1:files", displayName: "Files" });
-  assert.deepEqual(folder, { id: null, aspect: "wiki:pages", type: null, node: { node: "f:o1:files", displayName: "Files" }, attrs: {} });
+  const folder = await s.nav.choose("wiki:pages", { node: FOLDER, displayName: "Files" });
+  assert.deepEqual(folder, { id: null, aspect: "wiki:pages", type: null, node: { node: FOLDER, displayName: "Files" }, attrs: {} });
   const root = await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
   assert.deepEqual(root, { id: null, aspect: "wiki:pages", type: null, node: { node: "", displayName: "Pages" }, attrs: {} });
   assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=");
@@ -292,4 +311,77 @@ test("no aspect to show: start does nothing", async () => {
   await s.nav.start();
   assert.deepEqual(s.history.entries, []);
   assert.deepEqual(s.log.shown, []);
+});
+
+test("a file is named as the frame names it: name, else displayName", async () => {
+  const s = setup();
+  await s.nav.start();
+  await s.nav.choose("wiki:pages", { node: "o:o1", file: true, name: "", displayName: "b.md" });
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=o:o1&f=b.md");
+});
+
+test("an expansion still running ends with the person's choice, clear, a switch, Back and a newer select", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:deep", mark: () => new Promise(() => {}) });
+  s.nav.start();
+  await Promise.resolve(); await Promise.resolve();
+  const live = () => s.log.lives.at(-1);
+  assert.equal(live()(), true);
+  s.nav.choose("wiki:pages", { node: "g:1" });
+  assert.equal(live()(), false, "the person's click wins");
+  s.nav.select("wiki:pages", "o:deep");
+  await Promise.resolve(); await Promise.resolve();
+  const mine = live();
+  assert.equal(mine(), true);
+  s.nav.switchTo("wiki:recent");
+  assert.equal(mine(), false, "a switch of the aspect");
+  s.nav.select("wiki:recent", "o:x");
+  await Promise.resolve(); await Promise.resolve();
+  const third = live();
+  s.nav.select("wiki:recent", "o:y");
+  assert.equal(third(), false, "a newer select");
+  await Promise.resolve(); await Promise.resolve();
+  const fourth = live();
+  await s.back("#p=wiki/main&a=wiki:recent");
+  assert.equal(fourth(), false, "Back to an entry without n");
+});
+
+test("a failed expansion: select resolves false, the context is set all the same; Back too", async () => {
+  const s = setup({ mark: async () => { throw new Error("path"); } });
+  await s.nav.start();
+  assert.equal(await s.nav.select("wiki:pages", "o:o1"), false);
+  assert.equal(s.nav.context.id, "o1");
+  await s.nav.choose("wiki:pages", { node: "g:1" });
+  assert.equal(await s.back("#p=wiki/main&a=wiki:pages&n=o:o1"), true);
+  assert.equal(s.nav.context.id, "o1");
+  assert.equal(s.log.selected.at(-1).id, "o1");
+});
+
+test("a block that does not drive the page: no address read or written, the page's context left alone, Back not its own", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:recent&n=o:o1", drives: () => false });
+  await s.nav.start();
+  assert.deepEqual(s.history.entries, []);
+  assert.deepEqual(s.log.shown, ["wiki:pages"], "its first aspect, whatever the address says");
+  assert.deepEqual(s.log.marked, []);
+  const c = await s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.equal(c.id, "o1");
+  assert.deepEqual(s.history.entries, []);
+  assert.equal(s.log.applied.at(-1).setContext, false);
+  assert.deepEqual(s.log.selected, [c], "select is still dispatched");
+  assert.equal(s.nav.context.id, "o1", "its own context");
+  await s.nav.switchTo("wiki:recent");
+  assert.deepEqual(s.history.entries, []);
+  s.history.state = { [STATE_KEY]: "wiki/main" };
+  assert.equal(s.nav.owns(), false);
+  assert.equal(await s.nav.popstate(), false);
+  await s.nav.select("wiki:pages", "o:o1");
+  assert.equal(s.log.applied.at(-1).setContext, false);
+});
+
+test("start reads the address when it runs: a preset a is taken", async () => {
+  const s = setup({ hash: "#p=wiki/main" });
+  s.history.replaceState(null, "", "#p=wiki/main&a=wiki:recent");
+  s.history.entries.length = 0;
+  await s.nav.start();
+  assert.deepEqual(s.log.shown, ["wiki:recent"]);
+  assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&a=wiki:recent"]], "only the mark");
 });

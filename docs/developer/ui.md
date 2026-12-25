@@ -1299,9 +1299,12 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
 * **Node context:** with `&a=<aspect>&n=<node>` the frame reads the node
   (`GET /v1/aspects/{aspect}/node?node=`) and gives the page's components the `context`
   `{id, aspect, type, node, attrs}`, for an aspect of any module or of none: the only condition is
-  that the caller can read the node, and that is the server's answer. The root (`n=`, empty) and a
-  folder (`f:<id>:<key>`) have no details and are not read: their context is
-  `{id: null, aspect, type: null, node: {node}, attrs: {}}`. A node the caller cannot
+  that the caller can read the node, and that is the server's answer. A folder written as the
+  kernel writes it (`f:<object id>:<key>`) and the root (`n=`, empty) of an aspect of
+  `GET /v1/aspects` have no details and are not read: their context is
+  `{id: null, aspect, type: null, node: {node}, attrs: {}}`. Any other node is read: the root of
+  an aspect the caller does not read gets the notice below, a node without details the kernel
+  refuses (400 `aspect.bad_node`, a malformed folder) gives `context` null without notice. A node the caller cannot
   read (403, 404, or an answer without a node) gives `context` null and the notice "This object is
   not available to you." above the page; another failure is named in the error bar. The page is
   shown in every case.
@@ -1783,7 +1786,8 @@ building blocks use the default views, the rights and the error display of the f
 
 **`<base-aspect-tree>`** shows the trees of aspects in a page, made of the frame's own tree code:
 entries, children paged by `I3cm-Next` with "Load more", "(empty)", `aria-busy` while an entry
-loads, keyboard and roles of `fluent-tree`. The frame registers it for every page; its decisions
+loads (and on the `fluent-tree` while it is opened to a node), keyboard and roles of
+`fluent-tree`. The frame registers it for every page; its decisions
 are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tree.test.mjs`).
 
 | Attribute | Syntax | Meaning |
@@ -1802,7 +1806,7 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 * **Aspects:** named aspects are shown in the order of the attribute, each once; an aspect the
   person may not read is left out. `*` shows every readable aspect in the order of
   `GET /v1/aspects`. Without an aspect to show the building block says "No entries.".
-* **Several aspects:** a selector ("View") above the tree, a labelled `<select>`. Choosing an
+* **Several aspects:** a selector ("Aspect") above the tree, a labelled `<select>`. Choosing an
   aspect shows its tree as it was left, selects nothing, sets `context` to null, dispatches
   `select` with null and adds a history entry `&a=<aspect>` without `n`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
@@ -1813,12 +1817,14 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   anew.
 * **Context:** `{id, aspect, type, node, attrs}`. For an object or a group the frame reads
   `GET /v1/aspects/{aspect}/node`, as for a page opened for a node: `node` is the node of that
-  answer. The root, a folder (`f:<id>:<key>`) and a file have no details (the kernel answers
+  answer. The root of a shown aspect, a folder and a file have no details (the kernel answers
   400 `aspect.bad_node`), so nothing is asked: the context is
   `{id: null, aspect, type: null, node, attrs: {}}`, `node` being the entry of the listing
-  (`{node, displayName, …}`; a file with `file: true` and `name`). A node the person cannot read
-  (403, 404, an answer without a node) gives `null` and the notice "This object is not available
-  to you." above the page; another failure is named in the error bar.
+  (`{node, displayName, …}`; a file with `file: true` and `name`, the name as the frame takes it,
+  `name`, else `displayName`). A node the person cannot read (403, 404, an answer without a
+  node) gives `null` and the notice "This object is not available to you." above the page;
+  400 `aspect.bad_node` gives `null` without a notice; another failure is named in the error
+  bar.
 * **Address:** the selection is the page's `a` and `n` (`f` for a file):
   `#p=<module>/<page>&a=<aspect>&n=<node>`, the address of a page opened for a node (see
   [Addresses](#addresses)). A node the person selects adds a history entry (`pushState`), so Back
@@ -1829,31 +1835,41 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 * **Back and Forward:** the building block marks the history entries it writes and the one it
   starts on (`history.state`, the address is unchanged). Going to such an entry of the page shown
   selects the node of its address (or nothing), sets `context` anew from it and dispatches
-  `select`; it writes no address and the page is not built anew. Any other change of the address,
-  a link among them, builds the page anew, as before.
-* **The start:** without `a` the first aspect is shown, collapsed, nothing selected, `context`
-  null. With `a` of an aspect shown, its tree opens to the node of `n` (none without `n`); the
+  `select`; it writes no address and the page is not built anew. The context is set also when
+  the tree cannot be opened to the node. Any other change of the address, a link among them,
+  builds the page anew, as before. An entry that other code rewrites with `replaceState` and a
+  state of its own (or null) loses the mark; Back to it builds the page anew.
+* **The start:** the building block reads the address in a microtask after it is connected,
+  so a component of the page may preset `a` (or `a` and `n`) with `history.replaceState` in its
+  `connectedCallback`. Without `a` the first aspect is shown, collapsed, nothing selected,
+  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (none without `n`); the
   frame has read the context for the page already, and no `select` is dispatched. An address
   naming an aspect the building block does not show selects nothing; the page's context holds
   all the same.
 * **Opening a node:** the tree expands the chain of nodes above it
   (`GET /v1/aspects/{aspect}/path`) entry by entry and reads on with "Load more", at most 20
-  pages per level. A node it does not find is not selected; the context is set all the same.
+  pages per level. A node it does not find is not selected; the context is set all the same. A
+  newer selection, a click of the person, a switch of the aspect and Back or Forward end an
+  opening still running: it selects nothing.
 * **`select(aspect, node)`:** selects the node from code, in the tree and as `context`, and
   resolves to whether the tree shows it. It writes no address and dispatches no `select`. An
   aspect the building block does not show changes nothing (false).
-* **`context`:** the property holds the context last set by the building block.
-* **Detail `pane`:** beside the tree the title of the node and the module's node template, chosen
-  by `data-aspect` and `data-type` (see [Frame and modules](#frame-and-modules)), filled as in the
-  detail pane. It is read again when a component in it reports a change (`i3cm-changed`). The
+* **`context`:** the property holds the context of the building block's last selection; `null`
+  before the first (also when the start opened the tree to the node of the address, whose
+  context the frame gave the page).
+* **Detail `pane`:** beside the tree, in a region named "Details", the title of the node and the
+  module's node template, chosen by `data-aspect` and `data-type` (see
+  [Frame and modules](#frame-and-modules)), filled as in the detail pane. It is read again when a component in it reports a change (`i3cm-changed`). The
   tabs of the detail pane (Details, Contents, Index, Files, Versions) are not shown yet.
 * **Detail `page`:** an object node opens its object, with an entry of its own in the history.
   Until the object page exists this is the stable object address `#a=_id&n=o:<id>`; with 0.13 it
   is `#o=<id>`. Other nodes are selected as with `none`.
 * **Detail `none`:** the building block draws only the tree. A component of the page shows the
   node, from `context` or from the `select` event.
-* **One per page:** the first building block of a page writes and reads the address; a page
-  holds one.
+* **One per page:** only the first building block of a page reads and writes the address, marks
+  history entries and sets the page's `context`. A further one logs a warning in the console and
+  works on its own: it shows its first aspect, selects without an address, keeps its selection in
+  its own `context` property and dispatches `select`, and leaves the page's context alone.
 * **The view last used** (see [Start and the Inbox](#start-and-the-inbox)) keeps only `#p=…`,
   never `a` or `n`.
 * **Not yet:** `room`; the tabs in the pane; signals in trees (`data-signal`, below); reading the
