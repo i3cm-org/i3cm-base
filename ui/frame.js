@@ -1193,7 +1193,17 @@ class BaseAspectTree extends HTMLElement {
    * After a page built by a navigation, the focus would be on the body: it goes to the entry
    * selected, else to the tree. A focus elsewhere (an input) stays.
    */
-  focusTree(box) {
+  focusTree(box, frames = 5) {
+    // the entry expanded just now is drawn a frame later; focus() on an entry not drawn does nothing
+    const raf = globalThis.requestAnimationFrame ?? ((f) => setTimeout(f, 16));
+    raf(() => {
+      if (!this.isConnected) return;
+      const item = [...(box.querySelector("fluent-tree")?.querySelectorAll("fluent-tree-item") ?? [])].find((x) => x.selected);
+      if (item && !item.getClientRects().length && frames > 1) return this.focusTree(box, frames - 1);
+      this.focusNow(box);
+    });
+  }
+  focusNow(box) {
     const tree = box.querySelector("fluent-tree");
     if (!tree) return;
     const item = [...tree.querySelectorAll("fluent-tree-item")].find((x) => x.selected) ?? null;
