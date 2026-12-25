@@ -2111,7 +2111,7 @@ late is dropped. After the first page the focus moves to the heading of the hits
 the number is one live region (`role="status"`) for the page's life, so screen readers announce it.
 
 The endpoint filters by rights; the frame shows what it answers. An error shows in place
-(`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
+(`role="alert"`): a refused query (400, e.g. `search.bad_query`) with the server's
 description and hint (in the language the frame asked for, where the server has it), 404
 `rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
 available right now. Try again later.", `search.too_many_terms` and `search.query_too_long` in
@@ -2159,15 +2159,19 @@ left. The frame puts a slot
 * above the Contents of a node (`children`: only the object nodes it finds, no groups or files;
   paged on with the cursor of `I3cm-Next`, a page may be short or empty and still go on, so
   "Load more" stays while there is a cursor; the count line says how many the first page shows,
-  "More than {n} hits" when it goes on),
-* above every tab of a node, list or grid (`tab`: paged by offset as before; the count line says
-  `total`; sorting and the download as CSV or XLSX keep the text, so they cover only what it
-  finds),
-* in the reference picker of the object form (`types/{type}/objects`, see above).
+  "More than {n} hits" when it goes on, "No hits so far; “Load more” reads on" for an empty
+  page that goes on),
+* above every tab of a node, list or grid (`tab`: paged by offset as before; the count line of
+  a grid says `total`, that of a list without columns how many its first page shows; sorting and
+  the download as CSV or XLSX keep the text, so they cover only what it finds),
+* in the reference picker of the object form (`types/{type}/objects`, see above; "Load more"
+  pages the hits on, the count line then counts what is loaded; a failed further page shows its
+  error in the picker and "Load more" stays, to try again).
 
 Clearing the slot (or a text shorter than 2 characters) shows the plain list again. An error
 shows in the slot's line: `search.too_many_terms`, `search.query_too_long` and 503
-`search.unavailable` in the frame's words, others with the server's description.
+`search.unavailable` in the frame's words, others with the server's description; the list
+below does not repeat it.
 
 The lists of devices, drones and modules and the version history have no slot: their routes
 (`/v1/devices`, `/v1/drones`, `/v1/modules`, `/v1/objects/{id}/versions`) take no `q`.
@@ -2175,7 +2179,10 @@ The lists of devices, drones and modules and the version history have no slot: t
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
 searched. The frame therefore asks once per page (`listSearch(api)`): it sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
-(400, before it reads anything), while an older one ignores it. Without that answer the frame
+(400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
+decides by the error id, never by the status alone: the older server answers 400 too, for the
+probe's type it does not know (`type.unknown`), and a 400 without an id comes from something in
+between (a proxy), not from the server; both count as no slot. Without that answer the frame
 shows no slot above its lists, and the picker filters only what it loaded. No answer at all (no
 network, a server error) counts as no slot this time and is asked again next time.
 

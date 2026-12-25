@@ -47,6 +47,7 @@ test("the hit count: one, many, more than n, none with the text", () => {
   assert.equal(hitCount({ n: 7 }), "7 hits");
   assert.equal(hitCount({ n: 20, more: true }), "More than 20 hits");
   assert.equal(hitCount({ n: 0, q: " zuc " }), "No hits for “zuc”");
+  assert.equal(hitCount({ n: 0, more: true, q: "zuc" }), "No hits so far; “Load more” reads on", "none yet, but the list goes on");
   assert.equal(hitCount({ n: 37, shown: 8 }), "8 of 37 hits", "fewer offered than found");
   assert.equal(hitCount({ n: 10000, more: true, shown: 8 }), "8 of more than 10000 hits");
   assert.equal(hitCount({ n: 8, shown: 8 }), "8 hits", "all offered");
@@ -374,10 +375,13 @@ test("withSlot adds q and prefix after the query a path already has", () => {
 });
 
 test("probeVerdict: a refused query string means the lists take q; the list or another refusal means not", () => {
-  assert.equal(probeVerdict({ status: 400, error_id: null }), true, "the query string was refused before anything was read");
-  assert.equal(probeVerdict(new ApiError(400, {})), true);
+  assert.equal(probeVerdict({ status: 400, error_id: "request.invalid" }), true, "the query string was refused before anything was read");
+  assert.equal(probeVerdict(new ApiError(400, { error_id: "request.invalid" })), true);
   assert.equal(probeVerdict({ status: 400, error_id: "query.invalid" }), true);
+  assert.equal(probeVerdict({ status: 400, error_id: "type.unknown" }), false, "a server that ignores prefix refuses the unknown type: the status alone never decides");
   assert.equal(probeVerdict({ status: 400, error_id: "type.invalid" }), false, "another refusal: prefix was ignored");
+  assert.equal(probeVerdict({ status: 400, error_id: null }), false, "a 400 without an id is not the server's (a proxy)");
+  assert.equal(probeVerdict(new ApiError(400, {})), false);
   assert.equal(probeVerdict({ ok: true }), false, "an older server lists and ignores prefix");
   assert.equal(probeVerdict({ status: 404, error_id: "type.unknown" }), false);
   assert.equal(probeVerdict({ status: 403 }), false);
@@ -387,14 +391,14 @@ test("probeVerdict: a refused query string means the lists take q; the list or a
 test("listSearch probes once per api and keeps the answer; an unknown answer is asked again", async () => {
   assert.equal(PROBE_PATH.includes("prefix=probe"), true);
   let n = 0;
-  const newer = async (path, init) => { n++; assert.equal(path, PROBE_PATH); assert.equal(init.retry, false); throw new ApiError(400, {}); };
+  const newer = async (path, init) => { n++; assert.equal(path, PROBE_PATH); assert.equal(init.retry, false); throw new ApiError(400, { error_id: "request.invalid" }); };
   assert.equal(await listSearch(newer), true);
   assert.equal(await listSearch(newer), true);
   assert.equal(n, 1);
   const older = async () => ({ ok: true, json: async () => [] });
   assert.equal(await listSearch(older), false);
   let m = 0;
-  const flaky = async () => { m++; if (m === 1) throw new NetworkError(new Error("offline")); throw new ApiError(400, {}); };
+  const flaky = async () => { m++; if (m === 1) throw new NetworkError(new Error("offline")); throw new ApiError(400, { error_id: "request.invalid" }); };
   assert.equal(await listSearch(flaky), false, "no answer: not this time");
   assert.equal(await listSearch(flaky), true, "asked again");
   assert.equal(await listSearch(null), false);

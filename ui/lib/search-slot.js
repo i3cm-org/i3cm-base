@@ -27,11 +27,14 @@ const fill = (s, args = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (args[k] != nul
 
 /**
  * The line above the hits, with the frame's texts `T`: "1 hit", "{n} hits", "More than {n} hits"
- * when the server said there is a further page (`more`), "No hits for “{q}”" for none. With
+ * when the server said there is a further page (`more`), "No hits for “{q}”" for none ("No hits
+ * so far; …" when none came but a further page does). With
  * `shown` fewer than `n` (a short list of suggestions): "{shown} of {n} hits", "{shown} of more
  * than {n} hits".
  */
 export function hitCount({ n = 0, more = false, q = "", shown = null } = {}, T = (s) => s) {
+  // none on the pages read so far, but the list goes on (it may read only part of it per page)
+  if (!n && more) return T("No hits so far; “Load more” reads on");
   if (!n) return fill(T("No hits for “{q}”"), { q: String(q ?? "").trim() });
   if (shown != null && shown < n) return fill(T(more ? "{shown} of more than {n} hits" : "{shown} of {n} hits"), { shown, n });
   if (more) return fill(T("More than {n} hits"), { n });
@@ -136,17 +139,18 @@ export const PROBE_PATH = "/v1/types/i3cm.probe/objects?limit=1&prefix=probe";
 
 /**
  * What the answer to the probe says. `outcome` is `{ ok: true }` for an answer that is not an
- * error, else the error (`status`, `error_id`). True: a 400 without an error id of its own (the
- * query string itself was refused), or one of the query string (`query.*`, `request.*`). False:
- * the list or another refusal (the server ignored `prefix`). Null: unknown (no answer, signed
- * out, a server error): ask again later.
+ * error, else the error (`status`, `error_id`). True: a 400 of the query string (`request.*`,
+ * `query.*`: the server refused `prefix` before it read anything). False: the list, or any other
+ * refusal. The status alone never decides: a server that ignores `prefix` answers 400 too, for the
+ * type it does not know (`type.unknown`), and a 400 without an error id comes from something in
+ * between (a proxy), not from the server. Null: unknown (no answer, signed out, a server error):
+ * ask again later.
  */
 export function probeVerdict(outcome) {
   if (outcome?.ok) return false;
   const status = outcome?.status, id = outcome?.error_id;
   if (typeof status !== "number" || status === 401 || status === 408 || status === 429 || status >= 500) return null;
-  if (status === 400) return !id || /^(query|request)\./.test(String(id));
-  return false;
+  return status === 400 && /^(query|request)\./.test(String(id ?? ""));
 }
 
 const support = new WeakMap();

@@ -412,11 +412,18 @@ export class BaseObjectForm extends HTMLElement {
     s.input?.setAttribute("data-focus", `${p.key}#filter`);
     s.search = async (text, signal) => {
       p.text = text;
-      return this.#pickerPage(p, true, signal);
+      return this.#pickerPage(p, true, signal, true);
     };
     s.addEventListener("clear", () => { if (this.#picker === p && p.text) { p.text = ""; this.#pickerPage(p, true); } });
     s.addEventListener("leave", () => this.closePicker());
-    s.addEventListener("keydown", (ev) => { if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.querySelector?.(".of-options li")?.focus?.(); } });
+    s.addEventListener("keydown", (ev) => {
+      // keys of an input method that is still composing belong to it
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.querySelector?.(".of-options li")?.focus?.(); }
+      // Escape on an empty slot closes the picker (its `leave`), and goes no further: a
+      // surrounding dialog stays open (a text was already cleared by the slot itself)
+      else if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); }
+    });
     return s;
   }
   async morePicker() {
@@ -424,9 +431,10 @@ export class BaseObjectForm extends HTMLElement {
     if (!p || p.done) return;
     await this.#pickerPage(p, false).catch(() => {});
   }
-  /** One page of the target type (the search text `p.text`, if any); `fresh` starts it anew. With
-   *  a search it resolves to `{ items, more }` for the slot and rejects with its error. */
-  async #pickerPage(p, fresh, signal = null) {
+  /** One page of the target type (the search text `p.text`, if any); `fresh` starts it anew. For
+   *  the slot (`forSlot`) it resolves to `{ items, more }` and rejects with its error (the slot's
+   *  line tells it); otherwise an error shows in the picker and "Load more" stays to try again. */
+  async #pickerPage(p, fresh, signal = null, forSlot = false) {
     const mine = ++p.seq;
     if (fresh) { p.items = []; p.after = null; p.done = false; p.error = null; }
     try {
@@ -437,13 +445,14 @@ export class BaseObjectForm extends HTMLElement {
       p.items.push(...page);
       p.after = page.at(-1)?.id ?? p.after;
       p.done = page.length < PICK_PAGE;
+      p.error = null;
       this.render();
+      // a further page of hits: the slot's line counts what is loaded now
+      if (!forSlot && p.text && p.slot) p.slot.report({ n: p.items.length, more: !p.done });
       return { items: p.items, more: !p.done };
     } catch (e) {
       if (aborted(e) || this.#picker !== p || mine !== p.seq) return null;
-      p.done = true;
-      // a failed search is told by the slot's own line, in the frame's words
-      if (p.text) { this.render(); throw e; }
+      if (forSlot) { p.done = true; this.render(); throw e; }
       p.error = this.#msg(e);
       this.render();
       return null;

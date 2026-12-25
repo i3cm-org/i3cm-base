@@ -1220,7 +1220,8 @@ function searchableList(list, name, show) {
       shown = text;
       show(text, signal);
       const r = await list.ready;
-      if (r?.error) throw r.error;
+      // a failed search is told once, in the slot's line, not also under the list
+      if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
       if (!r) return null;
       // a tab knows its total, a list only whether there is a further page
       return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
