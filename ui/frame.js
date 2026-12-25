@@ -15,11 +15,12 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 // the search field of the header and its hits
 import "./components/search.js";
+import "./components/search-slot.js";
 import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE } from "./lib/texts-de.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
 import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
@@ -39,6 +40,7 @@ const $ = (s) => document.querySelector(s);
 const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en";
 const UI_DE = {
   ...CONSOLE_DE,
+  ...SEARCH_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -1563,7 +1565,10 @@ function showSearch(query, { keep = false, all = false } = {}) {
   selectInTree(null); markCurrent();
 }
 $("#search").t = T;
+// suggestions while typing come from the same endpoint; one opens its object like a hit
+$("#search").api = api;
 $("#search").addEventListener("query", (ev) => showSearch(ev.detail));
+$("#search").addEventListener("open", (ev) => { location.hash = ev.detail.href; });
 // "/" moves to the search field when no field has the focus
 document.addEventListener("keydown", (ev) => {
   if ($("#app").hidden || !focusesSearch(ev, document.activeElement)) return;
