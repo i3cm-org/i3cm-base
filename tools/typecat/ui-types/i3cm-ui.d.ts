@@ -18,7 +18,9 @@ export class ApiError extends Error {
 /** Authenticated fetch of the frame: resolves with the Response, rejects with ApiError. */
 export type Api = (path: string, init?: RequestInit) => Promise<Response>;
 /** The object a snippet shows. */
-export interface Context { id: string | null; aspect: string; type: string; node: Record<string, unknown> | null; attrs: Record<string, unknown> }
+/** What a page's components are given. For the root of an aspect, a folder and a file (no details
+ *  of their own) `id` and `type` are null, `attrs` empty and `node` the entry of the listing. */
+export interface Context { id: string | null; aspect: string; type: string | null; node: Record<string, unknown> | null; attrs: Record<string, unknown> }
 
 /** Base class for module components; the frame sets the properties after insertion and calls update(). */
 export class I3cmElement extends HTMLElement {
@@ -136,8 +138,9 @@ export function referenceSnippet(targetLocal: string, ownEnd?: string, oppositeE
  *  CSS variable `--ce-bg` on the element; a page sets it to give its own modes their background.
  *  Events: `change` (after typing, debounced), `save` (Ctrl+S / Cmd+S). */
 export interface BaseCodeEditor extends HTMLElement {
-  /** The texts (key → text in the person's language); without it the frame's texts. */
-  t: ((key: string) => string) | null;
+  /** The texts (key → text in the person's language); without it the frame's texts. Setting null returns to the frame's texts. */
+  get t(): (key: string) => string;
+  set t(texts: ((key: string) => string) | null);
   value: string;
   markers: Array<{ line: number; severity: "error" | "warning" | "info"; message: string }>;
   /** Changed since `value` was last set or `markSaved()` was called. */
@@ -152,8 +155,9 @@ export interface BaseCodeEditor extends HTMLElement {
  *  keeps shown types and moved boxes in localStorage. Events: `open-type` (`detail: { name }`),
  *  `change` when the shown set changes. */
 export interface BaseDiagram extends HTMLElement {
-  /** The texts (key → text in the person's language); without it the frame's texts. */
-  t: ((key: string) => string) | null;
+  /** The texts (key → text in the person's language); without it the frame's texts. Setting null returns to the frame's texts. */
+  get t(): (key: string) => string;
+  set t(texts: ((key: string) => string) | null);
   /** The catalog to draw from (as from `GET /v1/catalog`). */
   catalog: unknown;
   readonly shown: string[];
@@ -194,8 +198,9 @@ export interface BaseSearchSlot extends HTMLElement {
 /** `<base-issue-list>`: issues sorted by severity, file and line, with a summary. Event `reveal`
  *  (`detail`: the chosen {@link Issue}). */
 export interface BaseIssueList extends HTMLElement {
-  /** The texts (key → text in the person's language); without it the frame's texts. */
-  t: ((key: string) => string) | null;
+  /** The texts (key → text in the person's language); without it the frame's texts. Setting null returns to the frame's texts. */
+  get t(): (key: string) => string;
+  set t(texts: ((key: string) => string) | null);
   issues: Issue[];
   /** A line shown instead of the list (e.g. while a check runs); cleared by setting `issues`. */
   note: string;
@@ -204,11 +209,25 @@ export interface BaseIssueList extends HTMLElement {
  *  show the catalog as packages and as a diagram; built from `<base-diagram>`,
  *  `<base-code-editor>` and `<base-issue-list>`. Configured by attributes (see the UI guide). */
 export interface BaseSourceWorkbench extends HTMLElement {
-  /** The texts, handed on to its parts; without it the frame's texts. */
-  t: ((key: string) => string) | null;
+  /** The texts, handed on to its parts; without it the frame's texts. Setting null returns to the frame's texts. */
+  get t(): (key: string) => string;
+  set t(texts: ((key: string) => string) | null);
+}
+/** `<base-aspect-tree>`: the trees of aspects in a page (attributes `aspect`, `room`, `detail`; see the
+ *  UI guide). Event `select` (`detail`: the {@link Context} of the node selected, or null; does not
+ *  bubble), dispatched when the address already names the node. */
+export interface BaseAspectTree extends HTMLElement {
+  /** The context last given to the page's components (undefined before the first selection). */
+  readonly context: Context | null | undefined;
+  /** Select a node from code: in the tree and as context, without an address or a `select` event.
+   *  Resolves to whether the tree shows it. */
+  select(aspect: string, node: string): Promise<boolean>;
+  /** Whether this block owns the history entry shown (Back or Forward between its nodes). */
+  owns(): boolean;
 }
 declare global {
   interface HTMLElementTagNameMap {
+    "base-aspect-tree": BaseAspectTree;
     "base-code-editor": BaseCodeEditor;
     "base-diagram": BaseDiagram;
     "base-issue-list": BaseIssueList;

@@ -1249,7 +1249,7 @@ customElements.define("test-bench", TestBench);
   assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
 });
 
-test("module browser code: the search slot helpers and <base-search-slot> are typed", () => {
+test("module browser code: the search slot helpers, <base-search-slot> and <base-aspect-tree> are typed", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uislot-"));
   fs.writeFileSync(path.join(dir, "test.ts"), `import { I3cmElement, el, slotParams, withSlot, listSearch, aborted } from "@i3cm/ui";
 import type { Api } from "@i3cm/ui";
@@ -1275,14 +1275,19 @@ class TestPicker extends I3cmElement {
     document.createElement("base-issue-list").t = null;
     document.createElement("base-code-editor").t = texts;
     document.createElement("base-source-workbench").t = texts;
+    const back: (key: string) => string = document.createElement("base-diagram").t;
+    const tree = document.createElement("base-aspect-tree");
+    tree.setAttribute("aspect", "*");
+    tree.addEventListener("select", () => { const c = tree.context; if (c && c.type === null) void back(c.aspect); });
+    void tree.select("test:place", "").then((shown: boolean) => { tree.hidden = !shown || tree.owns(); });
     this.replaceChildren(el("div", {}, slot));
   }
 }
 customElements.define("test-picker", TestPicker);
 `);
   assert.deepEqual(compileUi("test", dir).issues, []);
-  fs.writeFileSync(path.join(dir, "test.ts"), `import { withSlot } from "@i3cm/ui";\nconst n: number = withSlot("/x", "y");\ndocument.createElement("base-search-slot").min = "2";\nexport { n };\n`);
-  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { withSlot } from "@i3cm/ui";\nconst n: number = withSlot("/x", "y");\ndocument.createElement("base-search-slot").min = "2";\nconst s: string = document.createElement("base-aspect-tree").context?.type ?? 1;\nexport { n, s };\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3], ["ui.compile_error", 4]]);
 });
 
 test("pack: module.json names the version module.ts declares, else the package's", () => {

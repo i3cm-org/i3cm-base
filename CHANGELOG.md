@@ -48,6 +48,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
   like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
   deleted while a setting or a module configuration names it.
+- **Module browser code: `Context.type` may be null.** For the root of an aspect, a folder and a
+  file the frame gives the page's components `type: null`; the types of `@i3cm/ui` now say so
+  (`type: string | null`), so module code that reads `context.type` as a string has to handle
+  null. The types also cover `<base-aspect-tree>` (`context`, `select(aspect, node)`, `owns()`),
+  and the `t` property of the building blocks reads back as a function after null was set.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 
