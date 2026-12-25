@@ -743,7 +743,11 @@ async fn link_targets_are_held_against_delete_only() {
     assert_eq!(mode(t, item).await.as_deref(), Some("write"));
     assert_eq!(mode(t, s).await.as_deref(), Some("delete"));
     order(&e.admin, None, vec![rename(s, "green")]).await.unwrap();
-    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    // the pending link protects the scheme like a live one: the refusal names the transaction
+    let err = order(&e.admin, None, vec![delete(s)]).await.unwrap_err();
+    let ClientError::Api { error_id, params, .. } = &err else { panic!("{err}") };
+    assert_eq!(error_id, "object.referenced", "{err}");
+    assert_eq!(params["blockers"], json!([{"object": item, "type": "x:Item", "field": "scheme", "target": s, "transaction": t}]), "{err}");
     assert_eq!(err_id(order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap_err()), "lock.held");
     // a lock for writing is free to take as well (presented by its holder)
     let g = e.admin.post_value("/locks", &json!({"objects": [s], "mode": "write", "ttl": 10})).await.unwrap();
@@ -769,7 +773,7 @@ async fn link_targets_are_held_against_delete_only() {
     let s = scheme("red").await;
     let t = begin(&u, json!({})).await;
     order(&u, Some(t), vec![link(item, s)]).await.unwrap();
-    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "object.referenced");
     u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
     order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
     order(&e.admin, None, vec![delete(s)]).await.unwrap();
@@ -785,8 +789,8 @@ async fn link_targets_are_held_against_delete_only() {
     assert_eq!(err_id(order(&u, None, vec![update(item, json!({"title": "?"}))]).await.unwrap_err()), "lock.held");
     e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
 
-    // the end checks the target once more: gone meanwhile (here: its lock removed by hand), the
-    // end is refused
+    // without its lock (removed here by hand) the pending link still protects the target; the
+    // end checks the target once more: gone meanwhile (here: marked by hand), the end is refused
     let item = e.item("mine 4").await;
     let s = scheme("white").await;
     let t = begin(&u, json!({})).await;
@@ -796,7 +800,12 @@ async fn link_targets_are_held_against_delete_only() {
         .execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3", &[&e.tenant, &format!("tx_{}", t.simple()), &s])
         .await
         .unwrap();
-    order(&e.admin, None, vec![delete(s)]).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "object.referenced");
+    sql()
+        .await
+        .execute("UPDATE object_state SET deleted_at=now() WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &s])
+        .await
+        .unwrap();
     let err = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
     assert!(err.to_string().contains("reference.target_deleted"), "{err}");
     assert_eq!(err_id(err), "integrity.violated");
@@ -810,6 +819,13 @@ async fn link_targets_are_held_against_delete_only() {
     let err = e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
     assert!(err.to_string().contains("reference.type_lost"), "{err}");
     assert_eq!(err_id(err), "integrity.violated");
+
+    // a deleted holder keeps its link open, but it holds no type: the target may lose it
+    let item = e.item("mine 6").await;
+    let s = scheme("grey").await;
+    order(&e.admin, None, vec![link(item, s)]).await.unwrap();
+    order(&e.admin, None, vec![delete(item)]).await.unwrap();
+    order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
 
     // an object another transaction deletes is not linked to, in a transaction or outside
     let item = e.item("mine 6").await;

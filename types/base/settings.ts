@@ -16,7 +16,8 @@ export abstract class PersonSettings {
  * settings; the tenant holds at most one live object of it (`config.exists`). The module decides
  * where it lies (a room it declares under the root) and who writes it (its profiles).
  * `colorScheme` names the color scheme chosen for the module; the kernel does not check the
- * target's type (the color scheme module does, in a hook). Deleting the target ends the link. */
+ * target's type (the color scheme module does, in a hook). The link protects its target: the
+ * target is not deleted while a configuration names it (`object.referenced`). */
 @ns("base") @abstractType @noFreeze
 export abstract class ModuleConfig {
   colorScheme?: Ref<AnyObject, "colorSchemeOf">;

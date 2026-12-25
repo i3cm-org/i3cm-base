@@ -1651,18 +1651,18 @@ async fn rights_relevant_links_need_only_write_at_the_datum_end() {
 }
 
 #[tokio::test]
-async fn deleting_ends_references_and_takes_parts_along() {
+async fn deleting_keeps_references_and_takes_parts_along() {
     let env = env().await;
     let acc = env.accounts().await;
     let mut o = Order::new();
     env.journal(&mut o, 7, "2026-02-03", acc);
     let r = env.admin.order(&o).await.unwrap();
     let (e, line) = (r.created["e7"], r.created["e7-debit"]);
-    // deleting an account that a line still needs (min 1) is refused
+    // deleting an account that a line still points at is refused
     let mut o = Order::new();
     o.delete(acc.0);
-    assert!(env.admin.order(&o).await.is_err());
-    // deleting the whole deletes its parts and ends their references at both ends
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.referenced"));
+    // deleting the whole deletes its parts; their references stay
     let mut o = Order::new();
     o.delete(e);
     env.admin.order(&o).await.unwrap();
@@ -1675,8 +1675,8 @@ async fn deleting_ends_references_and_takes_parts_along() {
             .unwrap()
             .get(0)
     };
-    assert_eq!(open, 0, "references of deleted objects end");
-    // now the account can go
+    assert_eq!(open, 1, "references of deleted objects stay");
+    // a reference held by a deleted object does not protect its target: the account can go
     let mut o = Order::new();
     o.delete(acc.0);
     env.admin.order(&o).await.unwrap();
@@ -7324,4 +7324,268 @@ async fn parts_of_one_whole_change_in_overlapping_orders() {
     let rb = b.finish(&env.store, &mut ctx, true).await.unwrap();
     assert_eq!(env.admin.get_object(w, None).await.unwrap().version, rb.txn, "the whole takes the order's version");
     assert_eq!(env.admin.get_object(p2, None).await.unwrap().attr("n"), Some(&json!(20)));
+}
+
+/// The params of an API error (`{}` for others).
+fn err_params(e: &i3cm_client::ClientError) -> Value {
+    match e {
+        i3cm_client::ClientError::Api { params, .. } => params.clone(),
+        _ => json!({}),
+    }
+}
+
+/// Deleting keeps links; a live reference from outside the deleted set protects its target
+/// (`object.referenced`, also in a dry run), deleting referrer and target together or unlinking
+/// first in the same order goes through, a frozen referrer does not count, and nothing new links
+/// to a deleted object (`object.deleted`).
+#[tokio::test]
+async fn references_protect_their_target() {
+    let env = env().await;
+    let person = |name: &'static str| {
+        let a = env.admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create("p", None, json!({"base:Person": {"lastName": name}}));
+            a.order(&o).await.unwrap().created["p"]
+        }
+    };
+    let team = |name: &'static str, leader: Uuid| {
+        let a = env.admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create("t", None, json!({"t:Team": {"name": name}}));
+            o.link("t:Team.leader", "t", leader);
+            a.order(&o).await.unwrap().created["t"]
+        }
+    };
+    let p = person("lead").await;
+    let t = team("a", p).await;
+    // refused, with the reference named; the dry run answers the same
+    for dry in [true, false] {
+        let mut o = if dry { Order::new().dry_run() } else { Order::new() };
+        o.delete(p);
+        let e = env.admin.order(&o).await.unwrap_err();
+        assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
+        assert_eq!(e.status(), Some(409));
+        let v = err_params(&e);
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["blockers"], json!([{"object": t, "type": "t:Team", "field": "leader", "target": p}]), "{v}");
+        assert_eq!(v["more_hidden"], false, "{v}");
+    }
+    assert!(env.admin.get_object(p, None).await.is_ok(), "nothing was deleted");
+    // unlinking first in the same order lets it go
+    let p2 = person("second").await;
+    let t2 = team("b", p2).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t2.to_string(), "end": "leader"}));
+    o.delete(p2);
+    env.admin.order(&o).await.unwrap();
+    // the target deleted first, then the live holder lets go of it in the same order
+    let p8 = person("released").await;
+    let t8 = team("f", p8).await;
+    let mut o = Order::new();
+    o.delete(p8);
+    o.ops.push(json!({"op": "unlink", "id": t8.to_string(), "end": "leader"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t8, None).await.is_ok());
+    // the same at a datum end of the target (`@mutual`): the deleted person gets no version
+    let p9 = person("mascot").await;
+    let t9 = team("g", p9).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t9.to_string(), "to": p9.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p9);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"][0]["field"], "mascot", "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "mascot"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t9, None).await.is_ok());
+    // and the other way round: the holder deleted, the live target of a `@mutual` reference
+    // points back at it and lets go of it, naming the end and the deleted holder
+    let p10 = person("keeper").await;
+    let t10 = team("h", p10).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t10.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t10.to_string(), "to": p10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(t10);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"], json!([{"object": p10, "type": "base:Person", "field": "mascotOf", "target": t10}]), "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": p10.to_string(), "end": "mascotOf", "target": t10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(p10, None).await.is_ok());
+    // referrer and target together
+    let mut o = Order::new();
+    o.delete(t).delete(p);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(p, None).await.unwrap_err().status(), Some(404));
+    // the unlinked team stays, without its leader
+    assert!(env.admin.ends(t2, "leader", 10, 0).await.unwrap().is_empty());
+    // a frozen referrer does not protect its target; its frozen version keeps the link
+    let p3 = person("frozen").await;
+    let t3 = team("c", p3).await;
+    let mut o = Order::new();
+    o.freeze(t3);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p3);
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t3, None).await.is_ok());
+    // nothing new links to a deleted object
+    let t4 = {
+        let mut o = Order::new();
+        o.create("t", None, json!({"t:Team": {"name": "d"}}));
+        env.admin.order(&o).await.unwrap().created["t"]
+    };
+    let mut o = Order::new();
+    o.link("t:Team.leader", t4, p3);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.deleted"), "{e}");
+    // nor within the order that deletes it
+    let p5 = person("same order").await;
+    let mut o = Order::new();
+    o.delete(p5).link("t:Team.leader", t4, p5);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.deleted"));
+    // a reference held by a hidden object counts; a caller who cannot read it learns only that
+    // there is more
+    let p6 = person("hidden").await;
+    let t6 = team("e", p6).await;
+    let mut o = Order::new();
+    o.hide(t6, None);
+    env.admin.order(&o).await.unwrap();
+    let (did, deleter) = env.person("deleter", &[]).await;
+    env.admin.assign("t:all-but-grant", did).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p6);
+    let e = deleter.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
+    let v = err_params(&e);
+    assert_eq!((v["total"].clone(), v["blockers"].clone(), v["more_hidden"].clone()), (json!(0), json!([]), json!(true)), "{v}");
+    // the administrator sees it
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!(t6), "{e}");
+    // a caller without the right `history` who could read the object before its delete learns
+    // that it is deleted
+    let p7 = person("gone").await;
+    let mut o = Order::new();
+    o.delete(p7);
+    deleter.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Team.leader", t4, p7);
+    let e = deleter.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.deleted"), "{e}");
+}
+
+/// `GET /v1/objects/{id}/blockers`: every reference in the way, paged with `after` and
+/// `I3cm-Next`, for a caller who may delete the object; nothing changes.
+#[tokio::test]
+async fn blockers_route_pages_and_needs_delete() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Person": {"lastName": "lead"}}));
+    for n in 0..3 {
+        let t = format!("t{n}");
+        o.create(&t, None, json!({"t:Team": {"name": format!("team {n}")}}));
+        o.link("t:Team.leader", t.as_str(), "p");
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let p = r.created["p"];
+    let mut teams: Vec<Uuid> = (0..3).map(|n| r.created[&format!("t{n}")]).collect();
+    teams.sort();
+    let get = |q: String, tok: String| http.get(format!("{base}/v1/objects/{p}/blockers{q}")).bearer_auth(tok).send();
+    let tok = env.init.token.clone();
+    let r = get("?limit=2".into(), tok.clone()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let next = r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()).map(str::to_string).expect("a next page");
+    // the anchor names the holder, never the target (a caller may not read it)
+    {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&next).expect("an anchor");
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(!raw.contains(&p.to_string()), "{raw}");
+        assert!(raw.contains(&teams[1].to_string()), "{raw}");
+    }
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["total"], 3, "{v}");
+    assert_eq!(v["more_hidden"], false, "{v}");
+    let first: Vec<Value> = v["blockers"].as_array().unwrap().iter().map(|e| e["object"].clone()).collect();
+    assert_eq!(first, vec![json!(teams[0]), json!(teams[1])], "sorted by field and object: {v}");
+    let r = get(format!("?limit=2&after={next}"), tok.clone()).await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["blockers"][0]["object"], json!(teams[2]), "{v}");
+    assert_eq!(get("?after=nonsense".into(), tok.clone()).await.unwrap().status().as_u16(), 400);
+    // the object is still there
+    assert!(env.admin.get_object(p, None).await.is_ok());
+    // a reader without delete gets the refusal of the delete, no list
+    let (rid, reader) = env.person("reader", &[]).await;
+    env.admin.assign("t:read-persons", rid).await.unwrap();
+    let r = get(String::new(), reader.token().to_string()).await.unwrap();
+    assert_ne!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], "rights.denied", "{v}");
+    // nothing in the way: an empty list
+    let mut o = Order::new();
+    for t in &teams {
+        o.delete(*t);
+    }
+    env.admin.order(&o).await.unwrap();
+    let v: Value = get(String::new(), tok).await.unwrap().json().await.unwrap();
+    assert_eq!(v["total"], 0, "{v}");
+}
+
+/// The cost of the reference check at the end of an order, measured: a whole with many parts,
+/// deleted as one. Prints the times with `--nocapture`; `I3CM_TEST_PARTS` sets the number of
+/// parts (default 500). The statements of the check run once more on their own over the same
+/// set (with their plans for the reference of the parts).
+#[tokio::test]
+async fn reference_check_cost_of_a_large_delete() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let n: usize = std::env::var("I3CM_TEST_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+    let mut o = Order::new();
+    o.create("s", Some(root), json!({"t:Scan": {"label": "big"}}));
+    let s = env.admin.order(&o).await.unwrap().created["s"];
+    let mut parts: Vec<Uuid> = vec![s];
+    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+        let mut o = Order::new();
+        for i in chunk {
+            o.ops.push(json!({"op": "create", "ref": format!("p{i}"), "room": root, "types": {"t:Page": {"n": i}}}));
+            o.ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{i}"), "to": s}));
+        }
+        parts.extend(env.admin.order(&o).await.unwrap().created.values().copied());
+    }
+    // the check's statements alone, as the end of an order runs them over the whole set, with
+    // their plans
+    let t0 = std::time::Instant::now();
+    let (found, plans) = env.store.reference_check_probe(env.init.tenant, &parts).await.unwrap();
+    let check = t0.elapsed();
+    assert_eq!(found, 0);
+    for (name, plan) in &plans {
+        if name == "t:Page.scan" {
+            // the lists of ids cut off
+            let short: Vec<String> = plan.lines().map(|l| l.chars().take(140).collect()).collect();
+            eprintln!("plan of the check for {name}:\n{}", short.join("\n"));
+        }
+    }
+    let mut o = Order::new().dry_run();
+    o.delete(s);
+    let t0 = std::time::Instant::now();
+    env.admin.order(&o).await.unwrap();
+    let dry = t0.elapsed();
+    let mut o = Order::new();
+    o.delete(s);
+    let t0 = std::time::Instant::now();
+    env.admin.order(&o).await.unwrap();
+    eprintln!(
+        "delete of a whole with {n} parts ({} references in the catalog): the check's statements {check:?}, dry run {dry:?}, delete {:?}",
+        env.store.model.catalog.references.len(),
+        t0.elapsed()
+    );
 }
