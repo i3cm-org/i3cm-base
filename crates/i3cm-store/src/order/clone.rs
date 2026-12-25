@@ -20,6 +20,9 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
+/// A link end held by an object: (reference, other end, ordinal).
+type HeldEnd = (String, Uuid, Option<i32>);
+
 /// The most parts one clone takes along (as many as a whole may be frozen with).
 pub const MAX_CLONE_PARTS: usize = 10_000;
 
@@ -47,7 +50,7 @@ pub struct CloneStep {
     pub types: BTreeMap<String, Map<String, Value>>,
     /// The wholes it hangs at: (part reference, whole, rank).
     #[serde(default)]
-    pub wholes: Vec<(String, Uuid, Option<i32>)>,
+    pub wholes: Vec<HeldEnd>,
     /// The content taken over: (sha256, media type, size, filename).
     #[serde(default)]
     pub content: Option<(String, String, i64, Option<String>)>,
@@ -56,7 +59,7 @@ pub struct CloneStep {
     pub texts: Vec<String>,
     /// The links taken over: (reference, target, rank).
     #[serde(default)]
-    pub links: Vec<(String, Uuid, Option<i32>)>,
+    pub links: Vec<HeldEnd>,
     /// What the clone reports (the object named by the operation only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Value>,
@@ -86,7 +89,7 @@ struct Omitted {
 
 impl Exec<'_> {
     /// The live wholes of object `x`: (part reference, whole, rank).
-    async fn wholes_of(&self, x: Uuid) -> Result<Vec<(String, Uuid, Option<i32>)>> {
+    async fn wholes_of(&self, x: Uuid) -> Result<Vec<HeldEnd>> {
         let mut out = vec![];
         for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
             let sql = format!(
@@ -161,7 +164,7 @@ impl Exec<'_> {
         };
         let mut omitted = Omitted::default();
         let mut steps: Vec<CloneStep> = vec![];
-        let mut queue: VecDeque<(Uuid, Vec<(String, Uuid, Option<i32>)>)> = VecDeque::new();
+        let mut queue: VecDeque<(Uuid, Vec<HeldEnd>)> = VecDeque::new();
         queue.push_back((src, wholes.clone()));
         let mut first = Some(view);
         let mut parts_seen = 0usize;
