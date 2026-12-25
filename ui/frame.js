@@ -49,7 +49,7 @@ const UI_DE = {
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
-  "Load more": "Mehr laden", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
+  "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
@@ -349,17 +349,20 @@ async function refreshItem(item) {
     i.loadedTo = page.length; i.next = next; i.occ = occ;
     // a list that ends now has no "Load more"; one that grew past a page gets one
     if (next == null) more?.remove();
-    else if (more) more.textContent = `Load more (${entriesOf(item).length} shown)…`;
+    else if (more) more.textContent = moreText(item);
     else item.append(moreItem(item));
     emptyMark(item, i);
   } catch { /* the tree stays as it was */ }
   finally { i.busy--; busyMark(item, i); if (!i.busy && i.dirty) refreshItem(item); }
 }
 
+/** The text of "Load more" under a tree item, with the number of entries shown. */
+const moreText = (item) => T("Load more ({n} shown)…").replace("{n}", entriesOf(item).length);
+
 /** "Load more" under a tree item: reads on after what is loaded at the time of the click. */
 function moreItem(item) {
   const i = info.get(item);
-  const more = el("fluent-tree-item", { slot: "item", class: "more" }, `Load more (${entriesOf(item).length} shown)…`);
+  const more = el("fluent-tree-item", { slot: "item", class: "more" }, moreText(item));
   // not while the item loads or is matched: the cursor is only known after that. The focus moves
   // from here to the first entry added, else to the new "Load more", else to the item.
   const go = () => {
@@ -408,7 +411,7 @@ async function expand(item, more = false) {
   } catch (e) {
     const m = more && item.querySelector(":scope > .more");
     // a failed "Load more" stays and can be clicked again; what is loaded stays loaded
-    if (m) m.textContent = `Load more (${entriesOf(item).length} shown)… Error: ${e.message}`;
+    if (m) m.textContent = `${moreText(item)} ${T("Error: {e}").replace("{e}", () => e.message)}`;
     else {
       i.loaded = false;
       item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
