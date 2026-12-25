@@ -59,6 +59,12 @@ export function nextMarker(headers) {
 }
 
 const ICON_PATH = /^\/v1\/ui\/modules\/[A-Za-z0-9._~\/%-]+$/;
+/**
+ * An icon of a module: under /v1/ui/modules/, without an empty segment, a dot segment (`.` or `..`,
+ * also as `%2e`) or an encoded slash or backslash (a proxy may decode them and resolve the dots).
+ */
+const iconPath = (p) => ICON_PATH.test(p) && !/%(?:2f|5c)/i.test(p)
+  && p.slice("/v1/ui/modules/".length).split("/").every((seg) => seg !== "" && !/^(?:\.|%2e){1,2}$/i.test(seg));
 const VIEW_HREF = /^#a=[^&\s]+&n=[^\s]*$/;
 
 /**
@@ -77,7 +83,7 @@ export function hitView(hit) {
     href,
     title: entry?.displayName || hit?.displayName || (hit?.id ? String(hit.id).slice(0, 8) : ""),
     type: entry?.type || types[0] || "",
-    icon: typeof entry?.icon === "string" && ICON_PATH.test(entry.icon) ? entry.icon : null,
+    icon: typeof entry?.icon === "string" && iconPath(entry.icon) ? entry.icon : null,
     description: typeof entry?.description === "string" ? entry.description : "",
     fields: Array.isArray(entry?.fields) ? entry.fields.filter((f) => f && f.label != null && f.value != null).map((f) => ({ label: String(f.label), value: String(f.value) })) : [],
     views: Array.isArray(entry?.views) ? entry.views.filter((v) => typeof v?.href === "string" && VIEW_HREF.test(v.href)).map((v) => ({ label: String(v.label ?? v.aspect ?? ""), href: v.href })) : [],
