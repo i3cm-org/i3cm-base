@@ -577,3 +577,19 @@ test("nodeContext: null without a node; single values unwrapped", () => {
   assert.equal(nodeContext("a", {}), null);
   assert.deepEqual(nodeContext("a", { node: { id: "1" }, attributes: [{ key: "k", values: [] }] }).attrs, { k: undefined });
 });
+
+test("node context of the root (n=) and of a folder: made without a request, no notice", async () => {
+  const s = setup();
+  await s.nav.start();
+  const before = s.fetch.calls.length;
+  const root = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "" }, { push: true });
+  assert.deepEqual(root.context, { id: null, aspect: "mail:inbox", type: null, node: { node: "" }, attrs: {} });
+  assert.deepEqual(s.history.entries.at(-1), ["push", "#p=tasks/main&a=mail:inbox&n="], "the root keeps n=");
+  const folder = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "f:1:files" });
+  assert.deepEqual(folder.context, { id: null, aspect: "mail:inbox", type: null, node: { node: "f:1:files" }, attrs: {} });
+  assert.equal(folder.notice, null);
+  assert.equal(folder.failure, null);
+  assert.equal(s.fetch.calls.length, before, "the kernel has no details for them");
+  const none = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox" });
+  assert.equal(none.context, null, "without n there is no node");
+});

@@ -8,6 +8,7 @@ import { describeFailure, NetworkError } from "./failure.js";
 import { pageListLoader } from "./pagelist.js";
 import { MODULE_NAME } from "./names.js";
 import { parsePageKey, pageKey, templateOf, ADMIN_LEVELS } from "./pages.js";
+import { hasDetails } from "./templates.js";
 
 /** A tab hidden longer than this re-checks the list of pages when it becomes visible again. */
 export const HIDDEN_RECHECK_MS = 60000;
@@ -55,6 +56,36 @@ export function nodeContext(aspect, detail) {
   if (!detail?.node) return null;
   const attrs = Object.fromEntries((detail.attributes || []).map((a) => [a.key, Array.isArray(a.values) && a.values.length <= 1 ? a.values[0] : a.values]));
   return { id: detail.node.id ?? null, aspect, type: detail.node.type ?? null, node: detail.node, attrs };
+}
+
+/**
+ * The `context` of a node without details: the root of an aspect (node ""), a folder of an object
+ * (`f:<id>:<key>`), a file. `node` is the node as the tree lists it (at least `{node}`).
+ */
+export function placeContext(aspect, node) {
+  return { id: null, aspect, type: null, node: node ?? null, attrs: {} };
+}
+
+/** Whether the kernel has details for a node: not for the root ("") and not for a folder. */
+export const nodeHasDetails = (node) => node != null && node !== "" && hasDetails(node);
+
+/**
+ * The context of a node (`GET /v1/aspects/{aspect}/node`): `{context, detail, notice, failure}`.
+ * The root and a folder are not asked for: `placeContext(aspect, entry ?? {node})`. A node the
+ * caller cannot read (403, 404, an answer without a node) gives context null and the notice
+ * "unreadable"; another failure is `failure`. A 401 is thrown (the session has ended).
+ */
+export async function readNodeContext(api, aspect, node, entry = null) {
+  if (!nodeHasDetails(node)) return { context: placeContext(aspect, entry ?? { node }), detail: null, notice: null, failure: null };
+  try {
+    const detail = await (await api(`/v1/aspects/${encodeURIComponent(aspect)}/node?node=${encodeURIComponent(node)}`)).json();
+    const context = nodeContext(aspect, detail);
+    return { context, detail, notice: context ? null : "unreadable", failure: null };
+  } catch (e) {
+    if (e?.status === 401) throw e;
+    if (e?.status === 403 || e?.status === 404) return { context: null, detail: null, notice: "unreadable", failure: null };
+    return { context: null, detail: null, notice: null, failure: e };
+  }
 }
 
 /** The text of a start error: the request that failed and the failure (lib/failure.js). */
@@ -226,8 +257,9 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      *   "frame"          a frame page this frame has code for
      *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
      *   "missing"        a listed module page without template
-     *   "module"         the template, `context` (node of `a`/`n`), `notice: "unreadable"` for a
-     *                    node the caller cannot read, `failure` for any other failure of reading it
+     *   "module"         the template, `context` (node of `a`/`n`; the root `n=` and a folder
+     *                    without a request, placeContext), `notice: "unreadable"` for a node the
+     *                    caller cannot read, `failure` for any other failure of reading it
      */
     async resolve({ p, a = null, n = null } = {}, { push = false } = {}) {
       const seq = ++opens, s = session;
@@ -242,7 +274,8 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
         page = listed(k);
       }
       if (!page) return { show: "not-available" };
-      const withNode = !page.frame && a && n ? { a, n } : null;
+      // `n=` (empty) is the root of the aspect
+      const withNode = !page.frame && a && n != null ? { a, n } : null;
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
@@ -257,16 +290,11 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       const template = templateOf(templates(), page.module, page.name);
       // the node of the address, of any aspect the caller can read: a node the caller cannot read
       // (403, 404, an answer without a node) gives no context and a notice; another failure is named
+      // the root and a folder have no details: their context is made without a request
       let context = null, notice = null, failure = null;
       if (template && withNode) {
-        try {
-          context = nodeContext(a, await (await api(`/v1/aspects/${encodeURIComponent(a)}/node?node=${encodeURIComponent(n)}`)).json());
-          if (!context) notice = "unreadable";
-        } catch (e) {
-          if (stale() || e?.status === 401) return { stale: true };
-          if (e?.status === 403 || e?.status === 404) notice = "unreadable";
-          else failure = e;
-        }
+        try { ({ context, notice, failure } = await readNodeContext(api, a, n)); }
+        catch { return { stale: true }; }
         if (stale()) return { stale: true };
       }
       shown = page.key;

@@ -1,0 +1,295 @@
+// The decisions of <base-aspect-tree> (lib/aspect-tree.js) with a fake api, history and location:
+// the aspects shown, the address of a selection (push or replace, the parameters dropped), the
+// context of folders and the root, Back and Forward, select() from code.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
+import { placeContext, readNodeContext, nodeHasDetails } from "../lib/pagenav.js";
+import { fakeApi } from "../lib/testing.js";
+
+const ASPECTS = [{ name: "wiki:pages", displayName: "Pages" }, { name: "wiki:recent", displayName: "Recent" }, { name: "tasks:mine", displayName: "Mine" }];
+const NODE = { node: { id: "o1", type: "wiki:Page", displayName: "Start", node: "o:o1" }, attributes: [{ key: "title", values: ["Start"] }] };
+
+/** A building block over a fake api, history, location and tree; `log` records what reaches the page. */
+function setup({ hash = "#p=wiki/main", aspects = ASPECTS, detail = "none", routes = {} } = {}) {
+  const location = { hash, pathname: "/", search: "" };
+  const history = {
+    state: null, entries: [],
+    pushState(s, _, h) { this.entries.push(["push", h]); this.state = s; location.hash = h; },
+    replaceState(s, _, h) { this.entries.push(["replace", h]); this.state = s; location.hash = h; },
+  };
+  const api = fakeApi({ "GET /v1/aspects/wiki%3Apages/node?node=o%3Ao1": { body: NODE }, ...routes });
+  const log = { shown: [], marked: [], cleared: 0, applied: [], selected: [], opened: [] };
+  const tree = {
+    show: (a) => log.shown.push(a),
+    mark: async (t) => { log.marked.push(`${t.aspect}|${t.node}${t.file ? `|${t.file}` : ""}`); return true; },
+    clear: () => { log.cleared++; },
+  };
+  const nav = aspectTreeNav({
+    api, history, location, key: () => "wiki/main", aspects, detail, tree,
+    apply: (r) => log.applied.push(r), selected: (c) => log.selected.push(c), open: (id) => log.opened.push(id),
+  });
+  /** Go back to an entry: its address and state, then popstate as the browser does. */
+  const back = (h, state = { [STATE_KEY]: "wiki/main" }) => { location.hash = h; history.state = state; return nav.popstate(); };
+  return { nav, api, history, location, log, back };
+}
+
+test("treeAspects: * is every readable aspect in their order; names keep their order, unknown ones are left out", () => {
+  assert.deepEqual(treeAspects("*", ASPECTS).map((a) => a.name), ["wiki:pages", "wiki:recent", "tasks:mine"]);
+  assert.deepEqual(treeAspects("tasks:mine  wiki:pages tasks:mine", ASPECTS).map((a) => a.name), ["tasks:mine", "wiki:pages"]);
+  assert.deepEqual(treeAspects("wiki:recent", ASPECTS).map((a) => a.name), ["wiki:recent"]);
+  assert.deepEqual(treeAspects("wiki:secret other", ASPECTS), [], "an aspect the person may not read is not shown");
+  assert.deepEqual(treeAspects("", ASPECTS), []);
+  assert.deepEqual(treeAspects(null, ASPECTS), []);
+  assert.deepEqual(treeAspects("* wiki:pages", ASPECTS).length, 3);
+});
+
+test("treeDetail: pane by default, page and none as given", () => {
+  assert.equal(treeDetail(null), "pane");
+  assert.equal(treeDetail("page"), "page");
+  assert.equal(treeDetail("none"), "none");
+  assert.equal(treeDetail("side"), "pane");
+});
+
+test("nodeAddress: a different node drops v, q, filter and all; the same node keeps them; other parameters stay", () => {
+  assert.deepEqual(DROPPED, ["v", "q", "filter", "all"]);
+  const h = "#p=wiki/main&a=wiki:pages&n=o:1&v=3&q=x&filter=open&all=1&mode=edit";
+  assert.equal(nodeAddress(h, { aspect: "wiki:pages", node: "o:2" }), "#p=wiki/main&a=wiki:pages&n=o:2&mode=edit");
+  assert.equal(nodeAddress(h, { aspect: "wiki:pages", node: "o:1" }), h, "same node: v and the rest kept");
+  assert.equal(nodeAddress("#p=wiki/main&mode=edit", { aspect: "wiki:pages", node: "" }), "#p=wiki/main&mode=edit&a=wiki:pages&n=", "the root is n=");
+  assert.equal(nodeAddress("#p=wiki/main&a=wiki%3Apages&n=o%3A1", { aspect: "wiki:recent", node: null }), "#p=wiki/main&a=wiki:recent", "an aspect, nothing selected");
+  assert.equal(nodeAddress("#p=wiki/main&a=wiki:pages&n=o:1&f=a.md", { aspect: "wiki:pages", node: "o:1" }), "#p=wiki/main&a=wiki:pages&n=o:1", "f only for a file");
+  assert.equal(nodeAddress("#p=wiki/main", { aspect: "wiki:pages", node: "o:1", file: "a b.md" }), "#p=wiki/main&a=wiki:pages&n=o:1&f=a%20b.md");
+});
+
+test("addressStep: the person's choice pushes, a completion replaces, the node of the address writes nothing", () => {
+  const h = "#p=wiki/main&a=wiki:pages&n=o:1";
+  assert.deepEqual(addressStep(h, { aspect: "wiki:pages", node: "o:2" }, { person: true }), { method: "pushState", hash: "#p=wiki/main&a=wiki:pages&n=o:2" });
+  assert.deepEqual(addressStep("#p=wiki/main", { aspect: "wiki:pages", node: null }), { method: "replaceState", hash: "#p=wiki/main&a=wiki:pages" });
+  assert.equal(addressStep(h, { aspect: "wiki:pages", node: "o:1" }, { person: true }), null);
+  assert.equal(addressStep("#p=wiki/main&a=wiki%3Apages&n=o%3A1", { aspect: "wiki:pages", node: "o:1" }, { person: true }), null, "encoded alike");
+  assert.deepEqual(addressTarget("#p=x/y&n=o:1"), { aspect: null, node: null, file: null }, "n without a names nothing");
+});
+
+test("objectOf: object nodes by id or o:, nothing for groups, folders, the root and files", () => {
+  assert.equal(objectOf({ node: "o:abc" }), "abc");
+  assert.equal(objectOf({ node: "o:abc", entry: { id: "def" } }), "def");
+  for (const node of ["", "g:2026", "f:abc:files"]) assert.equal(objectOf({ node }), null, node);
+  assert.equal(objectOf({ node: "o:abc", file: "a.md" }), null);
+});
+
+test("context of the root and of a folder: no request, {id: null, aspect, type: null, node, attrs: {}}", async () => {
+  const api = fakeApi({});
+  assert.equal(nodeHasDetails(""), false);
+  assert.equal(nodeHasDetails("f:1:files"), false);
+  assert.equal(nodeHasDetails("g:2026"), true);
+  assert.equal(nodeHasDetails("o:1"), true);
+  const root = await readNodeContext(api, "wiki:pages", "", { node: "", displayName: "Pages" });
+  assert.deepEqual(root.context, { id: null, aspect: "wiki:pages", type: null, node: { node: "", displayName: "Pages" }, attrs: {} });
+  const folder = await readNodeContext(api, "wiki:pages", "f:1:files");
+  assert.deepEqual(folder.context, placeContext("wiki:pages", { node: "f:1:files" }));
+  assert.equal(folder.notice, null);
+  assert.equal(api.calls.length, 0, "the kernel has no details for them (aspect.bad_node)");
+});
+
+test("readNodeContext: an object gives its context; unreadable gives the notice; another failure is named; 401 is thrown", async () => {
+  const api = fakeApi({
+    "GET /v1/aspects/a/node?node=o%3A1": { body: NODE },
+    "GET /v1/aspects/a/node?node=o%3A2": { status: 403, body: { error_id: "rights.denied" } },
+    "GET /v1/aspects/a/node?node=o%3A3": { status: 500, body: {} },
+    "GET /v1/aspects/a/node?node=o%3A4": { status: 401, body: {} },
+  });
+  const ok = await readNodeContext(api, "a", "o:1");
+  assert.deepEqual(ok.context, { id: "o1", aspect: "a", type: "wiki:Page", node: NODE.node, attrs: { title: "Start" } });
+  assert.deepEqual(ok.detail, NODE);
+  assert.deepEqual([(await readNodeContext(api, "a", "o:2")).notice, (await readNodeContext(api, "a", "o:2")).context], ["unreadable", null]);
+  assert.equal((await readNodeContext(api, "a", "o:3")).failure.status, 500);
+  await assert.rejects(readNodeContext(api, "a", "o:4"));
+});
+
+test("start without a: the first aspect, nothing selected, a completes the address by replace; the entry is marked", async () => {
+  const s = setup({ hash: "#p=wiki/main&v=2" });
+  await s.nav.start();
+  assert.deepEqual(s.log.shown, ["wiki:pages"]);
+  assert.deepEqual(s.log.marked, []);
+  assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&v=2&a=wiki:pages"]]);
+  assert.equal(s.history.state[STATE_KEY], "wiki/main");
+  assert.deepEqual(s.log.applied, [], "the page's context (null) stays");
+  assert.deepEqual(s.log.selected, []);
+  assert.equal(s.nav.current, null);
+});
+
+test("start with a node: its aspect, the node selected, nothing written but the mark; the frame's context stays", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:recent&n=g:2026&v=4" });
+  await s.nav.start();
+  assert.deepEqual(s.log.shown, ["wiki:recent"]);
+  assert.deepEqual(s.log.marked, ["wiki:recent|g:2026"]);
+  assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&a=wiki:recent&n=g:2026&v=4"]], "the same address, only the entry's state");
+  assert.equal(s.api.calls.length, 0, "detail none: the node is not read again");
+  assert.deepEqual(s.log.applied.map((r) => r.setContext), [false]);
+  assert.deepEqual(s.log.selected, []);
+});
+
+test("start with the pane: the node is read for the pane, the page's context is not set", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", detail: "pane" });
+  await s.nav.start();
+  assert.equal(s.api.calls.length, 1);
+  assert.equal(s.log.applied[0].setContext, false);
+  assert.deepEqual(s.log.applied[0].detail, NODE);
+  assert.equal(s.nav.context, undefined);
+});
+
+test("start with an aspect the block does not show: the first aspect, nothing selected, the address stays", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=other:x&n=o:9", aspects: ASPECTS.slice(0, 2) });
+  await s.nav.start();
+  assert.deepEqual(s.log.shown, ["wiki:pages"]);
+  assert.deepEqual(s.log.marked, []);
+  assert.equal(s.location.hash, "#p=wiki/main&a=other:x&n=o:9");
+  assert.deepEqual(s.log.applied, []);
+});
+
+test("the person selects: pushState, v and q dropped, context set, select dispatched with it", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=&v=2&q=abc&tab=x" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  const ctx = await s.nav.choose("wiki:pages", { node: "o:o1", displayName: "Start", id: "o1" });
+  assert.deepEqual(s.history.entries, [["push", "#p=wiki/main&a=wiki:pages&n=o:o1&tab=x"]]);
+  assert.equal(s.history.state[STATE_KEY], "wiki/main");
+  assert.deepEqual(ctx, { id: "o1", aspect: "wiki:pages", type: "wiki:Page", node: NODE.node, attrs: { title: "Start" } });
+  assert.deepEqual(s.log.selected, [ctx]);
+  assert.equal(s.log.applied.at(-1).setContext, true);
+  assert.deepEqual(s.log.marked, ["wiki:pages|"], "the person's own selection is not marked again");
+});
+
+test("the person selects a folder and the root: context without a request", async () => {
+  const s = setup();
+  await s.nav.start();
+  const folder = await s.nav.choose("wiki:pages", { node: "f:o1:files", displayName: "Files" });
+  assert.deepEqual(folder, { id: null, aspect: "wiki:pages", type: null, node: { node: "f:o1:files", displayName: "Files" }, attrs: {} });
+  const root = await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
+  assert.deepEqual(root, { id: null, aspect: "wiki:pages", type: null, node: { node: "", displayName: "Pages" }, attrs: {} });
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=");
+  assert.equal(s.api.calls.length, 0);
+  assert.deepEqual(s.log.selected, [folder, root]);
+});
+
+test("a file: n is its object's node, f its name; context of the place", async () => {
+  const s = setup();
+  await s.nav.start();
+  const c = await s.nav.choose("wiki:pages", { node: "o:o1", file: true, name: "a.md", displayName: "a.md" });
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=o:o1&f=a.md");
+  assert.equal(c.id, null);
+  assert.equal(c.node.name, "a.md");
+  assert.equal(s.api.calls.length, 0);
+});
+
+test("selecting the node of the address again writes nothing, the same node keeps v", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1&v=7" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  await s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.deepEqual(s.history.entries, []);
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=o:o1&v=7");
+});
+
+test("an unreadable node: context null with the notice, select dispatched with null", async () => {
+  const s = setup({ routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Ax": { status: 404, body: {} } } });
+  await s.nav.start();
+  const c = await s.nav.choose("wiki:pages", { node: "o:x" });
+  assert.equal(c, null);
+  assert.equal(s.log.applied.at(-1).notice, "unreadable");
+  assert.deepEqual(s.log.selected, [null]);
+});
+
+test("detail page: an object node opens the object, writes no address and sets no context; a group selects", async () => {
+  const s = setup({ detail: "page" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  await s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.deepEqual(s.log.opened, ["o1"]);
+  assert.deepEqual(s.history.entries, []);
+  assert.deepEqual(s.log.selected, []);
+  await s.nav.choose("wiki:pages", { node: "g:2026" , displayName: "2026" });
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=g:2026");
+  assert.equal(s.log.selected.length, 1);
+});
+
+test("switching the aspect: its tree, nothing selected, a pushed address without n, context null", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1&v=1" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  await s.nav.switchTo("wiki:recent");
+  assert.deepEqual(s.log.shown, ["wiki:pages", "wiki:recent"]);
+  assert.deepEqual(s.history.entries, [["push", "#p=wiki/main&a=wiki:recent"]]);
+  assert.equal(s.nav.context, null);
+  assert.deepEqual(s.log.selected, [null]);
+  assert.equal(await s.nav.switchTo("wiki:recent"), undefined, "the aspect shown: nothing");
+  assert.equal(await s.nav.switchTo("nope:x"), undefined);
+  assert.equal(s.history.entries.length, 1);
+});
+
+test("Back to an entry of the block: the node of the address selected, context anew, nothing written", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1" });
+  await s.nav.start();
+  await s.nav.choose("wiki:pages", { node: "g:2026" });
+  s.history.entries.length = 0;
+  s.log.marked.length = 0;
+  assert.equal(s.nav.owns(), true);
+  assert.equal(await s.back("#p=wiki/main&a=wiki:pages&n=o:o1"), true);
+  assert.deepEqual(s.history.entries, []);
+  assert.deepEqual(s.log.marked, ["wiki:pages|o:o1"]);
+  assert.equal(s.nav.context.id, "o1");
+  assert.equal(s.log.selected.at(-1).id, "o1");
+  // Back to the entry without a node: nothing selected, context null
+  await s.back("#p=wiki/main&a=wiki:recent");
+  assert.equal(s.nav.context, null);
+  assert.ok(s.log.cleared >= 1);
+});
+
+test("Back to an entry the block does not own (a link, another page): left to the frame", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1" });
+  await s.nav.start();
+  const applied = s.log.applied.length;
+  assert.equal(await s.back("#p=wiki/main&a=wiki:pages&n=g:1", null), false, "a link: the state is not the block's");
+  assert.equal(await s.back("#p=tasks/main&a=wiki:pages&n=g:1"), false, "another page");
+  assert.equal(s.nav.owns(), false);
+  assert.equal(s.log.applied.length, applied);
+});
+
+test("select() from code: selected in the tree and as context, no address, no select event", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  s.log.marked.length = 0;
+  assert.equal(await s.nav.select("wiki:pages", "o:o1"), true);
+  assert.deepEqual(s.log.marked, ["wiki:pages|o:o1"]);
+  assert.equal(s.nav.context.id, "o1");
+  assert.deepEqual(s.history.entries, [], "no address");
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=");
+  assert.deepEqual(s.log.selected, [], "no select event");
+  await s.nav.select("wiki:recent", "");
+  assert.deepEqual(s.log.shown, ["wiki:pages", "wiki:recent"]);
+  assert.deepEqual(s.nav.context, placeContext("wiki:recent", { node: "" }));
+  assert.equal(await s.nav.select("other:x", "o:1"), false, "an aspect the block does not show");
+  assert.deepEqual(s.history.entries, []);
+});
+
+test("a selection overtaken by a newer one is not applied", async () => {
+  let release;
+  const wait = new Promise((r) => (release = r));
+  const s = setup({ routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Aslow": async () => { await wait; return { body: NODE }; } } });
+  await s.nav.start();
+  const slow = s.nav.choose("wiki:pages", { node: "o:slow" });
+  await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
+  release();
+  assert.equal(await slow, undefined);
+  assert.equal(s.nav.context.node.node, "");
+  assert.equal(s.log.selected.length, 1);
+});
+
+test("no aspect to show: start does nothing", async () => {
+  const s = setup({ aspects: [] });
+  await s.nav.start();
+  assert.deepEqual(s.history.entries, []);
+  assert.deepEqual(s.log.shown, []);
+});
