@@ -195,7 +195,8 @@ single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `P
 whole order is refused with 409 `version.changed` (`params.id`, `expected`, `current`, and
 `params.objects`: per changed object `{id, expected, current, object}` with the current state as
 `GET /v1/objects/{id}` shows it; a caller who may not read one of the changed objects gets 404
-`rights.denied` instead, see *Locks*). Like all error
+`object.not_found` from the operation that names it, `rights.denied` for an object the order
+changes without naming it (a whole, an end) and from `POST /v1/locks`, see *Locks*). Like all error
 params, `params.id`, `expected` and `current` are strings; the entries of `params.objects` carry
 numbers. Decide on that state and repeat with its version. Ids in
 `expectVersions` that are not object ids are refused (`order.bad_expect`). The index file of an
@@ -265,7 +266,9 @@ order holding the same object are repeated once by the server. Every writer that
 present the lock, its holder included, is refused with 409 `lock.held` (`params.holder`,
 `expires`): when `holder` is the caller, the order simply did not present the caller's own lock. A presented lock counts only for its holder and only as a write lock: someone else's
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
-404 `rights.denied` instead of `lock.held` or `version.changed`. `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
+404 `object.not_found` from the operation that names it instead of `lock.held` or
+`version.changed` (`rights.denied` for an object the order changes without naming it, and from
+`POST /v1/locks`). `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
 10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded as a transaction of its own with `function`
@@ -344,20 +347,27 @@ back as `integrity.violated` with a list of violations.
 
 **Objects the caller cannot read.** Every operation on an existing object needs read on it
 (any of its types; a hidden object only for a caller who may hide it; a group, membership or
-assignment also for a caller who may `grant` it where it lies), whatever rights the caller has
-on the types it names: `update`, `attach`, `detach`, `delete`, `freeze`, `hold`, `place`,
-`remove`, `move`, `content`, `text`, `unlink` by end, and `link` at both ends (not at the
-account an assignment is for, at the parent of a room, see [Moving a room](#moving-a-room), nor
-at the caller's own account or groups). Without it the answer is 404 `object.not_found` with
-the id, exactly as for an unknown id; `unlink` by link id answers `reference.not_found` unless
-the caller reads one of the link's ends. So `attach` needs read on the object and `create` on
-the type, `detach` read and `delete` (`grant` for groups, memberships and assignments) on the
-type. The read check comes first; the rights of the operation (`rights.denied`) and the state
-of the object (for example 409 `type.already_attached`, 400 `type.not_attached`, 409
-`object.frozen`, `object.fixed_room`, `assignment.fixed`) only after it, so the state of an
-object is told only to who may read it. The `before` hooks of modules on an existing object run
-only after the read check as well: a hook that refuses never reveals an object the caller
-cannot see. The kernel's own orders are not concerned.
+assignment also for a caller who may `grant` it in its room; an object created in the same order
+counts as readable), whatever rights the caller has on the types it names: `update`, `attach`,
+`detach`, `delete`, `freeze`, `hold`, `place`, `remove`, `move`, `content`, `text`, `unlink` by
+end, and `link` at both ends (not at the account an assignment is for, at the parent of a room,
+see [Moving a room](#moving-a-room), nor at the caller's own account or groups). Without it the
+answer is 404 `object.not_found` with the id, exactly as for an unknown id; `unlink` by link id
+answers `reference.not_found` unless the caller reads one of the link's ends. So `attach` needs
+read on the object and `create` on the type, `detach` read and `delete` (`grant` for groups,
+memberships and assignments) on the type. Objects whose types all belong to modules no longer
+active in the tenant count as readable for who may read those types, so they can still be
+cleaned up. The read check comes first, after the guards for agents a person invited that need
+only the order (`grant.reserved`, `base.managed` for `origin` on a create); the rights of the
+operation (`rights.denied`), the guards that look at the stored object, and the state of the
+object (for example 409 `type.already_attached`, 400 `type.not_attached`, 409 `object.frozen`,
+`object.fixed_room`, `assignment.fixed`) only after it, so the state of an object is revealed
+only to callers who may read it. The `before` hooks of modules on an existing object run only
+after the read check as well: a hook that refuses never reveals an object the caller cannot
+see. A room the operation puts an object into or takes it out of (`create` with `room`,
+`place`, `remove`, `move`, the parent of a room) answers as an unknown room (404
+`room.unknown`) where the caller cannot read it and something there is refused (rights, a
+personal room, its place in the tree; a park room keeps `park.write_reserved`). The kernel's own orders are not affected.
 
 ### Events of a named filter
 
@@ -1274,7 +1284,7 @@ placing, removing or moving (also through `base:Room.parent`) a room or a carrie
 carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
 reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
 the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
-`park.write_reserved`.
+`park.write_reserved` (`object.not_found` for an existing object there the caller cannot read).
 
 `mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
 rights acts. `origin` says where an assignment comes from: empty (made by a person),
@@ -1416,7 +1426,8 @@ ends are data.
   same order) and read on the object at a lookup end (otherwise `object.not_found`, as for an
   unknown id). An end at the caller's own
   account (or one of its groups) needs no read right. **Unlinking** needs write at a datum end and
-  nothing at a lookup end. With `@mutual` and `@partOf` both linking and unlinking need write on
+  nothing at a lookup end; `unlink` by `end` needs read on the object it names
+  (`object.not_found`), by link id read on one end (`reference.not_found`). With `@mutual` and `@partOf` both linking and unlinking need write on
   both objects. Two references need more: `@partOf` and the parent of a room (see
   [Rooms and placements](#rooms-and-placements)).
 * **Versions:** only objects at a datum end get a version when a link is made or ended
@@ -1446,7 +1457,9 @@ ends are data.
   something is `order.retry` (see [Orders](#orders)). Repeat it with the same `Idempotency-Key`.
 * **Unlinking without link ids:** `{"op": "unlink", "id": "<object>", "end": "duplicateOf"}` ends
   every link at that end of the object (seen from it), `"target": "<object>"` only the one to that
-  object (`reference.not_found` if there is none). The form with `reference` and the link `id` stays.
+  object (`reference.not_found` if there is none). It needs read on the object named by `id`
+  (`object.not_found`). The form with `reference` and the link `id` stays; it needs read on one
+  of the link's ends (`reference.not_found`).
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
@@ -1683,8 +1696,8 @@ read.
   /v1/objects/{id}` (404), content, texts, versions, the batch read (`missing`), type lists,
   queries and named filters, counts (`groups`), ends of other objects, the objects of a room and
   of a park room, search and default views, views and their files (FUSE and wiki), `grep`, locks,
-  WOPI, every write in an order (update, content, texts, delete, freeze, a link to it or a part
-  under it: `object.not_found`), events of named filters, and `may` (`false` for every art). A
+  WOPI, every write in an order (update, attach, detach, content, texts, delete, freeze, place,
+  remove, move, hold, a link to it or a part under it: `object.not_found`), events of named filters, and `may` (`false` for every art). A
   caller who holds `hide` on other types or in other rooms only is such a caller too.
 * **A caller who may hide the object** reads it by id always: object, content, texts, versions,
   default views, the batch read, and an object reached in a view by its path. Lists, queries,

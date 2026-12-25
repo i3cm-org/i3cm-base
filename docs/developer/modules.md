@@ -71,9 +71,9 @@ export const park = { types: ["demo:Template"] };
 ```
 
 Only the module writes in its park room: its carrier (module code with `impersonate`) and the
-module sync. Everyone else gets `park.write_reserved`, a tenant administrator included (an
-existing object there the caller cannot read answers `object.not_found`, as for an unknown
-id); another type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
+module sync. Creating or placing there is `park.write_reserved` for everyone else, also for a
+tenant administrator; writing an existing object there is `object.not_found` for anyone who
+cannot read it, as for an unknown id. Another type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
 room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
 the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
 has one explicit right there: read on the module records in the park room of `base`
@@ -643,7 +643,7 @@ component was built against:
 `may` checks rights; an order checks more, so it can still refuse where `may` said `true`: the rules
 of a module's park rooms (writing there is the carrier's), the end state of the order (cardinalities,
 required references, preconditions: for `sameWholeAs` the whole may already hold the most parts its
-end allows), content leases and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
+end allows), content leases, an object the caller cannot read, and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
@@ -826,7 +826,9 @@ export const filters: Record<string, FilterDef> = {
   that carrier, and the original caller is not visible to them. A module that needs the person's
   rights checks them (`may`, `get`) before it impersonates. Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
-  JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
+  JSON error object `{"error_id", "description", "params"}` or text). A `before` hook does not
+  run when the caller cannot read the object the operation names; the order answers
+  `object.not_found`. An `after` hook may write
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.

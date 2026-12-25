@@ -8497,6 +8497,27 @@ fn unreadable_objects_tell_nothing_to_attach_detach_and_delete() {
         assert_eq!(code, 200, "{v}");
         let (code, v) = order(&seer, json!({"op": "detach", "id": n, "type": "example:Doc"})).await;
         assert_eq!(code, 200, "{v}");
+
+        // a room the caller cannot read answers as an unknown room where something there is refused
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "r", "types": {"base:Room": {"name": "closed"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let r = v["created"]["r"].as_str().unwrap().to_string();
+        for room in [&r, &unknown] {
+            let (code, v) =
+                order(&blind, json!({"op": "create", "room": room, "types": {"example:Template": {"purpose": "p", "title": "t"}}})).await;
+            assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (404, Some("room.unknown"), Some(room.as_str())), "create: {v}");
+            let (code, v) = order(&seer, json!({"op": "place", "id": n, "room": room})).await;
+            assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (404, Some("room.unknown"), Some(room.as_str())), "place: {v}");
+        }
+
+        // types of a module no longer active: who could read them still cleans the object up,
+        // nobody else learns of it
+        let c = e.store.client().await.unwrap();
+        c.execute("DELETE FROM module_active WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let (code, v) = order(&blind, json!({"op": "delete", "id": nd})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": nd}]})).await;
+        assert_eq!(code, 200, "the administrator deletes an object of an inactive module: {v}");
     });
 }
 

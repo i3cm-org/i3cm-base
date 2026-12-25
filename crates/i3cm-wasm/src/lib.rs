@@ -1959,17 +1959,11 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
 
 async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
     // an object the caller cannot read does not exist for it: no hook sees the operation, which
-    // answers by itself (after the guards of invited agents, as without hooks)
-    let visible = {
-        let g = shared.session.lock().await;
-        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
-        s.check_visible(&shared.store, ctx, op).await
-    };
-    if let Err(e) = visible {
+    // is refused as without hooks (after the guards for invited agents), and nothing is written
+    {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
-        s.apply(&shared.store, ctx, op).await?;
-        return Err(e);
+        s.check_before_hooks(&shared.store, ctx, op).await?;
     }
     let ev = hook_event(shared, ctx, op).await?;
     let links = link_events(shared, ctx, &rt.model, op).await?;

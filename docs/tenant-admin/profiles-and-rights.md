@@ -36,6 +36,8 @@ leader of one team). Profiles come with the modules (`profiles` in `module.ts`) 
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
 `place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, or `*` for all of them), types
 (or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
+`create` and `delete` on a type do not suffice to attach or detach it on an existing object: the
+profile also needs `read` (or `write`) there; otherwise `object.not_found`.
 
 - `freeze`: freeze an object with its parts; from then on its data stay as they are.
 - `derive`: write derived texts (renderings, OCR), also on a frozen object. It allows nothing
@@ -267,9 +269,9 @@ Every active module has a park room: a room outside the tree under the root, for
 keeps for itself (templates, data of its own). Neither rights at the root nor a tenant administrator reach
 it through the object API (one exception: `base:admin` reads the module records in the park room of
 `base`, below); a block at the root does. Only the module writes there: its carrier
-(with `impersonate`) and the module sync. Every other write, also by a tenant administrator, is
-`park.write_reserved` (writing an existing object there that the caller cannot read is
-`object.not_found`, as for an unknown id). Objects do not cross between a park room and the
+(with `impersonate`) and the module sync. Creating or placing there is `park.write_reserved`,
+also for a tenant administrator; writing an existing object there is `object.not_found` for
+anyone who cannot read it, as for an unknown id. Objects do not cross between a park room and the
 tree (`room.park_boundary`); a new object is created from a template instead.
 
 A tenant administrator looks into a park room with

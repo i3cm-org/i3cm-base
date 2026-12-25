@@ -4889,9 +4889,10 @@ async fn a_module_carrier_moves_rooms_where_it_writes_them() {
     refused(order_as(&env, keeper, &reparent(v[1], root)).await, "place", "the carrier has no rights at root");
     let person = holder(&env, "t:room-keeper").await;
     // a person with the same profile has the same rights in tsub, but tsub itself lies in the
-    // root, where the profile gives no read
+    // root, where the profile gives no read: to that person tsub is an unknown room
     let e = order_as(&env, person, &reparent(v[0], tsub)).await.unwrap_err();
-    assert_eq!((e.error_id.as_str(), e.params.get("art").and_then(Value::as_str)), ("rights.denied", Some("read")), "{e:?}");
+    let room = tsub.to_string();
+    assert_eq!((e.error_id.as_str(), e.params.get("room").and_then(Value::as_str)), ("room.unknown", Some(room.as_str())), "{e:?}");
     let mut o = Order::new();
     o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
     o.link("base:Room.parent", "n", v[1]);

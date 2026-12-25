@@ -621,9 +621,10 @@ fn a_delegated_account_never_reaches_administration() {
             assert_eq!(code, 200, "{what}: {v}");
         }
 
-        // nobody adds it to a group, not even the tenant administrator
+        // nobody adds it to a group, not even the tenant administrator, who cannot read the agent's
+        // account: to the administrator it does not exist
         let (code, v) = e.add_member(&e.token, g, agent).await;
-        assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "{v}");
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
 
         // the person's own room stays closed to it
         let c = e.store.client().await.unwrap();
@@ -1267,6 +1268,17 @@ fn a_module_makes_agent_accounts_for_the_person_who_asks() {
                 &e.token,
                 json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake-{n}"), "origin": "module:crew"}}}]),
             )
+            .await;
+        refused_with(code, &v, 409, "base.managed");
+        // the guard that compares with the stored account comes after the read check: who cannot
+        // read the account learns nothing of it; the guard that needs only the order stays first
+        let (_, nt) = e.person(&format!("nobody-{n}"), &[]).await;
+        let (code, v) = e
+            .call("PATCH", &nt, &format!("/v1/objects/{a}"), Some(json!({"types": {"base:AgentAccount": {"origin": "module:other"}}})))
+            .await;
+        refused_with(code, &v, 404, "object.not_found");
+        let (code, v) = e
+            .order(&nt, json!([{"op": "create", "types": {"base:AgentAccount": {"login": format!("fake2-{n}"), "origin": "module:crew"}}}]))
             .await;
         refused_with(code, &v, 409, "base.managed");
     });
