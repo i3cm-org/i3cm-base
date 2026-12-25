@@ -1363,6 +1363,18 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
           params: { type: t.name, hosts: [...new Set(hit)].sort().join(", ") }, ...(at(t.name) ?? {}) });
     }
   }
+  // a part is cloned with its whole, but values unique per attribute are never taken over and
+  // `types` of a clone names values of the object it clones only: a required one makes every
+  // clone of a whole with such a part fail with value.required, unless a create hook sets it
+  if (issues) {
+    const holders = new Set(references.filter((r) => r.partOf && !r.noClone).map((r) => r.holder.type));
+    for (const t of types.filter((t) => chain(t.name).some((x) => holders.has(x.name)) && !chain(t.name).some((x) => x.notClonable))) {
+      for (const a of t.attributes.filter((a) => a.required && (a.unique || a.uniqueIn) && !a.noClone))
+        issues.push({ severity: "warning", source: "typecat", error_id: "unique.required_part",
+          description: "a required @unique or @uniqueIn attribute on a part: a clone of its whole leaves the value empty and fails with value.required unless a create hook sets it",
+          params: { type: t.name, attribute: a.name }, ...(at(t.name) ?? {}) });
+    }
+  }
   // chains of parts: rights reach four levels; a longer declared chain is refused (a type that
   // is a part of itself, as subtasks, inherits to the fourth level and stops there)
   const up = new Map();

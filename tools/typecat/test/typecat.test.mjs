@@ -822,7 +822,7 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
 });
 
 test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
-  const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, unique, uniqueIn, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
   const build = (src) => {
     const issues = [];
     const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
@@ -858,6 +858,16 @@ test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into th
   const req = build(`@ns("x") export class Num { @noClone no!: string; }\n`);
   assert.deepEqual(req.errs, []);
   assert.deepEqual(req.issues.filter((i) => i.error_id === "noClone.required").map((i) => i.params), [{ type: "x:Num", attribute: "no" }]);
+  // a required unique value on a part: a clone of the whole leaves it empty (not so on a part
+  // that is never cloned, an optional value, or an object that is no part)
+  const parts = build(`@ns("x") export class Page { @partOf doc!: Ref<Doc, "pages">; @unique no!: string; @uniqueIn("room") code!: string; @unique opt?: string; }
+@ns("x") export class SubPage extends Page { @unique more!: string; }
+@ns("x") @notClonable export class Seal { @partOf doc!: Ref<Doc, "seals">; @unique no!: string; }
+@ns("x") export class Loose { @unique no!: string; }
+`);
+  assert.deepEqual(parts.errs, [], JSON.stringify(parts.issues));
+  assert.deepEqual(parts.issues.filter((i) => i.error_id === "unique.required_part").map((i) => i.params),
+    [{ type: "x:Page", attribute: "no" }, { type: "x:Page", attribute: "code" }, { type: "x:SubPage", attribute: "more" }]);
 });
 
 test("@movesWithHost only on a facet, and into the catalog", () => {

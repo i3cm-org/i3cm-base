@@ -111,7 +111,9 @@ export class JournalLine {
   text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
   `type.bad_searchable`; an enumeration is indexed by its display label), `@noClone` (a clone does
   not take the value over; on a required attribute `typecat check` warns `noClone.required`: the
-  clone fails with `value.required` unless a hook or a later `update` of the order sets it);
+  clone fails with `value.required` unless a hook or a later `update` of the order sets it; a
+  required `@unique` or `@uniqueIn` attribute of a part is left empty by every clone of its whole
+  as well, `typecat check` warns `unique.required_part`: a `create` hook of the type must fill it);
   reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
   redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`,
   `@noClone` (a clone of the holder does not take the link over; it sits at the end the type
