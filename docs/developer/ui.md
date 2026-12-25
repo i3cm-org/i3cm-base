@@ -666,10 +666,13 @@ checks everything again.
   all (no number, no JSON, an amount without a currency); everything else is checked by the server.
 * **References:** the chosen targets by display name, each with a button to remove it, and
   "Choose…" (or "Change…") opening a picker: the objects of the target type from
-  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more", a filter over the
-  entries loaded so far (display name, or the start of the id), usable by keyboard (in the
-  options arrows, Enter or Space, Escape; in the filter Escape closes the picker and arrow down
-  goes to the options). A reference to any type (`*`) has a field for an object id instead. An end
+  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more". Above the options a
+  [search slot](#the-search-slot) searches the target type on the server (`q`, `prefix=true`,
+  paged with `after` like the plain list) where the server's lists take the slot; with an older
+  server it is a filter over the entries loaded so far instead (display name, or the start of the
+  id; labelled "filter loaded entries"). Usable by keyboard: in the options arrows, Enter or
+  Space, Escape; in the slot or the filter arrow down goes to the options, Escape clears a text
+  and, on an empty field, closes the picker. A reference to any type (`*`) has a field for an object id instead. An end
   that allows one target replaces the choice; others collect. For an edit the current targets
   are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page: the
   header `I3cm-Next` gives the offset of the next page. The server leaves out targets the
@@ -790,9 +793,8 @@ Known limits:
   input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
-* The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
-  (0.12), the picker and a search on the main view use it.
+* With an older server the filter of the picker looks only at the entries already loaded; a far
+  entry is reached with "Load more".
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -1364,8 +1366,8 @@ the place of this detail pane while the tree stays:
 | Tab | Source |
 |---|---|
 | Details | attributes from `node` (objects only) |
-| one per aspect tab | `tab`: with `columns` a grid view, without a list view; a row opens its object |
-| Contents | the children of the node as a list view (also the type lists of `_type`) |
+| one per aspect tab | `tab`: with `columns` a grid view, without a list view; a row opens its object; a [search slot](#the-search-slot) above it |
+| Contents | the children of the node as a list view (also the type lists of `_type`), a [search slot](#the-search-slot) above it |
 | Index | the Markdown index from `index`, rendered so that its content cannot act (see below); `[[target\|label]]`, `[[target]]` and relative links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view; a target that does not exist is reported above the index) |
 | Files | the files of an object, with preview and download |
 | Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
@@ -2112,11 +2114,11 @@ The endpoint filters by rights; the frame shows what it answers. An error shows 
 (`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
 description and hint (in the language the frame asked for, where the server has it), 404
 `rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
-available right now. Try again later."; 401 signs out, as every request of the frame does. The
+available right now. Try again later.", `search.too_many_terms` and `search.query_too_long` in
+the frame's words (at most 32 words, at most 1 KiB); 401 signs out, as every request of the frame does. The
 snippet's marks are found by splitting at `**`, so a text that itself contains `**` may be marked
 in the wrong places (text only, never mark-up). The texts are English and German, like the rest
-of the frame (a test checks that each has a German entry). The reference picker of the object
-form does not search yet.
+of the frame (a test checks that each has a German entry).
 
 ### The search slot
 
@@ -2130,7 +2132,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 
 | Property, method or attribute | Meaning |
 |---|---|
-| `search` | `(text, signal) => Promise<{items, more}>`: the list's own route; `more` says there is a further page. Without it the slot only reports the text |
+| `search` | `(text, signal) => Promise<{items, more, total?}>`: the list's own route; `more` says there is a further page, `total` (where the route counts its rows, as a tab does) how many rows there are in all. Without it the slot only reports the text |
 | `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
 | `t` | the frame's texts |
 | `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
@@ -2144,12 +2146,64 @@ Escape clears the text and goes no further, so a surrounding dialog stays open; 
 the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
 `clear` each time. Keys of an input method that is still composing are left to it. The logic without the
 DOM (when a text is asked, the debounce, the hit count, what Escape does) is in
-`ui/lib/search-slot.js`.
+`ui/lib/search-slot.js`. A slot taken out of the document stops its search; one that is only
+moved (a holder that renders anew puts it back at once) goes on.
 
-Today the slot can search with `GET /v1/search`, which takes `types`, `room` and `where`
-([api.md](api.md#full-text-search)). Planned: the frame's lists, trees and pickers each get a
-slot; it searches on the server within the condition of the list and the person's rights and is
-paged like the list.
+**Where the frame shows it.** The server's lists take the words of a search as a filter: `q`
+and `prefix=true` on `GET /v1/types/{type}/objects`, `/v1/rooms/{id}/objects`,
+`/v1/objects/{id}/ends/{end}`, `/v1/aspects/{aspect}/tab` and `/children`
+([api.md](api.md#search-slot-of-lists)). The answer is the list as without `q`, cut down to
+what the search finds: the same order, the same paging, `total` and `I3cm-Next` count what is
+left. The frame puts a slot
+
+* above the Contents of a node (`children`: only the object nodes it finds, no groups or files;
+  paged on with the cursor of `I3cm-Next`, a page may be short or empty and still go on, so
+  "Load more" stays while there is a cursor; the count line says how many the first page shows,
+  "More than {n} hits" when it goes on),
+* above every tab of a node, list or grid (`tab`: paged by offset as before; the count line says
+  `total`; sorting and the download as CSV or XLSX keep the text, so they cover only what it
+  finds),
+* in the reference picker of the object form (`types/{type}/objects`, see above).
+
+Clearing the slot (or a text shorter than 2 characters) shows the plain list again. An error
+shows in the slot's line: `search.too_many_terms`, `search.query_too_long` and 503
+`search.unavailable` in the frame's words, others with the server's description.
+
+The lists of devices, drones and modules and the version history have no slot: their routes
+(`/v1/devices`, `/v1/drones`, `/v1/modules`, `/v1/objects/{id}/versions`) take no `q`.
+
+**An older server** ignores `q` on these routes and answers the whole list, which must not look
+searched. The frame therefore asks once per page (`listSearch(api)`): it sends `prefix=probe` to
+`GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
+(400, before it reads anything), while an older one ignores it. Without that answer the frame
+shows no slot above its lists, and the picker filters only what it loaded. No answer at all (no
+network, a server error) counts as no slot this time and is asked again next time.
+
+**In module code.** A module's own list passes the slot's text to its route with
+`slotParams(text)` (`{ q, prefix: "true" }` for 2 characters or more, `{}` otherwise) or
+`withSlot(path, text)` (from `@i3cm/ui`, logic in `ui/lib/search-slot.js`), and asks
+`listSearch(api)` before it shows a slot:
+
+```js
+import { listSearch, withSlot } from "@i3cm/ui";
+
+if (await listSearch(this.api)) {
+  const slot = document.createElement("base-search-slot");
+  slot.setAttribute("label", "Search the invoices");
+  slot.t = this.t;
+  slot.search = async (text, signal) => {
+    const r = await this.api(withSlot(`/v1/rooms/${room}/objects?limit=50`, text), { signal });
+    const items = await r.json();
+    this.show(items);                                   // the module shows the hits itself
+    return { items, more: r.headers.get("I3cm-Next") != null };
+  };
+  slot.addEventListener("clear", () => this.showAll());
+  this.prepend(slot);
+}
+```
+
+`aborted(error)` tells an aborted request (also one the frame's `api` wraps as a network error)
+from a failure.
 
 ## Running it
 

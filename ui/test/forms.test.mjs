@@ -214,6 +214,41 @@ test("the reference picker pages through the target type", async () => {
   await settle();
 });
 
+test("the reference picker searches the target type on the server where the lists take q", async () => {
+  const page1 = Array.from({ length: 50 }, (_, i) => ({ id: `p${i}`, displayName: `Person ${i}` }));
+  const f = form({ "GET /v1/objects/o": { body: obj(7) },
+    "GET /v1/types/i3cm.probe/objects?limit=1&prefix=probe": { status: 400, body: "" },
+    "GET /v1/types/base%3APerson/objects?limit=50": { body: page1 },
+    "GET /v1/types/base%3APerson/objects?limit=50&q=Mar&prefix=true": { body: [{ id: "p77", displayName: "Mara" }] },
+    "GET /v1/types/base%3APerson/objects?limit=50&q=x+y&prefix=true": { status: 400, body: { error_id: "search.too_many_terms", description: "too many" } } });
+  await f.edit("o");
+  await f.openPicker("ref:tasks:Task.editor");
+  const s = f.querySelector("base-search-slot");
+  assert.ok(s, "a search slot instead of the filter of loaded entries");
+  s.delay = 0;
+  const type = async (v) => { s.input.value = v; s.input.dispatchEvent({ type: "input" }); await new Promise((r) => setTimeout(r, 5)); await settle(); };
+  await type("Mar");
+  assert.ok(f.textContent.includes("Mara"));
+  assert.ok(!f.textContent.includes("Person 3"), "only the hits of the server");
+  assert.equal(s.count.textContent, "1 hit");
+  await type("x y");
+  assert.equal(s.count.textContent, "Too many words: a search takes at most 32.");
+  await type("M");
+  assert.ok(f.textContent.includes("Person 3"), "a text too short: the plain list again");
+  const listed = f.api.calls.filter((c) => c.path === "/v1/types/base%3APerson/objects?limit=50").length;
+  assert.equal(listed, 2);
+});
+
+test("the reference picker filters only what is loaded where the server ignores q", async () => {
+  const f = form({ "GET /v1/objects/o": { body: obj(7) },
+    "GET /v1/types/i3cm.probe/objects?limit=1&prefix=probe": { body: [] },
+    "GET /v1/types/base%3APerson/objects?limit=50": { body: [{ id: "p1", displayName: "Mara" }, { id: "p2", displayName: "Jo" }] } });
+  await f.edit("o");
+  await f.openPicker("ref:tasks:Task.editor");
+  assert.equal(f.querySelector("base-search-slot"), null);
+  assert.ok(!f.api.calls.some((c) => c.path.includes("q=")));
+});
+
 test("unchanged values are not sent: a boolean the object never had, an HTML text, an implied part", async () => {
   const def = { type: { name: "a:A", attributes: [
     { name: "flag", required: false, list: false, vt: { kind: "boolean" } },

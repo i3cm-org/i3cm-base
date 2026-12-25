@@ -30,6 +30,7 @@ import { treeActivation } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
+import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -186,11 +187,13 @@ const q = (o) => new URLSearchParams(o).toString();
 // unchanged; a short or empty page is not the end. A cursor is `{ after }` or, with a server that
 // does not name the next page, `{ offset }` after a full page
 // (see lib/paging.js). `pos` is the number of rows read before the cursor.
-const childPage = (a, node, c, limit) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node,
-  ...(c?.after != null ? { after: c.after } : {}), ...(c?.offset != null ? { offset: c.offset } : {}), limit })}`)
+// `text` is the search slot's text (`q` and `prefix`, lib/search-slot.js): only object nodes it
+// finds, paged the same way; `signal` aborts the request.
+const childPage = (a, node, c, limit, text = "", signal = null) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node,
+  ...(c?.after != null ? { after: c.after } : {}), ...(c?.offset != null ? { offset: c.offset } : {}), limit, ...slotParams(text) })}`, signal ? { signal } : {})
   .then(async (r) => ({ rows: await r.json(), headers: r.headers }));
-const readChildren = (a, node, { cursor = null, pos = 0, limit = PAGE, until, maxPages = 20 } = {}) =>
-  readPages((c) => childPage(a, node, c, limit), { cursor, pos, pageSize: limit, until, maxPages });
+const readChildren = (a, node, { cursor = null, pos = 0, limit = PAGE, until, maxPages = 20, text = "", signal = null } = {}) =>
+  readPages((c) => childPage(a, node, c, limit, text, signal), { cursor, pos, pageSize: limit, until, maxPages });
 const nodeDetail = (a, node) => api(`/v1/aspects/${encodeURIComponent(a)}/node?${q({ node })}`).then((r) => r.json());
 const nodeIndex = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/index?${q(name ? { node, name } : { node })}`).then((r) => r.text());
 const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file?${q({ node, name })}`);
@@ -472,7 +475,9 @@ const ICONS = {
  * "Load more" while a page is full. A list paged by key answers `{ items, next }` instead: `next`
  * comes back as the third argument (null for the first page) and "Load more" is offered while it
  * is not null, also after a short page. An answer that comes after a reload is dropped
- * (lib/paging.js, listPager).
+ * (lib/paging.js, listPager). `ready` is the promise of the first page of the current source:
+ * `{ items, more }`, `{ error }`, or null when another source came meanwhile (the search slot
+ * above a list waits for it, see searchableList).
  */
 class BaseListView extends HTMLElement {
   pageSize = 50;
@@ -481,13 +486,13 @@ class BaseListView extends HTMLElement {
     this.pager?.reset();
     this._source = fn;
     this.pager = listPager((...a) => fn(...a), () => this.pageSize);
-    this.reload();
+    this.ready = this.reload();
   }
   async reload() {
     this.pager?.reset();
     this.items = []; this.replaceChildren(this.ul = el("ul", { class: "lv", role: "listbox", "aria-label": this.getAttribute("label") || T("List") }), this.foot = el("div", { class: "lv-foot" }));
     this.ul.addEventListener("keydown", (ev) => this.key(ev));
-    if (this.pager) await this.more();
+    return this.pager ? this.more() : null;
   }
   async more() {
     const focused = !!this.foot.querySelector("fluent-button") && this.foot.contains(document.activeElement);
@@ -496,8 +501,13 @@ class BaseListView extends HTMLElement {
     const ul = this.ul, foot = this.foot, pager = this.pager;
     let r;
     try { r = await pager.more(); }
-    catch (e) { if (this.ul === ul && this.pager === pager) { ul.removeAttribute("aria-busy"); foot.replaceChildren(errorView(e, "span")); } return; }
-    if (!r || this.pager !== pager || this.ul !== ul) return; // a reload or another source came meanwhile
+    catch (e) {
+      // a request aborted because a newer one replaced it: that one shows
+      if (aborted(e) || this.ul !== ul || this.pager !== pager) return null;
+      ul.removeAttribute("aria-busy"); foot.replaceChildren(errorView(e, "span"));
+      return { error: e };
+    }
+    if (!r || this.pager !== pager || this.ul !== ul) return null; // a reload or another source came meanwhile
     ul.removeAttribute("aria-busy");
     const page = r.items, before = this.items.length;
     for (const it of page) {
@@ -518,6 +528,7 @@ class BaseListView extends HTMLElement {
       if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
       else this.foot.querySelector("fluent-button")?.focus();
     }
+    return r;
   }
   choose(li, it, open) {
     this.ul.querySelectorAll("li").forEach((x) => { x.setAttribute("aria-selected", x === li ? "true" : "false"); x.tabIndex = x === li ? 0 : -1; });
@@ -542,7 +553,7 @@ customElements.define("base-list-view", BaseListView);
  */
 class BaseGridView extends HTMLElement {
   pageSize = 25; offset = 0; sort = null; desc = false;
-  set source(fn) { this._source = fn; this.offset = 0; this.load(); }
+  set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
       this.info = el("span", { class: "gv-info" }, "Loading…"), el("span", { class: "spacer" }),
@@ -552,12 +563,19 @@ class BaseGridView extends HTMLElement {
       this.prev = el("fluent-button", { size: "small", onclick: () => { this.offset = Math.max(0, this.offset - this.pageSize); this.fill(); } }, T("Previous")),
       this.next = el("fluent-button", { size: "small", onclick: () => { this.offset += this.pageSize; this.fill(); } }, T("Next")));
     this.replaceChildren(el("div", { class: "gv" }, bar, this.tableBox = el("div"), page));
-    await this.fill();
+    return this.fill();
   }
+  /** Shows the page at `offset`; resolves to its answer `{ rows, total }`, `{ error }`, or null
+   *  when another source or page came meanwhile. */
   async fill() {
     let r;
-    try { r = await this._source({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
-    catch (e) { this.tableBox.replaceChildren(errorView(e)); return; }
+    const src = this._source, seq = this.seq = (this.seq ?? 0) + 1;
+    try { r = await src({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
+    catch (e) {
+      if (aborted(e) || seq !== this.seq) return null;
+      this.tableBox.replaceChildren(errorView(e)); return { error: e };
+    }
+    if (seq !== this.seq) return null;
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
     const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
@@ -565,6 +583,7 @@ class BaseGridView extends HTMLElement {
     this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
     this.info.textContent = r.total ? `${this.offset + 1}–${this.offset + r.rows.length} of ${r.total}` : "0 rows";
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
+    return r;
   }
   sortBy(i) { if (this.sort === i) this.desc = !this.desc; else { this.sort = i; this.desc = false; } this.offset = 0; this.fill(); }
   async export(format) {
@@ -1172,35 +1191,74 @@ function versionsView(id) {
 /** Children of a node as a list; opening an item shows it here. */
 function contentsView(aspect, entry) {
   const lv = el("base-list-view", { label: T("Contents") });
-  // paged by key; an empty page with a cursor reads on (at most 20 pages per click)
-  lv.source = (offset, limit, cursor) => readChildren(aspect, entry.node, { cursor, pos: offset, limit, until: (rs) => rs.length > 0 })
+  // paged by key; an empty page with a cursor reads on (at most 20 pages per click); with a text
+  // of the search slot only the object nodes it finds, paged the same way
+  const source = (text, signal) => (offset, limit, cursor) => readChildren(aspect, entry.node, { cursor, pos: offset, limit, until: (rs) => rs.length > 0, text, signal })
     .then(({ rows, next }) => ({ next, items: rows.map((c) => ({ ...c, icon: c.file ? "file" : c.id ? "object" : "node", badge: c.count,
       secondary: [c.type, c.file && c.size != null ? `${c.size} bytes` : null, c.changedAt && new Date(c.changedAt).toLocaleString()].filter(Boolean).join(" · ") })) }));
   lv.addEventListener("open", (ev) => select(aspect, ev.detail, entry.name));
-  return lv;
+  return searchableList(lv, T("Contents"), (text, signal) => { lv.source = source(text, signal); });
+}
+
+/**
+ * A list of the frame with the search slot above it. `show(text, signal)` gives the list the
+ * source for `text` ("" for the whole list; `signal` aborts its first request); it is called with
+ * "" at once. The slot is added only when the server's lists take `q` (listSearch): an older
+ * server ignores it, and a list it did not filter must not look searched. The count line says how
+ * many rows the first page has (a tab: how many there are), or why the search failed; clearing
+ * the slot shows the whole list again.
+ */
+function searchableList(list, name, show) {
+  const box = el("div", { class: "searchable" }, list);
+  let shown = "";
+  show("", null);
+  listSearch(api).then((ok) => {
+    if (!ok) return;
+    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name) });
+    slot.t = T;
+    slot.search = async (text, signal) => {
+      shown = text;
+      show(text, signal);
+      const r = await list.ready;
+      if (r?.error) throw r.error;
+      if (!r) return null;
+      // a tab knows its total, a list only whether there is a further page
+      return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
+    };
+    slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    box.prepend(slot);
+  });
+  return box;
 }
 
 /** A tab of the aspect: with columns a grid, without a list (frame components). */
 function tabView(aspect, node, t) {
   const base = `/v1/aspects/${encodeURIComponent(aspect)}/tab?`;
-  const page = (o) => api(base + q({ node, tab: t.key, ...o })).then((r) => r.json());
+  // `text`: the search slot's text; the rows it finds count for total, sorting, paging and export
+  let text = "";
+  const page = (o, signal) => api(base + q({ node, tab: t.key, ...o, ...slotParams(text) }), signal ? { signal } : {}).then((r) => r.json());
   const open = (row) => select(aspect, { node: row.node, file: false, displayName: row.displayName, type: row.type });
   if (!t.columns.length) {
     const lv = el("base-list-view", { label: t.label });
-    lv.source = (offset, limit) => page({ offset, limit }).then((p) => p.rows.map((r) => ({ ...r, icon: "object", secondary: r.type })));
     lv.addEventListener("open", (ev) => open(ev.detail));
-    return lv;
+    // a list knows no total: the count line says how many the first page shows
+    return searchableList(lv, t.label, (s, signal) => {
+      text = s;
+      lv.source = (offset, limit) => page({ offset, limit }, signal).then((p) => p.rows.map((r) => ({ ...r, icon: "object", secondary: r.type })));
+    });
   }
   const gv = el("base-grid-view", { label: t.label });
   gv.columns = t.columns;
   gv.exporter = async (format) => {
-    const r = await api(base + q({ node, tab: t.key, format }));
+    const r = await api(base + q({ node, tab: t.key, format, ...slotParams(text) }));
     const name = /filename="([^"]+)"/.exec(r.headers.get("content-disposition") || "")?.[1] || `${t.key}.${format}`;
     save(await r.blob(), name);
   };
-  gv.source = ({ offset, limit, sort, desc }) => page({ offset, limit, ...(sort != null ? { sort, desc } : {}) });
   gv.addEventListener("open", (ev) => open(ev.detail));
-  return gv;
+  return searchableList(gv, t.label, (s, signal) => {
+    text = s;
+    gv.source = ({ offset, limit, sort, desc }) => page({ offset, limit, ...(sort != null ? { sort, desc } : {}) }, signal);
+  });
 }
 
 function indexView(aspect, entry, md) {
