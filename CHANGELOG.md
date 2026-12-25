@@ -14,7 +14,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   caller who may write the content (`_may.content`), otherwise "View in office".
 - **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
   booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
-  effective (all `false` on a frozen object; locks of others do not count). `write` is the right
+  effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
+  object may be deleted as a whole; `delete` is `false` for a part of a frozen whole; locks of
+  others do not count). `write` is the right
   `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
   is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
   determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust

@@ -684,16 +684,17 @@ impl Store {
     /// What the caller may do with object `id` now (`_may` of `GET /v1/objects/{id}`): `write`,
     /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `content`
     /// whether an office session on it may edit (the right to write its content part, as a
-    /// content write checks it). Effective, not only the right: a frozen or deleted object, or
-    /// one the caller cannot read, answers false for all four (its data stay, and deleting it is
-    /// refused). Locks of others do not count (they are shown on their own). One pass on one
-    /// connection: the object's places, types and parts are read once.
+    /// content write checks it). Effective, not only the right: a deleted object, or one the
+    /// caller cannot read, answers false for all four. A frozen object answers false for `write`,
+    /// `freeze` and `content` (its data stay); it may still be deleted as a whole, with its parts.
+    /// `delete` is false where the object or one of its parts belongs to a frozen whole the delete
+    /// does not take along, as the delete refuses it. Locks of others do not count (they are shown
+    /// on their own). One pass on one connection: the object's places, types and parts are read
+    /// once.
     pub async fn may_now(&self, ctx: &Ctx, id: Uuid) -> Result<May> {
         let c = self.client().await?;
         let c = &**c;
-        if crate::read::frozen_version(c, ctx.tenant, id).await?.is_some() {
-            return Ok(May::default());
-        }
+        let frozen = crate::read::frozen_version(c, ctx.tenant, id).await?.is_some();
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(May::default()) };
         let types = types_of(c, ctx.tenant, id, None).await?;
         if types.is_empty() || !self.hidden_seen(c, ctx, id, &path).await? {
@@ -716,9 +717,16 @@ impl Store {
             Some(t) => self.may_obj(c, ctx, Art::Write, &t, &path, id).await?,
             None => false,
         };
+        let mut all = vec![id];
+        all.extend(parts.iter().copied());
+        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?
+            && crate::order::frozen_whole_left(&self.model, c, ctx.tenant, &all).await?.is_none();
+        if frozen {
+            return Ok(May { delete, ..May::default() });
+        }
         Ok(May {
             write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[]).await?,
-            delete: self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?,
+            delete,
             freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts).await?,
             content,
         })

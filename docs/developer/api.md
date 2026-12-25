@@ -670,13 +670,15 @@ client offers only what will work:
 - `content`: the right to write the content, on the type part that holds it, as a content write
   and the office check it. For the office, the `mode` that `wopi-session` answers decides.
 - `delete`: on all types (`*`) or on each explicit type, with no block on the object or one of
-  its parts.
+  its parts, and neither of them a part of a frozen whole the delete does not take along.
 - `freeze`: as a freeze checks it, the object's parts included.
 
-The values are effective, not only the rights: on a frozen or deleted object all values are
-`false`. Locks held by others do not count (see [Locks](#locks)). An order may still be refused
-because of such a lock, and a delete because a frozen object points to the object or a part of
-it is frozen. `_may` comes only with `GET /v1/objects/{id}` for the current state. It is not sent
+The values are effective, not only the rights: on a deleted object all values are `false`; on a
+frozen object `write`, `freeze` and `content` are `false`, while `delete` follows the rights, since
+a frozen object may be deleted as a whole, with its parts (see [Freezing](#freezing)). `delete` is
+`false` where the object or one of its parts belongs to a frozen whole the delete does not take
+along. Locks held by others do not count (see [Locks](#locks)): an order may still be refused
+because of such a lock. `_may` comes only with `GET /v1/objects/{id}` for the current state. It is not sent
 with `?at=` (nor with `via`, which needs `at`), in `POST /v1/objects/batch`, or in lists and
 summaries. When it cannot be determined, the field is left out and the read answers as usual.
 Kernels before 0.13 do not send it. A client treats a missing `_may` (or a missing value in it) as

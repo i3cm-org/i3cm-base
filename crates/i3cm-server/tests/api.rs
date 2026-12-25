@@ -4048,7 +4048,7 @@ async fn wopi_frozen_document_opens_read_only() {
 
 /// A reader who may not write gets a view pass when asking for `edit` (not 404), a writer an
 /// edit pass; `_may` of the object tells each of them what they may do now, and a frozen object
-/// answers false for everyone.
+/// answers false for everything but `delete`, which follows the rights as for any whole.
 #[tokio::test]
 async fn wopi_reader_gets_view_pass_and_may_tells() {
     let _turn = WOPI_TURN.lock().await;
@@ -4088,11 +4088,13 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     // not on an earlier version
     let ver = env.admin.get_object(doc, None).await.unwrap().version;
     assert_eq!(env.admin.get_object(doc, Some(ver)).await.unwrap().may, None);
-    // frozen: false for everyone; the writer gets a view pass too
+    // frozen: no write, freeze or content for anyone; a frozen object may still be deleted as a
+    // whole, so the admin keeps `delete`; the writer gets a view pass too
     env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
-    for c in [&reader, &writer, &env.admin] {
+    for c in [&reader, &writer] {
         assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
     }
+    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(false, true, false, false)));
     assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
 }
 

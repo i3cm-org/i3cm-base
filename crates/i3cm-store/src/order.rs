@@ -1838,33 +1838,12 @@ impl Exec<'_> {
     /// of references held by frozen objects may be deleted: the mark is a state, not content, and
     /// the frozen version stays readable.
     async fn delete_hits_frozen(&self, all: &[Uuid]) -> Result<()> {
-        let tenant = self.tenant();
-        let taken: BTreeSet<Uuid> = all.iter().copied().collect();
-        let mut todo: Vec<Uuid> = all.to_vec();
-        let mut seen = BTreeSet::new();
-        while let Some(p) = todo.pop() {
-            if !seen.insert(p) || seen.len() > 10_000 {
-                continue;
-            }
-            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
-                for row in self.tx.query(&sql, &[&tenant, &p]).await.map_err(db)? {
-                    let w: Uuid = row.get(0);
-                    if taken.contains(&w) {
-                        continue;
-                    }
-                    if self.is_frozen(w).await? {
-                        let mut e = BaseError::conflict("object.frozen", "a part of a frozen whole is deleted only with its whole");
-                        if self.store.readable_on(self.tx, self.ctx, w).await? {
-                            e = e.with("id", w.to_string());
-                        }
-                        return Err(e.hint("delete the frozen whole, which takes its parts with it"));
-                    }
-                    todo.push(w);
-                }
-            }
+        let Some(w) = frozen_whole_left(self.m, self.tx, self.tenant(), all).await? else { return Ok(()) };
+        let mut e = BaseError::conflict("object.frozen", "a part of a frozen whole is deleted only with its whole");
+        if self.store.readable_on(self.tx, self.ctx, w).await? {
+            e = e.with("id", w.to_string());
         }
-        Ok(())
+        Err(e.hint("delete the frozen whole, which takes its parts with it"))
     }
 
     /// A link another open transaction creates to `id` (pending until it ends) that needs a type
@@ -4317,6 +4296,40 @@ pub(crate) struct UniqueCheck {
     carrier: Option<String>,
     /// `@identifying`: a deleted object still holds the value.
     keep: bool,
+}
+
+/// The frozen whole that a delete of `all` (the object and its parts) leaves behind, if any: a
+/// whole of any of them, at any level above it, that the delete does not take along and that is
+/// frozen. Such a delete is refused (`object.frozen`, [`Exec::delete_hits_frozen`]), and `_may`
+/// answers `delete: false` for it ([`Store::may_now`]).
+pub(crate) async fn frozen_whole_left<C: GenericClient>(m: &Model, c: &C, tenant: Uuid, all: &[Uuid]) -> Result<Option<Uuid>> {
+    let taken: BTreeSet<Uuid> = all.iter().copied().collect();
+    let mut todo: Vec<Uuid> = all.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(p) = todo.pop() {
+        if !seen.insert(p) || seen.len() > 10_000 {
+            continue;
+        }
+        for r in m.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
+            for row in c.query(&sql, &[&tenant, &p]).await.map_err(db)? {
+                let w: Uuid = row.get(0);
+                if taken.contains(&w) {
+                    continue;
+                }
+                let frozen = c
+                    .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &w])
+                    .await
+                    .map_err(db)?
+                    .is_some_and(|r| r.get::<_, bool>(0));
+                if frozen {
+                    return Ok(Some(w));
+                }
+                todo.push(w);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The uniqueness checks the objects `ids` are subject to.
