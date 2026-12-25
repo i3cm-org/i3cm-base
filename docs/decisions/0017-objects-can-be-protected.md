@@ -17,7 +17,9 @@ Some texts of a document (renderings, OCR) arise only after the document is fina
    its own, with a module hook. A type can freeze its objects on creation (`@autoFreeze`).
    Structural base types (rooms, groups, memberships, accounts, among others) never freeze.
 3. A frozen object takes its data ends and its parts with it; lookup ends stay free. What a frozen
-   object points to cannot be deleted.
+   object points to cannot be deleted. (Changed with 0.13: deleting is a mark, not content. A
+   frozen object as a whole and what it points to may be deleted; a part of a frozen whole goes
+   only with its whole. The frozen version stays readable through the frozen object.)
 4. **Derived texts** are declared per text type. They may still be written on a frozen object, with
    the right `derive`. On an object that is not frozen, `write` suffices as well; whether `derive`
    will be required there too is an open question.

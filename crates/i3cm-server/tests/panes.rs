@@ -255,7 +255,7 @@ impl Env {
 }
 
 /// With `write` on the agent's pane object `sendkeys` runs the provider's
-/// operation and the input stands word for word in the audit trail; more than 1,024 characters
+/// operation and the audit trail records the length of the input, never its text; more than 1,024 characters
 /// are refused; with `read` alone `showpane` works and leaves a line without content, `sendkeys`
 /// does not; without `read` there is no pane; a call of the operation from another module is
 /// refused.
@@ -271,7 +271,8 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
         let keys_path = format!("/v1/agents/{agent}/pane/keys");
         let show_path = format!("/v1/agents/{agent}/pane");
 
-        // write: the provider's operation runs in the caller's identity, the input is audited as it came
+        // write: the provider's operation runs in the caller's identity; the audit line names the
+        // length of the input, not the input
         let (code, v) = e.call("POST", &typist_t, &keys_path, Some(json!({"keys": "ls -la | head \"x\"", "enter": true}))).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!(
@@ -284,12 +285,20 @@ fn panes_run_the_provider_with_the_callers_rights_and_audit_every_input() {
         let lines = e.audit("pane.keys").await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].0, typist);
-        let target: Value = serde_json::from_str(lines[0].1.as_deref().unwrap()).unwrap();
-        assert_eq!(target, json!({"agent": agent, "keys": "ls -la | head \"x\"", "enter": true}));
+        let raw = lines[0].1.as_deref().unwrap();
+        let target: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(target, json!({"agent": agent, "length": 17, "enter": true}));
+        assert!(!raw.contains("ls -la") && !raw.contains("head"), "the typed text is in no audit line: {raw}");
+        let c = e.store.client().await.unwrap();
+        let carrying: i64 =
+            c.query_one("SELECT count(*) FROM txn_audit WHERE tenant_id=$1 AND target LIKE '%ls -la%'", &[&e.tenant]).await.unwrap().get(0);
+        assert_eq!(carrying, 0, "no other audit line carries the input");
         // `enter` defaults to false; 1,024 characters (not bytes) are the limit
         let at_limit = "ä".repeat(1024);
         let (code, v) = e.call("POST", &typist_t, &keys_path, Some(json!({"keys": at_limit}))).await;
         assert_eq!((code, v["enter"].as_bool()), (200, Some(false)), "{v}");
+        let last: Value = serde_json::from_str(e.audit("pane.keys").await[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(last["length"], 1024, "characters, not bytes: {last}");
         let (code, v) = e.call("POST", &typist_t, &keys_path, Some(json!({"keys": "x".repeat(1025)}))).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("pane.keys_too_long")), "{v}");
         assert_eq!(e.audit("pane.keys").await.len(), 2, "a refused input leaves no line");
@@ -482,4 +491,32 @@ fn the_server_checks_direct_operations_and_panes_in_the_catalog() {
     assert!(e.contains("pane.bad_type"), "{e}");
     let e = edit(&|m| m["pane"]["show"] = json!("nope"));
     assert!(e.contains("pane.unknown_operation"), "{e}");
+}
+
+/// Typing asks `write` on the pane type alone: a part of another type on the pane object that the
+/// caller may not write does not stop the input.
+#[test]
+fn pane_input_asks_write_on_the_pane_type_only() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (agent, agent_t) = e.agent("agent-w").await;
+        let pane = e.pane(agent, &agent_t).await;
+        let (_, typist_t) = e.person("typist-w", &["panes:typist"]).await;
+        // a part of another type the typist neither reads nor writes
+        let (code, v) = e
+            .admin(
+                "POST",
+                "/v1/orders",
+                Some(json!({"ops": [{"op": "attach", "id": pane, "type": "base:Person", "values": {"lastName": "extra"}}]})),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.call("POST", &typist_t, &format!("/v1/agents/{agent}/pane/keys"), Some(json!({"keys": "pwd"}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["object"].as_str(), Some(pane.to_string().as_str()), "{v}");
+        let lines = e.audit("pane.keys").await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let target: Value = serde_json::from_str(lines[0].1.as_deref().unwrap()).unwrap();
+        assert_eq!(target, json!({"agent": agent, "length": 3, "enter": false}));
+    });
 }

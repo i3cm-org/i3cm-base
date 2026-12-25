@@ -447,6 +447,7 @@ impl Store {
                 drone: false,
                 root: Uuid::nil(),
                 personal: Uuid::nil(),
+                unnarrowed: None,
             },
             root,
             inactive,

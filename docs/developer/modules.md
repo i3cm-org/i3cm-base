@@ -6,7 +6,7 @@ type compiler `typecat` reads it next to the kernel's own types and produces one
 ## Limits
 
 For module code: an order of module code (operation, hook, schedule) has 10 s (`ORDER_TIMEOUT`,
-`module.timeout`), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
+`module.timeout`; at the end of an explicit transaction each hook has 10 s from its own start), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
 most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
 `upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
 most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
@@ -71,8 +71,9 @@ export const park = { types: ["demo:Template"] };
 ```
 
 Only the module writes in its park room: its carrier (module code with `impersonate`) and the
-module sync. Everyone else gets `park.write_reserved`, a tenant administrator included; another
-type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
+module sync. Creating or placing there is `park.write_reserved` for everyone else, also for a
+tenant administrator; writing an existing object there is `object.not_found` for anyone who
+cannot read it, as for an unknown id. Another type is `park.type_not_allowed`; nothing is placed or moved across the boundary between the park
 room and the tree (`room.park_boundary`). Neither the guardian role nor rights at the root reach
 the park room; tenant administrators look in through `GET /v1/park/{module}/objects`. `base:admin`
 has one explicit right there: read on the module records in the park room of `base`
@@ -100,9 +101,14 @@ Module code reads the settings of the person who made the request with `person-s
 read them like any object, and only those of its own module: in an order of the person (an
 operation the person runs, a hook in the person's order) a handle reads the person's settings of
 its module, never those of other modules, and hooks of a module do not run on other modules'
-settings. Settings lie only in the person's own room (`settings.not_personal` elsewhere), so no
-ordinary object carries them; were one to, only that facet is left out: the hooks of the modules
-of its other types run on it as on any object. A carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on the settings type sees the values of the order it runs in
+settings. This holds per module, however the code was reached: a module that another module's
+code calls (`call`, `call-data`) or whose hook runs inside another module's order reads the
+person's settings of its own module, as when the person calls it directly. Settings lie only in
+the person's own room (`settings.not_personal` elsewhere), so no ordinary object gets them (none
+can be made any more; one from an earlier version keeps them); were one to, only that facet would
+be left out; the hooks of the modules of its other types would run on it as on any object. A
+carrier's handle (after `impersonate`, in schedules) does not reach the personal room. A hook on
+the settings type sees the values of the order it runs in
 (`PUT /v1/settings/{module}` runs the module's hooks).
 
 The configuration lies in a room the module declares under the root (not in its park room, where
@@ -365,7 +371,7 @@ frame only places them ([ui.md](ui.md)).
 // i3cm/module.ts
 import type { PageDef } from "@i3cm/lib";
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Mail", titleKey: "demo-page-main" },
+  { name: "main", level: "work", title: "Mail", titleKey: "demo-page-main", icon: "mail.svg" },
   { name: "preferences", level: "self", title: "Preferences" },
   { name: "people", level: "useradmin", title: "People", requires: { profiles: ["clerk"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
@@ -385,6 +391,9 @@ export const pages: PageDef[] = [
 * `title`, and optionally `titleKey`: a text of the module's `.ftl` files that gives the title in
   the caller's language (English where the language lacks it, `title` where no file has it). The
   text `<module>-module-title` names the module beside its pages (default: the module's name).
+* `icon`: an SVG file of the module's `ui/icons/` (checked like the icons of default views,
+  [types.md](types.md)). A `work` page needs one: it is the page's row in the sidebar. Other
+  levels may carry one. `GET /v1/ui/pages` gives it as the address the file is served at.
 * `requires` (optional): who sees the page; every condition given must hold, and at least one
   must be given (an empty `requires` is refused). `profiles`: the caller holds any of them (own
   profiles unqualified), directly or through `includes`, at any room;
@@ -424,11 +433,14 @@ defines), `page.operator_requires`, `page.requires_empty` (a `requires` without 
 `page.requires_unknown` (an unknown profile, type, art or field of `requires`), `page.bad_art`
 (`*` as the art of `may`), `page.not_required` (a profile or type of a module the module does not
 require), `page.foreign_room` (a room other than `root` or the module's), `page.unknown_field` and
-`page.no_template` (a page other than an operator page without its template). A template with
+`page.no_template` (a page other than an operator page without its template), `page.no_icon` (a
+`work` page without `icon`) and `icon.missing` (an `icon` that is no checked file of the module's
+`ui/icons/`). A template with
 `data-name` that no page declares is the warning `page.undeclared_template` of `typecat check`, and
 `work` pages without one named `main` the warning `page.no_main`. The server checks the names,
 levels, titles and `requires` of the pages again when it loads a module (not the templates, not
-`titleKey` and not unknown fields of a page): a module whose pages fail is left out with the error
+`titleKey`, not `icon` and not unknown fields of a page; a module is never refused for a missing
+icon): a module whose pages fail is left out with the error
 (`GET /v1/modules`, `loadError`), the others load. An unknown field in `requires` or `may`, or an
 unknown art, does not parse: the module part is refused as malformed.
 
@@ -440,7 +452,12 @@ directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the m
 `get`, `query`, `ends`, `order`, `call`, `impersonate`, `rooms`, `content`, `text`, `upload`,
 `put-upload` and, since 0.7.0, `call-data`, `run-worker` and `aspect-data`. One order is one database transaction;
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
-10 s. Everything a handle reads or writes is checked against the rights of its identity.
+10 s for its module code; a hook that runs into it answers `module.timeout` (400), as an
+operation does. At the end of an explicit transaction each hook gets the 10 s from its own start:
+applying the transaction is the kernel's work and does not count against them. All hooks of one
+end together have at most 5 min (`END_TIMEOUT`), and an end that module code calls does not run
+past that code's own deadline. Everything a handle reads or writes is checked against the rights
+of its identity.
 
 `i3cm scaffold ops --lang rust` writes a frame for `ops/` with one branch per operation declared
 in `i3cm/module.ts` (see tools.md, Scaffolds).
@@ -450,7 +467,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
-| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order; returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
+| `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order (the object form `{"ops", "expectVersions", "transaction"}` names an explicit transaction instead, 0.13.0: see [Explicit transactions in module code](#explicit-transactions-in-module-code)); returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`). Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
 | `call-data(op, params)` | a data source (0.7.0): an operation marked `dataSource: true`, same order, same identity, read only; any other operation is refused with `module.not_data_source` before it runs. Use it to read `ns:…Data` operations of other modules: a wrong name can never reach a writing operation |
 | `run-worker(name, task, inputs)` | an installed worker without tools (0.7.0), inside the order. `inputs`: records `{name, object?, ticket?, media-type?}` (0.7.0: `upload?`), objects the identity may read (the role `content` reads the content, another declared name a text) or pickup tickets (read, not used up). Answers JSON with `verdict`, `texts`, `files` (`name`, `mediaType`, `size`, `sha256`, `ticket`: attached in the same order like one from `put-upload`; also as `upload` for 0.7.0 code), `metrics`, `note`, `toolVersion`, `log`, `durationMs`. Limits: the rest of the order's deadline, 256 MiB memory, 16 MiB of outputs, one worker at a time per order, at most `I3CM_WORKER_SLOTS` (4) in a process (`worker.timeout`, `worker.out_of_memory`, `worker.too_large`, `worker.busy`); `worker.needs_tools` for a worker with tools; not on a read-only handle |
@@ -469,12 +486,19 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `create-agent-account(name, room)` | an agent account for the person who asks (0.11.0), on a handle of a carrier of the module: `base:AgentAccount` with login `agent:<12 hex>`, `purpose` `name` (1 to 100 characters, no control characters; `agent.bad_name` otherwise), `origin` `module:<module>`, that person its `sponsor`, no assignment; it lies in `room`, a declared room of the module that is not a park room (its path or its id) or a room below one (its id); `agent.bad_room` otherwise. A person sponsors at most 20 accounts of one module, switched-off ones included and deleted ones not (`agent.module_limit`). Answers the account's id. See [Agent accounts of a module](#agent-accounts-of-a-module) |
 | `issue-redeem-code(account, ttl-minutes)` | a redemption code for an agent account of the module (0.11.0), for its sponsor only, inside an operation marked `secretResult` that the request started: JSON `{"invitation", "secret", "expires"}`; `ttl-minutes` 1 to 60. The code is redeemed once at `POST /v1/invitations/redeem` for a bearer token of 90 days; a new code ends the open one |
 | `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
-| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid |
+| `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid; refused in an order of an invited agent (404 `grant.reserved`, `reason: delegated`, `type: token`) |
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
 | `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 | `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 | `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). `zone` is the name as configured, an IANA name or an offset; `+00:00` when nothing is set. Errors: `time.bad_request` (not JSON, not an object, a key other than `local`, or `local` not a string), `time.bad_local` (`local` is not a time of that form, or its year is outside 1 to 9999; a zone, an offset or fractions of a second in it are refused). Needs no right; also on a read-only handle and in a data source |
+| `may-with(id, art, options)` | `may` with options as JSON `{"fallback", "exceptOwn"}` (0.13.0); `exceptOwn` leaves the calling module's own explicit types out of `write`, `delete` and `freeze` on the whole object: an object whose explicit types are all the calling module's gives false; `exceptOwn: false` equals plain `may` (see below `may`) |
+| `begin-transaction(request)` | opens an explicit transaction (0.13.0) for this module and the handle's account, as `POST /v1/transactions`: `request` is JSON `{"ttl", "expect"}` (both optional; an empty string is `{}`); answers the transaction (`id`, `state`, `deadline`, …). See [Explicit transactions in module code](#explicit-transactions-in-module-code); not on a read-only handle |
+| `end-transaction(id, request)` | ends a transaction of this module and the handle's account (0.13.0), as `POST /v1/transactions/{id}/end`: `request` `{"expect", "dry_run"}` (both optional); answers the order result of the end; `tx.in_use` (409) for the transaction the open order runs in, `tx.written_in_order` (409) when the transaction holds an object the open order wrote, `tx.nested_end` (409) from module code that runs inside the end of a transaction; what it commits stays committed even when the open order fails later; not on a read-only handle |
+| `rollback-transaction(id)` | throws such a transaction away (0.13.0), as `POST /v1/transactions/{id}/rollback`; answers the transaction; `tx.in_use` and `tx.written_in_order` as above; not on a read-only handle |
+| `transaction-lock(id, request)` | locks objects for a transaction of this module and the handle's account (0.13.0), as `POST /v1/transactions/{id}/locks`: `request` `{"objects": [...], "mode": "write"\|"read"}`; the lock holds until the transaction ends (a lock by filter is `tx.unsupported`); answers `{"lock", "mode", "objects", "expires"}`; `tx.in_use` as above, `tx.written_in_order` for an object the open order wrote; not on a read-only handle |
+| `transactions(request)` | the transactions of this module and the handle's account (0.13.0), newest first: `request` `{"state"}` (optional); answers `{"items": [...]}`; also on a read-only handle |
+| `fail(id, request)` | a failed attempt of processing work on object `id` (0.13.0), as `POST /v1/objects/{id}/fail`: `request` `{"type", "message", "final", "tool", "toolVersion", "log"}`; answers `{"attempts", "retries", "failed", "counted", "failureType", "retryAfter"}`. The handle's account needs read on the object and `write` on the processing type at it, or a valid lock by filter it holds on the object for that type. Counted at once in a database transaction of its own: it stays when the operation fails afterwards, and an error of `fail` does not abort the open order (the module may catch it). Each call counts (there is no `Idempotency-Key` here): one lock by filter covers one counted attempt, a repeat while that lock is valid answers `"counted": false`; to report another attempt, take the lock anew. An object the open order wrote is refused (`failure.written_in_order`, 409): its rows stay locked by the open order until it ends; report before writing the object, or in a later call. Errors as the route ([Failures of processing work](api.md#failures-of-processing-work)); not on a read-only handle |
 
 In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from` of `move`, and the
 `fallback` of `sameRoomsAs` in `create`) may also be the path of one of the module's own rooms (`"room": "example"`, `"room": "park/templates"`). `order` also takes `{"ops": [...], "expectVersions": {"<id>": <version>}}`
@@ -482,6 +506,81 @@ In `order`, the `room` of `create`, `move`, `place` and `remove` (and the `from`
 aborted with `version.changed`, as in `POST /v1/orders`. Without `expectVersions` the last writer
 wins; to protect work across several orders, lock the objects first (`POST /v1/locks`) and call the
 operation with `I3cm-Lock`.
+
+### Explicit transactions in module code
+
+From 0.13.0 module code uses explicit transactions ([transactions.md](transactions.md)) through its
+handle. `begin-transaction` opens one for this module and the handle's account: the person whose
+handle it is, or the carrier after `impersonate`. It is opened at once, in a database transaction of
+its own, and outlives the call: the module keeps the id (in an object of its own, or hands it to
+its caller) and later calls of the same module as the same account go on with it, whether a
+request, a schedule or a worker runs them. Another module, the same module as another account,
+and the person's own routes do not see it (`tx.not_found`).
+
+`order` with `{"ops": [...], "transaction": "<id>"}` runs the operations as a request of that
+transaction: in a database transaction of their own, beside the open order of the call, with the
+hooks they set off (filter and transaction hooks at the end, as for any request of a
+transaction). What they write stays pending until `end-transaction` makes it valid or
+`rollback-transaction` (or the deadline) throws it away; the open order does not see it. The
+answer is `{local name: id, "conflicts": []}`: unique values of a transaction are checked at its
+end. `expectVersions` of such an order join the transaction's expected versions and are checked
+at its end, as in `POST /v1/orders` (the first one given per object counts).
+
+A transaction is a **unit of its own**. Unlike an `order` or `call` in the open order, a failure of
+`begin-transaction`, of an `order` naming a transaction, of `end-transaction`, of
+`rollback-transaction`, of `transaction-lock`, of `transactions` or of `fail` comes back to module
+code as an error it may catch, and does not abort the open order: the operation goes on, and an operation (or a schedule run) that returns normally
+succeeds with what it did itself. The error still has its effect on the transaction: an error of a
+request that is not a temporary conflict aborts the transaction, a failed end aborts it, unless
+it answers `order.retry` (repeat `end-transaction`; see [transactions.md](transactions.md#failures)). So a schedule that works through several
+objects with one transaction each catches the failed end of one and goes on with the next; the
+others are committed. Conversely, the transaction does not follow the open order: what `begin`,
+a request, a lock or the end did stays when the operation fails afterwards (a transaction that
+module code ended stays committed even when the open order is aborted later), also when it fails by
+a trap or by the order's deadline (`module.trap`, `module.timeout`). Such a run counts as failed as
+before; the transactions it ended stay committed, and those still open stay open, also ones it
+opened in that call: they belong to the account, not to the run, so the next run of the module as
+that account finds them with `transactions` and goes on with them or rolls them back, and their
+deadline rolls back what nobody takes up.
+
+`transaction-lock` holds objects for a transaction, as `POST /v1/transactions/{id}/locks`: what the
+transaction reads for its decision or writes later stays as it is until the transaction ends.
+
+The requests and the end of a transaction run beside the open order and do not see what it wrote
+so far; an object the open order created or changed stays locked by it until it ends, while the
+open order waits for the request. Such a request is refused at once with `tx.written_in_order`
+(409): an `order` naming a transaction that names the object, a `transaction-lock` of it, and an
+`end-transaction` or `rollback-transaction` of a transaction that holds it. Any other row lock of
+the open order the request would wait for (an object the order only held) ends the wait after
+5 s with `order.retry` (409). Write an object either in the open order or in a transaction within
+one call.
+
+Each such request takes a database connection of its own beside the one of the open order. At
+most a quarter of the server's database pool serves them at once; module code that waits more
+than 2 s for one gets `server.busy` (409, catchable; repeat later).
+
+The open transactions of an account count together (16 by default, `tx_open_max`), whichever
+module or client opened them: those module code opens on a person's handle count for that person,
+those it opens as its carrier for the carrier, shared by every operation, schedule and worker of
+the module that acts as it. Keep transactions short and end or roll back what a run no longer
+needs; the deadline (15 minutes by default) rolls back what is left.
+
+A module operation called by route with `?transaction=<id>` (`POST /v1/modules/{name}/ops/{op}?transaction=<id>`)
+runs as a request of that transaction of the caller (who opened it through `POST /v1/transactions`):
+the whole operation, with every `order` its code makes in the open order (naming that id or none)
+and the hooks it sets off, is pending until the caller ends the transaction. So a drone can let
+module operations work inside its transaction. An operation that fails inside it aborts the
+transaction, unless the error is a temporary conflict. `expectVersions` of every `order` the
+operation makes there join the transaction's expected versions and are checked at its end
+against the valid versions (the first one given per object counts), not when the order runs.
+Module code cannot end, roll back or lock for the transaction it runs in (`tx.in_use`, an error
+it may catch); an `order` naming another transaction runs beside it as above.
+
+A hook that runs in the end of a transaction and makes a side request (an `order` naming another
+transaction, `fail`) on an object the end holds locked (see
+[transactions.md](transactions.md#end)) waits for it up to 5 seconds, holding a slot for side
+requests, and then gets `order.retry`. A side request during the end also means that the end,
+should it then run into a lock itself, aborts the transaction instead of leaving it open.
 
 ### Errors of module code
 
@@ -493,11 +592,26 @@ with their `status`; returned unchanged by an operation, they keep it (`lock.hel
 `rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
 carrier writes with the locks and expected versions of the order that called it.
 
-The WIT package is `i3cm:module@0.12.0` (kernel 0.12.7): it adds `modules`, the loaded modules
+When an `order` or `call` of module code fails, the whole order is discarded at its end, whatever
+the module does next (see `order` above). The module may still go on: it may read (`get`, `query`,
+`ends`, `may`, `search`, …) after a failure a kernel check reported (rights, an unknown object, a
+`before` hook, a stale version, a malformed order), and answer with an error of its own; that error
+goes out with its own id and `status`. Only when the module returns an error with the same
+`error_id` as the failed order or call (it passes it on) does the kernel's recorded error go out,
+with the kernel's status and parameters. After a failure in the database itself (a lock wait that
+ran out, a serialization failure) the database transaction is aborted, and every further read or
+write of the order fails as well. Transactions and `fail` are the exception: a failed request,
+lock or end of an explicit transaction, or a failed `fail`, leaves the open order alone (see
+[Explicit transactions in module code](#explicit-transactions-in-module-code)).
+
+The WIT package is `i3cm:module@0.13.0` (kernel 0.13): it adds explicit transactions
+(`begin-transaction`, `end-transaction`, `rollback-transaction`, `transaction-lock`,
+`transactions`, and `"transaction"` in the object form of `order`), `fail` and `may-with`; it
+changes no existing function. Components built against 0.12.0 keep running unchanged (`wit/compat/module-0.12.0.wit`). A component built against 0.13.0 needs kernel
+0.13 or later (`GET /v1/version` lists the feature `module-transactions`).
+0.12.0 (kernel 0.12.7) added `modules`, the loaded modules
 with their state in the tenant and their color start, and `tenant-time`, now and today in the
-tenant's time zone and wall-clock times there as instants; components built against 0.11.0 keep
-running unchanged (`wit/compat/module-0.11.0.wit`). 0.12.0 changes no existing function; a component built
-against it needs kernel 0.12.7 or later (`GET /v1/version` lists the features `module-list` and
+tenant's time zone and wall-clock times there as instants (features `module-list` and
 `tenant-time`).
 0.11.0 (kernel 0.12.4) added the functions for the agent accounts of a module
 (`create-agent-account`, `issue-redeem-code`, `deactivate-account`, `activate-account`,
@@ -508,14 +622,15 @@ id or the path of a room of the module; an unknown path is `room.unknown`; other
 0.12) added `search`. In 0.8.0 (also kernel 0.12) files travel as pickup tickets, `content-ticket` is
 new, and worker inputs and outputs name `ticket`. Components built against `i3cm:module@0.10.0`,
 `0.9.0`, `0.8.0`, `0.7.0` (`call-data`, `run-worker`, `aspect-data`) and `0.6.x` keep running unchanged, with
-the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.11.0.wit`,
+the meaning of `may` they were built for (the kernel offers `wit/compat/module-0.12.0.wit`, `wit/compat/module-0.11.0.wit`,
 `wit/compat/module-0.10.0.wit`,
 `wit/compat/module-0.9.0.wit`, `wit/compat/module-0.8.0.wit`, `wit/compat/module-0.7.0.wit` and
-`wit/compat/module-0.6.6.wit` beside 0.12.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
+`wit/compat/module-0.6.6.wit` beside 0.13.0); for 0.7 and 0.6 the strings `put-upload` answers and `upload` takes are tickets too,
 and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it uses
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
 or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
-the module list with `modules` or the tenant's time with `tenant-time`.
+the module list with `modules` or the tenant's time with `tenant-time`, to 0.13.0 when it uses
+explicit transactions, `fail` or `may-with`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -548,7 +663,7 @@ component was built against:
 `may` checks rights; an order checks more, so it can still refuse where `may` said `true`: the rules
 of a module's park rooms (writing there is the carrier's), the end state of the order (cardinalities,
 required references, preconditions: for `sameWholeAs` the whole may already hold the most parts its
-end allows), content leases and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
+end allows), content leases, an object the caller cannot read, and the `before` hooks of modules. Both need create on the type and on each further type whose rows get a required attribute
 (a supertype such as `dms:Document` under `mail:Mail`); an order that also gives optional values
 for a further type needs create on that type as well, which `may` cannot know. Only types the identity can read count;
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
@@ -562,6 +677,19 @@ through its whole) and `history` (the right to read earlier
 versions: the version list and states at earlier versions need it, also from module code). On a hidden object `may` gives `false` for every
 art to an identity that may not hide it. `derive` and `history` give `false` for an
 object the identity cannot read.
+
+`may-with(id, art, options)` (0.13.0) is `may` with options as JSON: `{"fallback": "<room>",
+"exceptOwn": true}` (both optional; an empty string is `{}`, another key or a wrong value is
+`module.bad_may_options`). `fallback` is the third parameter of `may`. `exceptOwn` leaves the
+explicit types of the calling module out of `write`, `delete` and `freeze` on the whole object:
+a module that carries a facet of its own on a foreign object (its `X:Documents` on an
+`hr:Employee`) asks whether the caller may change that object without needing a right on its
+facet, which ordinary users do not hold. Only the calling module's own types are left out, never
+other names, so nothing about types the identity cannot see is revealed. What stops the art on the
+object as a whole (blocks on it or its parts, a part that cannot be frozen) still counts; an object
+whose explicit types are all the calling module's gives `false`. `exceptOwn: false` equals plain
+`may`. With another art, or with
+`art@ns:Type`, `exceptOwn` is refused (`module.bad_art`).
 
 Module code sees hidden objects as the API does (see [Hiding](api.md#hiding)). For an identity
 that may not hide the object, `get` of a hidden object fails as not found, queries, lists and
@@ -699,8 +827,13 @@ export const filters: Record<string, FilterDef> = {
   carrier without `grant`. Operations that create assignments, memberships, tokens or accounts,
   or set blocks, through a carrier must be marked `humanOnly`, or `hookOnly` when hooks run them
   (`base` and the bundled modules have no such operation today); this includes the operations that make agent
-  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses such an operation to create
-  assignments, memberships or tokens for an invited agent anyway (`grant.reserved`). An invited
+  accounts with `create-agent-account` (see [agent accounts of a module](#agent-accounts-of-a-module)). The kernel refuses to let such an operation create
+  or end assignments, memberships or tokens for an invited agent anyway (`grant.reserved`, see the
+  hook point below). Operations that end assignments, memberships or tokens through a carrier
+  fail for an invited agent: mark them `humanOnly` (409 `operation.human_only` instead of a
+  rolled-back order). `operation.grants_without_human` warns only about carriers whose profiles
+  carry `grant`, not about `revoke-tokens`. An `after` hook that ends rights makes every write of
+  an invited agent that fires it fail; keep such work out of hooks on types agents write. An invited
   agent in mode `read` runs only data sources (`dataSource: true`), see
   [agents a person invites](api.md#agents-a-person-invites).
 * An operation marked `secretResult: true` answers a secret (a redemption code from
@@ -716,18 +849,35 @@ export const filters: Record<string, FilterDef> = {
 * Hooks run in the identity of the frame whose write fired them: a person's own order runs them
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
-  rights checks them (`may`, `get`) before it impersonates. Hooks get `{"phase", "on", "type",
+  rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
+  an order started by an invited agent stays such an order in every hook it fires and in every
+  carrier handle reached from there, at any depth. In it, nothing ends an assignment (blocks
+  included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
+  cascade would end one; nothing ends tokens: `revoke-tokens`, or a delete of an account with a
+  valid token (`type: token`); and no room moves (`type: base:Room`). Each is refused with 404
+  `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one), whatever the carrier's own `grant`, and the
+  whole order is rolled back. Example: the agent detaches a facet, and an `after` hook lifts a
+  block through the carrier: the agent's order answers 404 `grant.reserved` and its detach is
+  undone. An unlink by end of an object the carrier cannot read, a room included, answers 404
+  `object.not_found` before any other check. The same order of the person goes through. Still allowed: `deactivate-account` (it only
+  reduces access, and the sponsor can reverse it). Schedules, generators and workers run as the
+  carrier without this mark, also when an agent's order queued their work: what they end is the
+  module's responsibility, so a module must not let an agent's input decide which rights a
+  schedule ends. The kernel's own work
+  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
-  JSON error object `{"error_id", "description", "params"}` or text). An `after` hook may write
+  JSON error object `{"error_id", "description", "params"}` or text). A `before` hook does not
+  run when the caller cannot read the object the operation names; the order answers
+  `object.not_found`. An `after` hook may write
   with `order` in the same order, with the same rights; what it writes runs hooks again, so an
   `after` hook must stop writing once its work is done (check the state first). A chain of hooks
   and calls ends at depth 16 with `module.depth`; any failing hook aborts the whole order.
-  Every write of module code runs the object hooks (`before`, `after`, `commit`) like a write of a
-  client: also what an `after` or filter hook writes, what a handle of a carrier (`impersonate`)
-  writes, and what an operation called with `call` writes, each step one level deeper, up to depth
-  16. Hooks on `attach` and `detach` (and the `create` and `delete` hooks an attach or detach runs)
-  follow the same rule: in phase `before` they only read and may refuse, in phase `after` they may
-  write.
+  Every write of module code runs the object hooks (`before`, `after`, `commit` (deprecated) and
+  `transaction`) like a write of a client: also what an `after` or filter hook writes, what a
+  handle of a carrier (`impersonate`) writes, and what an operation called with `call` writes,
+  each step one level deeper, up to depth 16. Hooks on `attach` and `detach` (and the `create` and
+  `delete` hooks an attach or detach runs) follow the same rule: in phase `before` they only read
+  and may refuse, in phase `after` they may write.
   An `order` or `call` that fails, for whatever reason, aborts the whole order too, even when
   the module code catches the error and returns a result: what that call did before the failure is never committed
   (there are no savepoints). Ask first (`may`, `get`) instead of trying and recovering.
@@ -1025,6 +1175,7 @@ person who asks, with the functions of 0.11.0 above
 | `agent.bad_name` | 400 | a name empty, longer than 100 characters or with control characters |
 | `agent.bad_room` | 400 | a room outside the module's own tree, or a park room |
 | `agent.module_limit` | 409 | a 21st account of one module for the same sponsor (switched-off ones count, deleted ones not) |
+| `grant.reserved` | 404 | `revoke-tokens` in an order of an invited agent (`reason: delegated`, `type: token`) |
 | `grant.agent_reserved` | 404 | an assignment or membership the module may not make (`reason`: `admin`, `guardian`, `reserved`, `notSponsor`; for another module's account `profileGrants`, `foreignRoom`, `notSponsorRequest`) |
 | `module.secret_result_needed` | 400 | `issue-redeem-code` outside an operation marked `secretResult` that the request started |
 | `agent.not_sponsor` | 404 | a code or a switch-on asked by someone other than the sponsor |
@@ -1161,7 +1312,8 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   and keep one registered object per agent that a caller can read: with several, the routes answer
   `pane.ambiguous`.
 * **Who may look and type:** `GET /v1/agents/{a}/pane` needs `read` on the object,
-  `POST /v1/agents/{a}/pane/keys` `write`. The kernel adds no right of its own: put the object
+  `POST /v1/agents/{a}/pane/keys` `write` on the declared pane type (`pane.type`), not on other
+  types the object carries. The kernel adds no right of its own: put the object
   where whoever starts the agent gets `write` (with the right to pass it on, if they may), and
   others what they need. Input takes a token of the caller's own, never the browser sign-in
   (`pane.token_required`), so the module's own pages can show a pane but not type into it.
@@ -1172,9 +1324,10 @@ export const pane: PaneDef = { type: "runner:Session", show: "paneShow", keys: "
   is printed as such by `i3cm showpane`. Other operations run from the command line with
   `i3cm op` ([agent accounts of a module](#agent-accounts-of-a-module)).
 * **How the input reaches the agent** is the module's business (an object its drone works on, a
-  queue). The kernel writes every input word for word into the audit trail, in the operation's own
-  order (an input whose operation fails leaves no line). Inputs therefore stand in every backup:
-  say so in the page where people type. A snapshot leaves a line without content.
+  queue). The kernel records every input in the audit trail with its length, never its text, in the
+  operation's own order (an input whose operation fails leaves no line). What the module keeps of
+  an input (an object, a queue, its answer) is its own: keep secrets out of it. A snapshot leaves
+  a line without content.
 * Errors at the routes: `pane.no_provider`, `rights.denied`, `pane.token_required`,
   `pane.keys_too_long`, `pane.ambiguous`, `operation.human_only` (for a `humanOnly` operation and
   a caller who is no person), and the operation's own errors; see
@@ -1198,7 +1351,7 @@ Both write `dist/i3cm-wit-<version>.tar.gz` and `dist/i3cm-wit-<version>.tar.gz.
 | `wit/module.wit` | the current world `i3cm:module` |
 | `wit/worker/worker.wit` | the world `i3cm:worker` (see [workers.md](workers.md)) |
 | `wit/compat/` | older versions of `i3cm:module` the kernel still offers |
-| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.12.0  wit/module.wit` |
+| `PACKAGES` | one line per WIT package: package id and file, e.g. `i3cm:module@0.13.0  wit/module.wit` |
 | `SHA256SUMS` | the checksum of every file above |
 
 The `wit/` tree is the one of the kernel repo, unchanged. The archive is reproducible (files
@@ -1316,9 +1469,9 @@ named replaces a bundled module of its name. In the kernel image both are set, s
 against exactly the catalog and bundled modules it starts with. The check runs:
 
 * the checks of each package, as an installation makes them: one module, never `base`, its
-  `minKernel`, its drone forms, its browser files in its own places;
+  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places;
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
-  start would leave out (`module.bad_part`, `module.kernel_too_old`,
+  start would leave out (`module.bad_part`, `module.kernel_too_old`, `module.kernel_feature_missing`,
   `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,
   `profile.guardian_not_allowed`, or a module it requires left out) is an error here;
 * the model (paths, hooks and their ends, aspects, profiles) and the translations;
@@ -1449,13 +1602,42 @@ mandatory module deactivates the required module in every tenant that had it onl
 chain (its data is hidden, not removed): say so in the release notes, so tenants can activate it
 explicitly.
 
-`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
+`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`,
+optionally with a SemVer pre-release (`"0.13.0-alpha.2"`, from 0.13.0-alpha.2 on; identifiers of
+letters, digits and hyphens separated by dots, numbers without leading zeros, no build metadata)
 (`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
 `module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
 install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
-there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
-its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
-and ignore it.
+there anyway (with the modules that require it); the start goes on. With a pre-release, versions
+are ordered as SemVer: `0.13.0-alpha.1` < `0.13.0-alpha.2` < `0.13.0-beta.1` < `0.13.0`, numeric
+identifiers as numbers (`alpha.10` after `alpha.2`). Without one, a pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` meets `minKernel: "0.12.2"`), as before: name the pre-release
+when the module needs something that came with a particular pre-release. Kernels before 0.12.2 do
+not know the field and ignore it; kernels from 0.12.2 to 0.13.0-alpha.1 refuse a pre-release in
+it as `module.bad_part` (on install and at start).
+
+`kernelFeatures` (from 0.13.0-alpha.2 on) lists features the module needs, by the names the
+kernel lists under `features` in `GET /v1/version` (for instance `["module-transactions"]`;
+`typecat.kernel_features` for anything but a list of such names). A kernel that does not list
+every one refuses to install the package (`module.kernel_feature_missing`, naming the feature) and
+leaves the module out at start if its files are there anyway (with the modules that require it).
+Prefer it to `minKernel` when the module depends on one capability rather than on a version.
+Kernels before 0.13.0-alpha.2 ignore the field: set `minKernel` as well when the module must not
+load on them, with a pre-release (`"0.13.0-alpha.2"`): a plain `"0.13.0"` is met by
+0.13.0-alpha.1.
+
+```ts
+export const module = { name: "ledger", requires: ["base"], minKernel: "0.13.0-alpha.2",
+  kernelFeatures: ["module-transactions"] };
+```
+
+The installer also compiles the package's code (`module.wasm`, of a module with operations) and links it against the
+interfaces of the kernel it runs in, as the start does: code that imports an interface the
+kernel does not offer, or offers with another type (a component built against a WIT version
+the kernel does not keep), is refused with `module.code_mismatch` (params `module`, `import`,
+`kernel`), code that does not compile with `module.code_invalid`; nothing is written. Code that
+does not fit and is in the modules directory anyway leaves its module out at start (see the
+operator guide).
 
 Other installed modules are activated by the tenant administrator:
 `POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's

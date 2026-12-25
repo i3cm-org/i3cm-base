@@ -98,28 +98,40 @@ fn has_content(s: &Store) -> impl Fn(&str) -> bool + '_ {
 }
 
 impl Store {
-    /// Whether the object is frozen: its content never changes again, so an office session on it
-    /// is only ever a view (an edit pass would let the user type text that can never be saved).
-    pub async fn wopi_frozen(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
+    /// Whether an office session on the object may edit: it is not frozen (its content never
+    /// changes again, an edit pass would let the user type text that can never be saved) and the
+    /// caller may write its content. False also for an object that is not found or has no
+    /// content (the pass is refused later, as for a view); other errors are passed on.
+    pub async fn wopi_editable(&self, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let c = self.client().await?;
-        Ok(crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some())
+        self.wopi_editable_in(&**c, ctx, id).await
+    }
+
+    async fn wopi_editable_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        if crate::read::frozen_version(c, ctx.tenant, id).await?.is_some() {
+            return Ok(false);
+        }
+        let (t, path) = match self.type_with(c, ctx, id, has_content(self)).await {
+            Ok((t, path, _)) => (t, path),
+            Err(e) if e.error_id == "object.not_found" || e.error_id == "type.no_such_part" => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.may_obj(c, ctx, Art::Write, &t, &path, id).await
     }
 
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
-    /// the right to write it. A frozen object only gets a `view` pass, also when `edit` was asked
-    /// for. Answers the token, its end (milliseconds since 1970, WOPI's `access_token_ttl`) and
-    /// the mode of the pass.
+    /// the right to write it. A frozen object, or a caller who may read the content but not
+    /// write it, only gets a `view` pass, also when `edit` was asked for. Answers the token, its
+    /// end (milliseconds since 1970, WOPI's `access_token_ttl`) and the mode of the pass.
     pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
-        let mode: &'static str =
-            if mode == "edit" && crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_none() { "edit" } else { "view" };
+        let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
         let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
-        let art = if mode == "edit" { Art::Write } else { Art::Read };
-        if !self.may_obj(&**c, ctx, art, &t, &path, id).await? {
+        if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
         let mut raw = [0u8; 32];
@@ -455,6 +467,13 @@ impl Store {
         let (lease, media, filename, cur_sha, start, version) = {
             let c = self.client().await?;
             self.wopi_may_write(&**c, ctx, pass).await?;
+            // the version before the content: a save committed in between leaves the content read
+            // newer than the version, and the write expecting it is refused
+            let r = c
+                .query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
+                .await
+                .map_err(db)?;
+            let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
             let cur = c
                 .query_opt(
                     "SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
@@ -474,11 +493,6 @@ impl Store {
                 Some(r) => (r.get::<_, String>(1), r.get::<_, Option<String>>(2), Some(r.get::<_, String>(0))),
                 None => ("application/octet-stream".to_string(), None, None),
             };
-            let r = c
-                .query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
-                .await
-                .map_err(db)?;
-            let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
             (lease.map(|(lid, _)| lid), media, filename, sha, start, version)
         };
         // without a lock the file was empty when checked: the write expects that state (a
@@ -738,15 +752,16 @@ impl Store {
                 return Ok(Adopted::Nothing);
             };
             let (sha, size, media, writer): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
-            let cur = c
-                .query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id])
-                .await
-                .map_err(db)?;
+            // the version before the content (see `wopi_put`)
             let version: i64 = c
                 .query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id])
                 .await
                 .map_err(db)?
                 .get(0);
+            let cur = c
+                .query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id])
+                .await
+                .map_err(db)?;
             if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
                 // already the stored content: the buffer goes, under the object's row lock
                 drop(c);

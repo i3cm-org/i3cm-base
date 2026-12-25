@@ -253,14 +253,19 @@ fn test_cat() -> Catalog {
     t.carriers.push(serde_json::from_value(json!({"name": "t:helper", "profiles": []})).unwrap());
     // pages of every level; titles of the module and of one page in two languages
     t.pages = serde_json::from_value(json!([
-        {"name": "main", "level": "work", "title": "Leaves"},
-        {"name": "prefs", "level": "self", "title": "Prefs", "titleKey": "t-page-prefs"},
+        {"name": "main", "level": "work", "title": "Leaves", "icon": "leave.svg"},
+        {"name": "prefs", "level": "self", "title": "Prefs", "titleKey": "t-page-prefs", "icon": "unchecked.svg"},
         {"name": "people", "level": "useradmin", "title": "People", "requires": {"profiles": ["t:read-leave"]}},
         {"name": "setup", "level": "moduleadmin", "title": "Setup", "requires": {"may": {"art": "write", "type": "t:Team", "room": "tsub"}}},
         {"name": "tenant", "level": "tenantadmin", "title": "Tenant"},
         {"name": "health", "level": "operator", "title": "Health"}
     ]))
     .unwrap();
+    // the icon of the work page (a page naming a file the module does not carry lists none)
+    t.icons.insert(
+        "leave.svg".into(),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M1 1h2"/></svg>"#.into(),
+    );
     t.i18n.get_mut("en").unwrap().push_str("t-page-prefs = Preferences\nt-module-title = Test module\n");
     t.i18n.get_mut("de").unwrap().push_str("t-page-prefs = Einstellungen\n");
     // a carrier of another module
@@ -745,6 +750,9 @@ async fn ui_pages_follow_level_requires_and_language() {
     );
     let devices = v.as_array().unwrap().iter().find(|p| p["name"] == "devices").unwrap();
     assert_eq!(devices, &json!({"frame": true, "name": "devices", "level": "self", "title": "Devices"}));
+    // the icon of a page: the address it is served at
+    let main = v.as_array().unwrap().iter().find(|p| p["name"] == "main").unwrap();
+    assert_eq!(main["icon"], "/v1/ui/modules/t/icons/leave.svg", "{main}");
     // the same list again: 304 without a body; another language is another list
     let (st, tag2, _) = ui_pages(&env, &env.init.token, "en", Some(&tag)).await;
     assert_eq!((st, tag2.as_str()), (304, tag.as_str()));
@@ -2834,6 +2842,105 @@ async fn query_content_guard_part_link_before_write_and_time_literals() {
     assert_eq!(bad.error_id, "path.bad_filter", "{bad:?}");
 }
 
+/// The hash of an object's current content: `content.sha256` of the object (the SHA-256 of the
+/// bytes in lowercase hex), the `ETag` of the content, and `_content.sha256` in filters, with
+/// `=` and `in`, upper case accepted. An earlier version's hash no longer finds the object.
+/// Finding the duplicates of a content looks the hash up instead of testing every object of
+/// the type, and content of an unreadable type part stays hidden.
+#[tokio::test]
+async fn content_hash_is_read_and_filtered() {
+    let env = env().await;
+    let c = env.store.client().await.unwrap();
+    let tenant = env.init.tenant;
+    let m = &env.store.model;
+    let scan = i3cm_store::schema::type_table(m.require_type("t:Scan").unwrap());
+    let sub = env.rooms["tsub"];
+    // many scans with contents of their own, so a walk over the type would show
+    let n: i64 = 4000;
+    let txn: i64 = c.query_one("SELECT max(id) FROM txn WHERE tenant_id=$1", &[&tenant]).await.unwrap().get(0);
+    let sql = format!(
+        "WITH objs AS (SELECT gen_random_uuid() id, g FROM generate_series(0, $3::bigint - 1) g),
+              o AS (INSERT INTO object (tenant_id, id, created_txn) SELECT $1, id, $4 FROM objs RETURNING id),
+              s AS (INSERT INTO object_state (tenant_id, object_id, room_id, valid_from) SELECT $1, id, $2, $4 FROM objs RETURNING object_id),
+              p AS (INSERT INTO object_room (tenant_id, object_id, room_id, origin, valid_from) SELECT $1, id, $2, '', $4 FROM objs RETURNING object_id),
+              ty AS (INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT $1, id, 't:Scan', false, $4 FROM objs RETURNING object_id),
+              sc AS (INSERT INTO {scan} (tenant_id, object_id, valid_from, label) SELECT $1, id, $4, 'bulk' FROM objs RETURNING object_id),
+              cn AS (INSERT INTO content (tenant_id, object_id, sha256, media_type, size, valid_from)
+                     SELECT $1, id, encode(sha256(('bulk ' || g)::bytea), 'hex'), 'text/plain', 8, $4 FROM objs RETURNING object_id)
+         SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM cn)"
+    );
+    c.query_one(&sql, &[&tenant, &sub, &n, &txn]).await.unwrap();
+    let same = b"the same scan, twice".to_vec();
+    let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&same));
+    let other = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"another scan"));
+    let mut o = Order::new();
+    for (r, bytes) in [("a", &same[..]), ("b", &same[..]), ("c", &b"another scan"[..]), ("d", &same[..])] {
+        o.create(r, Some(sub), json!({"t:Scan": {"label": r}}));
+        o.content(r, bytes, "text/plain", Some("scan.txt"));
+    }
+    o.create("r", Some(sub), json!({"t:Receipt": {"amount": 1}}));
+    o.content("r", &same, "text/plain", None);
+    let made = env.admin.order(&o).await.unwrap();
+    let id = |r: &str| made.created[r];
+    // d gets another content: its earlier hash no longer finds it
+    env.admin.put_content(id("d"), b"d changed".to_vec(), "text/plain", None).await.unwrap();
+    c.batch_execute("ANALYZE").await.unwrap();
+    // read: the object's content and the ETag of the bytes
+    let v = env.admin.get_q_value(&format!("/objects/{}", id("a")), &[]).await.unwrap();
+    assert_eq!(v["content"]["sha256"].as_str(), Some(hash.as_str()), "{v}");
+    assert_eq!(v["content"]["size"].as_i64(), Some(same.len() as i64), "{v}");
+    let admin_ctx = env.store.ctx(tenant, env.init.admin_account).await.unwrap();
+    let q = |ctx: i3cm_store::Ctx, t: &'static str, e: String| {
+        let (c, store) = (&c, &env.store);
+        async move {
+            let mut ids: Vec<Uuid> = store.query_in(c, &ctx, t, &e, None, 50, "en").await.unwrap().0.iter().map(|v| v.id).collect();
+            ids.sort();
+            ids
+        }
+    };
+    let sorted = |mut v: Vec<Uuid>| {
+        v.sort();
+        v
+    };
+    let dupes = sorted(vec![id("a"), id("b"), id("r")]);
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{hash}'")).await, dupes, "a subtype's object counts");
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("'{hash}' = _content.sha256")).await, dupes);
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{}'", hash.to_uppercase())).await, dupes, "upper case");
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 in ('{hash}', '{other}')")).await,
+        sorted(vec![id("a"), id("b"), id("c"), id("r")])
+    );
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{hash}' and label = 'a'")).await,
+        vec![id("a")],
+        "with other conditions"
+    );
+    assert_eq!(
+        q(admin_ctx.clone(), "t:Scan", format!("not(_content.sha256 = '{hash}') and label in ('a', 'c', 'd')")).await,
+        sorted(vec![id("c"), id("d")])
+    );
+    assert_eq!(q(admin_ctx.clone(), "t:Scan", format!("_content.sha256 = '{}'", "0".repeat(64))).await, Vec::<Uuid>::new());
+    // over the list endpoint as well
+    let list = env
+        .admin
+        .get_q_value("/types/t:Scan/objects", &[("where", &format!("_content.sha256 = '{hash}'")), ("limit", "10")])
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().map(Vec::len), Some(3), "{list}");
+    // the content of the supertype part is not the receipt reader's to see
+    let (u, _) = env.person("hash-receipt-reader", &[]).await;
+    env.admin.assign("t:read-receipt", u).await.unwrap();
+    let ctx = env.store.ctx(tenant, u).await.unwrap();
+    assert_eq!(q(ctx.clone(), "t:Receipt", format!("_content.sha256 = '{hash}'")).await, Vec::<Uuid>::new(), "no oracle");
+    assert_eq!(q(admin_ctx.clone(), "t:Receipt", format!("_content.sha256 = '{hash}'")).await, vec![id("r")]);
+    // the hash is looked up: few scans read, however many there are
+    let (sql, params) = env.store.query_sql(&admin_ctx, "t:Scan", &format!("_content.sha256 = '{hash}'"), None, 50).unwrap().unwrap();
+    let (text, _, rows) = explain(&c, &sql, &params, &[&scan, "content"]).await;
+    eprintln!("duplicates of a content, {n} scans:\n{text}\nrows read: {scan} {}, content {}", rows[0], rows[1]);
+    assert!(rows[0] < 100.0, "the scans are not walked: {} rows of {n}\n{text}", rows[0]);
+    assert!(rows[1] < 100.0, "the contents are looked up by hash: {} rows of {n}\n{text}", rows[1]);
+}
+
 /// Rows visited over the plan nodes that read `table` (an `EXPLAIN (ANALYZE, FORMAT JSON)`
 /// plan): rows returned plus rows removed by the node's filter, times its loops.
 fn rows_read(plan: &Value, table: &str) -> f64 {
@@ -3115,6 +3222,42 @@ async fn expected_versions_refuse_stale_writes() {
     env.store.execute(&mut c, &fresh).await.unwrap();
 }
 
+/// A read takes the version before the state: an order committed between the two shows in the
+/// attributes read, never as older attributes under the newer version, so a write expecting the
+/// version read is refused instead of overwriting the change (the single read and the batch read).
+#[tokio::test]
+async fn a_change_between_version_and_state_is_not_lost() {
+    let env = env().await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    for batch in [false, true] {
+        let (id, _) = env.person(if batch { "bert" } else { "berta" }, &[]).await;
+        let v1 = env.store.get_object(&ctx, id, None, "en").await.unwrap().version;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let (store, rctx, b) = (env.store.clone(), ctx.clone(), barrier.clone());
+        let reader = tokio::spawn(i3cm_store::read::pause_after_version(b, async move {
+            if batch {
+                store.get_objects(&rctx, &[id], "en").await.unwrap().0.remove(0)
+            } else {
+                store.get_object(&rctx, id, None, "en").await.unwrap()
+            }
+        }));
+        // the reader holds right after taking the version: another order commits now
+        barrier.wait().await;
+        let mut o = Order::new();
+        o.update(id, json!({"base:Person": {"lastName": "between"}}));
+        env.admin.order(&o).await.unwrap();
+        barrier.wait().await;
+        let read = reader.await.unwrap();
+        assert_eq!(read.version, v1, "the version taken before the change (batch: {batch})");
+        let last = read.parts.iter().find_map(|p| p.attributes.get("lastName")).cloned();
+        assert_eq!(last, Some(json!("between")), "the state read after the change (batch: {batch})");
+        // a write on what was read expects the older version: refused, the change stays
+        let stale: i3cm_store::Order = serde_json::from_value(json!({"ops": [{"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "late"}}}], "expectVersions": {id.to_string(): read.version}})).unwrap();
+        let mut c = ctx.clone();
+        assert_eq!(env.store.execute(&mut c, &stale).await.unwrap_err().error_id, "version.changed");
+    }
+}
+
 /// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
 /// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
 /// expired lock no longer counts; breaking someone else's lock needs `grant`.
@@ -3216,11 +3359,11 @@ async fn presented_locks_belong_to_their_holder() {
     // someone else's lock id does not open the object
     let mut c = wctx.clone();
     assert_eq!(env.store.execute(&mut c, &upd(vec![g.lock.clone().unwrap()], None)).await.unwrap_err().error_id, "lock.held");
-    // a caller without read learns neither lock nor version
+    // a caller without read learns neither lock nor version: the object does not exist for it
     let mut c = nctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "rights.denied");
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], None)).await.unwrap_err().error_id, "object.not_found");
     let mut c = nctx.clone();
-    assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "rights.denied");
+    assert_eq!(env.store.execute(&mut c, &upd(vec![], Some(1))).await.unwrap_err().error_id, "object.not_found");
     assert_eq!(env.store.lock_objects(&nctx, &req(json!({"objects": [x]}))).await.unwrap_err().error_id, "rights.denied");
     env.store.release_lock(&ctx, &g.lock.clone().unwrap(), false).await.unwrap();
     // an own read lock does not allow writing
@@ -3945,6 +4088,58 @@ async fn wopi_frozen_document_opens_read_only() {
     // an open document still gets an edit pass
     let other = scan(&env, b"o1").await;
     assert_eq!(session(&env.admin, other, "edit").await.1["mode"], "edit");
+}
+
+/// A reader who may not write gets a view pass when asking for `edit` (not 404), a writer an
+/// edit pass; `_may` of the object tells each of them what they may do now, and a frozen object
+/// answers false for everything but `delete`, which follows the rights as for any whole.
+#[tokio::test]
+async fn wopi_reader_gets_view_pass_and_may_tells() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let (rid, reader) = env.person("wopi-reader", &[]).await;
+    env.admin.assign("t:scan-not-pages", rid).await.unwrap();
+    let (wid, writer) = env.person("wopi-writer", &[]).await;
+    env.admin.assign("t:scan-editor", wid).await.unwrap();
+    // reader: edit asked, view given; the office may not write
+    let (code, v) = session(&reader, doc, "edit").await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["mode"], "view", "{v}");
+    let t = v["access_token"].as_str().unwrap().to_string();
+    let info: Value = office.call(reqwest::Method::GET, doc, "", &t, &[], vec![], None).await.json().await.unwrap();
+    assert_eq!(info["UserCanWrite"], false, "{info}");
+    assert_eq!(office.put(doc, &t, "", b"v2", &[]).await.status().as_u16(), 401);
+    // writer: edit
+    assert_eq!(session(&writer, doc, "edit").await.1["mode"], "edit");
+    // nobody without read: still 404
+    let (_, stranger) = env.person("wopi-nobody", &[]).await;
+    assert_eq!(session(&stranger, doc, "edit").await.0, 404);
+    // _may on an open object
+    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k) };
+    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
+    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false, true)));
+    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true, true)));
+    // a second explicit type the writer may not write: no `write` (as PATCH needs it), but the
+    // content (as the office and a content write need it), and an edit pass
+    let mut o = Order::new();
+    o.create("s", None, json!({"t:Scan": {"label": "stamped"}, "t:Stamp": {"ink": "red"}}));
+    o.content("s", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("stamped.docx"));
+    let stamped = env.admin.order(&o).await.unwrap().created["s"];
+    assert_eq!(writer.get_object(stamped, None).await.unwrap().may, Some(may(false, false, false, true)));
+    assert_eq!(session(&writer, stamped, "edit").await.1["mode"], "edit");
+    // not on an earlier version
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    assert_eq!(env.admin.get_object(doc, Some(ver)).await.unwrap().may, None);
+    // frozen: no write, freeze or content for anyone; a frozen object may still be deleted as a
+    // whole, so the admin keeps `delete`; the writer gets a view pass too
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    for c in [&reader, &writer] {
+        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
+    }
+    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(false, true, false, false)));
+    assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
 }
 
 /// An edit pass issued before the object was frozen can no longer lock or save, and freezing waits
@@ -4889,9 +5084,10 @@ async fn a_module_carrier_moves_rooms_where_it_writes_them() {
     refused(order_as(&env, keeper, &reparent(v[1], root)).await, "place", "the carrier has no rights at root");
     let person = holder(&env, "t:room-keeper").await;
     // a person with the same profile has the same rights in tsub, but tsub itself lies in the
-    // root, where the profile gives no read
+    // root, where the profile gives no read: to that person tsub is an unknown room
     let e = order_as(&env, person, &reparent(v[0], tsub)).await.unwrap_err();
-    assert_eq!((e.error_id.as_str(), e.params.get("art").and_then(Value::as_str)), ("rights.denied", Some("read")), "{e:?}");
+    let room = tsub.to_string();
+    assert_eq!((e.error_id.as_str(), e.params.get("room").and_then(Value::as_str)), ("room.unknown", Some(room.as_str())), "{e:?}");
     let mut o = Order::new();
     o.create("n", Some(tsub), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
     o.link("base:Room.parent", "n", v[1]);
@@ -6390,11 +6586,12 @@ async fn park_rooms_are_the_modules_own() {
     o.create("m", None, json!({"base:GroupMembership": {}}));
     o.link("base:GroupMembership.group", "m", pg);
     o.link("base:GroupMembership.member", "m", wid);
-    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "rights.denied");
-    // and the group itself is not written by anyone else
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "object.not_found");
+    // and the group itself is not written by anyone else: to who cannot read it there it does
+    // not exist
     assert_eq!(
         code(env.admin.order(Order::new().update(pg, json!({"base:Group": {"name": "renamed"}}))).await.unwrap_err()),
-        "park.write_reserved"
+        "object.not_found"
     );
     // neither the guardian role nor a right at the root reads there through the object API
     assert!(env.admin.get_object(lr, None).await.is_err());

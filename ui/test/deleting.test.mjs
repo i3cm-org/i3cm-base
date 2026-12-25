@@ -1,0 +1,57 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { offersDelete, deleteSummary, deleteLines } from "../lib/deleting.js";
+
+const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
+const PART = "7a1f0c2e-0000-4000-8000-000000000001";
+
+test("the button is hidden only when the server says no", () => {
+  assert.equal(offersDelete({ _may: { delete: true } }), true);
+  assert.equal(offersDelete({ _may: { delete: false } }), false);
+  assert.equal(offersDelete({ _may: { write: false } }), true, "a missing value is unknown");
+  assert.equal(offersDelete({}), true, "kernels before 0.13 send no _may");
+  assert.equal(offersDelete(null), true, "an object that could not be read: the order decides");
+  assert.equal(offersDelete({ deleted: true, _may: { delete: true } }), false);
+});
+
+test("a dry run: parts, links, hidden changes; the object itself is not counted", () => {
+  const s = deleteSummary({ dry_run: true, _written: { deleted: [ID.toUpperCase(), PART], unlinked: ["l1", "l2"], hidden: 3 } }, ID);
+  assert.deepEqual(s, { dry: true, parts: 1, links: 2, hidden: 3, truncated: false });
+  assert.deepEqual(deleteLines(s), ["1 part is deleted with it.", "2 references end.", "3 further changes concern objects you cannot read."]);
+});
+
+test("an answer without _written, or one that was no dry run", () => {
+  assert.deepEqual(deleteSummary({ dry_run: true }, ID), { dry: true, parts: null, links: null, hidden: null, truncated: false });
+  assert.equal(deleteSummary({ dry_run: false, _written: { deleted: [ID] } }, ID).dry, false);
+  assert.equal(deleteSummary(null, ID).dry, false, "a server that ignored dry_run may have deleted it");
+  assert.deepEqual(deleteLines(deleteSummary({ dry_run: true }, ID)), []);
+});
+
+test("lines are translated and say when the lists stopped", () => {
+  const de = { "{n} parts are deleted with it.": "{n} Teile werden mitgelöscht.", "The server lists only the first of them.": "Der Server nennt nur die ersten davon." };
+  const lines = deleteLines({ parts: 4, links: 0, hidden: 0, truncated: true }, (x) => de[x] ?? x);
+  assert.deepEqual(lines, ["4 Teile werden mitgelöscht.", "Der Server nennt nur die ersten davon."]);
+});
+
+test("singular and plural lines, truncated with the others", () => {
+  assert.deepEqual(deleteLines({ parts: 2, links: 1, hidden: 0, truncated: true }),
+    ["2 parts are deleted with it.", "1 reference ends.", "The server lists only the first of them."]);
+});
+
+test("malformed answers: no counts, dry only for a literal true", () => {
+  for (const w of [{ deleted: "x" }, { deleted: [1] }, { hidden: 1.5 }, []]) {
+    const s = deleteSummary({ dry_run: true, _written: w }, ID);
+    assert.equal(s.dry, true);
+    assert.equal(s.parts, null, JSON.stringify(w));
+  }
+  assert.equal(deleteSummary({ dry_run: "true" }, ID).dry, false);
+  assert.equal(deleteSummary("ok", ID).dry, false);
+  assert.equal(deleteSummary([1], ID).parts, null);
+  assert.equal(deleteSummary({ dry_run: true, _written: { deleted: [PART] } }, undefined).parts, 1);
+});
+
+test("offersDelete: odd values are unknown", () => {
+  assert.equal(offersDelete("x"), true);
+  assert.equal(offersDelete(3), true);
+  assert.equal(offersDelete({ _may: { delete: null } }), true);
+});

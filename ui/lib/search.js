@@ -1,5 +1,5 @@
 // Full-text search in the frame: the request of GET /v1/search and what a hit shows (pure, no DOM).
-//   searchPath({ q, after, limit, all })  the path of one page of hits
+//   searchPath({ q, after, limit, all, prefix, views })  the path of one page of hits
 //   searchHref(query, all), searchFromHash(hash)  the frame's address of the hits (`#s=<words>[&all=1]`)
 //   showSearchIn(parts, query, opts) shows the hits in the frame's page (testable without the frame)
 //   hitView(hit)                     title, type, icon, description, fields, views, snippet of a hit
@@ -14,10 +14,14 @@ import { iconPath } from "./icons.js";
 export const SEARCH_PAGE = 20;
 
 /** The path of one page of hits; `after` is the marker of `I3cm-Next` from the previous page.
- *  `all` (asked for by the person, never by default) also searches types without a default view. */
-export function searchPath({ q, after = null, limit = SEARCH_PAGE, all = false }) {
+ *  `all` (asked for by the person, never by default) also searches types without a default view;
+ *  `prefix` lets the last word match as the start of a word (suggestions while typing); `views`
+ *  `declared` skips the view providers of the default views (faster, for suggestions). */
+export function searchPath({ q, after = null, limit = SEARCH_PAGE, all = false, prefix = false, views = null }) {
   const p = new URLSearchParams({ q: String(q ?? "").trim(), limit: String(limit) });
   if (all) p.set("all", "true");
+  if (prefix) p.set("prefix", "true");
+  if (views === "declared") p.set("views", "declared");
   if (after) p.set("after", after);
   return `/v1/search?${p}`;
 }

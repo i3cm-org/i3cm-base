@@ -176,6 +176,52 @@ impl Ctx {
     }
 }
 
+/// Seconds a side request waits for a row lock before it gives up with `order.retry` (see
+/// [`side_request`]).
+pub const SIDE_LOCK_TIMEOUT_SECS: u64 = 5;
+
+tokio::task_local! {
+    /// Set while a side request runs (see [`side_request`]).
+    static SIDE: ();
+}
+
+/// Run `f` as a side request: a database transaction that module code starts beside the order it
+/// runs in (explicit transactions, `fail`). The order waits while the side request runs, so a
+/// row the order holds would never come free: every transaction the side request begins waits at
+/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`.
+pub async fn side_request<F: std::future::Future>(f: F) -> F::Output {
+    let _ = SIDE_SEEN.try_with(|s| s.store(true, std::sync::atomic::Ordering::SeqCst));
+    SIDE.scope((), f).await
+}
+
+tokio::task_local! {
+    /// Set while the end of an explicit transaction runs: marked once module code starts a side
+    /// request inside it (see [`watch_side_requests`]).
+    static SIDE_SEEN: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Run `f` and note in `seen` whether a side request ran inside it: a side request commits on a
+/// connection of its own, so what it did stays even when `f` rolls back.
+pub(crate) async fn watch_side_requests<F: std::future::Future>(seen: std::sync::Arc<std::sync::atomic::AtomicBool>, f: F) -> F::Output {
+    SIDE_SEEN.scope(seen, f).await
+}
+
+/// Whether a side request runs in this task.
+pub(crate) fn in_side_request() -> bool {
+    SIDE.try_with(|_| ()).is_ok()
+}
+
+/// How a transaction begins: in a side request with its lock timeout.
+pub(crate) fn begin_sql() -> &'static str {
+    if in_side_request() { "BEGIN; SET LOCAL lock_timeout = '5s'" } else { "BEGIN" }
+}
+
+/// The lock timeout after a wait with a timeout of its own (the tenant clock): none, or that of a
+/// side request.
+pub(crate) fn lock_timeout_sql() -> &'static str {
+    if in_side_request() { "SET LOCAL lock_timeout = '5s'" } else { "SET LOCAL lock_timeout = 0" }
+}
+
 pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
     if let Some(dbe) = e.as_db_error() {
         // another writer holds an object this order needs (lock timeout) or both wait for each
