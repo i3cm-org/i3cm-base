@@ -28,7 +28,7 @@ import { apiCaller } from "./lib/api-call.js";
 import { treeActivation } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { updatedModules } from "./lib/modules.js";
-import { readPages, listPager } from "./lib/paging.js";
+import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -182,7 +182,7 @@ const api = apiCaller({ fetch: (u, i) => fetch(u, i), base: config.apiBase, head
 const q = (o) => new URLSearchParams(o).toString();
 // The children of a node are paged by key: `after` is the server's `I3cm-Next`, passed back
 // unchanged; a short or empty page is not the end. A cursor is `{ after }` or, with a server that
-// does not name the next page, `{ offset }` where the last node does not say where to go on
+// does not name the next page, `{ offset }` after a full page
 // (see lib/paging.js). `pos` is the number of rows read before the cursor.
 const childPage = (a, node, c, limit) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node,
   ...(c?.after != null ? { after: c.after } : {}), ...(c?.offset != null ? { offset: c.offset } : {}), limit })}`)
@@ -256,10 +256,10 @@ $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark",
 /** Entry data of every tree item, so a click or a link can find it again. */
 const info = new WeakMap();
 
-function treeItem(aspect, entry, parentName) {
+function treeItem(aspect, entry, parentName, key) {
   // plain text as label: the tree only reacts to clicks whose target is the tree item itself
   const item = el("fluent-tree-item", {}, entry.displayName, entry.count != null ? el("span", { slot: "aside", class: "count" }, entry.count) : null);
-  info.set(item, { aspect, entry, parentName });
+  info.set(item, { aspect, entry, parentName, key });
   if (!entry.file) {
     item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
     item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
@@ -281,8 +281,10 @@ function loadedItems(aspect, entry) {
   }
   return out;
 }
-// files of an object all carry its id and node: they are told apart by their name
-const entryKey = (e) => (e.file ? `f:${e.node}/${e.name ?? e.displayName}` : e.id ? `id:${String(e.id).toLowerCase()}` : `n:${e.node ?? e.name ?? e.displayName}`);
+/** The key of a tree item: the one it was made with, else from its entry. */
+const itemKey = (c) => info.get(c).key ?? entryKey(info.get(c).entry);
+/** Whether the focus may move to what was loaded: it is nowhere, or still within `box`. */
+const focusFree = (box) => { const a = document.activeElement; return !a || a === document.body || !!box?.contains(a); };
 /** The entries a tree item shows (not its placeholders or "Load more"). */
 const entriesOf = (item) => [...item.children].filter((c) => info.get(c)?.entry);
 /** Mark a tree item as loading while one of its reads runs (`i.busy` counts them). */
@@ -312,12 +314,13 @@ async function refreshItem(item) {
     // read only in part (the page cap was reached first): what was not read again is not gone
     const whole = next == null || page.length >= want;
     const kids = entriesOf(item);
-    const byKey = new Map(kids.map((c) => [entryKey(info.get(c).entry), c]));
-    const fresh = new Map(page.map((e) => [entryKey(e), e]));
+    const byKey = new Map(kids.map((c) => [itemKey(c), c]));
+    const occ = new Map(), keys = rowKeys(page, occ);
+    const fresh = new Map(page.map((e, n) => [keys[n], e]));
     // an entry gone is removed, unless the node shown is it or lies below it
     const shown = current?.entry;
     const holdsShown = (c) => !!shown && [c, ...c.querySelectorAll("fluent-tree-item")].some((x) => info.get(x)?.entry === shown);
-    const keys = page.map(entryKey), listed = new Set(keys);
+    const listed = new Set(keys);
     const m = matchEntries([...byKey.keys()], keys, new Set([...byKey].filter(([k, c]) => !listed.has(k) && (!whole || holdsShown(c))).map(([k]) => k)));
     for (const k of m.remove) byKey.get(k).remove();
     const more = item.querySelector(":scope > .more");
@@ -332,13 +335,13 @@ async function refreshItem(item) {
         const count = c.querySelector(":scope > .count");
         if (e.count != null) { if (!count) c.append(el("span", { slot: "aside", class: "count" }, e.count)); else if (count.textContent !== String(e.count)) count.textContent = e.count; }
         else count?.remove();
-      } else c = Object.assign(treeItem(i.aspect, e, i.entry.name), { slot: "item" });
+      } else c = Object.assign(treeItem(i.aspect, e, i.entry.name, k), { slot: "item" });
       // in the server's order; an item is moved only when it is not in place already
       const at = prev ? prev.nextElementSibling : item.querySelector(":scope > fluent-tree-item");
       if (at !== c) item.insertBefore(c, at ?? more);
       prev = c;
     }
-    i.loadedTo = page.length; i.next = next;
+    i.loadedTo = page.length; i.next = next; i.occ = occ;
     // a list that ends now has no "Load more"; one that grew past a page gets one
     if (next == null) more?.remove();
     else if (more) more.textContent = `Load more (${entriesOf(item).length} shown)…`;
@@ -358,7 +361,8 @@ function moreItem(item) {
     if (i.busy) return;
     const focused = document.activeElement === more;
     more.textContent = "Loading…";
-    expand(item, true).then((first) => { if (focused) (first ?? item.querySelector(":scope > .more") ?? item).focus(); });
+    // the focus is not taken from where the person moved it meanwhile
+    expand(item, true).then((first) => { if (focused && focusFree(item)) (first ?? item.querySelector(":scope > .more") ?? item).focus(); });
   };
   more.addEventListener("click", (ev) => { ev.stopPropagation(); go(); });
   // Enter and Space load (Space does not select it); the tree does not see these keys
@@ -383,20 +387,27 @@ async function expand(item, more = false) {
     const { rows: page, next } = await readChildren(i.aspect, i.entry.node, { cursor: more ? i.next : null, pos, until: (rs) => rs.length > 0 });
     item.querySelectorAll(":scope > .placeholder, :scope > .more").forEach((x) => x.remove());
     // an entry already shown (the list moved meanwhile) is not added twice
-    const shownKeys = new Set(entriesOf(item).map((c) => entryKey(info.get(c).entry)));
-    for (const c of page) {
-      const k = entryKey(c);
+    const shownKeys = new Set(entriesOf(item).map(itemKey));
+    if (!more || !i.occ) i.occ = new Map();
+    const keys = rowKeys(page, i.occ);
+    for (const [n, c] of page.entries()) {
+      const k = keys[n];
       if (shownKeys.has(k)) continue;
       shownKeys.add(k);
-      const added = Object.assign(treeItem(i.aspect, c, i.entry.name), { slot: "item" });
+      const added = Object.assign(treeItem(i.aspect, c, i.entry.name, k), { slot: "item" });
       item.append(added); first ??= added;
     }
     i.loadedTo = pos + page.length; i.next = next;
     if (next != null) item.append(moreItem(item));
     emptyMark(item, i);
   } catch (e) {
-    i.loaded = false;
-    item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
+    const m = more && item.querySelector(":scope > .more");
+    // a failed "Load more" stays and can be clicked again; what is loaded stays loaded
+    if (m) m.textContent = `Load more (${entriesOf(item).length} shown)… Error: ${e.message}`;
+    else {
+      i.loaded = false;
+      item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
+    }
   } finally { i.busy--; busyMark(item, i); if (!i.busy && i.dirty && i.loaded) refreshItem(item); }
   return first;
 }
@@ -463,22 +474,28 @@ const ICONS = {
  */
 class BaseListView extends HTMLElement {
   pageSize = 50;
-  set source(fn) { this._source = fn; this.pager = listPager((...a) => this._source(...a), this.pageSize); this.reload(); }
+  set source(fn) {
+    // the old source's answers still on their way are dropped
+    this.pager?.reset();
+    this._source = fn;
+    this.pager = listPager((...a) => fn(...a), () => this.pageSize);
+    this.reload();
+  }
   async reload() {
-    this.pager.reset();
+    this.pager?.reset();
     this.items = []; this.replaceChildren(this.ul = el("ul", { class: "lv", role: "listbox", "aria-label": this.getAttribute("label") || T("List") }), this.foot = el("div", { class: "lv-foot" }));
     this.ul.addEventListener("keydown", (ev) => this.key(ev));
-    await this.more();
+    if (this.pager) await this.more();
   }
   async more() {
     const focused = !!this.foot.querySelector("fluent-button") && this.foot.contains(document.activeElement);
     this.foot.replaceChildren(el("fluent-spinner", { size: "tiny" }));
     this.ul.setAttribute("aria-busy", "true");
-    const ul = this.ul, foot = this.foot;
+    const ul = this.ul, foot = this.foot, pager = this.pager;
     let r;
-    try { r = await this.pager.more(); }
-    catch (e) { if (this.ul === ul) { ul.removeAttribute("aria-busy"); foot.replaceChildren(errorView(e, "span")); } return; }
-    if (!r) return; // a reload came meanwhile
+    try { r = await pager.more(); }
+    catch (e) { if (this.ul === ul && this.pager === pager) { ul.removeAttribute("aria-busy"); foot.replaceChildren(errorView(e, "span")); } return; }
+    if (!r || this.pager !== pager || this.ul !== ul) return; // a reload or another source came meanwhile
     ul.removeAttribute("aria-busy");
     const page = r.items, before = this.items.length;
     for (const it of page) {
@@ -494,7 +511,7 @@ class BaseListView extends HTMLElement {
       this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
       r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
     // after "Load more" the focus goes to the first row added, else to the new "Load more"
-    if (focused) {
+    if (focused && focusFree(this.foot)) {
       const li = this.ul.children[before];
       if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
       else this.foot.querySelector("fluent-button")?.focus();
@@ -1193,7 +1210,7 @@ function indexView(aspect, entry, md) {
   const note = el("div", { class: "error", role: "status" });
   box.querySelectorAll('a[href^="#link:"]').forEach((a) => a.addEventListener("click", (ev) => {
     ev.preventDefault(); note.replaceChildren();
-    follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)), (t, cut) => note.replaceChildren(`${cut ? T("Not found in the first {n} entries:").replace("{n}", cut) : T("Not found:")} ${t}`));
+    follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)), (t, cut) => note.replaceChildren(`${cut != null ? T("Not found in the first {n} entries:").replace("{n}", cut) : T("Not found:")} ${t}`));
   }));
   return el("div", {}, front ? el("details", {}, el("summary", {}, T("Front matter")), el("pre", {}, front)) : null, note, box,
     el("details", {}, el("summary", {}, T("Markdown source")), el("pre", {}, md)));
