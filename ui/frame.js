@@ -977,6 +977,9 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
+  // the note after a delete belongs to this entry only, and is taken at once (any later return drops it)
+  const note = deletedNote?.entry === entry ? deletedNote.text : null;
+  deletedNote = null;
   // a page still opening gives way to the node, which takes the page's place (with its message)
   nav.hide(); barMessage("open", null);
   // a node chosen while a page (or the search hits) is shown gets an entry of its own, so Back returns there
@@ -1003,8 +1006,7 @@ async function select(aspect, entry, parentName) {
   const summary = detail.error ? null : moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
   // the entry shown after deleting an object below it says so once
-  if (deletedNote?.entry === entry) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, deletedNote.text));
-  deletedNote = null;
+  if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
@@ -1055,13 +1057,14 @@ function detailsView(detail, id) {
   // the node this view belongs to: after deleting, the frame goes to the entry above it
   const here = current;
   const ask = el("div");
-  const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del) }, T("Delete…"));
+  const editBtn = el("fluent-button", { size: "small", onclick: () => edit() }, T("Edit"));
+  const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del, editBtn) }, T("Delete…"));
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
   api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
-    el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit")), del),
+    el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
   const edit = () => {
@@ -1083,12 +1086,15 @@ function detailsView(detail, id) {
  * a refusal shows the server's description and hint (e.g. a module that still holds the object).
  * After deleting, the tree is read again and the frame shows the entry above the object.
  */
-async function askDelete(id, here, slot, button) {
+async function askDelete(id, here, slot, button, editButton = null) {
   const path = `/v1/objects/${encodeURIComponent(id)}`;
-  const close = () => { slot.replaceChildren(); button.disabled = false; button.focus(); };
+  // the button takes the focus once it is enabled again (Fluent updates `disabled` after a frame)
+  const close = () => { slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
   const refused = (e) => {
-    cancel.disabled = false;
+    cancel.disabled = false; if (editButton) editButton.disabled = false;
+    // the view was shown again meanwhile: the refusal is not lost
+    if (!slot.isConnected) { barMessage("open", describeFailure(e, T)); return; }
     slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
     cancel.focus();
   };
@@ -1097,7 +1103,6 @@ async function askDelete(id, here, slot, button) {
   let answer;
   try { answer = await readAnswer(await api(`${path}?dry_run=true`, { method: "DELETE" })); }
   catch (e) { refused(e); return; }
-  if (!slot.isConnected) return;
   if (answer === undefined) {
     // an answer that cannot be read says nothing: only the object itself tells whether it is gone
     if (await objectGone(path)) deleted(id, here, null);
@@ -1106,17 +1111,24 @@ async function askDelete(id, here, slot, button) {
   }
   const s = deleteSummary(answer, id);
   // a server that ignored dry_run has deleted the object already: say so, do not ask
+  // (also when the person left meanwhile: the tree is read again)
   if (!s.dry) { deleted(id, here, answer); return; }
+  if (!slot.isConnected) return;
   const go = el("fluent-button", { size: "small", appearance: "primary", onclick: async () => {
-    go.disabled = true; cancel.disabled = true;
+    go.disabled = true; cancel.disabled = true; if (editButton) editButton.disabled = true;
     let done;
     try { done = await readAnswer(await api(path, { method: "DELETE" })); }
     catch (e) { refused(e); return; }
+    // an answer that cannot be read is checked as in the dry run
+    if (done === undefined && !(await objectGone(path))) { refused(new Error(T("The answer of the server could not be read, and the object is not known to be gone."))); return; }
     deleted(id, here, done ?? null);
   } }, T("Delete"));
-  const head = el("strong", { id: `delete-q-${++deleteSeq}` }, T("Delete this object?"));
-  const box = el("div", { class: "of-note", role: "group", "aria-labelledby": head.id },
-    head, ...deleteLines(s, T).map((l) => el("div", {}, l)), el("div", { class: "of-bar" }, go, cancel));
+  const n = ++deleteSeq;
+  const head = el("strong", { id: `delete-q-${n}` }, T("Delete this object?"));
+  const lines = el("div", { id: `delete-d-${n}` }, ...deleteLines(s, T).map((l) => el("div", {}, l)));
+  // what the delete would do is read out with the question
+  const box = el("div", { class: "of-note", role: "group", "aria-labelledby": head.id, "aria-describedby": lines.id },
+    head, lines, el("div", { class: "of-bar" }, go, cancel));
   box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
   slot.replaceChildren(box);
   // the safe choice has the focus: Enter does not delete by accident
@@ -1126,7 +1138,7 @@ let deleteSeq = 0;
 /** The JSON body of an answer, or undefined when there is none or it is not JSON. */
 async function readAnswer(r) {
   const v = await r.json().catch(() => undefined);
-  return v && typeof v === "object" ? v : undefined;
+  return v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
 }
 /** Whether an object is gone: not found, or read as deleted. Any other failure counts as not gone. */
 async function objectGone(path) {
@@ -1136,7 +1148,7 @@ async function objectGone(path) {
 /** The object is gone: read the tree again and show the entry above it, with a note. */
 function deleted(id, here, answer) {
   if (!here) return;
-  const same = (i) => i && (i.entry === here.entry || (i.aspect === here.aspect && here.entry.node && i.entry.node === here.entry.node));
+  const same = (i) => i && (i.entry === here.entry || (i.aspect === here.aspect && here.entry.node && i.entry?.node === here.entry.node));
   const items = [...$("#tree").querySelectorAll("fluent-tree-item")];
   const own = new Set(items.filter((x) => same(info.get(x))));
   const plan = refreshPlan(writtenOf(answer) ?? unknownWrite(id), id, loadedItems(here.aspect, here.entry));
@@ -1152,7 +1164,7 @@ function deleted(id, here, answer) {
     parent.focus();
   } else if (shown) {
     // opened from elsewhere (a list, a link, the address): nothing of the object stays shown
-    current = null;
+    current = null; selectInTree(null);
     history.replaceState(null, "", location.pathname + location.search);
     $("#title").textContent = T("Deleted.");
     for (const x of ["#meta", "#summary", "#tabs", "#panels"]) $(x).replaceChildren();

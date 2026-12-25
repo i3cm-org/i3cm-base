@@ -763,8 +763,9 @@ In the frame (`ui/frame.js`):
   that has no entry in the tree leaves an empty pane titled "Deleted." and an address without a
   node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
   deleted the object already: the frame says so and does not ask. An answer that cannot be read
-  is checked with `GET /v1/objects/{id}`: only a 404 or a deleted object counts as deleted,
-  anything else is shown as an error. "Edit" closes an open confirmation.
+  is checked with `GET /v1/objects/{id}`, in the dry run and in the delete: only a 404 or a
+  deleted object counts as deleted, anything else is shown as an error. "Edit" closes an open
+  confirmation and is disabled while the delete runs.
 * **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
   of other components, and an action (`<base-action>`) of the node's template does not show the
   node again, so the form keeps its edits and its lock; only the form's own save shows the
