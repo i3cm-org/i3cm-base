@@ -361,6 +361,10 @@ pub fn check_tenant(me: &Value, tenant: &str) -> Result<(), String> {
     if let Some(name) = t["name"].as_str().filter(|n| *n != tenant) {
         return Err(format!("the token belongs to tenant {name}, not to {tenant}"));
     }
+    // while the tenant is set up or brought to new module versions, the server does not say yet
+    if t["development"].is_null() && t["syncing"].as_bool() == Some(true) {
+        return Err(format!("tenant {tenant} is still being brought to the installed module versions; try again in a moment"));
+    }
     if t["development"].as_bool() != Some(true) {
         return Err(format!("tenant {tenant} is not a development tenant"));
     }
@@ -462,7 +466,7 @@ pub fn load_ops(
 
 /// The message of a failed order; with the way to look when its outcome is not known.
 fn order_error(e: crate::api::OrderError) -> String {
-    if e.uncertain { format!("{}; i3cm studio status shows the state of the tenant", e.message) } else { e.message }
+    if e.uncertain { format!("{}; look with i3cm studio status before you repeat the command", e.message) } else { e.message }
 }
 
 /// Give up the tickets of an order that did not go through, so that they stop counting against the
@@ -772,8 +776,37 @@ mod tests {
         let t = upload(&api, &disk(&[("a.ts", "A")]), &[&"a.ts".to_string()]).unwrap();
         assert_eq!(t["a.ts"], "tk_3");
         let asked = asked.lock().unwrap();
+        // three attempts, the ticket of the last one
         assert_eq!(asked.len(), 4);
         assert!(asked[2..].iter().all(|a| (&a.0, &a.2) == (&asked[1].0, &asked[1].2)));
+    }
+
+    #[test]
+    fn an_upload_that_keeps_failing_ends_and_gives_up_the_other_tickets() {
+        for (code, body) in [(0, ""), (502, ""), (500, r#"{"error_id": "internal", "description": "internal error"}"#)] {
+            let (api, asked) = stub(move |line, sent| match (line, sent) {
+                ("POST /v1/upload-tokens", _) => (200, TOKEN.into()),
+                ("POST /v1/tickets/release", _) => (200, r#"{"released": true}"#.into()),
+                (_, "B") => (code, body.to_string()),
+                _ => (200, json!({ "ticket": format!("tk_{sent}") }).to_string()),
+            });
+            let e = upload(&api, &disk(&[("a.ts", "A"), ("b.ts", "B")]), &[&"a.ts".to_string(), &"b.ts".to_string()]).unwrap_err();
+            assert!(e.starts_with("i3cm/b.ts: "), "{e}");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.iter().filter(|a| a.2 == "B").count(), 3, "{code}: two repeats in the tests");
+            let last = asked.last().unwrap();
+            assert_eq!((last.0.as_str(), last.2.as_str()), ("POST /v1/tickets/release", r#"{"ticket":"tk_A"}"#), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_message_tells_a_running_order_from_a_busy_server() {
+        let running = r#"{"error_id": "idempotency.in_progress", "description": "still running"}"#;
+        let e = load_with_orders("msg-running", vec![(504, ""), (409, running), (409, running)]).0.unwrap_err();
+        assert!(e.contains("the order is still running; wait"), "{e}");
+        let retry = r#"{"error_id": "order.retry", "description": "repeat the order"}"#;
+        let e = load_with_orders("msg-busy", vec![(409, retry); 3]).0.unwrap_err();
+        assert!(e.contains("gave up repeating the order; it wrote nothing"), "{e}");
     }
 
     #[test]
@@ -845,7 +878,7 @@ mod tests {
         const BUSY: &str = r#"{"error_id": "tenant.busy", "description": "busy"}"#;
         const LOCKED: &str = r#"{"error_id": "lock.held", "description": "locked"}"#;
         // the answers in turn (0: the connection breaks); the result: done, refused or not known
-        let cases: [(&str, Vec<Answer>, &str); 18] = [
+        let cases: [(&str, Vec<Answer>, &str); 20] = [
             ("answered-again", vec![(0, ""), (200, "{}")], "done"),
             ("gateway-timeout", vec![(504, "<html>"), (409, RUNNING), (200, "{}")], "done"),
             ("no-answer", vec![(0, ""), (0, ""), (0, "")], "not known"),
@@ -857,7 +890,9 @@ mod tests {
             // the server asks to repeat: same key, same tickets
             ("retry", vec![(409, RETRY), (409, BUSY), (200, "{}")], "done"),
             ("retry-only", vec![(409, RETRY), (409, RETRY), (409, RETRY)], "refused"),
-            ("lost-then-retry", vec![(0, ""), (409, RETRY), (409, RETRY)], "refused"),
+            ("lost-then-retry", vec![(0, ""), (409, RETRY), (409, RETRY)], "not known"),
+            ("lost-retry-denied", vec![(0, ""), (409, RETRY), (401, DENIED)], "not known"),
+            ("lost-retry-refused", vec![(0, ""), (409, RETRY), (409, LOCKED)], "refused"),
             ("lost-then-busy", vec![(0, ""), (409, BUSY), (409, BUSY)], "not known"),
             // these answers come before the server looks at the key
             ("syncing", vec![(0, ""), (503, SYNCING), (503, SYNCING)], "not known"),
@@ -881,7 +916,7 @@ mod tests {
             let released = asked.iter().any(|a| a.0 == "POST /v1/tickets/release");
             let got = match &r {
                 Ok(_) => "done",
-                Err(e) if e.contains("i3cm studio status shows") => "not known",
+                Err(e) if e.contains("look with i3cm studio status") => "not known",
                 Err(_) => "refused",
             };
             assert_eq!((got, released), (want, want == "refused"), "{name}: {r:?}");
@@ -1042,6 +1077,11 @@ mod tests {
         assert!(check_tenant(&me(Some("prod"), true), "dev").unwrap_err().contains("belongs to tenant prod"));
         assert!(check_tenant(&me(Some("dev"), false), "dev").unwrap_err().contains("not a development tenant"));
         assert!(check_tenant(&json!({"_tenant": {"development": true}}), "dev").is_ok(), "older servers report no name");
+        // while the tenant is set up, the server names it but does not say what it is
+        let e = check_tenant(&json!({"_tenant": {"id": "x", "name": "dev", "syncing": true}}), "dev").unwrap_err();
+        assert!(e.contains("still being brought to the installed module versions"), "{e}");
+        let e = check_tenant(&json!({"_tenant": {"id": "x", "name": "prod", "syncing": true}}), "dev").unwrap_err();
+        assert!(e.contains("belongs to tenant prod"), "{e}");
     }
 
     #[test]
