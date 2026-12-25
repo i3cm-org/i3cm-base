@@ -4,162 +4,11 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-alpha.2 (2026-12-25)
 
-- **Behaviour change: deleting frees unique values; frozen objects may be deleted.** A deleted
-  object no longer holds a `@unique` value or the place of the one configuration of a module, so a
-  new object or configuration can take it (`config.exists` no longer counts a deleted one).
-  Values unique per room ignored deleted objects already. The new decorator `@identifying` (with
-  `@unique` or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value
-  taken while its object is deleted, until it is removed for good; `value.not_unique` then names
-  `deleted: true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of
-  a frozen whole on its own is still refused with `object.frozen`. A reference from a frozen object
-  no longer stops deleting its target, and through the frozen object a deleted target stays readable
-  in its frozen state. Rows of objects an earlier version deleted are marked once when the schema is
-  updated.
-- **Fix: nested module calls keep the person's own settings.** A module called from another
-  module's code (`call`, `call-data`, a hook inside module code) lost the person's settings rights,
-  so `person-settings` and reads of its settings answered `object.not_found`. Each module now
-  narrows from the rights the request loaded.
-- **Duplicates by content hash.** `_content.sha256 = '…'` and `_content.sha256 in (…)` in filters
-  look the objects up by an index on the hash instead of walking every object of the type; upper
-  case hex is read as lower case.
-- **Behaviour change: `work` pages need an `icon`**, an SVG in the module's `ui/icons/`: `typecat`
-  refuses a `work` page without one (`page.no_icon`) and an icon that is no checked file there
-  (`icon.missing`); the server never refuses a module for it. `GET /v1/ui/pages` answers `icon` as
-  the file's address.
-- **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
-  needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
-  object carries, and `pane.keys` audit lines record the length of the input, never its text. A
-  module can check for it before it relies on that.
-- **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
-  objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
-  restore gives them the mark of their object. Without it a tenant whose deleted object had a
-  unique value (or was a module's configuration) that is in use again was refused with
-  `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
-- **Module code that does not fit the kernel no longer takes the whole kernel down.** An
-  installation checked a package's code only for its form, not against the kernel: a component
-  built against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of
-  another pre-release) was installed (exit 0, listed with the new version), and at the next start
-  the kernel stopped with "module code does not fit the kernel", without any module. Every
-  installation of a module with operations (`i3cm-server module install`, from a registry,
-  `POST /v1/operator/modules/install`) now compiles the code and links it against the kernel's interfaces, as the start does, before it
-  writes anything: such code is refused with `module.code_mismatch` (params `module`, `import`,
-  `kernel`; `module.code_invalid` for code that does not compile), and nothing changes. At the
-  start, code in the modules directory that does not fit leaves only its module out (with the
-  modules that require it): `GET /v1/modules` lists it with `"loaded": false` and `loadError`
-  `module.code_mismatch`, tenants that activated it start, its operations and hooks are off.
-  Installing a fitting version and restarting brings it back. A mandatory module, or `base`, with
-  such code still stops the start, naming the module and the import.
-- **`minKernel` with a pre-release, and `kernelFeatures`.** A module's `minKernel` may name a SemVer
-  pre-release (`"0.13.0-alpha.2"`), ordered as SemVer (`0.13.0-alpha.1` < `0.13.0-alpha.2` <
-  `0.13.0`); without one, a pre-release kernel still meets the version of its release. The new
-  optional field `kernelFeatures` lists features the module needs, by the names `GET /v1/version`
-  lists under `features`: a kernel lacking one refuses the install (`module.kernel_feature_missing`,
-  naming the feature) and leaves the module out at start. `typecat` checks both
-  (`typecat.min_kernel`, `typecat.kernel_features`).
-- **Readers get into the online office.** A person who may read a document but not write it was
-  offered "Open in office", which failed with 404 `rights.denied`, and was not offered "View in
-  office". `POST /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a
-  view pass and answers `"mode": "view"`, as for a frozen object; a caller who may not read it
-  still gets 404 `rights.denied`. The bundled module `office` offers "Open in office" only to a
-  caller who may write the content (`_may.content`), otherwise "View in office".
-- **Fix: a read no longer pairs old attributes with a newer `_version`.** A read of an object
-  took its attributes first and its version afterwards, each in its own statement: an order
-  committed in between left the reader with the old attributes and the new version, so a write
-  expecting that version passed and overwrote the change the reader never saw. Reads now take the
-  version before the state (`GET /v1/objects/{id}`, batch reads, module code `get` and `query`,
-  lists and current-state ends, settings, conflict reports): the state returned is never older
-  than its `_version`, so a write based on a stale read is refused with `version.changed`. The
-  WOPI save and the take-over of an office lock buffer read the version before the content the
-  same way. Nothing changes in the API; clients need no change.
-- **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
-  booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
-  effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
-  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts belongs to a frozen whole the
-  delete would leave behind; locks of
-  others do not count). `write` is the right
-  `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
-  is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
-  determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
-  client has it as `ObjectView::may`.
-- **The fixes of 0.12.10** (FUSE writes, `unlink` by `end`, start-up signature warning), see
-  below.
-- **A failure that comes back after a retry is open again.** When work reached a final failure
-  again after an administrator retried its first failure (or discarded it and the work was
-  attached again), the kernel attached the failure type anew, but it kept `resolution`,
-  `resolvedAt`, `resolvedBy` and the old `tool` and `toolVersion` of the first failure. Such a
-  failure did not show in `GET /v1/failures`, retry and discard answered 404
-  `failure.not_found`, the object could be frozen, `fail` answered 409 `failure.open` and a lock
-  by filter left the object out: the work was stuck. A failure is now attached with the values of
-  its own attempt only and is resolved like the first. As before, while a failure hangs on an
-  object its processing type cannot be detached (409 `integrity.violated` with
-  `type.precondition`); `discard` detaches both.
-- **Behaviour change: a type attached again starts empty.** Attaching a type to an object that
-  carried it before and had it detached copied the attribute values of the earlier attachment
-  for every attribute the `attach` did not name. Now detaching removes the values: the type starts
-  as on its first attach, with the values given and every other attribute empty (required
-  attributes must be given, `value.required`). The earlier values stay in the object's versions.
-  Implied types that went with the detach come back empty as well. A module that relied on
-  getting the values back must pass them in `attach` (read them before the detach, or from
-  `GET /v1/objects/{id}/versions`).
-- **Fix: writing the content or a text of one object twice in a transaction.** Two orders of one
-  explicit transaction that set the content (or the same text) of the same object failed with 409
-  `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
-  existing objects and even for the same bytes. One order with two `content` (or `text`)
-  operations on one object failed the same way without a transaction. The later write now
-  replaces the version the order or transaction wrote: the order or the end makes one version
-  with the last content and text, as for attributes.
-- **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
-  transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
-  The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
-  While held it attaches nowhere else (`ticket.invalid`) and a release answers
-  `released: false`; it no longer counts against the limits of uploaded bytes (account and
-  tenant) and of tickets.
-- **Security, behaviour change: an invited agent's order can no longer end rights.** Module code
-  acting for an agent a person invited (a delegated account) could already create no assignment,
-  membership or token, but it could end them: an `after` hook fired by the agent's write could,
-  through a carrier with `grant`, delete an assignment, for example lift a block the agent could
-  never have set. Now an order started by an invited agent, in every hook it fires and every
-  carrier handle reached from there, refuses to end an assignment (blocks included), group or
-  membership: `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end
-  tokens: `revoke-tokens`, and a delete of an account that still has a valid token
-  (`type: token`); and to move a room (`move`, or ending or linking the parent of a room that
-  exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
-  Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
-  own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the caller
-  (the agent, or the carrier for module code) cannot read the object it deletes, detaches, moves
-  or unlinks (the read check comes first); an unlink by end of an object the caller cannot read (also a
-  room, and also for module code) answers `object.not_found` before any other check; the whole
-  order is rolled back, a detach that fired the hook included. The same order of the person, and the kernel's own work (an administrator deleting
-  an account, expiry, sweeps), are not affected. For module authors: an operation that ends
-  assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
-  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
-  ends rights makes every write of an invited agent that fires it fail: keep such work out of
-  hooks on types agents write.
-- **Fix: expected versions of module code inside a transaction were never checked.** An `order`
-  of module code with `expectVersions` that ran inside the caller's transaction (an operation
-  called with `?transaction=<id>`) put them only on that one order, which does not check them
-  inside a transaction; the end never saw them either. They now join the transaction's expected
-  versions and are checked at its end against the valid versions, like those of `begin`, of an
-  order of the transaction and of `end`: an object another order changed meanwhile refuses the end
-  with 409 `version.changed` and aborts the transaction. The first expected version per object
-  counts. An `order` naming another transaction brings only its own expected versions to it. In
-  module code running inside the end (transaction hooks) they are checked right away.
-- **Fix: two transactions ending at the same time no longer both pass their checks.** The end
-  locked only the transaction's own row before its checks and hooks, so two ends (or an end and
-  an order) could each check a state the other was changing: transaction A linked to an object
-  whose type that link needs while transaction B detached that type, both ended at once, both
-  passed, and the link pointed at an object without the required type. The end now locks, before
-  its checks and hooks and in id order until it commits, for update the objects the transaction
-  wrote; shared both ends of the links it creates or removes, the objects it only links to or
-  holds, and the objects of its expected versions. Orders and other ends on those objects wait
-  for it; the later one checks the state the earlier one left and is refused
-  (`integrity.violated`) where it no longer fits. An end that runs into a lock (its locks not free
-  within the lock wait, two ends waiting for each other, an object committed meanwhile) answers
-  409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
-  `order.retry` at an end aborted the transaction; it still does when module code made a side
-  request during the end.
+Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
+stable release stays 0.12.10.
+
 - **Security: operations no longer reveal objects the caller cannot read.** `attach` checked only
   `create` on the type and `detach` only `delete`: someone with those rights but without read on
   an object changed the types of an object they could not see. State errors came before the
@@ -186,48 +35,27 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   at a room the caller cannot read (`rights.denied`, `object.not_in_room`, ...) is now
   `room.unknown` (park rooms keep `park.write_reserved`). Give the profile `read` (or `write`, which covers it) on the object. Module code
   that matches these error ids from `order()` must adapt. Kernel orders are not affected.
-- **Search slot on lists.** `q` (and `prefix`) on `GET /v1/types/{type}/objects` (every form,
-  with `attr` and `where`), `GET /v1/rooms/{id}/objects`, `GET /v1/objects/{id}/ends/{end}`,
-  `GET /v1/aspects/{aspect}/tab` and `GET /v1/aspects/{aspect}/children`: the list cut down to
-  the objects the full-text search finds through a type part the caller may read, in the order
-  and paging of the list; a blank `q` is absent, the limits of `GET /v1/search` hold. See
-  [api.md](docs/developer/api.md#search-slot-of-lists).
-- **`startsWith()` in the filter language.** `name.startsWith('ab')` on a text attribute, ignoring
-  case; `%`, `_` and `\` are plain characters. Attributes marked `@indexed` or `@unique` get an
-  index on `lower(<attribute>)` for it.
-- **`where` over several types in `GET /v1/search`.** The filter is checked against each type of
-  `types`; a type it does not fit is left out with the warning `search.where_skipped`, and when it
-  fits none the error of the first type is the answer. `search.where_needs_type` now means only
-  that `types` is missing (before, it also refused more than one type).
-- **Rust client:** `ends_matching`, `room_objects_matching`, `aspect_children_query` (with
-  `I3cm-Next`), and `q`, `prefix` and `where_` in `ListQuery`.
-- **Fixed: aspect children page by key everywhere.** In the built-in views `after` had no effect
-  for the objects of a type (`_type`, `g:<type>`) and the objects at a reference end
-  (`f:<id>:<end>`): every page started at the beginning, and a search with `q` read only the
-  first 200 nodes and answered as complete. Every listing of `GET /v1/aspects/{aspect}/children`
-  now answers `I3cm-Next`, an opaque cursor, also without `q`: page with
-  `after=<I3cm-Next>` until it is absent, since objects the caller cannot read are left out after
-  paging and a short or empty page is not the end. At a reference end the cursor is the place of
-  a link, so a link ended between two pages does not cut the list short. An object with more than
-  200 files no longer ends a search before its sub nodes. A cursor the listing does not hold is
-  `400 after.unknown`; `offset` is ignored when `after` is given, with `q` as without. `#` in a
-  group key is escaped in its node (`%23`).
-- **A transaction no longer write-locks what it only links to.** The target of a lookup link an
-  open transaction creates or ends (and an object it holds) got the transaction's write lock until
-  the end: a person who may only read a shared object and picked it in a transaction blocked every
-  other writer of that object (409 `lock.held`) for up to the transaction's deadline. Such an
-  object now gets a delete lock of the transaction: others update its attributes, content and
-  links as before, but deleting it, or detaching a type a pending link needs, is refused with
-  `lock.held` until the transaction ends or rolls back. An object the transaction writes keeps
-  the write lock. Linking to an object another open transaction deletes is refused with
-  `lock.held`. The end checks the link targets once more (`integrity.violated` with
-  `reference.target_deleted` or `reference.type_lost`). `GET /v1/locks` lists a transaction's
-  lock once, with its strongest mode.
-- **Behaviour change: delete locks also cover what ends with an object.** Deleting a room, group
-  or account is now refused with 409 `lock.held` while someone else holds a delete lock on a
-  group, membership or assignment that would end with it, or on an object in the personal room of
-  the account. Example: a delete lock on an assignment now stops deleting its account. Before, the
-  cascade went past the lock. Release or break the lock (`grant`) first.
+- **Security, behaviour change: an invited agent's order can no longer end rights.** Module code
+  acting for an agent a person invited (a delegated account) could already create no assignment,
+  membership or token, but it could end them: an `after` hook fired by the agent's write could,
+  through a carrier with `grant`, delete an assignment, for example lift a block the agent could
+  never have set. Now an order started by an invited agent, in every hook it fires and every
+  carrier handle reached from there, refuses to end an assignment (blocks included), group or
+  membership: `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end
+  tokens: `revoke-tokens`, and a delete of an account that still has a valid token
+  (`type: token`); and to move a room (`move`, or ending or linking the parent of a room that
+  exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
+  Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
+  own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the caller
+  (the agent, or the carrier for module code) cannot read the object it deletes, detaches, moves
+  or unlinks (the read check comes first); an unlink by end of an object the caller cannot read (also a
+  room, and also for module code) answers `object.not_found` before any other check; the whole
+  order is rolled back, a detach that fired the hook included. The same order of the person, and the kernel's own work (an administrator deleting
+  an account, expiry, sweeps), are not affected. For module authors: an operation that ends
+  assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
+  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
+  ends rights makes every write of an invited agent that fires it fail: keep such work out of
+  hooks on types agents write.
 - **Settings lie only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
@@ -238,6 +66,50 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   settings. Placement rules do not carry settings out of the personal room either, and a catalog
   where a type brings settings or settings imprint on another type is refused
   (`type.settings_implied`, also in typecat).
+- **Behaviour change: deleting frees unique values; frozen objects may be deleted.** A deleted
+  object no longer holds a `@unique` value or the place of the one configuration of a module, so a
+  new object or configuration can take it (`config.exists` no longer counts a deleted one).
+  Values unique per room ignored deleted objects already. The new decorator `@identifying` (with
+  `@unique` or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value
+  taken while its object is deleted, until it is removed for good; `value.not_unique` then names
+  `deleted: true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of
+  a frozen whole on its own is still refused with `object.frozen`. A reference from a frozen object
+  no longer stops deleting its target, and through the frozen object a deleted target stays readable
+  in its frozen state. Rows of objects an earlier version deleted are marked once when the schema is
+  updated.
+- **Behaviour change: a type attached again starts empty.** Attaching a type to an object that
+  carried it before and had it detached copied the attribute values of the earlier attachment
+  for every attribute the `attach` did not name. Now detaching removes the values: the type starts
+  as on its first attach, with the values given and every other attribute empty (required
+  attributes must be given, `value.required`). The earlier values stay in the object's versions.
+  Implied types that went with the detach come back empty as well. A module that relied on
+  getting the values back must pass them in `attach` (read them before the detach, or from
+  `GET /v1/objects/{id}/versions`).
+- **Behaviour change: delete locks also cover what ends with an object.** Deleting a room, group
+  or account is now refused with 409 `lock.held` while someone else holds a delete lock on a
+  group, membership or assignment that would end with it, or on an object in the personal room of
+  the account. Example: a delete lock on an assignment now stops deleting its account. Before, the
+  cascade went past the lock. Release or break the lock (`grant`) first.
+- **Behaviour change: `work` pages need an `icon`**, an SVG in the module's `ui/icons/`: `typecat`
+  refuses a `work` page without one (`page.no_icon`) and an icon that is no checked file there
+  (`icon.missing`); the server never refuses a module for it. `GET /v1/ui/pages` answers `icon` as
+  the file's address.
+- **Module code that does not fit the kernel no longer takes the whole kernel down.** An
+  installation checked a package's code only for its form, not against the kernel: a component
+  built against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of
+  another pre-release) was installed (exit 0, listed with the new version), and at the next start
+  the kernel stopped with "module code does not fit the kernel", without any module. Every
+  installation of a module with operations (`i3cm-server module install`, from a registry,
+  `POST /v1/operator/modules/install`) now compiles the code and links it against the kernel's interfaces, as the start does, before it
+  writes anything: such code is refused with `module.code_mismatch` (params `module`, `import`,
+  `kernel`; `module.code_invalid` for code that does not compile), and nothing changes. At the
+  start, code in the modules directory that does not fit leaves only its module out (with the
+  modules that require it): `GET /v1/modules` lists it with `"loaded": false` and `loadError`
+  `module.code_mismatch`, tenants that activated it start, its operations and hooks are off.
+  Installing a fitting version and restarting brings it back. A mandatory module, or `base`, with
+  such code still stops the start, naming the module and the import.
+- **A hook that runs into the deadline answers `module.timeout`** (400), as an operation does,
+  instead of `module.trap`.
 - **Explicit transactions for module code (WIT `i3cm:module@0.13.0`).** `begin-transaction`,
   `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the routes of
   `/v1/transactions`, for the module and the handle's account (the person, or the carrier after
@@ -265,30 +137,67 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`failure.written_in_order`).
 - **`fail` with an own lock by filter.** `POST /v1/objects/{id}/fail` accepts, instead of `write` on
   the processing type, a valid lock by filter of the caller on the object for that processing type.
-- **`may-with(id, art, options)` (WIT 0.13.0)**: `may` with options; `exceptOwn` leaves the calling
-  module's own explicit types out of `write`, `delete` and `freeze` on the whole object, so a module
-  with a facet on a foreign object asks whether the caller may change that object.
-- **The end of a large explicit transaction no longer runs its hooks out of time.** Applying the
-  transaction is the kernel's work; each hook of the end (filter hooks, transaction hooks) gets the
-  whole 10 s of module code from its own start, all hooks of one end together at most 5 min
-  (`END_TIMEOUT`); an end module code calls does not run past that code's own deadline. Before,
-  applying a few thousand objects could use up the deadline and the transaction hook failed, which
-  aborted the transaction.
-- **A hook that runs into the deadline answers `module.timeout`** (400), as an operation does,
-  instead of `module.trap`.
 - **`POST /v1/objects/{id}/fail` honours `Idempotency-Key`**, and a repeat of a report whose lock by
   filter it already claimed is the same attempt (`"counted": false`): a lost answer no longer counts
   an attempt twice.
+- **`may-with(id, art, options)` (WIT 0.13.0)**: `may` with options; `exceptOwn` leaves the calling
+  module's own explicit types out of `write`, `delete` and `freeze` on the whole object, so a module
+  with a facet on a foreign object asks whether the caller may change that object.
+- **A transaction no longer write-locks what it only links to.** The target of a lookup link an
+  open transaction creates or ends (and an object it holds) got the transaction's write lock until
+  the end: a person who may only read a shared object and picked it in a transaction blocked every
+  other writer of that object (409 `lock.held`) for up to the transaction's deadline. Such an
+  object now gets a delete lock of the transaction: others update its attributes, content and
+  links as before, but deleting it, or detaching a type a pending link needs, is refused with
+  `lock.held` until the transaction ends or rolls back. An object the transaction writes keeps
+  the write lock. Linking to an object another open transaction deletes is refused with
+  `lock.held`. The end checks the link targets once more (`integrity.violated` with
+  `reference.target_deleted` or `reference.type_lost`). `GET /v1/locks` lists a transaction's
+  lock once, with its strongest mode.
+- **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
+  booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
+  effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
+  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts belongs to a frozen whole the
+  delete would leave behind; locks of
+  others do not count). `write` is the right
+  `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
+  is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
+  determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
+  client has it as `ObjectView::may`.
+- **`minKernel` with a pre-release, and `kernelFeatures`.** A module's `minKernel` may name a SemVer
+  pre-release (`"0.13.0-alpha.2"`), ordered as SemVer (`0.13.0-alpha.1` < `0.13.0-alpha.2` <
+  `0.13.0`); without one, a pre-release kernel still meets the version of its release. The new
+  optional field `kernelFeatures` lists features the module needs, by the names `GET /v1/version`
+  lists under `features`: a kernel lacking one refuses the install (`module.kernel_feature_missing`,
+  naming the feature) and leaves the module out at start. `typecat` checks both
+  (`typecat.min_kernel`, `typecat.kernel_features`).
 - **Features `failures` and `module-transactions`** in `GET /v1/version` and the image label.
-- **Documented: errors after a failed order of module code.** When an `order` or `call` fails and
-  the module returns an error of its own, that error goes out; only an error with the same
-  `error_id` as the failed one passes the kernel's error (with its status) on. Reads after a failure
-  a kernel check reported are allowed (modules.md, Errors of module code). This describes existing
-  behaviour.
+- **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
+  needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
+  object carries, and `pane.keys` audit lines record the length of the input, never its text. A
+  module can check for it before it relies on that.
 - **A generated failure type can be named in a module profile** (room `root`), for example to let a
   role list and clear the failures of its processing type (types.md).
 - The example module has a processing type `example:Review` and a profile `example:failures` that
   names the generated failure type `example:ReviewFailure` at the room `root`.
+- **Search slot on lists.** `q` (and `prefix`) on `GET /v1/types/{type}/objects` (every form,
+  with `attr` and `where`), `GET /v1/rooms/{id}/objects`, `GET /v1/objects/{id}/ends/{end}`,
+  `GET /v1/aspects/{aspect}/tab` and `GET /v1/aspects/{aspect}/children`: the list cut down to
+  the objects the full-text search finds through a type part the caller may read, in the order
+  and paging of the list; a blank `q` is absent, the limits of `GET /v1/search` hold. See
+  [api.md](docs/developer/api.md#search-slot-of-lists).
+- **`startsWith()` in the filter language.** `name.startsWith('ab')` on a text attribute, ignoring
+  case; `%`, `_` and `\` are plain characters. Attributes marked `@indexed` or `@unique` get an
+  index on `lower(<attribute>)` for it.
+- **`where` over several types in `GET /v1/search`.** The filter is checked against each type of
+  `types`; a type it does not fit is left out with the warning `search.where_skipped`, and when it
+  fits none the error of the first type is the answer. `search.where_needs_type` now means only
+  that `types` is missing (before, it also refused more than one type).
+- **Duplicates by content hash.** `_content.sha256 = '…'` and `_content.sha256 in (…)` in filters
+  look the objects up by an index on the hash instead of walking every object of the type; upper
+  case hex is read as lower case.
+- **Rust client:** `ends_matching`, `room_objects_matching`, `aspect_children_query` (with
+  `I3cm-Next`), and `q`, `prefix` and `where_` in `ListQuery`.
 - **`i3cm studio load` uploads the contents** of new and changed files (`/upload/{tenant}`) and
   attaches them with pickup tickets in its one order, instead of sending them inside the order. The
   limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. `load` and `save`
@@ -301,6 +210,100 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **`renderMarkdown(md, { images: "text" })`** in the UI library shows every image as its
   alternative text, so no image is requested when the fragment is added to the page; any other
   value of `images` is an error (ui.md).
+- **Readers get into the online office.** A person who may read a document but not write it was
+  offered "Open in office", which failed with 404 `rights.denied`, and was not offered "View in
+  office". `POST /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a
+  view pass and answers `"mode": "view"`, as for a frozen object; a caller who may not read it
+  still gets 404 `rights.denied`. The bundled module `office` offers "Open in office" only to a
+  caller who may write the content (`_may.content`), otherwise "View in office".
+- **Fix: two transactions ending at the same time no longer both pass their checks.** The end
+  locked only the transaction's own row before its checks and hooks, so two ends (or an end and
+  an order) could each check a state the other was changing: transaction A linked to an object
+  whose type that link needs while transaction B detached that type, both ended at once, both
+  passed, and the link pointed at an object without the required type. The end now locks, before
+  its checks and hooks and in id order until it commits, for update the objects the transaction
+  wrote; shared both ends of the links it creates or removes, the objects it only links to or
+  holds, and the objects of its expected versions. Orders and other ends on those objects wait
+  for it; the later one checks the state the earlier one left and is refused
+  (`integrity.violated`) where it no longer fits. An end that runs into a lock (its locks not free
+  within the lock wait, two ends waiting for each other, an object committed meanwhile) answers
+  409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
+  `order.retry` at an end aborted the transaction; it still does when module code made a side
+  request during the end.
+- **Fix: expected versions of module code inside a transaction were never checked.** An `order`
+  of module code with `expectVersions` that ran inside the caller's transaction (an operation
+  called with `?transaction=<id>`) put them only on that one order, which does not check them
+  inside a transaction; the end never saw them either. They now join the transaction's expected
+  versions and are checked at its end against the valid versions, like those of `begin`, of an
+  order of the transaction and of `end`: an object another order changed meanwhile refuses the end
+  with 409 `version.changed` and aborts the transaction. The first expected version per object
+  counts. An `order` naming another transaction brings only its own expected versions to it. In
+  module code running inside the end (transaction hooks) they are checked right away.
+- **The end of a large explicit transaction no longer runs its hooks out of time.** Applying the
+  transaction is the kernel's work; each hook of the end (filter hooks, transaction hooks) gets the
+  whole 10 s of module code from its own start, all hooks of one end together at most 5 min
+  (`END_TIMEOUT`); an end module code calls does not run past that code's own deadline. Before,
+  applying a few thousand objects could use up the deadline and the transaction hook failed, which
+  aborted the transaction.
+- **Fix: writing the content or a text of one object twice in a transaction.** Two orders of one
+  explicit transaction that set the content (or the same text) of the same object failed with 409
+  `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
+  existing objects and even for the same bytes. One order with two `content` (or `text`)
+  operations on one object failed the same way without a transaction. The later write now
+  replaces the version the order or transaction wrote: the order or the end makes one version
+  with the last content and text, as for attributes.
+- **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
+  transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
+  The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
+  While held it attaches nowhere else (`ticket.invalid`) and a release answers
+  `released: false`; it no longer counts against the limits of uploaded bytes (account and
+  tenant) and of tickets.
+- **A failure that comes back after a retry is open again.** When work reached a final failure
+  again after an administrator retried its first failure (or discarded it and the work was
+  attached again), the kernel attached the failure type anew, but it kept `resolution`,
+  `resolvedAt`, `resolvedBy` and the old `tool` and `toolVersion` of the first failure. Such a
+  failure did not show in `GET /v1/failures`, retry and discard answered 404
+  `failure.not_found`, the object could be frozen, `fail` answered 409 `failure.open` and a lock
+  by filter left the object out: the work was stuck. A failure is now attached with the values of
+  its own attempt only and is resolved like the first. As before, while a failure hangs on an
+  object its processing type cannot be detached (409 `integrity.violated` with
+  `type.precondition`); `discard` detaches both.
+- **Fix: a read no longer pairs old attributes with a newer `_version`.** A read of an object
+  took its attributes first and its version afterwards, each in its own statement: an order
+  committed in between left the reader with the old attributes and the new version, so a write
+  expecting that version passed and overwrote the change the reader never saw. Reads now take the
+  version before the state (`GET /v1/objects/{id}`, batch reads, module code `get` and `query`,
+  lists and current-state ends, settings, conflict reports): the state returned is never older
+  than its `_version`, so a write based on a stale read is refused with `version.changed`. The
+  WOPI save and the take-over of an office lock buffer read the version before the content the
+  same way. Nothing changes in the API; clients need no change.
+- **Fix: nested module calls keep the person's own settings.** A module called from another
+  module's code (`call`, `call-data`, a hook inside module code) lost the person's settings rights,
+  so `person-settings` and reads of its settings answered `object.not_found`. Each module now
+  narrows from the rights the request loaded.
+- **Fixed: aspect children page by key everywhere.** In the built-in views `after` had no effect
+  for the objects of a type (`_type`, `g:<type>`) and the objects at a reference end
+  (`f:<id>:<end>`): every page started at the beginning, and a search with `q` read only the
+  first 200 nodes and answered as complete. Every listing of `GET /v1/aspects/{aspect}/children`
+  now answers `I3cm-Next`, an opaque cursor, also without `q`: page with
+  `after=<I3cm-Next>` until it is absent, since objects the caller cannot read are left out after
+  paging and a short or empty page is not the end. At a reference end the cursor is the place of
+  a link, so a link ended between two pages does not cut the list short. An object with more than
+  200 files no longer ends a search before its sub nodes. A cursor the listing does not hold is
+  `400 after.unknown`; `offset` is ignored when `after` is given, with `q` as without. `#` in a
+  group key is escaped in its node (`%23`).
+- **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
+  objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
+  restore gives them the mark of their object. Without it a tenant whose deleted object had a
+  unique value (or was a module's configuration) that is in use again was refused with
+  `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
+- **The fixes of 0.12.10** (FUSE writes, `unlink` by `end`, start-up signature warning), see
+  below.
+- **Documented: errors after a failed order of module code.** When an `order` or `call` fails and
+  the module returns an error of its own, that error goes out; only an error with the same
+  `error_id` as the failed one passes the kernel's error (with its status) on. Reads after a failure
+  a kernel check reported are allowed (modules.md, Errors of module code). This describes existing
+  behaviour.
 - **Correction to the notes of 0.12.10:** the command-line client tries a call answered with
   `order.retry`, `tenant.busy` or `server.busy` (409) up to five times in all, the first included,
   waiting 25 ms to 400 ms between tries. `tenant.syncing` comes as 503 with `Retry-After`; the
@@ -308,6 +311,56 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ### Upgrade notes
 
+- **Order of the upgrade** of an existing instance from 0.12.x or 0.13.0-alpha.1. Coming from
+  0.12.x, read the upgrade notes of 0.13.0-alpha.1 below as well (new tables and columns, no way
+  back to 0.12).
+  1. Stop every server of the instance (`docker compose … down` with the project name, files and
+     env files of the instance; never `-v`).
+  2. Take a backup of the database, the data directory and the modules volume together
+     ([tokens-backup-fuse.md](docs/operator/tokens-backup-fuse.md#backups)). Restoring it is the
+     way back: going back to 0.12 on a database a 0.13 pre-release has started is not supported.
+  3. Pull or build both new images, the kernel (`ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2`)
+     and the UI (`ghcr.io/i3cm-org/i3cm-ui:v0.13.0-alpha.2`); an old UI image keeps running
+     against the new kernel otherwise.
+  4. Before the first start, run `module check` of the new kernel image on the kept packages of
+     the modules you installed, leaving out modules the image bundles: `docker run --rm --network
+     none -v <modules volume>:/m:ro ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2 module check
+     /m/.packages/<module>.tar.gz ...`. It needs no database and names code this kernel cannot
+     load (`module.code_mismatch`, see below) and parts it refuses; install fitting versions
+     first.
+  5. Start the servers. The schema updates itself at the first start (below); then tenants answer
+     `503 tenant.syncing` with `Retry-After` until their module sync ran.
+     `GET /v1/operator/modules/sync` shows `backgroundDone: true` when the start's pass is over.
+  6. Check `GET /v1/modules` for modules with `"loaded": false` and their `loadError`, and
+     `GET /v1/version` for the version and `features` you meant to deploy.
+
+  `upgrade-012` concerns only the upgrade from 0.11 to 0.12 and has nothing to do on an instance
+  that already runs 0.12.x; its `--finish` step stays optional, this release does not require it.
+- **Upgrade of the module stock.** There is no command of its own: the module sync at the start
+  brings every tenant to the installed module versions. Bundled modules follow the image (a
+  version the operator installed is kept unless the image brings a higher one); a new module
+  version runs its `upgrade` hooks once per tenant, in sections when there is much to do, and a
+  version that changes placement rules or assurances applies them to the tenant's stock in
+  batches of 1,000 objects. Until that is done the module's operations, schedules and hooks in
+  others' orders answer `module.upgrade_pending` (409) in the tenant; reads go on. A module whose sync fails or whose stock breaks an assurance stays
+  held there; the tenants and modules involved are listed in `GET /v1/operator/modules/sync` and
+  counted in `failed` of `GET /health?format=json`
+  ([tenants-and-modules.md](docs/operator/tenants-and-modules.md#when-a-sync-fails)).
+- **Drones during the upgrade.** The kernel does not pause drones for an upgrade. While the
+  servers are stopped their calls fail; after the start they repeat `503 tenant.syncing` on their
+  own. To keep a drone from taking new work around the upgrade, set `paused: true` in its
+  `base:DroneConfig` before stopping and `paused: false` afterwards: a lock by filter then finds
+  nothing, while locks it holds stay until released or expired. An expired lock by filter on a
+  processing type counts as one failed attempt of that work.
+- **Schema changes and repairs at the first start.** The table `pickup` gains the column
+  `held_tx` (NULL by default, with a partial index) for tickets an open transaction holds. Text
+  attributes marked `@indexed` or `@unique` get an index on `lower(<attribute>)` (for
+  `startsWith()`), `@identifying` attributes an index over the rows of deleted objects. Current
+  rows of type tables whose object an earlier version deleted get the deletion mark of their
+  object, in place, without a new version: from then on their `@unique` values and module
+  configurations no longer hold their place (see "deleting frees unique values"); a restore of a
+  backup begun before the upgrade marks them as well. Further repairs and reports: the stuck
+  failures below, and the query for settings on ordinary objects (report only, below).
 - **Stuck failures are reopened when the server starts.** Failures a server of an earlier
   version attached anew with the resolution of the failure before them (live failure rows whose
   `failedAt` lies after their `resolvedAt`) get `resolution`, `resolvedAt` and `resolvedBy`
@@ -329,6 +382,32 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   of relying on the start to fail; mandatory modules and `base` still stop it. Installing such code is refused
   now, so a package that installed before may be refused after the upgrade: build it against the
   kernel's WIT version.
+- **Behaviour changes clients and modules may meet** (details in the entries above):
+  - Read first: an operation on an object the caller cannot read answers 404 `object.not_found`
+    before rights, state errors and `before` hooks (`attach`, `detach`, `update` without read;
+    `unlink` by end needs read on the named object; `unlink` by link id may answer
+    `reference.not_found`), and a refusal at a room the caller cannot read answers `room.unknown`.
+    Module code that matches error ids from `order()` adapts; give profiles `read` where a role
+    wrote without it.
+  - `GET /v1/objects/{id}` answers `_may` (`write`, `delete`, `freeze`, `content`); clients that
+    refuse unknown fields must accept it, and treat a missing `_may` (older kernels) as unknown.
+  - An end of an explicit transaction that runs into a lock answers 409 `order.retry` and leaves
+    the transaction open: repeat the end. Before, it aborted the transaction; it still does when
+    module code made a side request during the end.
+  - Attaching a type an object carried before starts it empty: required attributes must be given
+    (`value.required`); pass earlier values in `attach` where they are wanted.
+  - Every listing of `GET /v1/aspects/{aspect}/children` answers `I3cm-Next`, an opaque cursor:
+    pass it back unchanged as `after` and page until it is absent (a short or empty page is not
+    the end); a cursor the listing does not hold is `400 after.unknown`.
+  - The command-line client repeats a call answered with 409 `order.retry`, `tenant.busy` or
+    `server.busy` up to five times in all; `i3cm studio load` and `save` repeat their order with
+    an `Idempotency-Key`.
+  - An order an invited agent started refuses to end assignments, groups, memberships and tokens
+    or to move a room (`grant.reserved` / `rights.denied` with `reason: delegated`); mark such
+    operations `humanOnly`. Delete locks now also stop deleting a room, group or account that
+    would end the locked object.
+  - `typecat` refuses a `work` page without an `icon` (`page.no_icon`); the server does not refuse
+    a module for it.
 - **Modules with a pre-release `minKernel` or with `kernelFeatures`:** every kernel before
   0.13.0-alpha.2 ignores `kernelFeatures`: add `minKernel: "0.13.0-alpha.2"` (a plain `"0.13.0"`
   is met by 0.13.0-alpha.1). Kernels 0.12.2 to 0.13.0-alpha.1 refuse or leave out such a module
