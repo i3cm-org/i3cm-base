@@ -290,6 +290,8 @@ test("node context: any aspect the caller can read, also of another module; unre
     "GET /v1/aspects/mail%3Ainbox/node?node=o%3A3": { status: 404 },
     "GET /v1/aspects/mail%3Ainbox/node?node=o%3A4": { body: { attributes: [] } },
     "GET /v1/aspects/mail%3Ainbox/node?node=o%3A5": { status: 500 },
+    "GET /v1/aspects/mail%3Ainbox/node?node=f%3A1%3Aconcerns": { status: 400, body: { error_id: "aspect.bad_node", description: "details exist for objects and types" } },
+    "GET /v1/aspects/mail%3Ainbox/node?node=g%3Ax": { status: 400, body: { error_id: "aspect.unknown" } },
   }) });
   await s.nav.start();
   const ok = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "o:1" }, { push: true });
@@ -307,6 +309,12 @@ test("node context: any aspect the caller can read, also of another module; unre
   assert.equal(failed.notice, null);
   assert.equal(describeFailure(failed.failure), "HTTP 500, no error body");
   assert.equal(failed.show, "module", "the page is shown in every case");
+  const folder = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "f:1:concerns" });
+  assert.equal(folder.context, null, "a folder has no details");
+  assert.equal(folder.notice, null, "and is not reported as unreadable");
+  assert.equal(folder.failure, null, "nor as a failure");
+  const other = await s.nav.resolve({ p: "tasks/main", a: "mail:inbox", n: "g:x" });
+  assert.equal(other.failure?.error_id, "aspect.unknown", "another 400 is still named");
 });
 
 test("addresses are written with / and : and read in both forms; an address given stays while it names the page", async () => {
