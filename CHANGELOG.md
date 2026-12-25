@@ -31,7 +31,8 @@ upgrade notes, which apply unchanged to an upgrade to 0.13.0-alpha.3.
   "Edit" unless `GET /v1/objects/{id}` answers `_may.delete: false` or a deleted object. It first
   sends the delete as a dry run (`DELETE /v1/objects/{id}?dry_run=true`) and shows what it would
   do: the parts deleted with the object, the references that end and the changes the caller
-  cannot read; "Delete" then deletes it, and a refusal shows the error with its hint (`docs/developer/ui.md`).
+  cannot read; "Delete" then deletes it, and a refusal shows the error with its hint
+  (`docs/developer/ui.md`).
 - **The header of the browser UI keeps to the width of a phone.** Up to 600 px only the app name,
   the search field and the name of the person shrink; "More" and "New…" keep their text.
 - Tests: the backup test that grants a scope with `allTenants` runs on a database of its own, so
