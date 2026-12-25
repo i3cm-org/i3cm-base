@@ -1469,9 +1469,9 @@ named replaces a bundled module of its name. In the kernel image both are set, s
 against exactly the catalog and bundled modules it starts with. The check runs:
 
 * the checks of each package, as an installation makes them: one module, never `base`, its
-  `minKernel`, its drone forms, its browser files in its own places;
+  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places;
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
-  start would leave out (`module.bad_part`, `module.kernel_too_old`,
+  start would leave out (`module.bad_part`, `module.kernel_too_old`, `module.kernel_feature_missing`,
   `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,
   `profile.guardian_not_allowed`, or a module it requires left out) is an error here;
 * the model (paths, hooks and their ends, aspects, profiles) and the translations;
@@ -1602,13 +1602,42 @@ mandatory module deactivates the required module in every tenant that had it onl
 chain (its data is hidden, not removed): say so in the release notes, so tenants can activate it
 explicitly.
 
-`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`
+`minKernel` names the smallest kernel version the module runs on, as `MAJOR.MINOR.PATCH`,
+optionally with a SemVer pre-release (`"0.13.0-alpha.2"`, from 0.13.0-alpha.2 on; identifiers of
+letters, digits and hyphens separated by dots, numbers without leading zeros, no build metadata)
 (`typecat.min_kernel` otherwise; a catalog not built by `typecat` with another form is refused as
 `module.bad_part`); `typecat` copies it into the catalog. A kernel older than that refuses to
 install the package (`module.kernel_too_old`) and leaves the module out at start if its files are
-there anyway (with the modules that require it); the start goes on. A pre-release kernel counts as
-its release (kernel `0.12.2-rc.1` counts as `0.12.2`). Kernels before 0.12.2 do not know the field
-and ignore it.
+there anyway (with the modules that require it); the start goes on. With a pre-release, versions
+are ordered as SemVer: `0.13.0-alpha.1` < `0.13.0-alpha.2` < `0.13.0-beta.1` < `0.13.0`, numeric
+identifiers as numbers (`alpha.10` after `alpha.2`). Without one, a pre-release kernel counts as
+its release (kernel `0.12.2-rc.1` meets `minKernel: "0.12.2"`), as before: name the pre-release
+when the module needs something that came with a particular pre-release. Kernels before 0.12.2 do
+not know the field and ignore it; kernels from 0.12.2 to 0.13.0-alpha.1 refuse a pre-release in
+it as `module.bad_part` (on install and at start).
+
+`kernelFeatures` (from 0.13.0-alpha.2 on) lists features the module needs, by the names the
+kernel lists under `features` in `GET /v1/version` (for instance `["module-transactions"]`;
+`typecat.kernel_features` for anything but a list of such names). A kernel that does not list
+every one refuses to install the package (`module.kernel_feature_missing`, naming the feature) and
+leaves the module out at start if its files are there anyway (with the modules that require it).
+Prefer it to `minKernel` when the module depends on one capability rather than on a version.
+Kernels before 0.13.0-alpha.2 ignore the field: set `minKernel` as well when the module must not
+load on them, with a pre-release (`"0.13.0-alpha.2"`): a plain `"0.13.0"` is met by
+0.13.0-alpha.1.
+
+```ts
+export const module = { name: "ledger", requires: ["base"], minKernel: "0.13.0-alpha.2",
+  kernelFeatures: ["module-transactions"] };
+```
+
+The installer also compiles the package's code (`module.wasm`, of a module with operations) and links it against the
+interfaces of the kernel it runs in, as the start does: code that imports an interface the
+kernel does not offer, or offers with another type (a component built against a WIT version
+the kernel does not keep), is refused with `module.code_mismatch` (params `module`, `import`,
+`kernel`), code that does not compile with `module.code_invalid`; nothing is written. Code that
+does not fit and is in the modules directory anyway leaves its module out at start (see the
+operator guide).
 
 Other installed modules are activated by the tenant administrator:
 `POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's

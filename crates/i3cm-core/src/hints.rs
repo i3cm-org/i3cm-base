@@ -280,6 +280,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("lock.unknown", "the lock expired or was released; lock the objects again"),
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
     (
+        "module.code_mismatch",
+        "install a version of the module built against the WIT interfaces of this kernel (or run a kernel that offers them), then restart",
+    ),
+    ("module.code_invalid", "install the module again from a package built for this kernel, then restart"),
+    (
+        "module.kernel_feature_missing",
+        "upgrade the kernel to a version that lists the feature in GET /v1/version, or install a version of the module that does not need it",
+    ),
+    (
         "operation.grants_without_human",
         "mark the operation humanOnly: true (hookOnly: true when only hooks run it), or let its carrier go without a profile that carries grant",
     ),

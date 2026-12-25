@@ -150,8 +150,16 @@ pub async fn serving_model(
     trust: &install::Trust,
 ) -> Result<i3cm_core::Model> {
     let installed = install::installed_packages(url).await?;
-    let check = install::trust_check(modules_dir, bundled, trust, &installed);
+    // module code is linked as the runtime links it: code that does not fit leaves only its own
+    // module out (with `loadError`), unless the module is mandatory
+    let fit = install::code_fit(url, modules_dir).await?;
+    let mandatory = std::cell::RefCell::new(vec![]);
+    let check = install::fit_check(modules_dir, install::trust_check(modules_dir, bundled, trust, &installed), &fit, &mandatory);
     let mut model = install::load_model_checked(catalog, Some(modules_dir), &check)?;
+    drop(check);
+    if let Some(why) = mandatory.into_inner().into_iter().next() {
+        anyhow::bail!("{why}");
+    }
     model.checking = !trust.allow_unsigned;
     model.bundled =
         model.catalog.modules.iter().map(|m| m.name.clone()).filter(|n| install::from_bundle(modules_dir, bundled, n)).collect();
@@ -315,10 +323,27 @@ pub fn operator_router(op: Operator) -> axum::Router {
                     Err(e) => {
                         // refusals with their own error id (`<id>: <text>`) keep it
                         let msg = format!("{e:#}");
-                        let id = ["attribute.type_changed", "install.supertype_changed", "profile.guardian_not_allowed"]
-                            .into_iter()
-                            .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
-                            .unwrap_or("operator.install_failed");
+                        let id = [
+                            "attribute.type_changed",
+                            "install.supertype_changed",
+                            "profile.guardian_not_allowed",
+                            i3cm_wasm::CODE_MISMATCH,
+                            i3cm_wasm::CODE_INVALID,
+                            install::KERNEL_FEATURE_MISSING,
+                            install::KERNEL_TOO_OLD,
+                        ]
+                        .into_iter()
+                        .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
+                        .unwrap_or("operator.install_failed");
+                        // a fault of the kernel (its engine), not of the package
+                        if msg.starts_with(&format!("{}:", install::INTERNAL)) {
+                            tracing::error!("module install failed: {msg}");
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal",
+                                "the kernel could not check the module code; see the server log".into(),
+                            );
+                        }
                         fail(StatusCode::BAD_REQUEST, id, msg)
                     }
                 }

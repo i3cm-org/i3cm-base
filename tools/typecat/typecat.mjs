@@ -33,11 +33,21 @@ function mandatoryOf(v) {
   return "development";
 }
 
-// `minKernel` of a module: the smallest kernel version it runs on, MAJOR.MINOR.PATCH
+// `minKernel` of a module: the smallest kernel version it runs on, MAJOR.MINOR.PATCH, optionally
+// with a SemVer pre-release ("0.13.0-alpha.2"); no build metadata
+const MIN_KERNEL = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 function minKernelOf(v) {
-  if (typeof v.minKernel !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v.minKernel))
-    throw new CatError("typecat.min_kernel", 'module.minKernel is a kernel version as MAJOR.MINOR.PATCH, like "0.12.1"', { module: v.name, minKernel: JSON.stringify(v.minKernel) });
+  if (typeof v.minKernel !== "string" || !MIN_KERNEL.test(v.minKernel))
+    throw new CatError("typecat.min_kernel", 'module.minKernel is a kernel version as MAJOR.MINOR.PATCH, optionally with a pre-release, like "0.12.1" or "0.13.0-alpha.2"', { module: v.name, minKernel: JSON.stringify(v.minKernel) });
   return v.minKernel;
+}
+
+// `kernelFeatures` of a module: names of features the kernel lists in GET /v1/version
+function kernelFeaturesOf(v) {
+  const f = v.kernelFeatures;
+  if (!Array.isArray(f) || !f.every((x) => typeof x === "string" && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(x)))
+    throw new CatError("typecat.kernel_features", 'module.kernelFeatures is a list of kernel feature names as GET /v1/version lists them, like ["module-transactions"]', { module: v.name, kernelFeatures: JSON.stringify(f) });
+  return [...new Set(f)];
 }
 
 class CatError extends Error {
@@ -259,7 +269,7 @@ export function buildCatalog(typesDir, opts = {}) {
           if (!ts.isVariableStatement(st)) continue;
           for (const d of st.declarationList.declarations) {
             const v = d.initializer ? literalJson(d.initializer) : null;
-            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = mandatoryOf(v); mod.developmentOnly = !!v.developmentOnly; if (v.minKernel != null) mod.minKernel = minKernelOf(v); if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
+            if (d.name.getText() === "module") { mod.name = v.name; mod.requires = v.requires ?? []; mod.mandatory = mandatoryOf(v); mod.developmentOnly = !!v.developmentOnly; if (v.minKernel != null) mod.minKernel = minKernelOf(v); if (v.kernelFeatures != null) { const f = kernelFeaturesOf(v); if (f.length) mod.kernelFeatures = f; } if (v.version != null) { if (typeof v.version !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$/.test(v.version)) throw new Error(`module.version must be a version like "1.2.0": ${JSON.stringify(v.version)}`); mod.version = v.version; } }
             if (d.name.getText() === "rooms") mod.rooms = v;
             if (d.name.getText() === "profiles") mod.profiles = v;
             if (d.name.getText() === "operations") mod.operations = v;

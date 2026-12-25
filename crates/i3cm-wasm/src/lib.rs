@@ -456,10 +456,111 @@ fn code_invalid(e: impl std::fmt::Display, module: &str) -> BaseError {
 /// Link a compiled component against the kernel's interfaces: its imports must be ones the
 /// kernel offers and its exports those of a module.
 fn link(linker: &Linker<HostState>, comp: &wasmtime::component::Component, module: &str) -> IResult<ModulePre<HostState>> {
-    linker
-        .instantiate_pre(comp)
-        .and_then(ModulePre::new)
-        .map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", module.to_string()))
+    linker.instantiate_pre(comp).and_then(ModulePre::new).map_err(|e| code_mismatch(&e, module))
+}
+
+/// The error of module code that does not link against the kernel's interfaces.
+fn code_mismatch(e: &wasmtime::Error, module: &str) -> BaseError {
+    BaseError::invalid(CODE_MISMATCH, format!("module code does not fit the kernel: {e:#}"))
+        .with("module", module.to_string())
+        .with("import", first_import(e))
+        .with("kernel", env!("CARGO_PKG_VERSION"))
+        .hint(i3cm_core::hints::hint_for(CODE_MISMATCH).unwrap_or_default())
+}
+
+/// Error id of module code that does not link against the kernel's interfaces (an import the
+/// kernel does not offer, or offers with another type).
+pub const CODE_MISMATCH: &str = "module.code_mismatch";
+
+/// Error id of module code that is no component this kernel can compile.
+pub const CODE_INVALID: &str = "module.code_invalid";
+
+/// The import a link error of wasmtime names (`` component imports instance `x` ... ``),
+/// looked for along the whole chain of the error (a context wrapped around it included).
+fn first_import(e: &wasmtime::Error) -> String {
+    let quoted = |s: &str| s.split('`').nth(1).filter(|x| !x.is_empty()).map(str::to_string);
+    e.chain()
+        .map(|c| c.to_string())
+        .find_map(|s| if s.contains("imports") { quoted(&s) } else { None })
+        .or_else(|| e.chain().find_map(|c| quoted(&c.to_string())))
+        .unwrap_or_default()
+}
+
+/// Code the start check compiled without a precompile cache (a database never served, or
+/// `I3CM_WASM_CACHE=off`), by its sha256: precompiled bytes of an engine made by
+/// [`engine_and_linker`] in this process, taken once by [`Runtime::new`] instead of compiling
+/// the code a second time.
+static FITTED: std::sync::Mutex<BTreeMap<String, Vec<u8>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn fitted_take(engine: &Engine, sha: &str) -> Option<wasmtime::component::Component> {
+    let bytes = FITTED.lock().ok()?.remove(sha)?;
+    // SAFETY: made by `precompile_component` of an engine with the same configuration in this
+    // process (`CodeFit::check`); a mismatch is refused by `deserialize`, then the code compiles
+    unsafe { wasmtime::component::Component::deserialize(engine, &bytes) }.ok()
+}
+
+/// Whether module code fits this kernel, checked as the start loads it: compiled on the same
+/// engine and linked against the same linker as [`Runtime::new`] (every WIT version the kernel
+/// keeps, and WASI). Used by an installation before anything is written and by the start before
+/// a module is loaded, so that code that would not link leaves only its own module out.
+pub struct CodeFit {
+    engine: Engine,
+    linker: Linker<HostState>,
+    cache: Option<cache::Cache>,
+    /// Hand the compiled code to the runtime of this process (the start without a cache).
+    keep: bool,
+}
+
+impl CodeFit {
+    /// A check without precompiled code (an installation): every component is compiled, nothing
+    /// is kept.
+    pub fn new() -> IResult<CodeFit> {
+        let (engine, linker) = engine_and_linker()?;
+        Ok(CodeFit { engine, linker, cache: None, keep: false })
+    }
+
+    /// The check of the start. With the instance's HMAC key `key` (and `I3CM_WASM_CACHE` not
+    /// `off`) it compiles through the precompiled module code of `dir` (`<dir>/.cache`), as
+    /// [`Runtime::new`] does, which then takes the code from there; without, the code compiled
+    /// here is kept in this process for [`Runtime::new`]. Either way nothing compiles twice.
+    pub fn for_start(dir: &Path, key: Option<[u8; 32]>) -> IResult<CodeFit> {
+        let (engine, linker) = engine_and_linker()?;
+        match key.filter(|_| !cache::off(false)) {
+            Some(key) => {
+                let cache = cache::Cache::new(dir.join(".cache"), &engine, Some(key), env!("CARGO_PKG_VERSION"), "module");
+                Ok(CodeFit { engine, linker, cache: Some(cache), keep: false })
+            }
+            None => Ok(CodeFit { engine, linker, cache: None, keep: true }),
+        }
+    }
+
+    /// `Ok` when `wasm` compiles and links as module code; otherwise `module.code_invalid` or
+    /// `module.code_mismatch` with the params `module` and `import` (the first import the kernel
+    /// does not offer as the code expects it).
+    pub fn check(&self, module: &str, wasm: &[u8]) -> IResult<()> {
+        let sha = || hex::encode(<sha2::Sha256 as sha2::Digest>::digest(wasm));
+        let mut kept = None;
+        let comp = match &self.cache {
+            Some(c) => c.component(&sha(), wasm).map(|(c, _)| c),
+            None if self.keep => self.engine.precompile_component(wasm).and_then(|b| {
+                // SAFETY: just made by this engine
+                let c = unsafe { wasmtime::component::Component::deserialize(&self.engine, &b) };
+                kept = Some(b);
+                c
+            }),
+            None => wasmtime::component::Component::new(&self.engine, wasm),
+        };
+        let comp = comp.map_err(|e| {
+            BaseError::invalid(CODE_INVALID, format!("module code invalid: {e:#}"))
+                .with("module", module.to_string())
+                .hint(i3cm_core::hints::hint_for(CODE_INVALID).unwrap_or_default())
+        })?;
+        link(&self.linker, &comp, module)?;
+        if let (Some(b), Ok(mut f)) = (kept, FITTED.lock()) {
+            f.insert(sha(), b);
+        }
+        Ok(())
+    }
 }
 
 /// The checks [`Runtime::new`] makes on module code, without a database: for every module of
@@ -533,7 +634,11 @@ impl Runtime {
             // compiled once per code, wasmtime and kernel version; later starts take the
             // precompiled code (a damaged or foreign file is compiled again, never a start error)
             let started = std::time::Instant::now();
-            let (comp, fresh) = code_cache.component(&got, &bytes).map_err(|e| code_invalid(e, &m.name))?;
+            let (comp, fresh) = match fitted_take(&engine, &got) {
+                // compiled by the start check of this process (no precompile cache)
+                Some(c) => (c, false),
+                None => code_cache.component(&got, &bytes).map_err(|e| code_invalid(e, &m.name))?,
+            };
             tracing::info!(module = %m.name, ms = started.elapsed().as_millis() as u64, precompiled = !fresh, "module loaded");
             compiled += u64::from(fresh);
             keep.insert(code_cache.file_name(&got));
