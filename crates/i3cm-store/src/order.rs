@@ -579,6 +579,19 @@ fn changes_visibility(m: &Model, op: &Op) -> bool {
     }
 }
 
+/// Forget what the order found visible when operation `op` can change it (see
+/// [`changes_visibility`]); `true` when it did. [`Exec::apply`] asks it before and after every
+/// operation, also one whose read check ran before the hooks of module code (whose operations
+/// may have filled `seen` in between), so no answer kept survives a change of what an account
+/// sees.
+fn forget_seen(m: &Model, op: &Op, seen: &mut Seen) -> bool {
+    let changes = changes_visibility(m, op);
+    if changes {
+        seen.clear();
+    }
+    changes
+}
+
 /// The existing objects an operation names must be readable for the caller before anything
 /// about them is checked or told, and before the `before` hooks of module code see the
 /// operation: to a caller who cannot read one (a hidden one included, unless the caller may
@@ -3053,7 +3066,20 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// Apply operation `op`. What the order found visible (`seen`) is forgotten before
+    /// and after an operation that can change it, also when its read check ran already before the
+    /// hooks of module code (the `before` hooks' own operations may have filled it since) and
+    /// whatever the operation applied in between (operations it applies in turn, a cascade).
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
+        let changes = forget_seen(self.m, op, &mut self.seen);
+        let r = self.apply_op(op).await;
+        if changes {
+            self.seen.clear();
+        }
+        r
+    }
+
+    async fn apply_op(&mut self, op: &Op) -> Result<()> {
         let tenant = self.tenant();
         check_delegated_op(self.m, self.ctx, op)?;
         // checked already before the hooks of module code ran (only for this operation)
@@ -4696,6 +4722,50 @@ pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ct
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model() -> Model {
+        Model::new(
+            serde_json::from_value(json!({
+                "format": 1,
+                "modules": [{"name": "m", "requires": [], "rooms": [], "profiles": [], "i18n": {}}],
+                "types": [{"name": "m:A", "ns": "m", "local": "A", "abstract": false, "extends": null, "attributes": [],
+                    "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}],
+                "references": [],
+                "textTypes": []
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// An operation that can change what an account sees empties the cache (also the entries the
+    /// hooks of module code made after its read check); one that cannot keeps it.
+    #[test]
+    fn a_visibility_change_forgets_what_was_seen() {
+        let m = model();
+        let (me, x, room) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let op = |v: Value| serde_json::from_value::<Op>(v).unwrap();
+        for changing in [
+            op(json!({"op": "remove", "id": x.to_string(), "room": room.to_string()})),
+            op(json!({"op": "move", "id": x.to_string(), "room": room.to_string()})),
+            op(json!({"op": "delete", "id": x.to_string()})),
+            op(json!({"op": "unlink", "id": x.to_string(), "end": "parent"})),
+        ] {
+            let mut seen: Seen = [(me, x)].into();
+            assert!(forget_seen(&m, &changing, &mut seen), "{changing:?}");
+            assert!(seen.is_empty(), "{changing:?}");
+        }
+        let mut seen: Seen = [(me, x)].into();
+        let update = op(json!({"op": "update", "id": x.to_string(), "types": {"m:A": {}}}));
+        assert!(!forget_seen(&m, &update, &mut seen));
+        assert!(seen.contains(&(me, x)));
+    }
 }
 
 #[cfg(test)]
