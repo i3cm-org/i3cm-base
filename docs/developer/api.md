@@ -1646,7 +1646,7 @@ ends are data.
     dry run (`dry_run`) answers the same.
 
     ```json
-    {"error_id": "object.referenced", "message": "live references point at what the order deletes",
+    {"error_id": "object.referenced", "description": "live references point at what the order deletes",
      "params": {"blockers": [{"object": "<invoice>", "type": "sales:Invoice", "field": "offer", "target": "<offer>"}], "total": 1, "more_hidden": false},
      "hint": "remove the references first: …"}
     ```
