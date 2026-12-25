@@ -95,6 +95,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `base:GroupMembership` inside an explicit transaction is now refused with 400 `tx.unsupported`
   (and aborts the transaction), as documented and as for rooms and assignments: a membership
   changes rights, which cannot wait for the end of a transaction.
+- **Fix: lock by filter without read.** `POST /v1/locks {"filter": …}` on a filter whose type
+  the caller may read nowhere answered 200 with nothing locked; it now answers 404
+  `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
+  (it was 400).
 
 ### Upgrade notes
 

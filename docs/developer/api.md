@@ -252,7 +252,8 @@ out objects with an open failure of it or waiting for their next attempt
 names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
-"expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
+"expires": null}`. A filter that does not exist, whose module is not active, or whose type the
+caller may read nowhere is `404 filter.unknown`, as for its events. `GET /v1/locks` lists the caller's locks that have not expired
 (`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
 appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
 object.

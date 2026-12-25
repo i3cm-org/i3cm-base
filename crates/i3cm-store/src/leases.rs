@@ -243,16 +243,22 @@ impl Store {
                     return Err(BaseError::invalid("lock.source", "give either `objects` or `filter`"));
                 }
                 let name = f.trim_start_matches('@');
+                let unknown = || {
+                    BaseError::not_found("filter.unknown", "no such named filter")
+                        .with("filter", f.clone())
+                        .hint("name the filter with its module, e.g. `@dms:needsMd`")
+                };
                 let def = self
                     .model
                     .named_filter(name, "")
                     .filter(|d| !ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)))
-                    .ok_or_else(|| {
-                        BaseError::invalid("filter.unknown", "no such named filter")
-                            .with("filter", f.clone())
-                            .hint("name the filter with its module, e.g. `@dms:needsMd`")
-                    })?
+                    .ok_or_else(unknown)?
                     .clone();
+                // a filter whose entry type the caller may read nowhere does not exist for them
+                // (as for its events)
+                if self.access(ctx, Art::Read, &def.type_name)?.is_empty() {
+                    return Err(unknown());
+                }
                 // a paused drone fetches no new work: the answer is that of a filter that found
                 // nothing; locks it holds stay
                 if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {

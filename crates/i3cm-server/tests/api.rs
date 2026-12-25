@@ -3305,6 +3305,23 @@ async fn lock_held_names_the_whole() {
     }
 }
 
+/// A lock by filter on a filter whose type the caller may read nowhere answers like an unknown
+/// filter: 404 `filter.unknown`, as its events do.
+#[tokio::test]
+async fn lock_by_filter_without_read_is_unknown() {
+    let env = env().await;
+    let (_, nobody) = env.person("nora", &[]).await;
+    for f in ["@t:big", "@t:nope"] {
+        let e = nobody.post_value("/locks", &json!({"filter": f})).await.unwrap_err();
+        assert_eq!((e.status(), e.error_id()), (Some(404), Some("filter.unknown")), "{f}: {e:?}");
+        let e = nobody.get_q_value(&format!("/filters/{}/events", &f[1..]), &[]).await.unwrap_err();
+        assert_eq!((e.status(), e.error_id()), (Some(404), Some("filter.unknown")), "{f}: {e:?}");
+    }
+    // who may read the type locks by it
+    let v = env.admin.post_value("/locks", &json!({"filter": "@t:big"})).await.unwrap();
+    assert!(v.get("objects").is_some(), "{v}");
+}
+
 /// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
 /// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
 /// expired lock no longer counts; breaking someone else's lock needs `grant`.
