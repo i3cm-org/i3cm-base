@@ -9,7 +9,8 @@ const rightsOf = (a) => (Array.isArray(a?.rights) ? a.rights : [])
 /** A value for an attribute selector (CSS.escape where there is one). */
 const esc = (v) => (globalThis.CSS?.escape ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
 
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 /** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
 const announced = new WeakSet();
