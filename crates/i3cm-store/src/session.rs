@@ -76,6 +76,8 @@ enum ExecTask<'a> {
     Assure(&'a str, &'a [Uuid]),
     /// Freeze what the order marked (before its transaction hooks).
     Freeze,
+    /// One page of the references in the way of what the order deleted (anchor, size, answer).
+    Blockers(Option<&'a str>, usize, &'a mut Option<serde_json::Value>),
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -792,6 +794,20 @@ impl Session {
         res
     }
 
+    /// One page of the references in the way of what this session deleted so far (see
+    /// [`Store::blockers`]).
+    pub(crate) async fn blockers_page(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let mut out = None;
+        self.run_exec(store, ctx, ExecTask::Blockers(after, limit, &mut out)).await?;
+        Ok(out.unwrap_or_default())
+    }
+
     /// Run `f` on an executor of this session's state (outside a single operation).
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
@@ -831,6 +847,7 @@ impl Session {
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
+            ExecTask::Blockers(after, limit, out) => ex.blockers_answer(after, limit).await.map(|v| *out = Some(v)),
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);

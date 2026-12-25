@@ -751,7 +751,16 @@ impl Store {
             (a, b)
         };
         let tab = |s: &Step| step_table(&self.model, s).0;
+        // each object a step reaches is live: the links of a deleted object stay, a path does not
+        // lead through it
+        let alive = |i: usize, s: &Step| {
+            format!(
+                " JOIN object_state l{i} ON l{i}.tenant_id=r0.tenant_id AND l{i}.object_id=r{i}.{nx} AND l{i}.valid_to IS NULL AND l{i}.deleted_at IS NULL",
+                nx = ends(s).1
+            )
+        };
         let mut from = format!("FROM {} r0", tab(&steps[0]));
+        from.push_str(&alive(0, &steps[0]));
         for (i, s) in steps.iter().enumerate().skip(1) {
             from.push_str(&format!(
                 " JOIN {t} r{i} ON r{i}.tenant_id=r0.tenant_id AND r{i}.{c}=r{p}.{nx} AND r{i}.valid_to IS NULL",
@@ -760,6 +769,7 @@ impl Store {
                 p = i - 1,
                 nx = ends(&steps[i - 1]).1
             ));
+            from.push_str(&alive(i, s));
         }
         let last = format!("r{}.{}", steps.len() - 1, ends(&steps[steps.len() - 1]).1);
         (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)

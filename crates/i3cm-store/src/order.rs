@@ -19,17 +19,14 @@ use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 mod grants;
+mod referenced;
 mod rules;
 pub use grants::assignment_ops;
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 pub(crate) use grants::{profile_info, rebuild_room_grant_on};
+pub use referenced::NAMED_MAX as REFERENCED_NAMED_MAX;
 pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
 pub use rules::{movements_total, rules_hash};
-
-/// References that stay when their target is deleted: the person who invited an agent stays named
-/// by the agent and its record (`base:Delegation`) after the person is deleted; the kernel settles
-/// the agent in the same order.
-const KEPT_AT_TARGET: [&str; 2] = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON];
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
@@ -935,6 +932,22 @@ impl Store {
         }
         sess.finish(self, ctx, !order.dry_run).await
     }
+
+    /// `GET /v1/objects/{id}/blockers`: the references that stand in the way of deleting the
+    /// object, one page of at most `limit` after the anchor `after`, as the caller may see them
+    /// (`{references, count, more_hidden, next}`). The delete is applied as an order would apply
+    /// it (with its rights: the caller needs `delete` on the object) and rolled back; the
+    /// `delete` hooks of module code do not run. A snapshot, not a promise.
+    pub async fn blockers(&self, ctx: &mut Ctx, id: Uuid, after: Option<&str>, limit: usize) -> Result<Value> {
+        let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
+        let res = match sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await {
+            Ok(_) => sess.blockers_page(self, ctx, after, limit).await,
+            Err(e) => Err(e),
+        };
+        sess.discard_staged(self);
+        sess.abort().await;
+        res
+    }
 }
 
 impl Exec<'_> {
@@ -1586,13 +1599,14 @@ impl Exec<'_> {
             let mut lookups = vec![];
             if neighbours {
                 for x in all.clone() {
-                    let (datum, lookup) = self.neighbours_split(x).await?;
-                    all.extend(datum);
-                    lookups.extend(lookup);
+                    let (wholes, others) = self.delete_neighbours(x).await?;
+                    all.extend(wholes);
+                    lookups.extend(others);
                 }
             }
             if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
-                // deleting ends the links at lookup ends too: counted like an unlink
+                // the other ends of a deleted object's links get no version; their
+                // cardinalities are counted without it at the end of the order
                 self.hold(&lookups, true).await?;
                 return Ok(());
             }
@@ -2132,12 +2146,16 @@ impl Exec<'_> {
     /// `holders`); the caller's own end with the delete.
     async fn check_delete_locks(&self, ids: &[Uuid]) -> Result<()> {
         let me = self.ctx.order.holder.unwrap_or(self.ctx.me());
+        // an open transaction with a pending reference to the object holds it for that
+        // reference: it is reported as a reference at the end of the order (`object.referenced`
+        // naming the transaction)
+        let linked: Vec<Uuid> = self.blockers_of(ids).await?.into_iter().filter(|b| b.transaction.is_some()).map(|b| b.target).collect();
         let holders: Vec<String> = self
             .tx
             .query(
                 "SELECT DISTINCT holder FROM lease WHERE tenant_id=$1 AND object_id = ANY($2) AND mode='delete' AND expires_at > now() \
-                 AND (holder <> $3 OR id LIKE 'tx\\_%') AND id <> $4 ORDER BY holder",
-                &[&self.tenant(), &ids, &me, &self.ctx.order.tx_lease()],
+                 AND (holder <> $3 OR id LIKE 'tx\\_%') AND id <> $4 AND NOT (id LIKE 'tx\\_%' AND object_id = ANY($5)) ORDER BY holder",
+                &[&self.tenant(), &ids, &me, &self.ctx.order.tx_lease(), &linked],
             )
             .await
             .map_err(db)?
@@ -2492,24 +2510,25 @@ impl Exec<'_> {
         Ok(out)
     }
 
-    /// End every active reference of `id` (both ends), except the room tree.
-    async fn end_references(&self, id: Uuid) -> Result<()> {
-        for r in self.m.catalog.references.iter().filter(|r| r.name != "base:Room.parent") {
-            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
-            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL", ref_table(r));
+    /// End the kernel's records of rights and modules at deleted `id` (both ends,
+    /// [`referenced::ENDED_WITH_OBJECT`]); every other link of a deleted object stays.
+    async fn end_kernel_references(&self, id: Uuid) -> Result<()> {
+        for r in self.m.catalog.references.iter().filter(|r| referenced::ENDED_WITH_OBJECT.contains(&r.name.as_str())) {
+            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL", ref_table(r));
             self.tx.execute(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?;
         }
         Ok(())
     }
 
-    /// All objects on the other side of active references of `id`.
     /// The objects at the other end of every current link of `id`, split by the kind of their
     /// end: (datum ends, whose objects get a version when the link ends; lookup ends, which get
     /// none).
     async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let (mut datum, mut lookup) = (vec![], vec![]);
         for r in &self.m.catalog.references {
-            let ends = if KEPT_AT_TARGET.contains(&r.name.as_str()) { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
+            // the person who invited an agent, and the person of a delegation, are no neighbours
+            let kept = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON].contains(&r.name.as_str());
+            let ends = if kept { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
             // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
             let sql = format!(
                 "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
@@ -2521,6 +2540,26 @@ impl Exec<'_> {
             }
         }
         Ok((datum, lookup))
+    }
+
+    /// The objects at the other end of every current link of deleted `id`: (the wholes it is a
+    /// part of, which get a version as any change of a part gives them; all others, which get
+    /// none and whose cardinalities the end of the order checks without the deleted object).
+    async fn delete_neighbours(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+        let (mut wholes, mut others) = (vec![], vec![]);
+        for r in &self.m.catalog.references {
+            // the agents a person invited are settled with the person, not counted here
+            let kept = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON].contains(&r.name.as_str());
+            let ends = if kept { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
+            let sql = format!(
+                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
+                ref_table(r)
+            );
+            for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
+                if r.part_of && row.get::<_, bool>(1) { wholes.push(row.get(0)) } else { others.push(row.get(0)) }
+            }
+        }
+        Ok((wholes, others))
     }
 
     /// Hold existing objects at lookup ends until commit (shared row lock: they cannot be deleted
@@ -2840,6 +2879,9 @@ impl Exec<'_> {
         } else {
             self.lock_link(&def, a, b).await?;
         }
+        // nothing new points at a deleted object (read under the lock: a delete that committed
+        // meanwhile is seen)
+        self.not_deleted_target(b).await?;
         let (rooms_a, pa) = self.live(a).await?;
         let (rooms_b, pb) = self.live(b).await?;
         // an existing object put into the rooms of a whole must be readable (as `place`)
@@ -3444,7 +3486,8 @@ impl Exec<'_> {
                     self.empty_room(id).await?;
                 }
                 // parts ("part of") go with their whole: the right to delete the whole suffices;
-                // every reference of a deleted object ends, at both ends
+                // the links of a deleted object stay (only the kernel's records of rights end);
+                // live references from outside protect it, checked at the end of the order
                 // a block on a part stops the delete of its whole
                 for x in self.with_parts(id).await? {
                     if x == id {
@@ -3490,11 +3533,11 @@ impl Exec<'_> {
                     self.version_state(x, true).await?;
                     self.mark_rows_deleted(x).await?;
                     self.touched.insert(x);
-                    let (datum, lookup) = self.neighbours_split(x).await?;
-                    self.touched.extend(datum);
-                    self.ends.extend(lookup);
+                    let (wholes, others) = self.delete_neighbours(x).await?;
+                    self.touched.extend(wholes);
+                    self.ends.extend(others);
                     todo.extend(self.parts_of(x).await?);
-                    self.end_references(x).await?;
+                    self.end_kernel_references(x).await?;
                 }
                 // the row of the room stays: purging the account finds the room and its settings
                 // through it
@@ -3505,10 +3548,10 @@ impl Exec<'_> {
                     self.version_state(x, true).await?;
                     self.mark_rows_deleted(x).await?;
                     self.touched.insert(x);
-                    let (datum, lookup) = self.neighbours_split(x).await?;
-                    self.touched.extend(datum);
-                    self.ends.extend(lookup);
-                    self.end_references(x).await?;
+                    let (wholes, others) = self.delete_neighbours(x).await?;
+                    self.touched.extend(wholes);
+                    self.ends.extend(others);
+                    self.end_kernel_references(x).await?;
                 }
             }
             Op::Freeze { id } => {
@@ -4374,33 +4417,9 @@ impl Exec<'_> {
 
     /// The targets of the links transaction `t` creates, at its end: each one still exists
     /// (`reference.target_deleted`) and has the type its reference needs (`reference.type_lost`).
-    /// And what it deletes has no valid link left pointing at it (one made meanwhile outside the
-    /// transaction).
+    /// What it deletes is checked like the deletes of any order ([`Exec::check_referenced`]).
     async fn check_pending_targets_at_end(&self, t: Uuid, violations: &mut Vec<Value>) -> Result<()> {
         let tenant = self.tenant();
-        let deleted: Vec<Uuid> = self
-            .tx
-            .query(
-                "SELECT DISTINCT object_id FROM object_state WHERE tenant_id=$1 AND pending_tx=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
-                &[&tenant, &t],
-            )
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        if !deleted.is_empty() {
-            for r in &self.m.catalog.references {
-                let sql = format!(
-                    "SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND b_id = ANY($2) AND valid_to IS NULL ORDER BY b_id",
-                    ref_table(r)
-                );
-                for row in self.tx.query(&sql, &[&tenant, &deleted]).await.map_err(db)? {
-                    let b: Uuid = row.get(0);
-                    violations.push(json!({"error_id": "reference.target_deleted", "object": b, "reference": r.name, "end": r.target.end}));
-                }
-            }
-        }
         for r in &self.m.catalog.references {
             let sql = format!(
                 "SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND pending_tx=$2 AND valid_to IS NULL ORDER BY b_id",
@@ -4438,6 +4457,8 @@ impl Exec<'_> {
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         self.check_identifying().await?;
+        // nothing the order deleted is still pointed at by a live reference from outside
+        self.check_referenced().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
         let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();
