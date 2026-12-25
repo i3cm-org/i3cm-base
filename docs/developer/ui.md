@@ -260,7 +260,9 @@ A module may bring its own web components and further code for the browser:
   with `offset=` the number of rows read so far. Do not build an `after` from the rows for such a
   server: it may not take `after` in every view, and the files of an object all carry the node of
   the object. With `I3cm-Next`, `offset` only still works for short lists. Stop when the same
-  cursor comes twice, and cap the pages one user action reads.
+  cursor comes twice, and cap the pages one user action reads. The frame reads the header from
+  its own origin; with an `apiBase` on another origin the server has to expose it
+  (`Access-Control-Expose-Headers: I3cm-Next`), or the frame cannot see it and pages by offset.
 * **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
