@@ -4,7 +4,13 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-alpha.3 (2026-12-25)
+
+Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
+stable release stays 0.12.10. The tag v0.13.0-alpha.2 was set but never released: its build
+stopped on a test that failed by chance, so it has no images. 0.13.0-alpha.3 is 0.13.0-alpha.2
+with the changes below; read the notes of 0.13.0-alpha.2 for everything else, including its
+upgrade notes, which apply unchanged to an upgrade to 0.13.0-alpha.3.
 
 - **Security: `--help` no longer shows secret values from the environment.** clap printed the
   current value of every option backed by an environment variable in `--help`, so
@@ -20,6 +26,25 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   its embedded database with the password replaced by `***`. Operators who passed the database URL
   through the environment and may have shared help output: change the database password, or move
   the URL into the file `I3CM_DATABASE_URL_FILE` names.
+- **Delete an object from its page.** The Details tab of the browser UI offers "Delete…" beside
+  "Edit" unless `GET /v1/objects/{id}` answers `_may.delete: false` or a deleted object. It first
+  sends the delete as a dry run (`DELETE /v1/objects/{id}?dry_run=true`) and shows what it would
+  do: the parts deleted with the object, the references that end and the changes the caller
+  cannot read; "Delete" then deletes it, and a refusal shows the error with its hint (ui.md).
+- **The header of the browser UI keeps to the width of a phone.** Below 600 px only the app name,
+  the search field and the name of the person shrink; "More" and "New…" keep their text.
+- Tests: the backup test that grants a scope with `allTenants` runs on a database of its own, so
+  the audit lines that grant writes into every tenant no longer change the history another backup
+  test reads at the same time (the failure that stopped the build of v0.13.0-alpha.2).
+
+### Upgrade notes
+
+- Use the images `:v0.13.0-alpha.3` wherever the notes of 0.13.0-alpha.2 name `:v0.13.0-alpha.2`.
+- **Help output that was shared:** if `--help` of `i3cm-server` (or of one of its commands) ran
+  with `I3CM_DATABASE_URL` set and its output was shared or recorded, change the database
+  password, or move the URL into the file `I3CM_DATABASE_URL_FILE` names (`--db-file`; the
+  password is then not in the container's environment). The same holds for `I3CM_TOKEN` and
+  `I3CM_LOADTEST_DATABASE_URL` of `i3cm-loadtest`: revoke such a token.
 
 ## 0.13.0-alpha.2 (2026-12-25)
 
