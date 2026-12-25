@@ -41,7 +41,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   you set it: the environment or `.env` of the compose project, or, with the offers, the office
   URL by running `i3cm-server offers enable` or `offers external` again
   ([office.md](docs/operator/office.md)). Then recreate the container
-  (`docker compose … up -d web`).
+  (`docker compose … up -d web`; with the offers, bring up all services with the start line
+  `offers enable` prints, so the server and the office read the new URL too).
 
 ## 0.13.0-alpha.3 (2026-12-25)
 

@@ -3,13 +3,15 @@
 # step (20-envsubst-on-templates.sh): what it exports reaches the template. It checks the origins
 # the content security policy names and joins them into I3CM_FRAME_SOURCES, the sources of
 # frame-src. A wrong value stops the start with a message instead of a policy that blocks or allows
-# the wrong pages. Sourced, not run: it sets no shell options of its own for good (the
-# entrypoint's `set -e` applies) and leaves no names behind except the exported I3CM_FRAME_SOURCES.
+# the wrong pages. Sourced, not run: it changes no shell option lastingly (`set -f` is put back;
+# the entrypoint's `set -e` applies) and leaves no names behind except the exported
+# I3CM_FRAME_SOURCES.
 #
 # I3CM_OFFICE_ORIGIN: empty, or the one origin of an online office (frame-src and form-action;
 #   no wildcard: it receives the session form).
 # I3CM_FRAME_ORIGINS: empty, or further origins pages of the UI may frame (frame-src only),
-#   separated by spaces, each written like I3CM_OFFICE_ORIGIN.
+#   separated by spaces, each written like I3CM_OFFICE_ORIGIN; an entry may also use `*.` before
+#   the name or the port `:*`.
 i3cm_frame_check() {
     # $1 the variable's name, $2 one origin: scheme, host (a name, optionally preceded by `*.`, or
     # an IPv6 address in brackets) and an optional port or `:*`, at most a trailing `/`. Nothing
