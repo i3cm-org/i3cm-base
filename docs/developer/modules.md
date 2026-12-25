@@ -892,12 +892,21 @@ export const filters: Record<string, FilterDef> = {
   A clone (`{"op": "clone"}`, see api.md, Cloning) runs the `create` hooks of every type taken
   over, for the clone and for each cloned part, in every phase. `before` and `after` get `op` in
   the shape of a create (`{"op": "create", "ref"?, "room", "types": {"<type>": values taken
-  over}}`, `op.op` is `"create"`; `commit` hooks get no `op`, as for any create). All three get
-  the parameter `clonedFrom` beside the others: the id of the object's own source (for a cloned
-  part the source part, not the source of the whole). A hook gives unique values anew there. In phase `transaction` a clone counts as
-  `create`. The hooks run with the rights of the caller and learn nothing the caller cannot read;
-  links and content taken over run no link, content or text hooks. `@autoFreeze` does not freeze
-  a clone, so no freeze hooks run for it.
+  over}}`, `op.op` is `"create"`; `commit` hooks get no `op`, as for any create; values the
+  clone operation gives in `types` are in `op.types` already). What the clone leaves out is
+  absent from `op.types`, never `null`: a type it leaves out has no key, and neither has an
+  attribute marked `@noClone`, a value unique per attribute or an empty value. All three get the parameter
+  `clonedFrom` beside the others: the id of the object's own source (for a cloned part the source
+  part, not the source of the whole; only the clone itself holds the link `base:clonedFrom`). A
+  hook gives unique values anew there, and resets there what belongs to the original: a clone has
+  no hook of its own. The right `create` is checked after the `before` hooks, as for a create. In
+  phase `transaction` a clone counts as `create`. The hooks run with the rights of the caller and
+  learn nothing the caller cannot read; links and content taken over run no link, content or text
+  hooks: a module that keeps sums or counters in its `link` hooks (a balance per account over the
+  lines that link to it) handles the clone in its `create` hook, where `clonedFrom` is set; in `after`
+  the links taken over are in place (one to a part cloned later comes with that part). Filter hooks (`on: "enter"`) judge a clone on the
+  end state of the order, like any created object. `@autoFreeze` does not freeze a clone, so no
+  freeze hooks run for it.
   Placing, removing and moving an object (`place`, `remove`, `move`) run no hook: they set no
   values, and the rights `place` and `remove` decide them. Limit: the hooks run for the type named in the operation only. Types attached or
   detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no

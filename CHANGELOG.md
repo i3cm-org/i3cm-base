@@ -6,35 +6,42 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
-- **Cloning as an order operation.** `{"op": "clone", "id": "<source>", "ref": "c", "room":
-  "<room id>"}` (or `sameRoomsAs` instead of `room`) makes a new object like the source, in
-  orders, explicit transactions and `order()` of module code. It takes over the types, values,
-  content (by its hash), texts, the links the source holds and its parts, and links the clone to
-  its source over the new kernel reference `base:clonedFrom` (end `clonedFrom` at the clone,
-  lookup end `clones` at the source). A frozen source gives its frozen state; the clone is open,
-  also with an `@autoFreeze` type. Left out: what the caller cannot read (counted), links to
-  deleted objects, facets marked `@noClone` (by default every facet marked `@noFreeze` and every
-  facet a named filter names; `@keepOnClone` keeps the latter), parts whose type is marked
-  `@notClonable`, attributes and references marked `@noClone`, and values unique per attribute.
-  A required value or reference left empty is checked on the end state (`value.required`), so a
-  later operation of the order may set it. The answer names the clone in `created` and reports
-  per `ref` in `cloned`: `{"from", "parts", "omitted": {"unreadable", "deletedLinks",
-  "noClone"}}`. Errors: 404 `object.not_found` for a source the caller cannot read, 409
-  `object.no_clone` (`params.id`, `params.type` when readable) for a source carrying a type marked
-  `@notClonable` or a structural type of the base (rooms, groups, memberships, assignments,
-  accounts, settings), 400 `clone.room_at_part` for `room` at the clone of a part (it hangs at
-  the same whole), 409 `object.frozen` for a part of a frozen whole, 409
+- **Cloning as an order operation.** `{"op": "clone", "id": "<source>", "ref": "c", "room": "<room
+  id>"}` (or `sameRoomsAs` instead of `room`) makes a new object like the source, in orders,
+  explicit transactions and `order()` of module code. It takes over the types, values, content (by
+  its hash), texts, the links the source holds and its parts; a link between two objects of the
+  source that are both cloned links their clones, other links keep their target. Only the clone
+  itself (not its parts) links to its source over the new kernel reference `base:clonedFrom` (end
+  `clonedFrom` at the clone, lookup end `clones` at the source); only `clone` makes that link
+  (`link` on it is 400 `reference.kernel_managed`), `unlink` ends it. `"types": {"<type>": {...}}`
+  gives values over those taken over, before the hooks and the checks of the end state (400
+  `clone.unknown_type` for a type the clone does not carry). A frozen source gives the state it was
+  frozen in, texts included; the clone is open, also with an `@autoFreeze` type. Left out: what the
+  caller cannot read (counted), links to deleted objects, facets marked `@noClone` (by default every
+  facet marked `@noFreeze` and every facet a named filter names; `@keepOnClone` keeps the latter), a
+  type marked `@noClone` that is no facet when the object carries a type of another module not so
+  marked, parts whose type is marked `@notClonable`, attributes and references marked `@noClone`,
+  and values unique per attribute. A required value or reference left empty is checked on the end
+  state (`value.required`), so a later operation of the order may set it. The answer names the clone
+  in `created` and reports per `ref` in `cloned`: `{"from", "parts", "omitted": {"unreadable",
+  "deletedLinks", "noClone"}}`. Errors: 404 `object.not_found` for a source the caller cannot read,
+  409 `object.no_clone` (`params.id`, `params.type` when readable) for a source carrying a type
+  marked `@notClonable` or a structural type of the base (rooms, groups, memberships, assignments,
+  accounts, settings) or a module's subtype of one, 400 `clone.room_at_part` for `room` at the clone
+  of a part (it hangs at the same whole), 409 `object.frozen` for a part of a frozen whole, 409
   `clone.too_many_parts` beyond 10 000 parts. Module hooks: the `create` hooks of every type taken
   over run per object of the clone, with `op` in the shape of a create and the new parameter
-  `clonedFrom`; transaction hooks see `kinds: ["create"]`. `_may` of `GET /v1/objects/{id}` gains
-  `clone`, `GET /v1/types/{type}` gains `clonable` and `leftOutOnClone`, `GET /v1/version` lists
-  the feature `clone`. The Rust client gains `Order::clone_object`, `OrderResult::cloned` and
-  `May::clone`.
-- **typecat: `@noClone`, `@keepOnClone`, `@notClonable`.** `@noClone` on a facet, an attribute or
-  a reference the type holds (not on `@partOf`: `noClone.part_of`; on a facet only:
-  `noClone.not_facet`; a warning `noClone.required` on a required attribute); `@keepOnClone` on a
-  facet; `@notClonable` on any type. All three are inherited; `@keepOnClone` with `@noClone`,
-  `@notClonable` or `@noFreeze` in one line of inheritance is `clone.conflict`.
+  `clonedFrom`, and the right `create` is checked after the `before` hooks, as for a create; links
+  taken over run no `link` hooks; transaction hooks see `kinds: ["create"]`. `_may` of `GET
+  /v1/objects/{id}` gains `clone`, `GET /v1/types/{type}` gains `clonable` and `leftOutOnClone`,
+  `GET /v1/version` lists the feature `clone`. The Rust client gains `Order::clone_object`,
+  `OrderResult::cloned` and `May::clone`.
+- **typecat: `@noClone`, `@keepOnClone`, `@notClonable`.** `@noClone` on a type, an attribute or
+  a reference the type holds (not on `@partOf`: `noClone.part_of`; a warning `noClone.required` on
+  a required attribute); `@keepOnClone` on a facet; `@notClonable` on any type. All three are
+  inherited; `@keepOnClone` with `@noClone`, `@notClonable` or `@noFreeze` in one line of
+  inheritance is `clone.conflict`. The end names `clonedFrom` and `clones` are reserved: a module
+  reference with such an end is `reference.reserved_end`.
 
 ### Upgrade notes
 
@@ -43,6 +50,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   clone are unchanged.
 - The kernel adds the reference `base:clonedFrom` to the catalog: the schema gets its table at
   the first start, nothing to do.
+- A module package built before the end names `clonedFrom` and `clones` were reserved still
+  loads, with a warning in the log; at the module's type its end keeps the name and hides the
+  kernel's. Rebuild such a module with
+  another end name.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 

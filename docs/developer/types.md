@@ -30,7 +30,9 @@ export class JournalLine {
 * Names at a type are its attributes, its own reference ends and the opposite ends of references
   pointing to it, including those of its supertypes. A name may occur only once within a module
   and against the base; equal names from unrelated modules are allowed and told apart by
-  qualification in paths (``person.`verein:memberships` ``). Names starting with `_` are reserved.
+  qualification in paths (``person.`verein:memberships` ``). Names starting with `_` are reserved,
+  and so are the end names `clonedFrom` and `clones` of the kernel's reference `base:clonedFrom`
+  at every object (`reference.reserved_end`; see [Cloning](api.md#cloning)).
 * Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`
   (a type with `@requires`, `@requiresAll` or `@imprintsOn` is attached to objects of its host
   types: a *facet*; see [When `@requires` is checked](#when-requires-is-checked)),
@@ -85,8 +87,10 @@ export class JournalLine {
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
   Cloning (see [Cloning](api.md#cloning)): `@noClone` on a facet (a type with `@requires`,
-  `@requiresAll` or `@imprintsOn`, or a subtype of one; elsewhere `noClone.not_facet`) leaves it
-  out of a clone: a job or a protocol belongs to the original, not to its copy. Without a mark a
+  `@requiresAll` or `@imprintsOn`, or a subtype of one) leaves it out of a clone: a job or a
+  protocol belongs to the original, not to its copy. On a type that is no facet (a task that can
+  be attached to any object) it leaves the type out when the object carries a type of another
+  module not so marked; an object of the module's own types alone is cloned whole. Without a mark a
   clone leaves out every facet marked `@noFreeze` and every facet a named filter of a module names
   as its `type`; `@keepOnClone` (only on a facet, else `keepOnClone.not_facet`) keeps a facet of
   the latter kind, never one marked `@noFreeze` (`clone.conflict`). Main types are never left out.

@@ -1628,15 +1628,34 @@ does `sameRoomsAs` instead of `room`; without either the clone lies in the root 
 target room is taken, not the other placements of the source. `clone` works in orders, in
 `order()` of module code and in explicit transactions.
 
+`"types": {"<type>": {<attributes>}}` gives values of the clone over those taken over, in the form
+of `create` (attributes of supertypes under the subtype too; `null` empties one). They count before
+the hooks and before the checks of the end state, so a new unique name or a required value left out
+of clones can come with the clone itself. Only types the clone carries (explicit or implied, not
+those it leaves out): any other is 400 `clone.unknown_type` with `params.type`; values go to the
+object the operation names, not to its parts.
+
 **What is taken over:** the types (implied ones follow from the explicit ones as for `create`),
 the attribute values, the content (by its hash, without a copy), the texts as they are now, the
 links the source holds itself (open, to the current state of their targets; links only the other
-side holds are not), and the parts (`@partOf`), cloned along and hanging at the clone. The clone
-links to its source over `base:clonedFrom` (`clonedFrom` at the clone, a lookup end `clones` at
-the source: the source needs no right to write and gets no version; freezing the clone keeps the
-state of the source in that moment, as any link). Each cloned part links to its own source part.
-A frozen source gives its frozen state; the clone is open, and `@autoFreeze` does not freeze it:
-only an explicit `freeze` does. `created_by` is the account of the order.
+side holds are not), and the parts (`@partOf`), cloned along and hanging at the clone. A link
+between two objects of the source that are both cloned (the whole and a part, or two parts) links
+their clones: a page that points to the next page points to the clone of that page in the clone. A
+link to an object outside what is cloned (also to a part left out) keeps its target; so does a
+link of a part cloned alone to another part of its whole. The clone links to its source over
+`base:clonedFrom` (`clonedFrom` at the clone, a lookup end `clones` at the source: the source needs
+no right to write and gets no version; freezing the clone keeps the state of the source in that
+moment, as any link). Only the object the operation names gets this link; its cloned parts do not
+(a link per part would keep every part of the source alive as long as any copy lives), while the
+hooks still get each part's own source (see below). Only `clone` makes the link: `link` on
+`base:clonedFrom` is 400 `reference.kernel_managed`; `unlink` ends it (to let the source go). The
+end names `clonedFrom` and `clones` are reserved (typecat: `reference.reserved_end`); a module
+package built before brings such an end and loads with a warning in the log: at the module's type
+its end keeps the name (`GET /v1/objects/{id}/ends/clones`, paths in filters) and the kernel's
+end is hidden there. A frozen source gives the state it was frozen in, in everything taken over:
+types, values, links, content and texts (a derived text written after freezing is not taken
+over); the clone is open, and `@autoFreeze` does not freeze it: only an explicit `freeze` does.
+`created_by` is the account of the order.
 
 **What is left out:**
 
@@ -1648,6 +1667,10 @@ only an explicit `freeze` does. `created_by` is the account of the order.
   as a job a drone works off, or a failure) and every facet a named filter of a module names as
   its `type`; `@keepOnClone` keeps the latter (see [types](types.md)). Listed by type in
   `omitted.noClone`. Main types never fall under the default.
+- A type marked `@noClone` that is no facet (such as a task attached to an object of another
+  module) when the object carries a type of another module, readable to the caller, that is not
+  marked so: the task belongs to the original. An object of the module's own types alone (a task
+  of its own) is cloned whole. Listed in `omitted.noClone` as well.
 - Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
   `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
   whole still fails on the end state.
@@ -1672,9 +1695,15 @@ count on the end state as well, as for `link`.
 409 `object.no_clone` with `params.id` and `params.type` (the type is named only to a caller who
 reads it at the source), for every caller, the carrier of the type's module too; the structural
 types of the base (rooms, groups, memberships, assignments, accounts, settings and the other types
-of the base marked `@noFreeze` that are not facets) answer the same. Then the right `create` in the
-target room for every type taken over, as for `create`; then the hooks; then the checks of the
-end state. A clone takes at most 10 000 parts (409 `clone.too_many_parts` with `params.max`).
+of the base marked `@noFreeze` that are not facets) answer the same, and so do their subtypes in
+modules (a module's subtype of `base:ModuleConfig` or `base:PersonSettings`). Then the types of
+`types` (`clone.unknown_type`). Then per object of the clone, parent first, in the order of
+`create`: its `before` hooks, the right `create` in the target room for every type taken over
+(404 `rights.denied` with `params.type`, or `room.unknown` for a named room the caller
+cannot read, as for `create`), its `after` hooks; then the checks of the end state. A clone takes
+at most 10 000 parts (409 `clone.too_many_parts` with `params.max`). Named filters with hooks
+(`on: "enter"`) judge the objects of a clone on the end state of the order, as any created object:
+an `update` after the clone in the same order counts.
 
 **The answer** names the clone in `created` under its `ref`, and reports per `ref`:
 
@@ -1689,8 +1718,9 @@ over run for each object of the clone, as for `create`: `before`, `after` and `c
 `op.op` `"create"` and `op.types` the values taken over (`commit` gets no `op`), and `clonedFrom` (the id of the object's own
 source, also for a part); transaction hooks see `kinds: ["create"]` (see
 [modules](modules.md#hooks)). A large clone is a long order. `GET /v1/types/{type}` tells whether
-objects of a type can be cloned (`clonable`) and whether a clone leaves the type out
-(`leftOutOnClone`). Generator templates (`"target": {"clone": true}`) work as before.
+objects of a type can be cloned (`clonable`) and whether a clone always leaves the type out
+(`leftOutOnClone`; `false` for a type marked `@noClone` that is no facet, which a clone leaves out
+only next to a type of another module, see above). Generator templates (`"target": {"clone": true}`) work as before.
 
 ### Freezing
 
