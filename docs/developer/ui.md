@@ -764,8 +764,8 @@ In the frame (`ui/frame.js`):
   still holds the object says so there, e.g. with 409). After the delete the frame reads the tree
   again; while the object is still shown, it shows the entry above it in the tree with the note
   "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
-  that has no entry in the tree leaves the pane with only its title, the name of the object, and
-  the note "Deleted.", and an address without a node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
+  that has no entry in the tree keeps only its title, the name of the object, with the note
+  "Deleted." below it and the focus on the title; the address loses the node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
   deleted the object already: the frame says so and does not ask. An answer that cannot be read
   is checked with `GET /v1/objects/{id}`, in the dry run and in the delete: only a 404 or a
   deleted object counts as deleted, anything else is shown as an error. "Edit" closes an open
