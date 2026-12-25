@@ -28,6 +28,7 @@ import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, sta
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
+import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { updatedModules } from "./lib/modules.js";
 
 const PAGE = 50;
@@ -66,6 +67,11 @@ const UI_DE = {
   "New {types}": "Neu: {types}", "Version {v} as read": "Gelesen in Version {v}", "Create": "Anlegen", "Save": "Speichern", "Check": "Prüfen",
   "Lock while editing": "Beim Bearbeiten sperren", "Release lock": "Sperre freigeben", "Nothing changed.": "Nichts geändert.",
   "The check passed: saving would succeed now.": "Die Prüfung ist bestanden: Speichern würde jetzt gelingen.", "Created.": "Angelegt.", "Saved.": "Gespeichert.",
+  "Delete…": "Löschen…", "Delete": "Löschen", "Checking…": "Wird geprüft…", "Delete this object?": "Dieses Objekt löschen?", "Deleted.": "Gelöscht.",
+  "1 part is deleted with it.": "1 Teil wird mitgelöscht.", "{n} parts are deleted with it.": "{n} Teile werden mitgelöscht.",
+  "1 reference ends.": "1 Verweis endet.", "{n} references end.": "{n} Verweise enden.",
+  "{n} further changes concern objects you cannot read.": "{n} weitere Änderungen betreffen Objekte, die du nicht lesen kannst.",
+  "The server lists only the first of them.": "Der Server nennt nur die ersten davon.",
   "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
   "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
   "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
@@ -995,6 +1001,8 @@ async function select(aspect, entry, parentName) {
   // a node the server could not show says so instead of its template (the tabs below may still work)
   const summary = detail.error ? null : moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
+  // the entry shown after deleting an object below it says so once
+  if (deletedNote) { $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, deletedNote)); deletedNote = null; }
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
@@ -1042,9 +1050,16 @@ function detailsView(detail, id) {
   // a note of the last save of this object survives the frame showing the object again
   const note = savedNote?.id === id ? savedNote : null;
   savedNote = null;
+  // the node this view belongs to: after deleting, the frame goes to the entry above it
+  const here = current;
+  const ask = el("div");
+  const del = el("fluent-button", { size: "small", onclick: () => askDelete(id, here, ask, del) }, T("Delete…"));
+  // hidden only when the server says the caller may not delete it (a missing `_may` is unknown)
+  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!offersDelete(o)) del.remove(); }).catch(() => {});
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
-    el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit"))),
+    el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit")), del),
+    ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
   const edit = () => {
     const f = el("base-object-form");
@@ -1058,6 +1073,51 @@ function detailsView(detail, id) {
   show();
   return box;
 }
+/**
+ * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;
+ * a refusal shows the server's description and hint (e.g. a module that still holds the object).
+ * After deleting, the tree is read again and the frame shows the entry above the object.
+ */
+async function askDelete(id, here, slot, button) {
+  const path = `/v1/objects/${encodeURIComponent(id)}`;
+  const close = () => { slot.replaceChildren(); button.disabled = false; button.focus(); };
+  const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
+  const refused = (e) => slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, errorView(e), el("div", { class: "of-bar" }, cancel)));
+  button.disabled = true;
+  slot.replaceChildren(el("div", { class: "of-note", role: "status" }, T("Checking…")));
+  let s;
+  try { s = deleteSummary(await (await api(`${path}?dry_run=true`, { method: "DELETE" })).json().catch(() => null), id); }
+  catch (e) { refused(e); cancel.focus(); return; }
+  // a server that ignored dry_run has deleted the object already: say so, do not ask
+  if (!s.dry) { deleted(id, here, null); return; }
+  const go = el("fluent-button", { size: "small", appearance: "primary", onclick: async () => {
+    go.disabled = true;
+    try { deleted(id, here, await (await api(path, { method: "DELETE" })).json().catch(() => null)); }
+    catch (e) { refused(e); cancel.focus(); }
+  } }, T("Delete"));
+  slot.replaceChildren(el("div", { class: "of-note", role: "alert" },
+    el("strong", {}, T("Delete this object?")),
+    ...deleteLines(s, T).map((l) => el("div", {}, l)),
+    el("div", { class: "of-bar" }, go, cancel)));
+  // the safe choice has the focus: Enter does not delete by accident
+  cancel.focus();
+}
+/** The object is gone: read the tree again and show the entry above it, with a note. */
+function deleted(id, here, answer) {
+  deletedNote = T("Deleted.");
+  if (!here) return;
+  const plan = refreshPlan(writtenOf(answer) ?? unknownWrite(id), id, loadedItems(here.aspect, here.entry));
+  const item = [...$("#tree").querySelectorAll("fluent-tree-item")].find((x) => info.get(x)?.entry === here.entry);
+  const parent = item?.parentElement?.localName === "fluent-tree-item" ? item.parentElement : null;
+  const up = parent ? info.get(parent) : null;
+  // the entry above is shown first, so the refresh may remove the entry of the deleted object
+  if (current === here && up) { selectInTree(parent); select(up.aspect, up.entry, up.parentName); }
+  else if (current === here) { $("#summary").replaceChildren(el("div", { class: "of-note of-ok", role: "status" }, deletedNote)); deletedNote = null; $("#tabs").replaceChildren(); $("#panels").replaceChildren(); }
+  for (const it of plan.reload) refreshItem(it);
+  if (parent && !plan.reload.includes(parent)) refreshItem(parent);
+}
+/** The note after deleting an object, shown once above the entry the frame goes to. */
+let deletedNote = null;
 /** The object form open in the detail pane, if any. */
 function formOpen() { const f = $("#panels")?.querySelector("base-object-form"); return f?.isConnected ? f : null; }
 /** The note of the last save, shown once by the details of that object. */

@@ -749,6 +749,17 @@ In the frame (`ui/frame.js`):
   a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
   of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
   again, as it is now.
+* **Delete:** beside "Edit" the Details tab offers "Delete…", unless `GET /v1/objects/{id}`
+  answers `_may.delete: false` or a deleted object (a missing `_may`, as from kernels before
+  0.13, counts as unknown: the button is shown and the server decides). "Delete…" first sends
+  `DELETE /v1/objects/{id}?dry_run=true` and shows what the delete would do, from `_written`
+  of the answer (`ui/lib/deleting.js`): the parts deleted with the object, the references that
+  end and the changes the caller cannot read. "Delete" sends the delete; the focus starts on
+  "Cancel". A refusal, in the dry run or in the delete, shows the error's description and its
+  `hint` (a module that still holds the object says so there, e.g. with 409). After the delete
+  the frame reads the tree again and shows the entry above the object with the note "Deleted.".
+  A server that ignored `dry_run` has deleted the object already: the frame says so and does
+  not ask.
 * **Changes from elsewhere:** while a form is open in the panels, the frame ignores `i3cm-changed`
   of other components, and an action (`<base-action>`) of the node's template does not show the
   node again, so the form keeps its edits and its lock; only the form's own save shows the
