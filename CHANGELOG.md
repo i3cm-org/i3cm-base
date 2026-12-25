@@ -100,7 +100,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
   (it was 400).
 - **Feature `list-search`.** `GET /v1/version` names `list-search` among its `features`: the
-  lists take the search slot (`q`, `prefix`).
+  lists take the search slot (`q`, `prefix`). `blockers` names that references protect their
+  target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code).
 
 ### Upgrade notes
 

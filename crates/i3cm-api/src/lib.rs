@@ -290,6 +290,7 @@ pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
     "audit-token",
+    "blockers",
     "cli-audit",
     "cli-json",
     "cli-out",

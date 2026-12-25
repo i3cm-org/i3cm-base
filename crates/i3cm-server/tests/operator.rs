@@ -688,6 +688,8 @@ async fn version_names_the_features() {
         "keys-by-prefix",
         "keys-reload",
         "list-search",
+        "blockers",
+        "clone",
         "pane-typed",
     ] {
         assert!(f.contains(&want), "{v}");
