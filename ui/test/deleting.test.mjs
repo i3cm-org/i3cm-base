@@ -32,3 +32,26 @@ test("lines are translated and say when the lists stopped", () => {
   const lines = deleteLines({ parts: 4, links: 0, hidden: 0, truncated: true }, (x) => de[x] ?? x);
   assert.deepEqual(lines, ["4 Teile werden mitgelöscht.", "Der Server nennt nur die ersten davon."]);
 });
+
+test("singular and plural lines, truncated with the others", () => {
+  assert.deepEqual(deleteLines({ parts: 2, links: 1, hidden: 0, truncated: true }),
+    ["2 parts are deleted with it.", "1 reference ends.", "The server lists only the first of them."]);
+});
+
+test("malformed answers: no counts, dry only for a literal true", () => {
+  for (const w of [{ deleted: "x" }, { deleted: [1] }, { hidden: 1.5 }, []]) {
+    const s = deleteSummary({ dry_run: true, _written: w }, ID);
+    assert.equal(s.dry, true);
+    assert.equal(s.parts, null, JSON.stringify(w));
+  }
+  assert.equal(deleteSummary({ dry_run: "true" }, ID).dry, false);
+  assert.equal(deleteSummary("ok", ID).dry, false);
+  assert.equal(deleteSummary([1], ID).parts, null);
+  assert.equal(deleteSummary({ dry_run: true, _written: { deleted: [PART] } }, undefined).parts, 1);
+});
+
+test("offersDelete: odd values are unknown", () => {
+  assert.equal(offersDelete("x"), true);
+  assert.equal(offersDelete(3), true);
+  assert.equal(offersDelete({ _may: { delete: null } }), true);
+});

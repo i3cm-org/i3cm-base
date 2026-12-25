@@ -68,6 +68,7 @@ const UI_DE = {
   "Lock while editing": "Beim Bearbeiten sperren", "Release lock": "Sperre freigeben", "Nothing changed.": "Nichts geändert.",
   "The check passed: saving would succeed now.": "Die Prüfung ist bestanden: Speichern würde jetzt gelingen.", "Created.": "Angelegt.", "Saved.": "Gespeichert.",
   "Delete…": "Löschen…", "Delete": "Löschen", "Checking…": "Wird geprüft…", "Delete this object?": "Dieses Objekt löschen?", "Deleted.": "Gelöscht.",
+  "The answer of the server could not be read, and the object is not known to be gone.": "Die Antwort des Servers ist nicht lesbar, und es ist nicht bekannt, dass das Objekt gelöscht ist.",
   "1 part is deleted with it.": "1 Teil wird mitgelöscht.", "{n} parts are deleted with it.": "{n} Teile werden mitgelöscht.",
   "1 reference ends.": "1 Verweis endet.", "{n} references end.": "{n} Verweise enden.",
   "{n} further changes concern objects you cannot read.": "{n} weitere Änderungen betreffen Objekte, die du nicht lesen kannst.",
@@ -1002,7 +1003,8 @@ async function select(aspect, entry, parentName) {
   const summary = detail.error ? null : moduleSummary(aspect, detail.node?.type ?? entry.type, detail);
   $("#summary").replaceChildren(summary ?? (detail.error ? errorView(detail.error) : ""));
   // the entry shown after deleting an object below it says so once
-  if (deletedNote) { $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, deletedNote)); deletedNote = null; }
+  if (deletedNote?.entry === entry) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, deletedNote.text));
+  deletedNote = null;
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
@@ -1053,15 +1055,18 @@ function detailsView(detail, id) {
   // the node this view belongs to: after deleting, the frame goes to the entry above it
   const here = current;
   const ask = el("div");
-  const del = el("fluent-button", { size: "small", onclick: () => askDelete(id, here, ask, del) }, T("Delete…"));
-  // hidden only when the server says the caller may not delete it (a missing `_may` is unknown)
-  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!offersDelete(o)) del.remove(); }).catch(() => {});
+  const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del) }, T("Delete…"));
+  // shown once the read settles, unless the server says the caller may not delete it (a missing
+  // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
+  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, el("fluent-button", { size: "small", onclick: edit }, T("Edit")), del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
   const edit = () => {
+    // an open confirmation does not survive the form
+    ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
     Object.assign(f, { api, t: T, lang: navigator.language || "en" });
     // cancelled: the object as it is now (someone may have changed it meanwhile)
@@ -1082,41 +1087,82 @@ async function askDelete(id, here, slot, button) {
   const path = `/v1/objects/${encodeURIComponent(id)}`;
   const close = () => { slot.replaceChildren(); button.disabled = false; button.focus(); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
-  const refused = (e) => slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, errorView(e), el("div", { class: "of-bar" }, cancel)));
+  const refused = (e) => {
+    cancel.disabled = false;
+    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
+    cancel.focus();
+  };
   button.disabled = true;
   slot.replaceChildren(el("div", { class: "of-note", role: "status" }, T("Checking…")));
-  let s;
-  try { s = deleteSummary(await (await api(`${path}?dry_run=true`, { method: "DELETE" })).json().catch(() => null), id); }
-  catch (e) { refused(e); cancel.focus(); return; }
+  let answer;
+  try { answer = await readAnswer(await api(`${path}?dry_run=true`, { method: "DELETE" })); }
+  catch (e) { refused(e); return; }
+  if (!slot.isConnected) return;
+  if (answer === undefined) {
+    // an answer that cannot be read says nothing: only the object itself tells whether it is gone
+    if (await objectGone(path)) deleted(id, here, null);
+    else refused(new Error(T("The answer of the server could not be read, and the object is not known to be gone.")));
+    return;
+  }
+  const s = deleteSummary(answer, id);
   // a server that ignored dry_run has deleted the object already: say so, do not ask
-  if (!s.dry) { deleted(id, here, null); return; }
+  if (!s.dry) { deleted(id, here, answer); return; }
   const go = el("fluent-button", { size: "small", appearance: "primary", onclick: async () => {
-    go.disabled = true;
-    try { deleted(id, here, await (await api(path, { method: "DELETE" })).json().catch(() => null)); }
-    catch (e) { refused(e); cancel.focus(); }
+    go.disabled = true; cancel.disabled = true;
+    let done;
+    try { done = await readAnswer(await api(path, { method: "DELETE" })); }
+    catch (e) { refused(e); return; }
+    deleted(id, here, done ?? null);
   } }, T("Delete"));
-  slot.replaceChildren(el("div", { class: "of-note", role: "alert" },
-    el("strong", {}, T("Delete this object?")),
-    ...deleteLines(s, T).map((l) => el("div", {}, l)),
-    el("div", { class: "of-bar" }, go, cancel)));
+  const head = el("strong", { id: `delete-q-${++deleteSeq}` }, T("Delete this object?"));
+  const box = el("div", { class: "of-note", role: "group", "aria-labelledby": head.id },
+    head, ...deleteLines(s, T).map((l) => el("div", {}, l)), el("div", { class: "of-bar" }, go, cancel));
+  box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
+  slot.replaceChildren(box);
   // the safe choice has the focus: Enter does not delete by accident
   cancel.focus();
 }
+let deleteSeq = 0;
+/** The JSON body of an answer, or undefined when there is none or it is not JSON. */
+async function readAnswer(r) {
+  const v = await r.json().catch(() => undefined);
+  return v && typeof v === "object" ? v : undefined;
+}
+/** Whether an object is gone: not found, or read as deleted. Any other failure counts as not gone. */
+async function objectGone(path) {
+  try { return (await (await api(path)).json())?.deleted === true; }
+  catch (e) { return e?.status === 404; }
+}
 /** The object is gone: read the tree again and show the entry above it, with a note. */
 function deleted(id, here, answer) {
-  deletedNote = T("Deleted.");
   if (!here) return;
+  const same = (i) => i && (i.entry === here.entry || (i.aspect === here.aspect && here.entry.node && i.entry.node === here.entry.node));
+  const items = [...$("#tree").querySelectorAll("fluent-tree-item")];
+  const own = new Set(items.filter((x) => same(info.get(x))));
   const plan = refreshPlan(writtenOf(answer) ?? unknownWrite(id), id, loadedItems(here.aspect, here.entry));
-  const item = [...$("#tree").querySelectorAll("fluent-tree-item")].find((x) => info.get(x)?.entry === here.entry);
+  const item = [...own][0];
   const parent = item?.parentElement?.localName === "fluent-tree-item" ? item.parentElement : null;
   const up = parent ? info.get(parent) : null;
-  // the entry above is shown first, so the refresh may remove the entry of the deleted object
-  if (current === here && up) { selectInTree(parent); select(up.aspect, up.entry, up.parentName); }
-  else if (current === here) { $("#summary").replaceChildren(el("div", { class: "of-note of-ok", role: "status" }, deletedNote)); deletedNote = null; $("#tabs").replaceChildren(); $("#panels").replaceChildren(); }
-  for (const it of plan.reload) refreshItem(it);
+  // only while the deleted object is still shown: the frame goes on from there
+  const shown = current?.entry === here.entry;
+  if (shown && up) {
+    // the entry above is shown first, so the refresh may remove the entry of the deleted object
+    deletedNote = { entry: up.entry, text: T("Deleted.") };
+    selectInTree(parent); select(up.aspect, up.entry, up.parentName);
+    parent.focus();
+  } else if (shown) {
+    // opened from elsewhere (a list, a link, the address): nothing of the object stays shown
+    current = null;
+    history.replaceState(null, "", location.pathname + location.search);
+    $("#title").textContent = T("Deleted.");
+    for (const x of ["#meta", "#summary", "#tabs", "#panels"]) $(x).replaceChildren();
+    $("#summary").append(el("div", { class: "of-note of-ok", role: "status" }, T("Deleted.")));
+    $("#title").tabIndex = -1; $("#title").focus();
+  }
+  for (const it of plan.reload) if (!own.has(it)) refreshItem(it);
   if (parent && !plan.reload.includes(parent)) refreshItem(parent);
 }
-/** The note after deleting an object, shown once above the entry the frame goes to. */
+/** The note after deleting an object, shown once above the entry the frame goes to (and only there). */
 let deletedNote = null;
 /** The object form open in the detail pane, if any. */
 function formOpen() { const f = $("#panels")?.querySelector("base-object-form"); return f?.isConnected ? f : null; }
