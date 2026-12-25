@@ -710,7 +710,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     (
         "object.referenced",
-        "unlink the references named in `blockers` or delete the referencing objects in the same order; a required reference cannot be unlinked, so delete or end the referencing object first",
+        "unlink the references named in `blockers` or delete the referencing objects in the same order; a required reference cannot be unlinked, so delete or end the referencing object first, or, where only its module writes it, through an operation of the module the referencing object belongs to",
     ),
     ("object.deleted", "link to an object that is not deleted; a deleted object takes no new references"),
     ("ends.at_unsupported", "only datum ends keep their state per version; read a lookup end without `at`"),

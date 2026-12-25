@@ -1651,7 +1651,8 @@ ends are data.
      "hint": "remove the references first: …"}
     ```
 
-    A required reference cannot be unlinked: delete or end the referencing object first (for
+    A required reference cannot be unlinked: delete or end the referencing object first, through
+    an operation of its module where only that module writes it (for
     example the member record of another module whose required `account` points at the account
     to be deleted).
   * **All of them:** `GET /v1/objects/{id}/blockers` lists every reference in the way of deleting

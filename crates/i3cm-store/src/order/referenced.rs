@@ -112,7 +112,7 @@ pub(crate) fn referenced_error(blockers: Vec<Value>, total: usize, hidden: Hidde
         e = e.with("hidden_settings", true);
     }
     let mut hint = String::from(
-        "remove the references first: unlink them, or delete the referencing objects in the same order; a required reference (such as the account of another module's member record) cannot be unlinked, so delete or end the referencing object; GET /v1/objects/{id}/blockers lists them all",
+        "remove the references first: unlink them, or delete the referencing objects in the same order; a required reference (such as the account of another module's member record) cannot be unlinked, so delete or end the referencing object; for objects only their module writes, do it through an operation of the module the referencing object belongs to; GET /v1/objects/{id}/blockers lists them all",
     );
     if pending {
         hint.push_str("; a reference of an open transaction (`transaction`) counts until the transaction ends or is rolled back");
