@@ -1167,7 +1167,7 @@ function deleted(id, here, answer) {
     // opened from elsewhere (a list, a link, the address): nothing of the object stays shown
     current = null; selectInTree(null);
     history.replaceState(null, "", location.pathname + location.search);
-    $("#title").textContent = T("Deleted.");
+    // the title keeps the name of the object, the note below says it is gone
     for (const x of ["#meta", "#summary", "#tabs", "#panels"]) $(x).replaceChildren();
     $("#summary").append(el("div", { class: "of-note of-ok", role: "status" }, T("Deleted.")));
     $("#title").tabIndex = -1; $("#title").focus();
