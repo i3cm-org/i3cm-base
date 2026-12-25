@@ -129,8 +129,9 @@ impl Store {
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
+        // read first: an object the caller cannot read is unknown, before its parts or rights
+        let (t, path, _) = self.type_seen(&**c, ctx, id, has_content(self)).await?;
         let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
-        let (t, path, _) = self.type_with(&**c, ctx, id, has_content(self)).await?;
         if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
@@ -181,8 +182,10 @@ impl Store {
         Ok((pass, ctx))
     }
 
+    /// Whether the caller may `art` the content of object `id`; `object.not_found` for an object
+    /// the caller cannot read ([`Store::type_seen`]), `type.no_such_part` for one without content.
     async fn may_content<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art) -> Result<bool> {
-        let (t, path, _) = self.type_with(c, ctx, id, has_content(self)).await?;
+        let (t, path, _) = self.type_seen(c, ctx, id, has_content(self)).await?;
         self.may_obj(c, ctx, art, &t, &path, id).await
     }
 

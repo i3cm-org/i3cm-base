@@ -921,6 +921,15 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/tools/{tool}`, `POST /v1/tools/exec` | the Unix tools on the data, see [tools.md](tools.md) |
 | `GET /v1/backup/tenants`, `GET /v1/backup/tenants/{id}/changes` | backup readers only, see [Backup readers](#backup-readers) |
 
+The content and text routes (`GET`/`PUT …/content`, `PUT`/`GET`/`DELETE …/texts/{textType}`, and
+`POST …/wopi-session`, `GET`/`DELETE …/wopi-buffer`, `POST …/wopi-buffer/adopt`) read first, as
+orders do: to a caller who cannot read the object (a hidden one included, unless the caller may
+hide it) it does not exist, 404 `object.not_found` with `params.id`, exactly as for an unknown id.
+Only then are its parts and the caller's rights told: 400 `type.no_such_part` when the object has
+no type with content, or none that carries the text type, 404 `rights.denied` when the caller may
+not read or write that part. An unknown text type (`text.unknown_type`) is told before, as it
+depends on the request only.
+
 ### Functions of a node
 
 The details of a node list its functions. A function with `url` is a page of the module; the
@@ -2167,8 +2176,10 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   frozen object only ever gets a view pass: asked for `edit`, the answer has `"mode": "view"` and
   the office's view page, and CheckFileInfo answers `UserCanWrite: false`, `ReadOnly: true`. A
   caller who may read the content but not write it gets the same: asked for `edit`, a view pass
-  with `"mode": "view"` (before 0.13: 404 `rights.denied`). A caller who may not read the content
-  gets 404 `rights.denied` in either mode. The answer always names the `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before
+  with `"mode": "view"` (before 0.13: 404 `rights.denied`). A caller who cannot read the object
+  gets 404 `object.not_found` in either mode, exactly as for an unknown id; only for an object the
+  caller reads does the answer tell more: 400 `type.no_such_part` when it has no content, 404
+  `rights.denied` when the caller may not read the content. The answer always names the `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before
   the object was frozen can no longer lock or save (`wopi.view_only`). Freezing waits for the
   office: while an office lock runs or an autosave buffer waits, `freeze` is refused with 409
   `object.office_session` (take the buffer over or drop it first).

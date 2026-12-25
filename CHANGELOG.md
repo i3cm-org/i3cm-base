@@ -4,6 +4,24 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Security: content and text routes no longer tell an unreadable object apart from an unknown
+  one.** Orders already answered `object.not_found` for an object the caller cannot read, before
+  anything else about it. The direct content routes checked the object's parts and the caller's
+  rights first: `PUT`/`GET /v1/objects/{id}/content`, `PUT`/`GET`/`DELETE
+  /v1/objects/{id}/texts/{textType}`, `POST /v1/objects/{id}/wopi-session` and the autosave
+  buffer routes (`GET`/`DELETE …/wopi-buffer`, `POST …/wopi-buffer/adopt`) answered 400
+  `type.no_such_part` for an object without content or without a type carrying the text, and 404
+  `rights.denied` instead of `object.not_found` for one that has it. A caller who could read no
+  part of an object thus learned that it exists and which kind of parts it has; nothing of its
+  data, content or texts was disclosed, and nothing could be written. This affects all earlier
+  releases. These routes now read first: who cannot read the object (a hidden one included,
+  unless the caller may hide it) gets 404 `object.not_found` with `params.id`, exactly as for an
+  unknown id. For a readable object the answers stay: `type.no_such_part` without the part,
+  `rights.denied` without the right. The WOPI calls of the office answer 404 in both cases, as
+  before.
+
 ## 0.13.0-alpha.3 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
