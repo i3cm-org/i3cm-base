@@ -10,53 +10,53 @@ Pre-release of milestone 0.13: interfaces added here may still change before 0.1
 stable release stays 0.12.10.
 
 - **Security: operations no longer reveal objects the caller cannot read.** `attach` checked only
-  `create` on the type and `detach` only `delete`: someone with those rights but without read on
-  an object changed the types of an object they could not see. State errors came before the
-  rights (`type.already_attached`, `type.not_attached`, the types an `update` or `link` names,
-  and `object.office_session` before writing content), so anyone who knew an id learned that the
-  object existed and which types it carried; `before` hooks of modules ran before the rights as
-  well, so a hook that refused revealed the same. Now every operation on an existing object first
-  needs read on it (a hidden one only for a caller who may hide it; a group, membership or
-  assignment also for a caller who may `grant` it in its room; an object created in the same
-  order counts as readable): otherwise 404 `object.not_found`, the same answer as for an unknown
-  id, before the rights, the state errors, the guards for invited agents that look at the stored
-  object, and the `before` hooks. `link` needs it at both ends (not at the account an assignment
-  is for, the parent of a room, nor the caller's own account or groups), `unlink` by link id at
-  one of its ends (otherwise `reference.not_found`). A room an object is created in, placed in,
-  removed from or moved to answers `room.unknown` where the caller cannot read it and something
-  there is refused. Objects of modules no longer active stay writable for who may read their
-  types (cleanup).
-  **Behaviour change:** a caller who may create or delete a type but not read the object now
-  gets `object.not_found` from `attach` and `detach`; `update` without read was `rights.denied`
-  and is now `object.not_found`; linking to a lookup end the caller cannot read was
-  `rights.denied` and is now `object.not_found`; writing an existing object in a park room the
-  caller cannot read was `park.write_reserved` and is now `object.not_found`; `unlink` by end
-  needs read on the named object; `unlink` by link id may answer `reference.not_found`; a refusal
-  at a room the caller cannot read (`rights.denied`, `object.not_in_room`, ...) is now
-  `room.unknown` (park rooms keep `park.write_reserved`). Give the profile `read` (or `write`, which covers it) on the object. Module code
-  that matches these error ids from `order()` must adapt. Kernel orders are not affected.
+  `create` on the type and `detach` only `delete`: someone with those rights but without read on an
+  object changed the types of an object they could not see. State errors came before the rights
+  (`type.already_attached`, `type.not_attached`, the types an `update` or `link` names, and
+  `object.office_session` before writing content), so anyone who knew an id learned that the object
+  existed and which types it carried; `before` hooks of modules ran before the rights as well, so a
+  hook that refused revealed the same. Now every operation on an existing object first needs read on
+  it (a hidden one only for a caller who may hide it; a group, membership or assignment also for a
+  caller who may `grant` it in its room; an object created in the same order counts as readable):
+  otherwise 404 `object.not_found`, the same answer as for an unknown id, before the rights, the
+  state errors, the guards for invited agents that look at the stored object, and the `before`
+  hooks. `link` needs it at both ends (not at the account an assignment is for, the parent of a
+  room, nor the caller's own account or groups), `unlink` by link id at one of its ends (otherwise
+  `reference.not_found`). A room an object is created in, placed in, removed from or moved to
+  answers `room.unknown` where the caller cannot read it and something there is refused. Objects of
+  modules no longer active stay writable for anyone who may read their types (cleanup). **Behaviour
+  change:** a caller who may create or delete a type but not read the object now gets
+  `object.not_found` from `attach` and `detach`; `update` without read was `rights.denied` and is
+  now `object.not_found`; linking to a lookup end the caller cannot read was `rights.denied` and is
+  now `object.not_found`; writing an existing object in a park room the caller cannot read was
+  `park.write_reserved` and is now `object.not_found`; `unlink` by end needs read on the named
+  object; `unlink` by link id may answer `reference.not_found`; a refusal at a room the caller
+  cannot read (`rights.denied`, `object.not_in_room`, ...) is now `room.unknown` (park rooms keep
+  `park.write_reserved`). Give the profile `read` (or `write`, which covers it) on the object.
+  Module code that matches these error ids from `order()` must adapt. Kernel orders are not
+  affected.
 - **Security, behaviour change: an invited agent's order can no longer end rights.** Module code
   acting for an agent a person invited (a delegated account) could already create no assignment,
   membership or token, but it could end them: an `after` hook fired by the agent's write could,
   through a carrier with `grant`, delete an assignment, for example lift a block the agent could
-  never have set. Now an order started by an invited agent, in every hook it fires and every
-  carrier handle reached from there, refuses to end an assignment (blocks included), group or
-  membership: `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end
-  tokens: `revoke-tokens`, and a delete of an account that still has a valid token
-  (`type: token`); and to move a room (`move`, or ending or linking the parent of a room that
-  exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
-  Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
-  own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the caller
-  (the agent, or the carrier for module code) cannot read the object it deletes, detaches, moves
-  or unlinks (the read check comes first); an unlink by end of an object the caller cannot read (also a
-  room, and also for module code) answers `object.not_found` before any other check; the whole
-  order is rolled back, a detach that fired the hook included. The same order of the person, and the kernel's own work (an administrator deleting
+  never have set. Now an order started by an invited agent, in every hook it fires and every carrier
+  handle reached from there, refuses to end an assignment (blocks included), group or membership:
+  `delete`, `detach`, `unlink`, or a delete whose cascade would end one; to end tokens:
+  `revoke-tokens`, and a delete of an account that still has a valid token (`type: token`); and to
+  move a room (`move`, or ending or linking the parent of a room that exists: the room would leave
+  the blocks of its old ancestors behind; `type: base:Room`). Module code gets 404 `grant.reserved`
+  (`reason: delegated`, `type` naming what), the agent's own request 404 `rights.denied` (`reason:
+  delegated`), or `object.not_found` when the caller (the agent, or the carrier for module code)
+  cannot read the object it deletes, detaches, moves or unlinks (the read check comes first); an
+  unlink by end of an object the caller cannot read (also a room, and also for module code) answers
+  `object.not_found` before any other check; the whole order is rolled back, a detach that fired the
+  hook included. The same order of the person, and the kernel's own work (an administrator deleting
   an account, expiry, sweeps), are not affected. For module authors: an operation that ends
   assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
-  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that
-  ends rights makes every write of an invited agent that fires it fail: keep such work out of
-  hooks on types agents write.
-- **Settings lie only in a person's own room.** Creating an object with a subtype of
+  `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that ends
+  rights makes every write of an invited agent that fires it fail: keep such work out of hooks on
+  types agents write.
+- **Settings live only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409
   `settings.not_personal`. Before, anyone allowed to create the settings type in a room could attach
   another module's settings to an ordinary object there, and the hooks of the object's own modules
@@ -68,14 +68,14 @@ stable release stays 0.12.10.
   (`type.settings_implied`, also in typecat).
 - **Behaviour change: deleting frees unique values; frozen objects may be deleted.** A deleted
   object no longer holds a `@unique` value or the place of the one configuration of a module, so a
-  new object or configuration can take it (`config.exists` no longer counts a deleted one).
-  Values unique per room ignored deleted objects already. The new decorator `@identifying` (with
-  `@unique` or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value
-  taken while its object is deleted, until it is removed for good; `value.not_unique` then names
-  `deleted: true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of
-  a frozen whole on its own is still refused with `object.frozen`. A reference from a frozen object
-  no longer stops deleting its target, and through the frozen object a deleted target stays readable
-  in its frozen state. Rows of objects an earlier version deleted are marked once when the schema is
+  new object or configuration can take it (`config.exists` no longer counts a deleted one). Values
+  unique per room ignored deleted objects already. The new decorator `@identifying` (with `@unique`
+  or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value taken
+  while its object is deleted, until it is removed for good; `value.not_unique` then names `deleted:
+  true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of a frozen
+  whole on its own is still refused with `object.frozen`. A reference from a frozen object no longer
+  stops deleting its target, and through the frozen object a deleted target stays readable in its
+  frozen state. Rows of objects an earlier version deleted are marked once when the schema is
   updated.
 - **Behaviour change: a type attached again starts empty.** Attaching a type to an object that
   carried it before and had it detached copied the attribute values of the earlier attachment
@@ -95,43 +95,43 @@ stable release stays 0.12.10.
   (`icon.missing`); the server never refuses a module for it. `GET /v1/ui/pages` answers `icon` as
   the file's address.
 - **Module code that does not fit the kernel no longer takes the whole kernel down.** An
-  installation checked a package's code only for its form, not against the kernel: a component
-  built against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of
-  another pre-release) was installed (exit 0, listed with the new version), and at the next start
-  the kernel stopped with "module code does not fit the kernel", without any module. Every
-  installation of a module with operations (`i3cm-server module install`, from a registry,
-  `POST /v1/operator/modules/install`) now compiles the code and links it against the kernel's interfaces, as the start does, before it
-  writes anything: such code is refused with `module.code_mismatch` (params `module`, `import`,
-  `kernel`; `module.code_invalid` for code that does not compile), and nothing changes. At the
-  start, code in the modules directory that does not fit leaves only its module out (with the
-  modules that require it): `GET /v1/modules` lists it with `"loaded": false` and `loadError`
-  `module.code_mismatch`, tenants that activated it start, its operations and hooks are off.
-  Installing a fitting version and restarting brings it back. A mandatory module, or `base`, with
-  such code still stops the start, naming the module and the import.
+  installation checked a package's code only for its form, not against the kernel: a component built
+  against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of another
+  pre-release) was installed (exit 0, listed with the new version), and at the next start the kernel
+  stopped with "module code does not fit the kernel", without any module. Every installation of a
+  module with operations (`i3cm-server module install`, from a registry, `POST
+  /v1/operator/modules/install`) now compiles the code and links it against the kernel's interfaces,
+  as the start does, before it writes anything: such code is refused with `module.code_mismatch`
+  (params `module`, `import`, `kernel`; `module.code_invalid` for code that does not compile), and
+  nothing changes. At the start, code in the modules directory that does not fit leaves only its
+  module out (with the modules that require it): `GET /v1/modules` lists it with `"loaded": false`
+  and `loadError` `module.code_mismatch`, tenants that activated it start, its operations and hooks
+  are off. Installing a fitting version and restarting brings it back. A mandatory module, or
+  `base`, with such code still stops the start, naming the module and the import.
 - **A hook that runs into the deadline answers `module.timeout`** (400), as an operation does,
   instead of `module.trap`.
 - **Explicit transactions for module code (WIT `i3cm:module@0.13.0`).** `begin-transaction`,
-  `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the routes of
-  `/v1/transactions`, for the module and the handle's account (the person, or the carrier after
-  `impersonate`); `order` takes `{"ops": [...], "transaction": "<id>"}`. A transaction stays open
-  across calls: later requests, schedules and workers of the same module as the same account go on
-  with it. Its requests and its end run in database transactions of their own beside the open
+  `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions` act like the
+  routes of `/v1/transactions`, for the module and the handle's account (the person, or the carrier
+  after `impersonate`); `order` takes `{"ops": [...], "transaction": "<id>"}`. A transaction stays
+  open across calls: later requests, schedules and workers of the same module as the same account go
+  on with it. Its requests and its end run in database transactions of their own beside the open
   order; their errors come back to module code as errors it may catch and do not abort the open
-  order (a schedule run that catches them and returns normally succeeds). A run that fails
-  (also by a trap or its deadline) leaves its transactions as they are: ended ones committed, open
-  ones open for the next run of the module as that account. A request that would use an object the
-  open order wrote is refused (`tx.written_in_order`, 409); any other row lock of the open order
-  ends its wait after 5 s (`order.retry`); at most a quarter of the database pool serves such
-  requests at once (`server.busy`, 409). An end from code inside an end is refused
-  (`tx.nested_end`). The open transactions of an account count together, whichever module or
-  client opened them. 0.13.0 changes no existing function; components built against 0.12.0 keep
-  running (`wit/compat/module-0.12.0.wit`); `GET /v1/version` lists the feature
-  `module-transactions`.
-- **Module operations by route inside a transaction.** `POST /v1/modules/{name}/ops/{op}?transaction=<id>`
-  runs the operation as a request of the caller's transaction: what its code writes in the open
-  order is pending until the caller ends the transaction; an operation that fails inside it aborts
-  the transaction unless the error is a temporary conflict. Module code cannot end, roll back or
-  lock for the transaction it runs in (`tx.in_use`, an error it may catch).
+  order (a schedule run that catches them and returns normally succeeds). A run that fails (also by
+  a trap or its deadline) leaves its transactions as they are: ended ones committed, open ones open
+  for the next run of the module as that account. A request that would use an object the open order
+  wrote is refused (`tx.written_in_order`, 409); any other row lock of the open order ends its wait
+  after 5 s (`order.retry`); at most a quarter of the database pool serves such requests at once
+  (`server.busy`, 409). An end from code inside an end is refused (`tx.nested_end`). The open
+  transactions of an account count together, whichever module or client opened them. 0.13.0 changes
+  no existing function; components built against 0.12.0 keep running
+  (`wit/compat/module-0.12.0.wit`); `GET /v1/version` lists the feature `module-transactions`.
+- **Module operations by route inside a transaction.** `POST
+  /v1/modules/{name}/ops/{op}?transaction=<id>` runs the operation as a request of the caller's
+  transaction: what its code writes in the open order is pending until the caller ends the
+  transaction; an operation that fails inside it aborts the transaction unless the error is a
+  temporary conflict. Module code cannot end, roll back or lock for the transaction it runs in
+  (`tx.in_use`, an error it may catch).
 - **`fail` for module code (WIT 0.13.0)**, as `POST /v1/objects/{id}/fail`, counted at once in a
   database transaction of its own; an object the open order wrote is refused
   (`failure.written_in_order`).
@@ -157,12 +157,11 @@ stable release stays 0.12.10.
 - **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
   booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
   effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
-  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts belongs to a frozen whole the
-  delete would leave behind; locks of
-  others do not count). `write` is the right
-  `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
-  is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
-  determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
+  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts
+  belongs to a frozen whole the delete would leave behind; locks of others do not count). `write` is
+  the right `PATCH` needs (every explicit type), `content` the one a content write and the office
+  need. It is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot
+  be determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust
   client has it as `ObjectView::may`.
 - **`minKernel` with a pre-release, and `kernelFeatures`.** A module's `minKernel` may name a SemVer
   pre-release (`"0.13.0-alpha.2"`), ordered as SemVer (`0.13.0-alpha.1` < `0.13.0-alpha.2` <
@@ -178,8 +177,6 @@ stable release stays 0.12.10.
   module can check for it before it relies on that.
 - **A generated failure type can be named in a module profile** (room `root`), for example to let a
   role list and clear the failures of its processing type (types.md).
-- The example module has a processing type `example:Review` and a profile `example:failures` that
-  names the generated failure type `example:ReviewFailure` at the room `root`.
 - **Search slot on lists.** `q` (and `prefix`) on `GET /v1/types/{type}/objects` (every form,
   with `attr` and `where`), `GET /v1/rooms/{id}/objects`, `GET /v1/objects/{id}/ends/{end}`,
   `GET /v1/aspects/{aspect}/tab` and `GET /v1/aspects/{aspect}/children`: the list cut down to
@@ -201,12 +198,12 @@ stable release stays 0.12.10.
 - **`i3cm studio load` uploads the contents** of new and changed files (`/upload/{tenant}`) and
   attaches them with pickup tickets in its one order, instead of sending them inside the order. The
   limit of 1 MiB per file (`content.inline_too_large`) no longer applies to it. `load` and `save`
-  send their order with an `Idempotency-Key` and repeat it with that key for about a minute while its
-  outcome is not known (no answer, a gateway or internal error) or the server asks for it
-  (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times.
-  A file above 64 MiB stops `load` before the first upload.
-- **`i3cm studio` in a tenant the server still brings to the installed module versions** (after a start
-  or for a new tenant) says so, instead of calling it no development tenant.
+  send their order with an `Idempotency-Key` and repeat it with that key for about a minute while
+  its outcome is not known (no answer, a gateway or internal error) or the server asks for it
+  (`order.retry`, `tenant.busy`, `server.busy`); an upload is repeated a few times. A file above 64
+  MiB stops `load` before the first upload.
+- **`i3cm studio` in a tenant the server still brings to the installed module versions** (after a
+  start or for a new tenant) says so, instead of calling it no development tenant.
 - **`renderMarkdown(md, { images: "text" })`** in the UI library shows every image as its
   alternative text, so no image is requested when the fragment is added to the page; any other
   value of `images` is an error (ui.md).
@@ -241,17 +238,17 @@ stable release stays 0.12.10.
   module code running inside the end (transaction hooks) they are checked right away.
 - **The end of a large explicit transaction no longer runs its hooks out of time.** Applying the
   transaction is the kernel's work; each hook of the end (filter hooks, transaction hooks) gets the
-  whole 10 s of module code from its own start, all hooks of one end together at most 5 min
-  (`END_TIMEOUT`); an end module code calls does not run past that code's own deadline. Before,
+  whole 10 s of module code from its own start, all hooks of one end together at most 5 min;
+  an end module code calls does not run past that code's own deadline. Before,
   applying a few thousand objects could use up the deadline and the transaction hook failed, which
   aborted the transaction.
 - **Fix: writing the content or a text of one object twice in a transaction.** Two orders of one
   explicit transaction that set the content (or the same text) of the same object failed with 409
-  `value.not_unique` (`content_pkey`, `text_part_pkey`) and aborted the transaction, for new and
-  existing objects and even for the same bytes. One order with two `content` (or `text`)
-  operations on one object failed the same way without a transaction. The later write now
-  replaces the version the order or transaction wrote: the order or the end makes one version
-  with the last content and text, as for attributes.
+  `value.not_unique` (`constraint` `content_pkey`, `text_part_pkey`) and aborted the transaction,
+  for new and existing objects and even for the same bytes. One order with two `content` (or `text`)
+  operations on one object failed the same way without a transaction. The later write now replaces
+  the version the order or transaction wrote: the order or the end makes one version with the last
+  content and text, as for attributes.
 - **Fix: a rollback gives the ticket back.** A pickup ticket attached by an order of an explicit
   transaction stayed used (`ticket.invalid`) after the transaction was rolled back or aborted.
   The transaction now holds the ticket until its end; a rollback or abort makes it valid again.
@@ -281,7 +278,7 @@ stable release stays 0.12.10.
   module's code (`call`, `call-data`, a hook inside module code) lost the person's settings rights,
   so `person-settings` and reads of its settings answered `object.not_found`. Each module now
   narrows from the rights the request loaded.
-- **Fixed: aspect children page by key everywhere.** In the built-in views `after` had no effect
+- **Fix: aspect children page by key everywhere.** In the built-in views `after` had no effect
   for the objects of a type (`_type`, `g:<type>`) and the objects at a reference end
   (`f:<id>:<end>`): every page started at the beginning, and a search with `q` read only the
   first 200 nodes and answered as complete. Every listing of `GET /v1/aspects/{aspect}/children`
@@ -299,12 +296,14 @@ stable release stays 0.12.10.
   `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
 - **The fixes of 0.12.10** (FUSE writes, `unlink` by `end`, start-up signature warning), see
   below.
+- The example module has a processing type `example:Review` and a profile `example:failures` that
+  names the generated failure type `example:ReviewFailure` at the room `root`.
 - **Documented: errors after a failed order of module code.** When an `order` or `call` fails and
   the module returns an error of its own, that error goes out; only an error with the same
   `error_id` as the failed one passes the kernel's error (with its status) on. Reads after a failure
   a kernel check reported are allowed (modules.md, Errors of module code). This describes existing
   behaviour.
-- **Correction to the notes of 0.12.10:** the command-line client tries a call answered with
+- **Corrected in the notes of 0.12.10:** the command-line client tries a call answered with
   `order.retry`, `tenant.busy` or `server.busy` (409) up to five times in all, the first included,
   waiting 25 ms to 400 ms between tries. `tenant.syncing` comes as 503 with `Retry-After`; the
   client waits for it, for at most a minute per call, as before.
@@ -313,38 +312,46 @@ stable release stays 0.12.10.
 
 - **Order of the upgrade** of an existing instance from 0.12.x or 0.13.0-alpha.1. Coming from
   0.12.x, read the upgrade notes of 0.13.0-alpha.1 below as well (new tables and columns, no way
-  back to 0.12).
-  1. Stop every server of the instance (`docker compose … down` with the project name, files and
-     env files of the instance; never `-v`).
-  2. Take a backup of the database, the data directory and the modules volume together
+  back to 0.12). Every `docker compose` command takes the project name, the `-f` files and the env
+  files of the instance.
+  0. Drones: to keep them from taking new work around the upgrade, pause them first (see "Drones
+     during the upgrade" below).
+  1. Before stopping anything, pull or build both new images, the kernel
+     (`ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2`) and the UI
+     (`ghcr.io/i3cm-org/i3cm-ui:v0.13.0-alpha.2`; an old UI image keeps running against the new
+     kernel otherwise), and run `module check` of the new kernel image on the kept packages of the
+     modules you installed, leaving out modules the image bundles: `docker run --rm --network none
+     -v <modules volume>:/m:ro ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2 module check
+     /m/.packages/<module>.tar.gz ...`. It needs no database and names code this kernel cannot
+     load (`module.code_mismatch`, see below) and parts it refuses.
+  2. Stop every server of the instance (`docker compose … down`; never `-v`). This release is no
+     rolling upgrade: the deletion marks of old rows (below) are set once, so objects a server of
+     an earlier version deletes afterwards keep their rows unmarked.
+  3. Start only the database (`docker compose … up -d db`) and take a backup of the database, the
+     data directory and the modules volume together
      ([tokens-backup-fuse.md](docs/operator/tokens-backup-fuse.md#backups)). Restoring it is the
      way back: going back to 0.12 on a database a 0.13 pre-release has started is not supported.
-  3. Pull or build both new images, the kernel (`ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2`)
-     and the UI (`ghcr.io/i3cm-org/i3cm-ui:v0.13.0-alpha.2`); an old UI image keeps running
-     against the new kernel otherwise.
-  4. Before the first start, run `module check` of the new kernel image on the kept packages of
-     the modules you installed, leaving out modules the image bundles: `docker run --rm --network
-     none -v <modules volume>:/m:ro ghcr.io/i3cm-org/i3cm-kernel:v0.13.0-alpha.2 module check
-     /m/.packages/<module>.tar.gz ...`. It needs no database and names code this kernel cannot
-     load (`module.code_mismatch`, see below) and parts it refuses; install fitting versions
-     first.
+  4. Install a fitting version, built for this kernel, of every module step 1 named, with the new
+     image in a one-shot container on the same volumes: `docker compose … run --rm server module
+     install <package>`. It is in force from the next start.
   5. Start the servers. The schema updates itself at the first start (below); then tenants answer
      `503 tenant.syncing` with `Retry-After` until their module sync ran.
      `GET /v1/operator/modules/sync` shows `backgroundDone: true` when the start's pass is over.
   6. Check `GET /v1/modules` for modules with `"loaded": false` and their `loadError`, and
-     `GET /v1/version` for the version and `features` you meant to deploy.
+     `GET /v1/version` for the version and `features` you meant to deploy; set paused drones to
+     `paused: false` again.
 
   `upgrade-012` concerns only the upgrade from 0.11 to 0.12 and has nothing to do on an instance
   that already runs 0.12.x; its `--finish` step stays optional, this release does not require it.
 - **Upgrade of the module stock.** There is no command of its own: the module sync at the start
-  brings every tenant to the installed module versions. Bundled modules follow the image (a
-  version the operator installed is kept unless the image brings a higher one); a new module
-  version runs its `upgrade` hooks once per tenant, in sections when there is much to do, and a
-  version that changes placement rules or assurances applies them to the tenant's stock in
-  batches of 1,000 objects. Until that is done the module's operations, schedules and hooks in
-  others' orders answer `module.upgrade_pending` (409) in the tenant; reads go on. A module whose sync fails or whose stock breaks an assurance stays
-  held there; the tenants and modules involved are listed in `GET /v1/operator/modules/sync` and
-  counted in `failed` of `GET /health?format=json`
+  brings every tenant to the installed module versions. Bundled modules follow the image (a version
+  the operator installed is kept unless the image brings a higher one); a new module version runs
+  its `upgrade` hooks once per tenant, in sections when there is much to do, and a version that
+  changes placement rules or assurances applies them to the tenant's stock in batches of 1,000
+  objects. Until that is done the module's operations, schedules and hooks in others' orders answer
+  `module.upgrade_pending` (409) in the tenant; reads go on. A module whose sync fails or whose
+  stock breaks an assurance stays held there; the tenants and modules involved are listed in `GET
+  /v1/operator/modules/sync` and counted in `failed` of `GET /health?format=json`
   ([tenants-and-modules.md](docs/operator/tenants-and-modules.md#when-a-sync-fails)).
 - **Drones during the upgrade.** The kernel does not pause drones for an upgrade. While the
   servers are stopped their calls fail; after the start they repeat `503 tenant.syncing` on their
@@ -361,27 +368,24 @@ stable release stays 0.12.10.
   configurations no longer hold their place (see "deleting frees unique values"); a restore of a
   backup begun before the upgrade marks them as well. Further repairs and reports: the stuck
   failures below, and the query for settings on ordinary objects (report only, below).
-- **Stuck failures are reopened when the server starts.** Failures a server of an earlier
-  version attached anew with the resolution of the failure before them (live failure rows whose
-  `failedAt` lies after their `resolvedAt`) get `resolution`, `resolvedAt` and `resolvedBy`
-  cleared at every start of the server, each logged as a warning naming tenant, object and type;
-  they show in the failure list again (their `tool` and `toolVersion` may still be those of the
-  earlier failure). The repair corrects the current version in place: it writes no new version
-  and no change event, so subscribers and filter feeds do not see it; `GET /v1/failures` does. A
-  discarded failure on a result object (resolved after it failed) stays as it is. A failure
-  attached anew in the same second as the resolution before it is not caught. During a rolling
-  upgrade, instances of the earlier version can still create such rows until they are restarted;
-  the next start of an instance of this version reopens them. The operator has nothing to do; an
-  administrator retries or discards the reopened failures as usual.
-- **A kernel that cannot load a module's code now starts without it.** Before upgrading, run
-  `module check` of the new image on the kept packages (`i3cm-server module check
-  <modules dir>/.packages/*.tar.gz`): it names code that does not fit (`module.code_mismatch`).
-  Before, code that did not link against the kernel stopped the start; now that module (and every
-  module requiring it) is left out with `loadError` `module.code_mismatch` and the kernel serves
-  the rest. Watch `GET /v1/modules` (or the log line `module not loaded`) after an upgrade instead
-  of relying on the start to fail; mandatory modules and `base` still stop it. Installing such code is refused
-  now, so a package that installed before may be refused after the upgrade: build it against the
-  kernel's WIT version.
+- **Stuck failures are reopened when the server starts.** Failures a server of an earlier version
+  attached anew with the resolution of the failure before them (live failure rows whose `failedAt`
+  lies after their `resolvedAt`) get `resolution`, `resolvedAt` and `resolvedBy` cleared at every
+  start of the server, each logged as a warning naming tenant, object and type; they show in the
+  failure list again (their `tool` and `toolVersion` may still be those of the earlier failure). The
+  repair corrects the current version in place: it writes no new version and no change event, so
+  subscribers and filter feeds do not see it; `GET /v1/failures` does. A discarded failure on a
+  result object (resolved after it failed) stays as it is. A failure attached anew in the same
+  second as the resolution before it is not caught. The operator has nothing to do; an administrator
+  retries or discards the reopened failures as usual.
+- **A kernel that cannot load a module's code now starts without it.** Before upgrading, run `module
+  check` of the new image on the kept packages (see step 1 of the upgrade order): it names code that
+  does not fit (`module.code_mismatch`). Before, code that did not link against the kernel stopped
+  the start; now that module (and every module requiring it) is left out with `loadError`
+  `module.code_mismatch` and the kernel serves the rest. Watch `GET /v1/modules` (or the log line
+  `module not loaded`) after an upgrade instead of relying on the start to fail; mandatory modules
+  and `base` still stop it. Installing such code is refused now, so a package that installed before
+  may be refused after the upgrade: build it against the kernel's WIT version.
 - **Behaviour changes clients and modules may meet** (details in the entries above):
   - Read first: an operation on an object the caller cannot read answers 404 `object.not_found`
     before rights, state errors and `before` hooks (`attach`, `detach`, `update` without read;
@@ -408,42 +412,41 @@ stable release stays 0.12.10.
     would end the locked object.
   - `typecat` refuses a `work` page without an `icon` (`page.no_icon`); the server does not refuse
     a module for it.
-- **Modules with a pre-release `minKernel` or with `kernelFeatures`:** every kernel before
-  0.13.0-alpha.2 ignores `kernelFeatures`: add `minKernel: "0.13.0-alpha.2"` (a plain `"0.13.0"`
-  is met by 0.13.0-alpha.1). Kernels 0.12.2 to 0.13.0-alpha.1 refuse or leave out such a module
-  as `module.bad_part`; kernels before 0.12.2 ignore both fields.
-- **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
-  on; check a proxy of your own.
-- **Settings on ordinary objects (report only).** Objects that already carry settings outside a
-  personal room keep them; the server does not repair them. The operator lists them with this
-  query (tenant and object; a module or the tenant administrator then detaches the settings type
-  or deletes the object):
+- **Modules with a pre-release `minKernel` or with `kernelFeatures`:** kernels before
+  0.13.0-alpha.2 ignore `kernelFeatures`, so also set `minKernel: "0.13.0-alpha.2"` (a plain
+  `"0.13.0"` is met by 0.13.0-alpha.1). Kernels 0.12.2 to 0.13.0-alpha.1 reject a pre-release
+  `minKernel` as `module.bad_part`; kernels before 0.12.2 ignore `minKernel` too.
+- **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes
+  both on; check a proxy of your own.
+- **Smaller changes.**
+  - A hook that runs into the deadline of module code now answers `module.timeout` instead of
+    `module.trap`; clients that matched on `module.trap` for this case match on `module.timeout`.
+  - A second `POST /v1/objects/{id}/fail` under the same valid lock by filter is the same attempt
+    (`"counted": false`); to report another attempt, take the lock anew.
+  - Transactions module code opens on a person's handle count against that person's open
+    transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
+- **Coming from 0.12.9 or earlier, or from 0.13.0-alpha.1 (already in 0.12.10):**
+  - **Settings on ordinary objects (report only).** Objects that already carry settings outside a
+    personal room keep them; the server does not repair them. The operator lists them with this
+    query (tenant and object; a module or the tenant administrator then detaches the settings type
+    or deletes the object):
 
-  ```sql
-  SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s
-  JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id
-    AND st.valid_to IS NULL AND st.deleted_at IS NULL
-  JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL
-  WHERE s.valid_to IS NULL AND s.deleted_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
-                    WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
-  ```
-
-- A hook that runs into the deadline of module code now answers `module.timeout` instead of
-  `module.trap`; clients that matched on `module.trap` for this case match on `module.timeout`.
-- A second `POST /v1/objects/{id}/fail` under the same valid lock by filter is the same attempt
-  (`"counted": false`); to report another attempt, take the lock anew.
-- Transactions module code opens on a person's handle count against that person's open
-  transactions (`tx.too_many`), but the person's own routes do not reach them (`tx.not_found`).
-- Modules that created or attached settings outside a person's own room now get 409
-  `settings.not_personal`; create them through `PUT /v1/settings/{module}` or in the personal room.
-- `unlink` by `end` with write but no read on the named object now answers `object.not_found`.
-- The FUSE mount of the command-line client does not start on a kernel without atomic `O_TRUNC`.
-- `close` on a file in the FUSE mount no longer reports a refused send; scripts that need to know
-  call `fsync` on the writing descriptor or read `/.i3cm-errors`.
-- During a rolling upgrade an instance of the previous version still uses up a ticket a
-  transaction holds when an order hands it in there. This is harmless: the transaction commits
-  normally.
+    ```sql
+    SELECT DISTINCT s.tenant_id, s.object_id FROM t_base_personsettings s
+    JOIN object_state st ON st.tenant_id = s.tenant_id AND st.object_id = s.object_id
+      AND st.valid_to IS NULL AND st.deleted_at IS NULL
+    JOIN object_room p ON p.tenant_id = s.tenant_id AND p.object_id = s.object_id AND p.valid_to IS NULL
+    WHERE s.valid_to IS NULL AND s.deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM room_anc a JOIN person_room r ON r.tenant_id = a.tenant_id AND r.room_id = a.anc_id
+                      WHERE a.tenant_id = p.tenant_id AND a.room_id = p.room_id);
+    ```
+  - Modules that created or attached settings outside a person's own room now get 409
+    `settings.not_personal`; create them through `PUT /v1/settings/{module}` or in the personal
+    room.
+  - `unlink` by `end` with write but no read on the named object now answers `object.not_found`.
+  - The FUSE mount of the command-line client does not start on a kernel without atomic `O_TRUNC`.
+  - `close` on a file in the FUSE mount no longer reports a refused send; scripts that need to know
+    call `fsync` on the writing descriptor or read `/.i3cm-errors`.
 
 ## 0.12.10 (2026-12-24)
 
@@ -477,8 +480,8 @@ stable release stays 0.12.10.
   switch is off. The package is now unpacked without a second trust check; the warning comes only
   for a package that really is unsigned on an instance that allows it.
 - **The command-line client repeats a conflict the server asks to repeat** (`order.retry`,
-  `tenant.busy`, `server.busy`, `tenant.syncing` with 409) up to five times, waiting 25 ms to
-  800 ms between tries. Many files copied into one folder at once no longer lose one to
+  `tenant.busy`, `server.busy`, 409) up to five times in all, waiting 25 ms to 400 ms between
+  tries. Many files copied into one folder at once no longer lose one to
   `order.retry`.
 - **Settings lie only in a person's own room.** Creating an object with a subtype of
   `base:PersonSettings`, or attaching one, anywhere else is refused with 409

@@ -371,7 +371,8 @@ them on install with a parse error of `module.json` ("expected a boolean"), beca
 
 **Module code that does not fit the kernel** (from 0.13.0-alpha.2 on). Before upgrading the
 kernel, run `module check` of the new image on the kept packages (`i3cm-server module check
-<modules dir>/.packages/*.tar.gz` in the new image): it reports code the new kernel cannot load as
+<modules dir>/.packages/<module>.tar.gz ...` in the new image, leaving out modules the new image
+bundles, see [Checking an instance](#checking-an-instance)): it reports code the new kernel cannot load as
 `module.code_mismatch`, before the start does. Every installation of a module with operations
 (`i3cm-server module install`, from a registry, and `POST /v1/operator/modules/install`) compiles
 the package's code and links it against the kernel's interfaces before it writes anything, as
