@@ -932,7 +932,7 @@ that carries the text type, 404 `rights.denied` when the caller may not read (`G
 (the other routes, the buffer routes included) that part; `wopi.no_action` also comes only then.
 Answers that depend only on the request or the instance come before: an unknown text type
 (`text.unknown_type`), a bad session mode (`wopi.bad_mode`), an office that is not set up
-(`wopi.not_configured`), a malformed `If-Match` (`precondition.bad_if_match`).
+(`wopi.not_configured`), a malformed `If-Match` on a write (`precondition.bad_if_match`).
 
 ### Functions of a node
 
