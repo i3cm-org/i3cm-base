@@ -477,7 +477,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `content(id)` | the bytes of an object's content (read right needed) |
 | `text(id, text-type)` | a text of an object |
 | `upload(ticket)` | the bytes of a pickup ticket (`tk_…`) without using it up, e.g. one a client handed to an operation |
-| `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0) |
+| `content-ticket(id)` | a fresh pickup ticket for the content of an object the identity may read (0.8.0); it is created in the open order, so an `order` naming an explicit transaction in the same call cannot use it yet (409 `ticket.invalid`, see [transactions.md](transactions.md#tickets)) |
 | `room-children(room, limit, cursor)` | what lies directly in a room and the identity may read: `{"objects": [{"id", "types"}], "rooms": [{"id"}], "roomsMore", "next"}`; at most `limit` (1 to 500, else `value.out_of_range`) objects per call, pass `next` (opaque) as `cursor` (a page can be shorter and still carry `next`); child rooms only under `rooms`, with the first page, at most 500 (`roomsMore` when there are more) (0.6.6) |
 | `person-settings()` | the settings of the person who made the request, for the calling module only (0.10.0): JSON `{"module", "type", "id", "version", "values"}` as `GET /v1/settings/{module}` answers (`id` null, `version` 0 and `values` `{}` before the person first wrote them), read on the order's connection with the handle's rights. Errors: `settings.not_person` (409) when the handle's account is no person (an agent, a drone, a carrier after `impersonate`), `settings.not_requested` (409) when the code does not run in a request of the person (schedules, generators), `settings.no_type` (404) when the module declares no settings |
 | `qr(request)` | a QR code as SVG (0.10.0), as `POST /v1/qr`: `request` is JSON with exactly one of `{"text", "ecLevel"?}` and `{"girocode": {"name", "iban", "bic"?, "amount"?, "purpose"?, "reference"?, "remittance"?, "info"?}}` (a SEPA credit transfer, EPC069-12), the answer the SVG. Reads and writes nothing, needs no right; errors as the route (`qr.bad_iban`, `qr.bad_amount`, `qr.too_large`, …; a request over 16 KiB is `qr.too_large`); fields, limits and errors in [QR codes](api.md#qr-codes) |
@@ -922,6 +922,11 @@ export const filters: Record<string, FilterDef> = {
   reaches over a path does not count, so a bound filter may not use `%me`, `now()`, `today()`,
   paths over references or `first` (`filter.not_bindable` when the catalog is loaded; time-driven work belongs
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
+  Unlike the hooks of a write, filter hooks run in the identity of the order, the caller who
+  started it, not of the frame that wrote: whether an object entered or left a filter is decided
+  only at the end, over everything the order wrote, and several frames may have taken part. So
+  `me()` in a filter hook is that caller even when a carrier wrote the object after `impersonate`;
+  read the author from the object (`created_by`, or its versions).
   A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
   order's identity could read it before the delete, with its `references` as `get` shows them.
 * Hooks on references (`on: "link" | "unlink"`, `type`, `end`) run when a link at end `end` of an

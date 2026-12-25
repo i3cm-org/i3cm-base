@@ -120,6 +120,11 @@ meanwhile; the 24 hours run on while it is held). A held ticket does not count a
 `upload.staging_full` (account and tenant) or `ticket.too_many`; after a rollback or abort it
 counts again.
 
+A ticket module code gets with `content-ticket` belongs to the open order of that call until the
+order commits. A transaction request in the same call (`order` naming a transaction) runs on its
+own connection and does not see it yet: 409 `ticket.invalid`. Get the ticket in one call and use
+it in a later one.
+
 ### Expected versions
 
 Expected versions given at `begin`, with an order of the transaction (`expectVersions`) and at
@@ -187,6 +192,10 @@ the strongest mode it holds on any object.
 `POST /v1/transactions/{id}/locks` locks what the transaction only reads (or writes later); asking
 for `write` on an object it holds for `read` raises the lock, a write lock stays one, and the
 answer names the mode held. All of its locks end with it; locks the caller held before stay.
+Locks the same account holds outside the transaction count as anyone else's: asking for an object
+that the caller's own lock from `POST /v1/locks` (for example a work lock by filter) holds for
+`write`, or asking for `write` on one it holds for `read`, is refused with `lock.held`. Present
+such a lock with the orders of the transaction instead (see below).
 
 The lock is one lease with the id `tx_` followed by the transaction's id as 32 hex digits without
 hyphens (`tx_6f1c…`), holder the owner (for module code the handle's account: the person, or the carrier after `impersonate`), expiring at the deadline.
