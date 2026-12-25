@@ -930,9 +930,9 @@ an object the caller could read if its modules were active, exist. Only then are
 caller's rights told: 400 `type.no_such_part` when the object has no type with content, or none
 that carries the text type, 404 `rights.denied` when the caller may not read (`GET`) or write
 (the other routes, the buffer routes included) that part; `wopi.no_action` also comes only then.
-Answers that depend on the request or the instance only come before: an unknown text type
+Answers that depend only on the request or the instance come before: an unknown text type
 (`text.unknown_type`), a bad session mode (`wopi.bad_mode`), an office that is not set up
-(`wopi.not_configured`), a malformed `If-Match`.
+(`wopi.not_configured`), a malformed `If-Match` on a write (`precondition.bad_if_match`).
 
 ### Functions of a node
 
