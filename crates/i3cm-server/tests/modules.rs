@@ -9346,3 +9346,94 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
         let _ = std::fs::remove_dir_all(&work);
     });
 }
+
+/// A clone in module code and its hooks: `order()` answers the clone under its `ref` and
+/// `cloned` beside `conflicts` (and refuses the local name `cloned` only then); the create hooks
+/// of every type taken over run for the clone and its parts in every phase, with `op` in the
+/// shape of a create and `clonedFrom` naming each object's own source; transaction hooks see a
+/// `create`.
+#[test]
+fn clones_run_create_hooks_and_answer_in_module_code() {
+    rt().block_on(async {
+        let cat = catalog_variant("clonehooks", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            for t in ["example:Note", "example:Doc"] {
+                for phase in ["before", "after", "commit"] {
+                    hooks.push(json!({"type": t, "on": "create", "phase": phase, "op": "hookReport"}));
+                }
+            }
+            hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("clone_hooks")).await;
+        e.activate().await;
+        let order = |ops: Value| {
+            let e = &e;
+            async move { e.post("/v1/orders", json!({ "ops": ops })).await }
+        };
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole"}}},
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "part"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (w, d) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+
+        // order() of module code: the clone under its ref, `cloned` beside `conflicts`
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "clone", "id": w, "ref": "c"}, {"op": "update", "id": "c", "types": {"example:Note": {"title": "copy"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["c"].is_string(), "{v}");
+        assert_eq!(v["cloned"]["c"]["from"], json!(w), "{v}");
+        assert_eq!(v["cloned"]["c"]["parts"], json!(1), "{v}");
+        assert!(v["conflicts"].is_array(), "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{}", v["c"].as_str().unwrap())).await;
+        let title = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").map(|p| p["attributes"]["title"].clone());
+        assert_eq!(title, Some(json!("copy")), "{o}");
+        // the local name `cloned` only with a clone in the order
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "create", "ref": "cloned", "types": {"example:Note": {"title": "a name"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("cloned").is_some_and(Value::is_string), "a plain local name without a clone: {v}");
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "clone", "id": w, "ref": "cloned"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_local")), "{v}");
+
+        // the hooks of the part: create form, `clonedFrom` the source part, in each phase
+        for phase in ["before", "after", "commit"] {
+            let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": format!("hookreport {phase}")}}}])).await;
+            assert_eq!(code, 200, "{v}");
+            let (code, v) = order(json!([{"op": "clone", "id": w, "ref": "c"}])).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{phase}: {v}");
+            let p = &v["params"];
+            assert_eq!((p["phase"].as_str(), p["on"].as_str(), p["type"].as_str()), (Some(phase), Some("create"), Some("example:Doc")), "{v}");
+            assert_eq!(p["clonedFrom"], json!(d), "{v}");
+            if phase == "commit" {
+                assert!(p["id"].is_string() && p["id"] != json!(d), "commit hooks get the new id and no `op`: {v}");
+                continue;
+            }
+            assert_eq!(p["op"]["op"], json!("create"), "{v}");
+            assert_eq!(p["op"]["types"]["example:Doc"]["name"], json!(format!("hookreport {phase}")), "{v}");
+        }
+        let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // the hook of the whole: `clonedFrom` the source, `ref` as named
+        let (code, v) = order(json!([{"op": "update", "id": w, "types": {"example:Note": {"title": "hookreport before"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = order(json!([{"op": "clone", "id": w, "ref": "c"}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!((v["params"]["clonedFrom"].clone(), v["params"]["type"].clone()), (json!(w), json!("example:Note")), "{v}");
+        assert_eq!(v["params"]["op"]["ref"], json!("c"), "{v}");
+
+        // a transaction hook sees the clone as a `create` (here with the update after it)
+        let (code, v) = order(json!([{"op": "create", "ref": "t", "types": {"example:Note": {"title": "plain"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let t = v["created"]["t"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "clone", "id": t, "ref": "c"}, {"op": "update", "id": "c", "types": {"example:Note": {"title": "txreport clone"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let changed = v["params"]["changed"].as_array().unwrap();
+        let mine: Vec<&Value> = changed.iter().filter(|c| c["id"] != json!(t)).collect();
+        assert_eq!(mine.len(), 1, "{v}");
+        assert_eq!(mine[0]["kinds"], json!(["create", "update"]), "{v}");
+    });
+}

@@ -179,6 +179,16 @@ impl Order {
         self.ops.push(json!({"op": "text", "id": id.id_ref(), "textType": text_type, "content": null}));
         self
     }
+    /// Clone object `id` (with its parts) into `room` (none: the root room), named `local` in
+    /// the operations after it.
+    pub fn clone_object(&mut self, local: &str, id: impl IdRef, room: Option<Uuid>) -> &mut Self {
+        let mut op = json!({"op": "clone", "ref": local, "id": id.id_ref()});
+        if let Some(r) = room {
+            op["room"] = json!(r);
+        }
+        self.ops.push(op);
+        self
+    }
     /// Freeze the object with its parts at the end of the order.
     pub fn freeze(&mut self, id: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
@@ -218,6 +228,9 @@ pub struct OrderResult {
     pub links: Vec<Uuid>,
     #[serde(default)]
     pub warnings: Vec<Value>,
+    /// What each clone of the order reports, by its `ref` (0.13).
+    #[serde(default)]
+    pub cloned: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

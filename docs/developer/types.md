@@ -84,6 +84,17 @@ export class JournalLine {
   "root" }`), which lets its holders see and resolve those failures in the failure list.
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
+  Cloning (see [Cloning](api.md#cloning)): `@noClone` on a facet (a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`, or a subtype of one; elsewhere `noClone.not_facet`) leaves it
+  out of a clone: a job or a protocol belongs to the original, not to its copy. Without a mark a
+  clone leaves out every facet marked `@noFreeze` and every facet a named filter of a module names
+  as its `type`; `@keepOnClone` (only on a facet, else `keepOnClone.not_facet`) keeps a facet of
+  the latter kind, never one marked `@noFreeze` (`clone.conflict`). Main types are never left out.
+  `@notClonable` on any type refuses the clone of an object that carries it (`409 object.no_clone`),
+  for every caller, the module's carrier too; a part of such a type is left out of the clone of
+  its whole. All three are inherited by subtypes; `@keepOnClone` together with `@noClone` or
+  `@notClonable` in one line of inheritance is `clone.conflict`. The catalog carries them as
+  `noClone`, `keepOnClone` and `notClonable`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order; a deleted object holds neither kind of value: a new object may
   take it), `@identifying` (with `@unique` or `@uniqueIn("room")` on a single value, else
@@ -94,8 +105,13 @@ export class JournalLine {
   `deleted: true`; a restore of deleted objects, once there is one, checks it anew), `@searchable` (the value goes into the full-text search with weight
   B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
   text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
-  `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
-  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
+  `type.bad_searchable`; an enumeration is indexed by its display label), `@noClone` (a clone does
+  not take the value over; on a required attribute `typecat check` warns `noClone.required`: the
+  clone fails with `value.required` unless a hook or a later `update` of the order sets it);
+  reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`,
+  `@noClone` (a clone of the holder does not take the link over; it sits at the end the type
+  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`).
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
   or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of

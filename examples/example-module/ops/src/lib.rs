@@ -376,6 +376,29 @@ impl Guest for Example {
             "sourceCallsWriter" => conn.call("example:addNote", &json!({ "title": "via a data source" }).to_string()),
             // an ordinary operation calling the data source (which still may not write)
             "callNoteData" => conn.call("example:noteData", &json!({ "write": true }).to_string()),
+            // a create hook bound by a test catalog: during a clone (`clonedFrom` set) of an
+            // object whose title or name says "hookreport <phase>", it refuses in that phase
+            // with what it got
+            "hookReport" => {
+                // a commit hook gets no `op`: it reads the object
+                let read = match args["op"].is_object() {
+                    true => Value::Null,
+                    false => conn.get(args["id"].as_str().unwrap_or_default()).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null),
+                };
+                let in_parts = read["parts"]
+                    .as_array()
+                    .and_then(|ps| ps.iter().find_map(|p| p["attributes"]["title"].as_str().or(p["attributes"]["name"].as_str())));
+                let label = ["example:Note", "example:Doc"]
+                    .iter()
+                    .find_map(|t| args["op"]["types"][*t]["title"].as_str().or(args["op"]["types"][*t]["name"].as_str()))
+                    .or(in_parts)
+                    .unwrap_or("");
+                let phase = args["phase"].as_str().unwrap_or("");
+                if args["clonedFrom"].is_string() && label.contains(&format!("hookreport {phase}")) {
+                    return Err(json!({ "error_id": "example.hook_report", "description": "what the hook got", "params": args }).to_string());
+                }
+                Ok("{}".into())
+            }
             "checkNote" => {
                 let title = args["op"]["types"]["example:Note"]["title"].as_str().unwrap_or("");
                 if title.contains("forbidden") {

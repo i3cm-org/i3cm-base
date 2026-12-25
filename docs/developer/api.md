@@ -37,6 +37,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
 | wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
+| objects one clone makes, its parts at all levels (`MAX_CLONE_PARTS`) | 10 000 | one clone is one order: it locks and writes everything it copies | 409 `clone.too_many_parts` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | the search slot `q` of a list (`MAX_TERMS`, `MAX_QUERY_BYTES`) | as a search query: 32 words, 1 KiB | the same query as a search | `search.too_many_terms` / `search.query_too_long` |
@@ -685,7 +686,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null,
- "_may": {"write": true, "delete": false, "freeze": false, "content": true}}
+ "_may": {"write": true, "delete": false, "freeze": false, "content": true, "clone": true}}
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
@@ -702,6 +703,9 @@ client offers only what will work:
 - `delete`: on all types (`*`) or on each explicit type, with no block on the object or one of
   its parts, and neither of them a part of a frozen whole the delete does not take along.
 - `freeze`: as a freeze checks it, the object's parts included.
+- `clone`: the object is readable and carries no type that cannot be cloned (`@notClonable`, the
+  structural types of the base), see [Cloning](#cloning). It says nothing about a target room,
+  and it stays `true` on a frozen object.
 
 The values are effective, not only the rights: on a deleted object all values are `false`; on a
 frozen object `write`, `freeze` and `content` are `false`, while `delete` follows the rights, since
@@ -1613,6 +1617,80 @@ ends are data.
   is never deleted (`room.root_fixed`).
 
 ## Object protection
+
+### Cloning
+
+`{"op": "clone", "id": "<source>", "ref": "c", "room": "<room id>"}` makes a new object like the
+source, with a new id and a version history of its own. `ref` is required and names the clone in
+the operations after it, wherever the `ref` of a `create` works (`update`, `link`, `unlink`,
+`attach`, ...). `room` works as for `create` (module code may name one of its module's rooms), as
+does `sameRoomsAs` instead of `room`; without either the clone lies in the root room. Only the
+target room is taken, not the other placements of the source. `clone` works in orders, in
+`order()` of module code and in explicit transactions.
+
+**What is taken over:** the types (implied ones follow from the explicit ones as for `create`),
+the attribute values, the content (by its hash, without a copy), the texts as they are now, the
+links the source holds itself (open, to the current state of their targets; links only the other
+side holds are not), and the parts (`@partOf`), cloned along and hanging at the clone. The clone
+links to its source over `base:clonedFrom` (`clonedFrom` at the clone, a lookup end `clones` at
+the source: the source needs no right to write and gets no version; freezing the clone keeps the
+state of the source in that moment, as any link). Each cloned part links to its own source part.
+A frozen source gives its frozen state; the clone is open, and `@autoFreeze` does not freeze it:
+only an explicit `freeze` does. `created_by` is the account of the order.
+
+**What is left out:**
+
+- What the caller cannot read: a type, a part, a link target. It is counted in
+  `omitted.unreadable` and never named.
+- Links to deleted objects (a frozen source keeps them in its frozen state): listed by the name of
+  their end in `omitted.deletedLinks`, as far as the caller could read the target.
+- Facets marked `@noClone`; without a mark every facet marked `@noFreeze` (work still to do, such
+  as a job a drone works off, or a failure) and every facet a named filter of a module names as
+  its `type`; `@keepOnClone` keeps the latter (see [types](types.md)). Listed by type in
+  `omitted.noClone`. Main types never fall under the default.
+- Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
+  `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
+  whole still fails on the end state.
+- Attributes and references marked `@noClone`, and values unique per attribute (`@unique`,
+  `@uniqueIn` on an attribute): left empty; module hooks or a later `update` of the same order
+  give them anew. Values unique per room of a class (`@uniqueIn("room", "contentHash")` on the
+  class) are taken over: a clone into the same room collides and fails with the message of the
+  type (`integrity.not_unique`), unless a hook gives a new value.
+
+What stays empty this way is decided on the end state of the order: a required attribute without
+a value, or a required reference without a target (also one whose target was deleted), is 400
+`value.required` with the name of the attribute or end (`params.attribute`), without saying why
+it is empty. A later operation of the same order may set it. Cardinalities of the links taken over
+count on the end state as well, as for `link`.
+
+**A clone of a part** hangs at the same whole and lies in its rooms: `room` and `sameRoomsAs` are
+400 `clone.room_at_part`. Hanging at the whole needs the rights of a `link` there; a frozen whole is
+409 `object.frozen`.
+
+**Checks, in this order:** a caller who cannot read the source, or a deleted source, gets 404
+`object.not_found`, as for an unknown id. A source that carries a type that cannot be cloned is
+409 `object.no_clone` with `params.id` and `params.type` (the type is named only to a caller who
+reads it at the source), for every caller, the carrier of the type's module too; the structural
+types of the base (rooms, groups, memberships, assignments, accounts, settings and the other types
+of the base marked `@noFreeze` that are not facets) answer the same. Then the right `create` in the
+target room for every type taken over, as for `create`; then the hooks; then the checks of the
+end state. A clone takes at most 10 000 parts (409 `clone.too_many_parts` with `params.max`).
+
+**The answer** names the clone in `created` under its `ref`, and reports per `ref`:
+
+```json
+{"created": {"c": "<new id>"},
+ "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"]}}},
+ "_written": {"created": ["<new id>", "<part>", "<part>"], ...}}
+```
+
+`_written.created` names the cloned parts as well. **Hooks:** the create hooks of every type taken
+over run for each object of the clone, as for `create`: `before`, `after` and `commit`, with
+`op.op` `"create"` and `op.types` the values taken over (`commit` gets no `op`), and `clonedFrom` (the id of the object's own
+source, also for a part); transaction hooks see `kinds: ["create"]` (see
+[modules](modules.md#hooks)). A large clone is a long order. `GET /v1/types/{type}` tells whether
+objects of a type can be cloned (`clonable`) and whether a clone leaves the type out
+(`leftOutOnClone`). Generator templates (`"target": {"clone": true}`) work as before.
 
 ### Freezing
 
