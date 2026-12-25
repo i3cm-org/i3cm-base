@@ -330,6 +330,20 @@
     .sb-pop { position: fixed; top: 48px; left: 8px; right: 8px; min-width: 0; }
     base-search-slot { max-width: none; }
   }
+  /* a phone: the header keeps to the width of the window; the search field and the name of the
+     person give way first, the pages go into "More" */
+  @media (max-width: 600px) {
+    header { gap: 6px; padding: 0 8px; min-width: 0; }
+    header .spacer { flex: 0 0 0; }
+    /* only the app name, the search field and the name of the person shrink; "More" and "New…" keep their text */
+    header .title { flex: 0 1 auto; min-width: 2em; max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #more, header #new { flex: none; }
+    base-search { flex: 1 1 0; min-width: 72px; }
+    #person { flex: 0 1 auto; min-width: 2.5em; }
+    #person .user { display: block; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    header #new { min-width: 0; padding-inline: 6px; }
+    .person .menu { max-width: calc(100vw - 16px); }
+  }
 </style>
 </head>
 <body>
