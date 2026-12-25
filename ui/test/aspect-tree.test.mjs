@@ -3,7 +3,7 @@
 // context of folders and the root, Back and Forward, select() from code.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
+import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
 import { placeContext, readNodeContext, placeNode, isFolderNode } from "../lib/pagenav.js";
 import { fakeApi } from "../lib/testing.js";
 
@@ -168,7 +168,7 @@ test("start with an aspect the block does not show: the first aspect, nothing se
 });
 
 test("the person selects: pushState, v and q dropped, context set, select dispatched with it", async () => {
-  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=&v=2&q=abc&tab=x" });
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=&v=2&q=abc&tab=x", detail: "pane" });
   await s.nav.start();
   s.history.entries.length = 0;
   const ctx = await s.nav.choose("wiki:pages", { node: "o:o1", displayName: "Start", id: "o1" });
@@ -240,6 +240,7 @@ test("switching the aspect: its tree, nothing selected, a pushed address without
   await s.nav.switchTo("wiki:recent");
   assert.deepEqual(s.log.shown, ["wiki:pages", "wiki:recent"]);
   assert.deepEqual(s.history.entries, [["push", "#p=wiki/main&a=wiki:recent"]]);
+  assert.deepEqual(s.log.marked, ["wiki:pages|o:o1", "wiki:recent|"], "the root of the new aspect is marked");
   assert.equal(s.nav.context, null);
   assert.deepEqual(s.log.selected, [null]);
   assert.equal(await s.nav.switchTo("wiki:recent"), undefined, "the aspect shown: nothing");
@@ -248,7 +249,7 @@ test("switching the aspect: its tree, nothing selected, a pushed address without
 });
 
 test("Back to an entry of the block: the node of the address selected, context anew, nothing written", async () => {
-  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1" });
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", detail: "pane" });
   await s.nav.start();
   await s.nav.choose("wiki:pages", { node: "g:2026" });
   s.history.entries.length = 0;
@@ -296,7 +297,7 @@ test("select() from code: selected in the tree and as context, no address, no se
 test("a selection overtaken by a newer one is not applied", async () => {
   let release;
   const wait = new Promise((r) => (release = r));
-  const s = setup({ routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Aslow": async () => { await wait; return { body: NODE }; } } });
+  const s = setup({ detail: "pane", routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Aslow": async () => { await wait; return { body: NODE }; } } });
   await s.nav.start();
   const slow = s.nav.choose("wiki:pages", { node: "o:slow" });
   await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
@@ -346,7 +347,7 @@ test("an expansion still running ends with the person's choice, clear, a switch,
 });
 
 test("a failed expansion: select resolves false, the context is set all the same; Back too", async () => {
-  const s = setup({ mark: async () => { throw new Error("path"); } });
+  const s = setup({ detail: "pane", mark: async () => { throw new Error("path"); } });
   await s.nav.start();
   assert.equal(await s.nav.select("wiki:pages", "o:o1"), false);
   assert.equal(s.nav.context.id, "o1");
@@ -357,7 +358,7 @@ test("a failed expansion: select resolves false, the context is set all the same
 });
 
 test("a block that does not drive the page: no address read or written, the page's context left alone, Back not its own", async () => {
-  const s = setup({ hash: "#p=wiki/main&a=wiki:recent&n=o:o1", drives: () => false });
+  const s = setup({ hash: "#p=wiki/main&a=wiki:recent&n=o:o1", drives: () => false, detail: "pane" });
   await s.nav.start();
   assert.deepEqual(s.history.entries, []);
   assert.deepEqual(s.log.shown, ["wiki:pages"], "its first aspect, whatever the address says");
@@ -412,4 +413,87 @@ test("context after the start is the frame's context of the node of the address;
   const other = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", given: () => frame, drives: () => false });
   await other.nav.start();
   assert.equal(other.nav.context, null, "a further block selected nothing");
+});
+
+test("an object at its stable address (a=_id, n=o:<id>): the tree is not searched, the node is read, nothing selected", async () => {
+  const ID = [{ name: "_id", displayName: "Objects" }, ...ASPECTS];
+  const routes = { "GET /v1/aspects/_id/node?node=o%3Ao1": { body: NODE } };
+  assert.equal(searched({ aspect: "_id", node: "o:o1" }), false);
+  assert.equal(searched({ aspect: "_id", node: "" }), true, "the root of _id is marked");
+  assert.equal(searched({ aspect: "wiki:pages", node: "o:o1" }), true, "other aspects are searched as before");
+  const s = setup({ hash: "#p=wiki/main&a=_id&n=o:o1", aspects: ID, detail: "pane", routes });
+  await s.nav.start();
+  assert.deepEqual(s.log.shown, ["_id"]);
+  assert.deepEqual(s.log.marked, [], "no search for the entry");
+  assert.ok(s.log.cleared >= 1, "nothing selected");
+  assert.equal(s.log.applied.at(-1).detail.node.id, "o1", "the node is read as before");
+  assert.equal(await s.nav.select("_id", "o:o1"), false, "select() from code: read, not shown");
+  assert.equal(s.nav.context.id, "o1");
+  assert.deepEqual(s.log.marked, []);
+  await s.nav.choose("_id", { node: "g:1" });
+  assert.equal(await s.back("#p=wiki/main&a=_id&n=o:o1"), true);
+  assert.deepEqual(s.log.marked, [], "Back: not searched either");
+  assert.equal(s.nav.context.id, "o1");
+  await s.nav.select("wiki:pages", "o:o1");
+  assert.deepEqual(s.log.marked, ["wiki:pages|o:o1"]);
+});
+
+test("the person chooses the node selected again: select again, q dropped by replaceState, nothing else written", async () => {
+  assert.deepEqual(addressStep("#p=wiki/main&a=wiki:pages&n=o:1&q=abc&v=2", { aspect: "wiki:pages", node: "o:1" }, { person: true }),
+    { method: "replaceState", hash: "#p=wiki/main&a=wiki:pages&n=o:1&v=2" });
+  assert.equal(addressStep("#p=wiki/main&a=wiki:pages&n=o:1&q=abc", { aspect: "wiki:pages", node: "o:1" }), null, "not the person's: nothing");
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1&q=abc&v=7", detail: "pane" });
+  await s.nav.start();
+  s.history.entries.length = 0;
+  const nav = s.nav;
+  const c = await nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&a=wiki:pages&n=o:o1&v=7"]]);
+  assert.equal(s.history.state[STATE_KEY], "wiki/main", "the entry stays the block's");
+  assert.deepEqual(s.log.selected, [c], "select again");
+  await nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.equal(s.history.entries.length, 1, "without q: nothing written");
+  assert.equal(s.log.selected.length, 2, "select once more");
+});
+
+test("detail none: select at once after the address is written, before the node is read; the context follows", async () => {
+  let release;
+  const wait = new Promise((r) => (release = r));
+  const s = setup({ routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Ao1": async () => { await wait; return { body: NODE }; } } });
+  await s.nav.start();
+  const at = s.log.selected.length;
+  const run = s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  await Promise.resolve();
+  assert.equal(s.log.selected.length, at + 1, "select before the answer");
+  assert.equal(s.log.selected.at(-1), null, "a node to read: null until it is read");
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=o:o1");
+  assert.deepEqual(s.log.applied, [], "the context not yet");
+  release();
+  const c = await run;
+  assert.equal(c.id, "o1");
+  assert.equal(s.nav.context.id, "o1");
+  assert.equal(s.log.applied.at(-1).context.id, "o1");
+  assert.equal(s.log.selected.length, at + 1, "select once");
+  const root = await s.nav.choose("wiki:pages", { node: "", displayName: "Pages" });
+  assert.deepEqual(s.log.selected.at(-1), root, "a place: its context at once");
+});
+
+test("detail none: select is dispatched with the address already written", async () => {
+  const s = setup();
+  await s.nav.start();
+  const seen = [];
+  const nav = aspectTreeNav({
+    api: s.api, history: s.history, location: s.location, key: () => "wiki/main", aspects: ASPECTS, detail: "none",
+    tree: { show() {}, mark: async () => true, clear() {} }, selected: () => seen.push(s.location.hash),
+  });
+  await nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  await nav.switchTo("wiki:recent");
+  assert.deepEqual(seen, ["#p=wiki/main&a=wiki:pages&n=o:o1", "#p=wiki/main&a=wiki:recent"]);
+});
+
+test("buildFocus: the entry selected, else the tree, only after a navigation and with the focus on the body", () => {
+  assert.equal(buildFocus({ navigated: true, idle: true, selected: true }), "entry");
+  assert.equal(buildFocus({ navigated: true, idle: true, selected: false }), "tree");
+  assert.equal(buildFocus({ navigated: true, idle: false, selected: true }), null, "an input keeps the focus");
+  assert.equal(buildFocus({ navigated: false, idle: true, selected: true }), null, "not a navigation");
+  assert.equal(buildFocus(), null);
 });

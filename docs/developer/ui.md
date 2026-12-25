@@ -1807,14 +1807,18 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   person may not read is left out. `*` shows every readable aspect in the order of
   `GET /v1/aspects`. Without an aspect to show the building block says "No entries.".
 * **Several aspects:** a selector ("View", German "Sicht") above the tree, a labelled `<select>`. Choosing an
-  aspect shows its tree as it was left, selects nothing, sets `context` to null, dispatches
-  `select` with null and adds a history entry `&a=<aspect>` without `n`.
+  aspect shows its tree as it was left with its root marked as selected, sets `context` to null,
+  dispatches `select` with null and adds a history entry `&a=<aspect>` without `n`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every
   module element of the page outside the building block, and `<base-action>` its `id` and
   `attrs`) and dispatches the event `select` on the building block, with the context as
-  `detail` (a `CustomEvent` that does not bubble; listen on the element). The page is not built
-  anew.
+  `detail` (a `CustomEvent` that does not bubble; listen on the element). When `select` is
+  dispatched, the new address is in `location.hash` already. The page is not built anew.
+* **The entry selected, chosen again:** a click or Enter on it dispatches `select` again with
+  its context read anew, and drops `q` (the search) from the address, so that a list of hits
+  shown for it closes. This replaces the history entry (`replaceState`, no second entry for the
+  same node); without `q` nothing is written.
 * **Context:** `{id, aspect, type, node, attrs}`. For an object or a group the frame reads
   `GET /v1/aspects/{aspect}/node`, as for a page opened for a node: `node` is the node of that
   answer. The root of a shown aspect, a folder and a file have no details (the kernel answers
@@ -1846,6 +1850,15 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   frame has read the context for the page already, and no `select` is dispatched. An address
   naming an aspect the building block does not show selects nothing; the page's context holds
   all the same.
+* **The stable object address** `a=_id&n=o:<id>` (an object opened directly): the tree of `_id`
+  is not searched for the object (its root lists every object); nothing is selected in it, and
+  the node is read and its context set as for any other node. This holds at the start, for Back
+  and Forward and for `select()` (which resolves to false). Other aspects are opened to the node
+  as below.
+* **Focus:** when a page with the building block is built anew by a navigation (an address
+  typed, Back from the object page), the focus goes to the entry selected, else to the tree,
+  once the tree is opened to the node; only if the focus is on the body then, so an input that
+  has it keeps it.
 * **Opening a node:** the tree expands the chain of nodes above it
   (`GET /v1/aspects/{aspect}/path`) entry by entry and reads on with "Load more", at most 20
   pages per level. A node it does not find is not selected; the context is set all the same. A
@@ -1864,9 +1877,14 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   tabs of the detail pane (Details, Contents, Index, Files, Versions) are not shown yet.
 * **Detail `page`:** an object node opens its object, with an entry of its own in the history.
   Until the object page exists this is the stable object address `#a=_id&n=o:<id>`; with 0.13 it
-  is `#o=<id>`. Other nodes are selected as with `none`.
+  is `#o=<id>`. Other nodes are selected as with `none`, but `select` follows the reading of the
+  node, with its context.
 * **Detail `none`:** the building block draws only the tree. A component of the page shows the
-  node, from `context` or from the `select` event.
+  node, from `context` or from the `select` event. `select` is dispatched as soon as the address
+  is written, before the node is read (`GET /v1/aspects/{aspect}/node`): its `detail` is the
+  context of a node without details (the root, a folder, a file) and null for a node that is
+  read; `context` follows when the answer is there, as for the other details. The order is
+  thus: the address, `select`, then `context`.
 * **One per page:** only the first building block of a page reads and writes the address, marks
   history entries and sets the page's `context`. A further one logs a warning in the console and
   works on its own: it shows its first aspect, selects without an address, keeps its selection in

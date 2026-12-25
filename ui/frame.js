@@ -33,7 +33,7 @@ import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
-import { aspectTreeNav, treeAspects, treeDetail } from "./lib/aspect-tree.js";
+import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -993,7 +993,7 @@ function markShownPage() {
  * new entry in the history (a click), else an address given stays as it is. `a` and `n`: the node
  * the page is opened for (its components get it as `context`).
  */
-async function openPage(key, { push = false, a = null, n = null } = {}) {
+async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
   current = null;
   barMessage("open", null);
   const view = await nav.resolve({ p: key, a, n }, { push });
@@ -1006,7 +1006,7 @@ async function openPage(key, { push = false, a = null, n = null } = {}) {
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
   else {
-    showPage(p.module, view.template.el, view.context);
+    showPage(p.module, view.template.el, view.context, { navigated });
     if (view.notice) pageNotice("#page-notice", T("This object is not available to you."));
     if (view.failure) barMessage("open", describeFailure(view.failure, T));
   }
@@ -1040,10 +1040,12 @@ function adminBar({ group, title }) {
     el("a", { href: pageAddress({ p: ADMIN_PAGE.key }) }, T("Administration")), ...(group ? [" › ", group] : []), " › ", title);
 }
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
-function showPage(ns, t, context = null) {
+function showPage(ns, t, context = null, { navigated = false } = {}) {
   const page = pageArea(ns);
   // the context of the node of the address, for a building block of the page (<base-aspect-tree>)
   page.i3cmContext = context;
+  // built by a navigation (a typed address, Back or Forward): the building block takes the focus
+  page.i3cmNavigated = navigated;
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
@@ -1120,8 +1122,16 @@ class BaseAspectTree extends HTMLElement {
         if (!i || i.more || !i.entry) return;
         this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
       });
-      // a gesture of the person: a selection the frame set on this entry earlier is forgotten
-      treeActivation(tree, { pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item) });
+      // a gesture of the person: a selection the frame set on this entry earlier is forgotten; a
+      // click or Enter on the entry selected already (no `change`) selects it again
+      treeActivation(tree, {
+        pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item),
+        entry: (item) => {
+          const i = info.get(item);
+          if (!item.selected || !i || i.more || !i.entry) return;
+          this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
+        },
+      });
       const t = { tree, root };
       trees.set(name, t);
       return t;
@@ -1170,7 +1180,28 @@ class BaseAspectTree extends HTMLElement {
     this.pane?.addEventListener("i3cm-changed", () => this.nav.again().catch(failed("reading the node")));
     // the address is read after the page's components were connected, so one of them may preset
     // `a` (replaceState) in its connectedCallback
-    queueMicrotask(() => { if (this.isConnected) this.nav.start().catch(failed("start")); });
+    const navigated = drives() && !!page()?.i3cmNavigated;
+    queueMicrotask(() => {
+      if (!this.isConnected) return;
+      this.nav.start().then(() => { if (navigated && this.isConnected) this.focusTree(box); }, failed("start"));
+    });
+  }
+  /**
+   * After a page built by a navigation, the focus would be on the body: it goes to the entry
+   * selected, else to the tree. A focus elsewhere (an input) stays.
+   */
+  focusTree(box) {
+    const tree = box.querySelector("fluent-tree");
+    if (!tree) return;
+    const item = [...tree.querySelectorAll("fluent-tree-item")].find((x) => x.selected) ?? null;
+    const a = document.activeElement;
+    const to = buildFocus({ navigated: true, idle: !a || a === document.body, selected: !!item });
+    if (to === "entry") item.focus();
+    else if (to === "tree") {
+      tree.focus();
+      // a tree that takes no focus itself: its first entry (the root)
+      if (!tree.contains(document.activeElement)) tree.querySelector("fluent-tree-item")?.focus();
+    }
   }
   /**
    * Select `target` in its tree: the chain of nodes above it (GET /v1/aspects/{a}/path) is expanded
@@ -1730,7 +1761,7 @@ window.addEventListener("hashchange", () => {
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
   if (pageTree()?.owns()) return;
   const h = readAddress(location.hash);
-  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
+  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
   if (sh) return showSearch(sh.query, { keep: true, all: sh.all });
   // the page gives way: an entry of a page selected in the tree is no longer what is shown (the
