@@ -855,7 +855,11 @@ export const filters: Record<string, FilterDef> = {
 * Hooks run in the identity of the frame whose write fired them: a person's own order runs them
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
-  rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
+  rights checks them (`may`, `get`) before it impersonates. Filter hooks (`on: "enter"` or
+  `"leave"`) are the exception: entering or leaving is decided over the whole order, to which
+  several frames may have contributed, so they run once at the end of the order's operations in
+  the identity of the order, not of the frame that wrote last. Who created the object is in its
+  `created_by` (`get`). One mark of the caller does go along:
   an order started by an invited agent stays such an order in every hook it fires and in every
   carrier handle reached from there, at any depth. In it, nothing ends an assignment (blocks
   included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
