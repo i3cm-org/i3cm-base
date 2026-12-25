@@ -34,6 +34,10 @@ tokio::task_local! {
     static TRIPS: std::cell::Cell<u64>;
 }
 
+/// The position of a link in the order of its end: its rank (ordered ends) and its sequence
+/// number (unique, in the order the links were made).
+pub(crate) type LinkPos = (Option<i32>, i64);
+
 /// Count one database round trip of a read (only inside [`count_trips`]).
 pub(crate) fn trip() {
     let _ = TRIPS.try_with(|c| c.set(c.get() + 1));
@@ -1148,7 +1152,10 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Option<Vec<(Uuid, Uuid)>>> {
-        self.end_rows_text(c, ctx, id, end, at, limit, offset, None, None).await
+        Ok(self
+            .end_rows_text(c, ctx, id, end, at, limit, offset, None, None)
+            .await?
+            .map(|rows| rows.into_iter().map(|(o, l, _)| (o, l)).collect()))
     }
 
     /// [`Store::end_rows`], with `text` only the links to objects the search slot finds.
@@ -1163,8 +1170,8 @@ impl Store {
         limit: i64,
         offset: i64,
         text: Option<&crate::search::TextMatch>,
-        after: Option<Uuid>,
-    ) -> Result<Option<Vec<(Uuid, Uuid)>>> {
+        after: Option<LinkPos>,
+    ) -> Result<Option<Vec<(Uuid, Uuid, LinkPos)>>> {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
         let Some((def, side)) = self.model.end_by_name(&set, end) else { return Ok(None) };
         let (this, other) = match side {
@@ -1180,35 +1187,35 @@ impl Store {
             Some(m) => format!(" AND {}", self.text_match_cond(ctx, m, &format!("x.{other}"), &mut params)?),
             None => String::new(),
         };
-        // keyset: the links after the first link to `after` in the order of the end (an
-        // object no longer linked there has no position: nothing follows it)
+        // keyset: the links after the position `after` in the order of the end; the position
+        // orders also when its link is gone since
         let keyed = match after {
-            Some(k) => {
-                params.push(Box::new(k));
-                let anchor = format!(
-                    "SELECT y.rank, y.seq FROM {} y WHERE y.tenant_id=$1 AND y.{this}=$2 AND y.{other}=${} AND {} ORDER BY {} LIMIT 1",
-                    ref_table(def),
-                    params.len(),
-                    at_cond("y.", at, 5),
-                    if def.ordered { "y.rank NULLS LAST, y.seq" } else { "y.seq" }
-                );
-                let later = if def.ordered {
-                    "(k.rank IS NULL AND x.rank IS NULL AND x.seq > k.seq) OR (k.rank IS NOT NULL AND (x.rank IS NULL OR x.rank > k.rank OR (x.rank = k.rank AND x.seq > k.seq)))"
-                } else {
-                    "x.seq > k.seq"
-                };
-                format!(" AND EXISTS (SELECT 1 FROM ({anchor}) k WHERE {later})")
+            Some((rank, seq)) if def.ordered => {
+                params.push(Box::new(seq));
+                let s = params.len();
+                match rank {
+                    Some(r) => {
+                        params.push(Box::new(r));
+                        let r = params.len();
+                        format!(" AND (x.rank IS NULL OR x.rank > ${r} OR (x.rank = ${r} AND x.seq > ${s}))")
+                    }
+                    None => format!(" AND x.rank IS NULL AND x.seq > ${s}"),
+                }
+            }
+            Some((_, seq)) => {
+                params.push(Box::new(seq));
+                format!(" AND x.seq > ${}", params.len())
             }
             None => String::new(),
         };
         let sql = format!(
-            "SELECT x.{other}, x.id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+            "SELECT x.{other}, x.id, x.rank, x.seq FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
              WHERE x.tenant_id=$1 AND x.{this}=$2 AND {}{matched}{keyed} ORDER BY {order} LIMIT $3 OFFSET $4",
             ref_table(def),
             at_cond("x.", at, 5)
         );
         let rows = c.query(&sql, &refs(&params)).await.map_err(db)?;
-        Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
+        Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1), (r.get(2), r.get(3)))).collect()))
     }
 
     /// Readable objects at the named end of an object inside an open order (module code).
@@ -1874,9 +1881,9 @@ impl Store {
     }
 
     /// One page of an end (its current links, as [`Store::ends_page`]), with `after` by key:
-    /// the links after the first link to that object (`offset` counts from there). Also answers
-    /// the objects of the links read, unreadable ones included: a page that is short because
-    /// unreadable objects were left out is not the end.
+    /// the links after that position in the order of the end (`offset` counts from there). Also
+    /// answers the links read with their positions, unreadable ones included: a page that is short
+    /// because unreadable objects were left out is not the end.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ends_after(
         &self,
@@ -1885,15 +1892,15 @@ impl Store {
         end: &str,
         limit: i64,
         offset: i64,
-        after: Option<Uuid>,
+        after: Option<LinkPos>,
         lang: &str,
-    ) -> Result<(Vec<Summary>, Vec<Uuid>)> {
+    ) -> Result<(Vec<Summary>, Vec<(Uuid, LinkPos)>)> {
         let (out, _, read) = self.ends_rows(ctx, id, end, None, limit, offset, after, None, lang).await?;
         Ok((out, read))
     }
 
     /// The rows behind [`Store::ends_page_q`] and [`Store::ends_after`]: the readable entries,
-    /// the offset of the next page and the objects of the links read.
+    /// the offset of the next page and the links read with their positions.
     #[allow(clippy::too_many_arguments)]
     async fn ends_rows(
         &self,
@@ -1903,10 +1910,10 @@ impl Store {
         at: Option<i64>,
         limit: i64,
         offset: i64,
-        after: Option<Uuid>,
+        after: Option<LinkPos>,
         text: Option<&crate::search::TextMatch>,
         lang: &str,
-    ) -> Result<(Vec<Summary>, Option<i64>, Vec<Uuid>)> {
+    ) -> Result<(Vec<Summary>, Option<i64>, Vec<(Uuid, LinkPos)>)> {
         let c = self.client().await?;
         let v = self.view(&**c, ctx, id, None, lang).await?;
         let (at, mode) = match at {
@@ -1933,7 +1940,8 @@ impl Store {
         };
         let mut out = vec![];
         // the state of each entry at `at`, for the whole page at once
-        let ids: Vec<Uuid> = rows.iter().map(|(o, _)| *o).collect();
+        let ids: Vec<Uuid> = rows.iter().map(|(o, _, _)| *o).collect();
+        let read: Vec<(Uuid, LinkPos)> = rows.iter().map(|(_, l, p)| (*l, *p)).collect();
         let states = match at {
             Some(a) => {
                 let seq = commit_seq(&**c, ctx.tenant, a).await?;
@@ -1943,7 +1951,7 @@ impl Store {
         };
         // the current placements of the whole page in one query
         let pre = states_of(&**c, ctx.tenant, &ids).await?;
-        for (other, link) in rows {
+        for (other, link, _) in rows {
             let s = match at {
                 None => self.summary_pre(&**c, ctx, other, lang, Some(&pre)).await?,
                 Some(a) => self.summary_at(&**c, ctx, other, a, states.get(&other).copied().unwrap_or(a), mode, lang, Some(&pre)).await?,
@@ -1953,7 +1961,7 @@ impl Store {
                 out.push(s);
             }
         }
-        Ok((out, next, ids))
+        Ok((out, next, read))
     }
 
     fn filter_param(&self, t: &str, attr: &str, raw: &str) -> Result<Param> {

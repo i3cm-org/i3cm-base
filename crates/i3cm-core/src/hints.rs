@@ -110,6 +110,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     ("module.not_carrier", "call this on a handle of a carrier of the module (impersonate)"),
     ("module.secret_result_needed", "mark the operation the request starts with secretResult: true"),
+    ("after.unknown", "page on with the I3cm-Next of the previous page, passed back unchanged; start again without after"),
     ("aspect.bad_group", "group by one of the aspect's declared groupings"),
     ("aspect.bad_group_tabs", "give groupTabs at most one entry per groupBy level, with distinct tab names and columns of the entry type"),
     ("aspect.bad_icons", "map type names to icon files of the module: icons: { \"ns:Type\": \"file.svg\" }"),

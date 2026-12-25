@@ -2,7 +2,7 @@
 
 use crate::Store;
 use crate::context::{Ctx, db};
-use crate::read::ObjectView;
+use crate::read::{LinkPos, ObjectView};
 use crate::schema::{col, type_table};
 use crate::sql::{Param, param, refs};
 use chrono::{DateTime, Utc};
@@ -70,13 +70,35 @@ pub(crate) struct Read {
 /// (`None`: the complete level, not paged yet).
 type Level = (Vec<NodeOut>, Option<Read>);
 
-/// The object an `after` names in a listing ordered by object (an object node, a pinned object),
-/// `None` without `after` or for another node.
+/// The error for a cursor a listing does not hold (not one of its `I3cm-Next`).
+fn unknown_after(after: &str) -> BaseError {
+    BaseError::invalid("after.unknown", "the cursor names no place in this listing").with("after", after)
+}
+
+/// The object an `after` names in a listing ordered by object id (its cursor is the node of the
+/// last readable object of a page), `None` without `after`.
 fn after_object(page: &Page) -> Result<Option<Uuid>> {
-    Ok(match page.after.as_deref().map(parse_node).transpose()? {
-        Some(NodeRef::Object(id)) | Some(NodeRef::Pinned(_, id)) => Some(id),
-        _ => None,
-    })
+    let Some(a) = page.after.as_deref() else { return Ok(None) };
+    match parse_node(a) {
+        Ok(NodeRef::Object(id)) => Ok(Some(id)),
+        _ => Err(unknown_after(a)),
+    }
+}
+
+/// The cursor of a link's position at a reference end: `l:<rank>:<seq>` (rank empty when unset).
+fn link_cursor((rank, seq): LinkPos) -> String {
+    format!("l:{}:{seq}", rank.map(|r| r.to_string()).unwrap_or_default())
+}
+
+/// The position an `after` names at a reference end (see [`link_cursor`]), `None` without
+/// `after`.
+fn after_link(page: &Page) -> Result<Option<LinkPos>> {
+    let Some(a) = page.after.as_deref() else { return Ok(None) };
+    let pos = a.strip_prefix("l:").and_then(|r| r.split_once(':')).and_then(|(rank, seq)| {
+        let rank = if rank.is_empty() { None } else { Some(rank.parse::<i32>().ok()?) };
+        Some((rank, seq.parse::<i64>().ok()?))
+    });
+    pos.map(Some).ok_or_else(|| unknown_after(a))
 }
 
 /// The cursor of entry `i` of a complete level: its node id, with `#<k>` for the k-th later
@@ -90,14 +112,17 @@ fn cursor_of(all: &[NodeOut], i: usize) -> String {
 }
 
 /// Where a complete level goes on after the cursor `after` (see [`cursor_of`]; a bare node id is
-/// its first entry), `None` for a cursor it does not hold.
-fn after_cursor(all: &[NodeOut], after: &str) -> Option<usize> {
+/// its first entry); `after.unknown` for a cursor it does not hold. The level is built anew for
+/// every request: when it changed in between, the cursor may skip or repeat one entry.
+fn after_cursor(all: &[NodeOut], after: &str) -> Result<usize> {
     if let Some(i) = all.iter().position(|n| n.node == after) {
-        return Some(i + 1);
+        return Ok(i + 1);
     }
-    let (node, k) = after.rsplit_once('#')?;
-    let k: usize = k.parse().ok()?;
-    all.iter().enumerate().filter(|(_, n)| n.node == node).nth(k).map(|(i, _)| i + 1)
+    let at = after.rsplit_once('#').and_then(|(node, k)| {
+        let k: usize = k.parse().ok()?;
+        all.iter().enumerate().filter(|(_, n)| n.node == node).nth(k).map(|(i, _)| i + 1)
+    });
+    at.ok_or_else(|| unknown_after(after))
 }
 
 /// Last change of an object: time and account.
@@ -314,6 +339,10 @@ pub struct NodeOut {
     pub via: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub end: Option<String>,
+    /// The cursor to go on after this entry in a paged listing whose cursor is not the node (a
+    /// reference end: the place of the link); not serialized.
+    #[serde(skip)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,10 +476,10 @@ enum NodeRef {
 }
 
 fn esc(k: &str) -> String {
-    k.replace('%', "%25").replace('/', "%2F")
+    k.replace('%', "%25").replace('/', "%2F").replace('#', "%23")
 }
 fn unesc(k: &str) -> String {
-    k.replace("%2F", "/").replace("%25", "%")
+    k.replace("%2F", "/").replace("%23", "#").replace("%25", "%")
 }
 
 fn parse_node(s: &str) -> Result<NodeRef> {
@@ -1148,7 +1177,8 @@ impl Store {
         self.group_exists(ctx, aspect, node).await?;
         let nav = StoreNav::new(self, ctx);
         let limit = page.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
-        let mut skip = page.offset.max(0) as usize;
+        // as without `q`: `offset` only without `after`
+        let mut skip = if page.after.is_some() { 0 } else { page.offset.max(0) as usize };
         // read at least this many nodes at a time: few of them may be found
         let chunk = limit.max(200);
         let mut after = page.after.clone();
@@ -1157,7 +1187,7 @@ impl Store {
         let (mut out, next) = match read {
             None => {
                 // the complete level, searched in blocks from the cursor on
-                let start = after.as_deref().and_then(|a| after_cursor(&raw, a)).unwrap_or(0);
+                let start = after.as_deref().map(|a| after_cursor(&raw, a)).transpose()?.unwrap_or(0);
                 let stop = (start + MAX_CHILDREN_SCAN).min(raw.len());
                 let mut picked: BTreeSet<usize> = BTreeSet::new();
                 let mut next = (stop < raw.len()).then(|| cursor_of(&raw, stop - 1));
@@ -1206,7 +1236,7 @@ impl Store {
                             skip -= 1;
                             continue;
                         }
-                        let at = n.node.clone();
+                        let at = n.cursor.clone().unwrap_or_else(|| n.node.clone());
                         out.push(n);
                         if out.len() >= limit {
                             full = Some(at);
@@ -1293,7 +1323,10 @@ impl Store {
                     names = Some((out.len() <= MAX_PATH_NAMED).then(|| Self::path_names_of(&out)));
                 }
                 // short listings: keyset by position of the given cursor, else offset
-                let skip = after.as_deref().and_then(|a| after_cursor(&out, a)).unwrap_or(offset.max(0) as usize);
+                let skip = match after.as_deref() {
+                    Some(a) => after_cursor(&out, a)?,
+                    None => offset.max(0) as usize,
+                };
                 let end = skip.saturating_add(limit).min(out.len());
                 let next = (end < out.len()).then(|| cursor_of(&out, end - 1));
                 out = out.into_iter().skip(skip).take(limit).collect();
@@ -2090,10 +2123,16 @@ impl Store {
             }
             (_, NodeRef::Folder(id, end)) => {
                 // by key: after the link to the object of `after`; without it by offset
-                let (list, read) = self.ends_after(ctx, id, &end, limit, offset, after_object(&page)?, lang).await?;
-                let read = Read { n: read.len(), last: read.last().map(|id| format!("o:{id}")) };
+                let (list, read) = self.ends_after(ctx, id, &end, limit, offset, after_link(&page)?, lang).await?;
+                // the cursor is the position of the last link read, never the object there (the
+                // caller may not read it)
+                let read_n = read.len();
+                let last = read.last().map(|(_, p)| link_cursor(*p));
+                let at: HashMap<Uuid, LinkPos> = read.into_iter().collect();
                 let mut out = vec![];
                 for s in list {
+                    let cursor = s.link.and_then(|l| at.get(&l)).map(|p| link_cursor(*p));
+                    let before = out.len();
                     // at a datum end of a frozen object: in its state then
                     match s.at {
                         Some(fv) => {
@@ -2101,8 +2140,11 @@ impl Store {
                         }
                         None => out.extend(self.plain_object_out(nav, s.id, lang).await?),
                     }
+                    for n in &mut out[before..] {
+                        n.cursor = cursor.clone();
+                    }
                 }
-                (out, Some(read))
+                (out, Some(Read { n: read_n, last }))
             }
             (_, NodeRef::Pinned(..)) => (vec![], None),
             _ => return Err(BaseError::invalid("aspect.bad_node", "unknown node id").with("node", node)),

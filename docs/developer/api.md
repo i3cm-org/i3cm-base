@@ -831,7 +831,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
-| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists). The header `I3cm-Next` names the node to go on after and is absent at the end of the listing: objects the caller cannot read are left out after paging, so a short or empty page is not the end. In the children of an object its files all carry the node of the object; `I3cm-Next` names a later file of it as `<node>#<k>` (the k-th file after the first), which `after` takes. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found. `offset` counts the nodes found; with `q` page on with `I3cm-Next` (at most 5,000 nodes are read per request, see there) |
+| `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
 | `GET /v1/aspects/{aspect}/path?node=` | the chain of nodes from the top of the view down to `node` (to open a tree at a node) |
 | `GET /v1/aspects/{aspect}/node?node=` | details: name, description, attributes, files, tabs, functions (each `{name, label}` with `op` or `url`) |
 | `POST /v1/aspects/{aspect}/function?node=&name=` | run a function of a node that names an operation, see [Functions of a node](#functions-of-a-node) |
@@ -1117,8 +1117,8 @@ The lists take the words of a search as a filter: `q` (and `prefix`) on
   below for its paging).
 
 The answer is the list as without `q`, cut down to the objects the full-text search finds with
-these words: the same order, the same pages and paging parameters, `total` and `I3cm-Next`
-counting what is left. `q` is in web search syntax with the limits of `GET /v1/search` (32
+these words: the same order, the same pages and paging parameters; `total` and offsets count
+what is left, the children's `I3cm-Next` stays a cursor. `q` is in web search syntax with the limits of `GET /v1/search` (32
 words, 1 KiB: `search.too_many_terms`, `search.query_too_long`); `prefix=true` lets the last word
 match as the start of a word (search while typing); `prefix` takes `true` or `false` only
 (anything else is a `400` of the query string). An absent or blank `q` is the list as before;
@@ -1143,10 +1143,9 @@ configurations. Objects the index has not reached yet are missing from the list 
 
 The children of a node (`GET /v1/aspects/{aspect}/children`) are read with `q` page by page of
 the listing until the page is full, the listing ends or 5,000 nodes were read
-(`MAX_CHILDREN_SCAN`). The header `I3cm-Next` then names the node to go on after (`after=`): the
-last node of a full page, or the last node read when the reading stopped at the limit, so a page
-may be short or empty and still not the end. Without `I3cm-Next` the listing is at its end.
-Nodes listed with `q` carry no `pathName`.
+(`MAX_CHILDREN_SCAN`). With `q` a request reads at most 5,000 nodes, so a page may be short or
+empty and still carry `I3cm-Next`; page as without `q`. Nodes listed with `q` carry no
+`pathName`.
 
 
 ## QR codes

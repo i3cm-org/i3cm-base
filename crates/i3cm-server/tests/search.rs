@@ -49,8 +49,9 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `s`: wiki pages (display name from the title, a searchable
 /// status, a code that is not searchable; a text, a derived text and a text left out of the
 /// search), sub-pages extending pages (a searchable attribute of their own), notes as parts of a
-/// page, and memos attached to pages; a view of the pages with a tab of their notes, and one
-/// grouped by status; a named filter of draft pages.
+/// page, memos attached to pages and plain links between pages; a view of the pages with a tab
+/// of their notes, one grouped by status, and one with 250 files before the notes of a page;
+/// named filters.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -926,11 +927,18 @@ async fn tree_children_take_a_search_slot() {
 }
 
 /// The children of a node read with `q` (or without) page by page: every entry once, in order.
-/// Follows `I3cm-Next` until it is absent; answers the entries and the pages read.
-async fn children_pages(c: &Client, aspect: &str, node: &str, words: Option<&str>, limit: usize) -> (Vec<i3cm_client::AspectNode>, usize) {
+/// Follows `I3cm-Next` until it is absent; answers the entries and every `I3cm-Next` given.
+async fn children_pages(
+    c: &Client,
+    aspect: &str,
+    node: &str,
+    words: Option<&str>,
+    limit: usize,
+) -> (Vec<i3cm_client::AspectNode>, Vec<String>) {
     let mut all = vec![];
     let mut after: Option<String> = None;
-    for pages in 1..100 {
+    let mut cursors = vec![];
+    for _ in 1..100 {
         let mut q: Vec<(&str, String)> = vec![("limit", limit.to_string())];
         if let Some(w) = words {
             q.push(("q", w.to_string()));
@@ -945,9 +953,10 @@ async fn children_pages(c: &Client, aspect: &str, node: &str, words: Option<&str
         match next {
             Some(n) => {
                 assert_ne!(after.as_deref(), Some(n.as_str()), "the cursor moves on");
+                cursors.push(n.clone());
                 after = Some(n);
             }
-            None => return (all, pages),
+            None => return (all, cursors),
         }
     }
     panic!("the listing of {node} does not end");
@@ -984,7 +993,7 @@ async fn built_in_lists_page_by_key() {
     // the objects of a type, by key in id order
     let (all, pages) = children_pages(&e.admin, "_type", "g:s:Note", None, 100).await;
     assert_eq!(ids_of(&all), by_id, "every note once, in id order");
-    assert_eq!(pages, 3);
+    assert_eq!(pages.len(), 2, "three pages");
     // `after` as the last node of the previous page (the client's own cursor) goes on as well
     let q = [("limit", "100"), ("after", all[99].node.as_str())];
     let (second, _) = e.admin.aspect_children_query("_type", "g:s:Note", &q).await.unwrap();
@@ -995,7 +1004,7 @@ async fn built_in_lists_page_by_key() {
     let node = format!("f:{holder}:notes");
     let (all, pages) = children_pages(&e.admin, "_type", &node, None, 100).await;
     assert_eq!(ids_of(&all), at_end, "every note at the end once, in its order");
-    assert_eq!(pages, 3);
+    assert_eq!(pages.len(), 2, "three pages");
     // a hit beyond the first 200 nodes, in both lists
     let far = by_id[230];
     let mut o = Order::new();
@@ -1008,7 +1017,7 @@ async fn built_in_lists_page_by_key() {
     // full pages of hits go on after the last hit, not from the start
     let (found, pages) = children_pages(&e.admin, "_type", "g:s:Note", Some("pebble"), 100).await;
     assert_eq!(ids_of(&found), by_id.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
-    assert!(pages >= 3);
+    assert!(pages.len() >= 2);
     let (found, _) = children_pages(&e.admin, "_type", &node, Some("pebble"), 100).await;
     assert_eq!(ids_of(&found), at_end.iter().copied().filter(|id| *id != far).collect::<Vec<_>>());
 }
@@ -1047,9 +1056,16 @@ async fn unreadable_objects_at_an_end_do_not_end_the_listing() {
     let node = format!("f:{holder}:related");
     let (all, pages) = children_pages(&reader, "_type", &node, None, 100).await;
     assert_eq!(ids_of(&all), readable, "empty pages first, then the readable notes");
-    assert_eq!(pages, 3);
-    let (found, _) = children_pages(&reader, "_type", &node, Some("pebble"), 100).await;
+    // a cursor is a place in the list, never an object the reader cannot read
+    for c in &pages {
+        assert!(hidden.iter().all(|h| !c.contains(&h.to_string())), "{c}");
+    }
+    assert_eq!(pages.len(), 2, "three pages");
+    let (found, cursors) = children_pages(&reader, "_type", &node, Some("pebble"), 100).await;
     assert_eq!(ids_of(&found), readable, "the search reads on past a block of unreadable notes");
+    for c in &cursors {
+        assert!(hidden.iter().all(|h| !c.contains(&h.to_string())), "{c}");
+    }
     let (found, _) = children_pages(&reader, "_type", &node, Some("pebble"), 10).await;
     assert_eq!(ids_of(&found), readable, "and pages on after its hits");
 }
@@ -1075,5 +1091,75 @@ async fn many_files_before_the_children() {
     assert_eq!(ids_of(&found), vec![ns[1]]);
     let (found, pages) = children_pages(&e.admin, "s:many", &node, Some("pebble"), 1).await;
     assert_eq!(ids_of(&found), kids.iter().copied().filter(|id| *id != ns[1]).collect::<Vec<_>>());
-    assert!(pages >= 2);
+    assert!(!pages.is_empty());
+}
+
+/// The cursor of a reference end is the position of a link: the next page starts after it also
+/// when that link is gone in between (no page cut short, nothing repeated), a link made twice to
+/// the same object is listed as often as it is made, and `offset` counts only without `after`.
+#[tokio::test]
+async fn the_cursor_of_an_end_is_a_position() {
+    let e = env().await;
+    let sa = e.rooms["sa"];
+    let holder = e.page(Some(sa), json!({"title": "holder"}), None).await;
+    let linked = related(&e, sa, "pebble", 30, holder).await;
+    let node = format!("f:{holder}:related");
+    let ids_of = |v: &[i3cm_client::AspectNode]| v.iter().map(|n| n.id.unwrap()).collect::<Vec<Uuid>>();
+    let at_end = e.admin.ends(holder, "related", 1000, 0).await.unwrap();
+    assert_eq!(sids(&at_end), linked);
+    let (first, next) = e.admin.aspect_children_query("_type", &node, &[("limit", "10")]).await.unwrap();
+    assert_eq!(ids_of(&first), linked[..10].to_vec());
+    let next = next.expect("a cursor after a full page");
+    // the link the cursor stands on ends, and the one after it
+    let mut o = Order::new();
+    o.unlink("s:Page.related", at_end[9].link.unwrap()).unlink("s:Page.related", at_end[10].link.unwrap());
+    e.admin.order(&o).await.unwrap();
+    let (second, _) = e.admin.aspect_children_query("_type", &node, &[("limit", "10"), ("after", next.as_str())]).await.unwrap();
+    assert_eq!(ids_of(&second), linked[11..21].to_vec(), "on after the place of the gone link");
+    // with `q` the same, and `offset` is not added to `after`
+    let q = [("limit", "10"), ("after", next.as_str()), ("q", "pebble"), ("offset", "3")];
+    let (second_q, _) = e.admin.aspect_children_query("_type", &node, &q).await.unwrap();
+    assert_eq!(ids_of(&second_q), linked[11..21].to_vec());
+    let q = [("limit", "10"), ("after", next.as_str()), ("offset", "3")];
+    assert_eq!(ids_of(&e.admin.aspect_children_query("_type", &node, &q).await.unwrap().0), linked[11..21].to_vec());
+    // a second link to an object already linked, if the reference allows it
+    let mut o = Order::new();
+    o.link("s:Page.related", holder, linked[0]);
+    let twice = e.admin.order(&o).await.is_ok();
+    let at_end = sids(&e.admin.ends(holder, "related", 1000, 0).await.unwrap());
+    assert_eq!(at_end.len(), 28 + usize::from(twice));
+    let (all, _) = children_pages(&e.admin, "_type", &node, None, 1).await;
+    assert_eq!(ids_of(&all), at_end, "each link once, one per page");
+    // a cursor that names no place of the list
+    for bad in ["o:00000000-0000-0000-0000-000000000000", "l:x:1", "nonsense"] {
+        let err = e.admin.aspect_children_query("_type", &node, &[("after", bad)]).await.unwrap_err();
+        assert_eq!(err.error_id(), Some("after.unknown"), "{bad}");
+    }
+}
+
+/// A complete level (the children of an object) answers `after.unknown` for a cursor it does not
+/// hold instead of starting again; a group key with `#` is escaped in its node.
+#[tokio::test]
+async fn unknown_cursors_and_escaped_keys() {
+    let e = env().await;
+    let holder = e.page(None, json!({"title": "holder", "status": "a#1"}), Some("body")).await;
+    notes(&e, None, "pebble", 3, Some(holder)).await;
+    let node = format!("o:{holder}");
+    let (all, _) = children_pages(&e.admin, "s:many", &node, None, 100).await;
+    assert_eq!(all.len(), 253);
+    for bad in [format!("o:{holder}#999"), format!("o:{}", Uuid::new_v4()), "f:x".into()] {
+        for q in [None, Some("pebble")] {
+            let mut query = vec![("after", bad.as_str())];
+            if let Some(w) = q {
+                query.push(("q", w));
+            }
+            let err = e.admin.aspect_children_query("s:many", &node, &query).await.unwrap_err();
+            assert_eq!(err.error_id(), Some("after.unknown"), "{bad} {q:?}");
+        }
+    }
+    let groups = e.admin.aspect_children("s:bystatus", "").await.unwrap();
+    let g = groups.iter().find(|n| n.display_name == "a#1").expect("the group");
+    assert_eq!(g.node, "g:a%231");
+    let below = e.admin.aspect_children("s:bystatus", &g.node).await.unwrap();
+    assert_eq!(below.iter().filter_map(|n| n.id).collect::<Vec<_>>(), vec![holder]);
 }

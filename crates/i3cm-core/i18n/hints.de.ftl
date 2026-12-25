@@ -4,6 +4,7 @@
 # Descriptions in German (optional, `<id>--description`); without one the description stays as written.
 account-drone_fixed = ein Drohnenkonto bleibt ein Drohnenkonto; lege für eine Person oder einen Agenten ein neues Konto an
 account-not_found = prüfe die Kennung des Kontos; Konten listet GET /v1/types/base:Account/objects
+after-unknown = blättere mit dem I3cm-Next der vorigen Seite weiter, unverändert zurückgegeben; beginne ohne after von vorn
 aspect-bad_group = gruppiere nach einer der Gruppierungen, die die Sicht erklärt
 aspect-bad_group_tabs = gib groupTabs höchstens einen Eintrag je Ebene von groupBy, mit verschiedenen Reiternamen und Spalten des Einstiegstyps
 aspect-bad_node = öffne einen Knoten, den die Sicht nennt; lade den Baum der Sicht neu
