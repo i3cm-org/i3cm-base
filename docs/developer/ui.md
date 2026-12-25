@@ -223,8 +223,9 @@ A module may bring its own web components and further code for the browser:
   Never insert the SVG into the page: show it as a CSS mask in the colour of the text, so that it
   takes the page's colour as `currentColor` would (an `<img>` would draw it black), for example a
   `span` of 1em by 1em with `background-color: currentColor` and `mask` (and `-webkit-mask`) set to
-  `url(<icon>) center / contain no-repeat`. The frame's search hits show icons this way; its tree
-  and lists do not use the default views yet.
+  `url(<icon>) center / contain no-repeat`. The frame's search hits and pages show icons this way
+  (the check of the address and the CSS value: `iconPath` and `iconCss` in `ui/lib/icons.js`); its
+  tree and lists do not use the default views yet.
 * **Fields of default views:** every entry carries `fields`, a list of `{key, label, value}` in
   plain text (the sender's name, a count; `[]` without a view provider), and `provider` with its
   `state` (`null` without one). Show the fields as text below the description, in the order
@@ -788,8 +789,8 @@ In the frame (`ui/frame.js`):
   still holds the object says so there, e.g. with 409). After the delete the frame reads the tree
   again; while the object is still shown, it shows the entry above it in the tree with the note
   "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
-  that has no entry in the tree leaves an empty pane titled "Deleted." and an address without a
-  node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
+  that has no entry in the tree keeps only its title, the name of the object, with the note
+  "Deleted." below it and the focus on the title; the address loses the node. A server that ignored `dry_run` (a readable answer without `"dry_run": true`) has
   deleted the object already: the frame says so and does not ask. An answer that cannot be read
   is checked with `GET /v1/objects/{id}`, in the dry run and in the delete: only a 404 or a
   deleted object counts as deleted, anything else is shown as an error. "Edit" closes an open
@@ -1205,6 +1206,12 @@ settings" (see [The frame from registrations](#the-frame-from-registrations)). S
   the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
 * **Equal titles:** when two entries of the header or of the person menu have the same title,
   each shows "<title> · <moduleTitle>".
+* **Icons:** where the answer gives a page an `icon` (from 0.13), the frame shows it before the title, as a
+  CSS mask in the colour of the text (see the icons of default views): on the header buttons (slot
+  `start`), in "More", in the person menu, in the overview of Administration and on the page's
+  item in the tree. The icon is decorative (`aria-hidden="true"`); the title stays the accessible
+  name. Without `icon`, or with one that fails the frame's check (`iconPath`), the entry shows its
+  title alone.
 * **Menus:** the person menu and "More" close when an entry is chosen and with Escape (in both
   cases the focus goes to the menu's own button, the name or "More"), with a click outside and on
   sign-out. Each is a plain disclosure with links and buttons, without menu roles. The header
