@@ -14,6 +14,7 @@ test("iconPath takes only icons of modules, without dot segments or encoded slas
   for (const p of BAD) assert.equal(iconPath(p), false, p);
   for (const p of GOOD) assert.equal(iconPath(p), true, p);
   for (const p of [null, undefined, 3, {}, ["/v1/ui/modules/a/b.svg"]]) assert.equal(iconPath(p), false, String(p));
+  for (const p of ["/v1/ui/modules/a/b.svg\n", "/v1/ui/modules/a/b.svg ", "/v1/ui/modules/a/b.svg\")"]) assert.equal(iconPath(p), false, JSON.stringify(p));
 });
 
 test("iconCss is a quoted url with the base, null for an address that fails the check", () => {

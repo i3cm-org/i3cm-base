@@ -1152,7 +1152,7 @@ settings" (see [The frame from registrations](#the-frame-from-registrations)). S
   the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
 * **Equal titles:** when two entries of the header or of the person menu have the same title,
   each shows "<title> · <moduleTitle>".
-* **Icons:** where the answer gives a page an `icon`, the frame shows it before the title, as a
+* **Icons:** where the answer gives a page an `icon` (from 0.13), the frame shows it before the title, as a
   CSS mask in the colour of the text (see the icons of default views): on the header buttons (slot
   `start`), in "More", in the person menu, in the overview of Administration and on the page's
   item in the tree. The icon is decorative (`aria-hidden="true"`); the title stays the accessible
