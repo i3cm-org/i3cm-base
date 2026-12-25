@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Module browser code: `Context.type` may be null.** For the root of an aspect, a folder and a
+  file the frame gives the page's components `type: null`; the types of `@i3cm/ui` now say so
+  (`type: string | null`), so module code that reads `context.type` as a string has to handle
+  null. The types also cover `<base-aspect-tree>` (`context`, `select(aspect, node)`, `owns()`),
+  and the `t` property of the building blocks reads back as a function after null was set.
+
 ## 0.13.0-alpha.4 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
