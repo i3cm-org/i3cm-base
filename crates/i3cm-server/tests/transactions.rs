@@ -747,11 +747,7 @@ async fn link_targets_are_held_against_delete_only() {
     let err = order(&e.admin, None, vec![delete(s)]).await.unwrap_err();
     let ClientError::Api { error_id, params, .. } = &err else { panic!("{err}") };
     assert_eq!(error_id, "object.referenced", "{err}");
-    assert_eq!(
-        params["references"],
-        json!([{"object": item, "field": "scheme", "reference": "x:Item.scheme", "target": s, "transaction": t}]),
-        "{err}"
-    );
+    assert_eq!(params["blockers"], json!([{"object": item, "type": "x:Item", "field": "scheme", "target": s, "transaction": t}]), "{err}");
     assert_eq!(err_id(order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap_err()), "lock.held");
     // a lock for writing is free to take as well (presented by its holder)
     let g = e.admin.post_value("/locks", &json!({"objects": [s], "mode": "write", "ttl": 10})).await.unwrap();

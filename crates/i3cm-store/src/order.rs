@@ -625,6 +625,8 @@ pub(crate) async fn check_visible(
     // a name that is neither a local reference nor a UUID fails in the operation itself
     let resolve = |s: &str| local.get(s).copied().or_else(|| Uuid::parse_str(s).ok());
     let mut must: Vec<Uuid> = vec![];
+    // the target of a new link: a deleted one the caller knew answers `object.deleted`
+    let mut link_target: Option<Uuid> = None;
     match op {
         Op::Update { id, .. }
         | Op::Attach { id, .. }
@@ -649,6 +651,7 @@ pub(crate) async fn check_visible(
                 && !ctx.subject.carriers.contains(&b)
             {
                 must.push(b);
+                link_target = Some(b);
             }
         }
         Op::Unlink { reference: Some(r), id, end: None, .. } => {
@@ -681,6 +684,9 @@ pub(crate) async fn check_visible(
             continue;
         }
         if !seen_by(store, c, ctx, id).await? {
+            if link_target == Some(id) && referenced::deleted_known(store, c, ctx, id).await? == Some(true) {
+                return Err(referenced::object_deleted(id));
+            }
             return Err(not_found(id));
         }
         if keep {
@@ -2308,6 +2314,14 @@ impl Exec<'_> {
                 Ok((st.rooms, st.places))
             }
             _ => Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())),
+        }
+    }
+
+    /// Like [`Exec::live`], and for a deleted object where it lay.
+    async fn live_or_deleted(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Vec<Uuid>>)> {
+        match state_of(self.tx, self.tenant(), id, None).await? {
+            Some(st) if st.deleted.is_some() => Ok((st.rooms, st.places)),
+            _ => self.live(id).await,
         }
     }
 
@@ -3988,7 +4002,9 @@ impl Exec<'_> {
                     return Err(membership_fixed());
                 }
                 let (_, pa) = self.live(a).await?;
-                let (_, pb) = self.live(b).await?;
+                // a live holder lets go of a deleted target at a lookup end (what a `delete` hook
+                // does to release a reference): it writes the holder only
+                let (_, pb) = if def.is_datum(Side::Target) { self.live(b).await? } else { self.live_or_deleted(b).await? };
                 let ta = types_of(self.tx, tenant, a, None).await?;
                 let tb_types = types_of(self.tx, tenant, b, None).await?;
                 self.check_operator_holder(&def.name, a, b, &tb_types).await?;

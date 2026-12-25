@@ -76,8 +76,11 @@ enum ExecTask<'a> {
     Assure(&'a str, &'a [Uuid]),
     /// Freeze what the order marked (before its transaction hooks).
     Freeze,
-    /// One page of the references in the way of what the order deleted (anchor, size, answer).
-    Blockers(Option<&'a str>, usize, &'a mut Option<serde_json::Value>),
+    /// One page of the references in the way of what the order deleted (anchor, size, only
+    /// those pointing at these targets, answer).
+    Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
+    /// What the order deleted so far.
+    Deleted(&'a mut Vec<Uuid>),
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -804,8 +807,44 @@ impl Session {
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut out = None;
-        self.run_exec(store, ctx, ExecTask::Blockers(after, limit, &mut out)).await?;
+        self.run_exec(store, ctx, ExecTask::Blockers(after, limit, None, &mut out)).await?;
         Ok(out.unwrap_or_default())
+    }
+
+    /// Module code asks before it deletes (`blockers`): the first page of the references that
+    /// would stand in the way if `ids` were deleted now, in this order, as the caller may see
+    /// them (`{blockers, total, more_hidden}`). The deletes are tried behind a savepoint, without
+    /// hooks, and undone with the order's state; the order goes on as before, also when a delete
+    /// is refused (its error is the answer).
+    pub async fn blockers_if_deleted(&mut self, store: &Store, ctx: &Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let saved = (self.state.clone(), self.txn, self.checked);
+        self.client().batch_execute("SAVEPOINT i3cm_blockers").await.map_err(db)?;
+        let mut c = ctx.clone();
+        let res = self.blockers_trial(store, &mut c, ids, limit).await;
+        let undo = self.client().batch_execute("ROLLBACK TO SAVEPOINT i3cm_blockers; RELEASE SAVEPOINT i3cm_blockers").await.map_err(db);
+        (self.state, self.txn, self.checked) = saved;
+        undo?;
+        res
+    }
+
+    async fn blockers_trial(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let mut before = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        for id in ids {
+            self.apply_op(store, ctx, &Op::Delete { id: id.to_string() }).await?;
+        }
+        let mut after = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut after)).await?;
+        let only: BTreeSet<Uuid> = after.into_iter().filter(|x| !before.contains(x)).collect();
+        let mut out = None;
+        // no ids: what the order's own deletes so far leave in the way
+        let only = (!ids.is_empty()).then_some(&only);
+        self.run_exec(store, ctx, ExecTask::Blockers(None, limit, only, &mut out)).await?;
+        let mut v = out.unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("next");
+        }
+        Ok(v)
     }
 
     /// Run `f` on an executor of this session's state (outside a single operation).
@@ -847,7 +886,8 @@ impl Session {
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
-            ExecTask::Blockers(after, limit, out) => ex.blockers_answer(after, limit).await.map(|v| *out = Some(v)),
+            ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
+            ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);

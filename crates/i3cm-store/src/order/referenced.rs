@@ -15,7 +15,7 @@ use crate::schema::ref_table;
 use base64::Engine as _;
 use i3cm_core::{BaseError, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// References of the kernel that never protect their target. The room tree (a room is deleted
@@ -53,12 +53,15 @@ pub(crate) const ENDED_WITH_OBJECT: [&str; 8] = [
 /// References an `object.referenced` refusal names at most.
 pub const NAMED_MAX: usize = 100;
 
-/// One reference in the way of a delete: `object` holds it in `field` (an end of `reference`)
+/// One reference in the way of a delete: `object` holds it in `field` (an end of `reference`
+/// declared by `holder_type`)
 /// and points at `target`, which the order deletes; `transaction`: it is pending in that open
 /// transaction.
 #[derive(Clone, Debug)]
 pub(crate) struct Blocker {
     pub field: String,
+    /// The type that declares the referencing end (`field`).
+    pub holder_type: String,
     pub reference: String,
     pub object: Uuid,
     pub target: Uuid,
@@ -96,17 +99,15 @@ pub(crate) struct Hidden {
     pub settings: bool,
 }
 
-/// `object.referenced`: the references the caller may see (`references`, at most
-/// [`NAMED_MAX`]), their number (`count`), and `more_hidden` when there are others
-/// (`hidden_settings` when one of those is held by a person's own settings).
-pub(crate) fn referenced_error(references: Vec<Value>, count: usize, hidden: Hidden) -> BaseError {
-    let pending = references.iter().any(|r| r.get("transaction").is_some());
+/// `object.referenced`: the references the caller may see (`blockers`, at most [`NAMED_MAX`]),
+/// their number (`total`), and `more_hidden` whether there are others (`hidden_settings` when one
+/// of those is held by a person's own settings).
+pub(crate) fn referenced_error(blockers: Vec<Value>, total: usize, hidden: Hidden) -> BaseError {
+    let pending = blockers.iter().any(|r| r.get("transaction").is_some());
     let mut e = BaseError::conflict("object.referenced", "live references point at what the order deletes")
-        .with("count", count)
-        .with("references", Value::Array(references));
-    if hidden.any {
-        e = e.with("more_hidden", true);
-    }
+        .with("blockers", Value::Array(blockers))
+        .with("total", total)
+        .with("more_hidden", hidden.any);
     if hidden.settings {
         e = e.with("hidden_settings", true);
     }
@@ -123,6 +124,34 @@ pub(crate) fn referenced_error(references: Vec<Value>, count: usize, hidden: Hid
         hint.push_str(", but not those of a person's own settings (`hidden_settings`), which only that person reads: ask the people who use the object to choose something else in their settings");
     }
     e.hint(hint)
+}
+
+/// `object.deleted`: a new link to deleted object `id`.
+pub(crate) fn object_deleted(id: Uuid) -> BaseError {
+    BaseError::conflict("object.deleted", "the object is deleted: nothing new may point at it")
+        .with("id", id.to_string())
+        .hint("link to an object that is not deleted")
+}
+
+/// For a deleted object: whether the caller could read it just before its delete (`Some`);
+/// `None` for one that is not deleted (or unknown).
+pub(crate) async fn deleted_known<C: tokio_postgres::GenericClient>(
+    store: &crate::Store,
+    c: &C,
+    ctx: &crate::context::Ctx,
+    id: Uuid,
+) -> Result<Option<bool>> {
+    let row = c
+        .query_opt(
+            "SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+            &[&ctx.tenant, &id],
+        )
+        .await
+        .map_err(db)?;
+    match row {
+        None => Ok(None),
+        Some(r) => Ok(Some(store.view(c, ctx, id, Some(r.get::<_, i64>(0) - 1), "en").await.is_ok())),
+    }
 }
 
 impl Exec<'_> {
@@ -156,11 +185,11 @@ impl Exec<'_> {
         }
         let mine = self.ctx.order.transaction;
         for r in self.m.catalog.references.iter().filter(|r| !NOT_PROTECTING.contains(&r.name.as_str())) {
-            let mut dirs = vec![("a_id", "b_id", &r.holder.end)];
+            let mut dirs = vec![("a_id", "b_id", &r.holder.end, &r.holder.type_name)];
             if r.mutual {
-                dirs.push(("b_id", "a_id", &r.target.end));
+                dirs.push(("b_id", "a_id", &r.target.end, &r.target.type_name));
             }
-            for (from, to, field) in dirs {
+            for (from, to, field, holder_type) in dirs {
                 let sql = format!(
                     "SELECT x.{from}, x.{to}, CASE WHEN x.valid_to IS NULL THEN NULL ELSE x.pending_tx END FROM {tb} x \
                      LEFT JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{from} AND s.valid_to IS NULL \
@@ -173,6 +202,7 @@ impl Exec<'_> {
                 for row in self.tx.query(&sql, &[&self.tenant(), &set, &mine]).await.map_err(db)? {
                     out.push(Blocker {
                         field: field.clone(),
+                        holder_type: holder_type.clone(),
                         reference: r.name.clone(),
                         object: row.get(0),
                         target: row.get(1),
@@ -192,17 +222,9 @@ impl Exec<'_> {
         if self.new_objects.contains(&id) {
             return Ok(true);
         }
-        let row = self
-            .tx
-            .query_opt(
-                "SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
-                &[&self.tenant(), &id],
-            )
-            .await
-            .map_err(db)?;
-        match row {
+        match deleted_known(self.store, self.tx, self.ctx, id).await? {
             None => self.store.readable_on(self.tx, self.ctx, id).await,
-            Some(r) => Ok(self.store.view(self.tx, self.ctx, id, Some(r.get::<_, i64>(0) - 1), "en").await.is_ok()),
+            Some(known) => Ok(known),
         }
     }
 
@@ -247,7 +269,7 @@ impl Exec<'_> {
                 next = last.clone();
                 continue;
             }
-            let mut e = json!({"object": b.object, "field": b.field, "reference": b.reference});
+            let mut e = json!({"object": b.object, "type": b.holder_type, "field": b.field});
             let readable = match targets.get(&b.target) {
                 Some(v) => *v,
                 None => {
@@ -256,11 +278,7 @@ impl Exec<'_> {
                     v
                 }
             };
-            if readable {
-                e["target"] = json!(b.target);
-            } else {
-                e["target_hidden"] = json!(true);
-            }
+            e["target"] = if readable { json!(b.target) } else { Value::Null };
             if let Some(t) = b.transaction {
                 e["transaction"] = json!(t);
             }
@@ -273,24 +291,11 @@ impl Exec<'_> {
     /// A new link to `b` when it is deleted: `object.deleted` to a caller who could read it before
     /// its delete, `object.not_found` to others (as for any unknown id).
     pub(crate) async fn not_deleted_target(&self, b: Uuid) -> Result<()> {
-        let deleted = self
-            .tx
-            .query_opt(
-                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
-                &[&self.tenant(), &b],
-            )
-            .await
-            .map_err(db)?
-            .is_some();
-        if !deleted {
-            return Ok(());
+        match deleted_known(self.store, self.tx, self.ctx, b).await? {
+            None => Ok(()),
+            Some(true) => Err(object_deleted(b)),
+            Some(false) => Err(BaseError::not_found("object.not_found", "object not found").with("id", b.to_string())),
         }
-        if !self.readable_as_if_live(b).await? {
-            return Err(BaseError::not_found("object.not_found", "object not found").with("id", b.to_string()));
-        }
-        Err(BaseError::conflict("object.deleted", "the object is deleted: nothing new may point at it")
-            .with("id", b.to_string())
-            .hint("link to an object that is not deleted"))
     }
 
     /// The end of an order: `object.referenced` when a live reference from outside points at
@@ -311,10 +316,17 @@ impl Exec<'_> {
 
     /// `GET /v1/objects/{id}/blockers` after the delete of the object was applied (and is rolled
     /// back): one page of what stands in its way.
-    pub(crate) async fn blockers_answer(&self, after: Option<&str>, limit: usize) -> Result<Value> {
+    pub(crate) async fn blockers_answer(&self, after: Option<&str>, limit: usize, only: Option<&BTreeSet<Uuid>>) -> Result<Value> {
         let set = self.deleted_in_order().await?;
-        let all = self.blockers_of(&set).await?;
+        let mut all = self.blockers_of(&set).await?;
+        if let Some(only) = only {
+            all.retain(|b| only.contains(&b.target));
+        }
         let (refs, count, hidden, next) = self.blocker_page(&all, after, limit).await?;
-        Ok(json!({"references": refs, "count": count, "more_hidden": hidden.any, "hidden_settings": hidden.settings, "next": next}))
+        let mut v = json!({"blockers": refs, "total": count, "more_hidden": hidden.any, "next": next});
+        if hidden.settings {
+            v["hidden_settings"] = json!(true);
+        }
+        Ok(v)
     }
 }

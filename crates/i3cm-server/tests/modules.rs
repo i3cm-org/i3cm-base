@@ -7188,7 +7188,7 @@ fn settings_on_an_ordinary_object_are_refused_and_never_silence_its_hooks() {
 
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
-/// ends with the scheme object. The module list and the catalog name the start color (null in the
+/// protects the scheme object. The module list and the catalog name the start color (null in the
 /// module list for a module that names none).
 #[test]
 fn the_module_configuration_is_one_object_per_tenant() {
@@ -7239,8 +7239,17 @@ fn the_module_configuration_is_one_object_per_tenant() {
         let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
         assert_eq!(code, 200, "{v}");
         assert!(v.to_string().contains(&label), "{v}");
-        // the scheme object goes, the link ends; the configuration stays
+        // the configuration's link protects the scheme object; unlinked in the same order it goes,
+        // and the configuration stays
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(
+            v["params"]["blockers"],
+            json!([{"object": cid, "type": "base:ModuleConfig", "field": "colorScheme", "target": label}]),
+            "{v}"
+        );
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": cid, "end": "colorScheme"}, {"op": "delete", "id": label}]})).await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
         assert_eq!(code, 200, "{v}");
@@ -9344,5 +9353,44 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
         rt.run_op(&ctx, "example", "greet", &json!({}), None).await.expect("the module runs again");
         let _ = std::fs::remove_dir_all(&work);
+    });
+}
+
+/// References protect their target in module code too: a delete made by a called operation
+/// counts at the end of the whole order (`object.referenced` naming the reference), and
+/// `blockers` (0.13.0) tells module code beforehand what stands in the way, without changing or
+/// aborting the order.
+#[test]
+fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let parent = e.note_in_room("parent", json!({})).await;
+        let child = e.note_in_room("child", json!({})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": child, "to": parent}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let want = json!([{"object": child, "type": "example:Note", "field": "parent", "target": parent}]);
+        // asked first: the answer, and the order goes on (the note is written)
+        let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent], "title": "after asking"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["blockers"], want, "{v}");
+        assert_eq!((v["answer"]["total"].as_i64(), v["answer"]["more_hidden"].as_bool()), (Some(1), Some(false)), "{v}");
+        assert!(v["wrote"]["created"]["n"].is_string(), "{v}");
+        assert!(e.notes().await.contains(&"after asking".to_string()));
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 200, "nothing was deleted");
+        // the referencing object deleted along: nothing in the way
+        let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent, child]})).await;
+        assert_eq!((code, v["answer"]["total"].as_i64()), (200, Some(0)), "{v}");
+        // a delete in a called operation is checked at the end of the whole order
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": parent}]}}});
+        let (code, v) = e.op("steps", json!({"steps": [del.clone()]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(v["params"]["blockers"], want, "{v}");
+        // the target deleted first, then the live holder lets go in the same order
+        let (code, v) = e.op("steps", json!({"steps": [del, {"order": {"ops": [{"op": "unlink", "id": child, "end": "parent"}]}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 404);
     });
 }

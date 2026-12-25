@@ -1651,18 +1651,18 @@ async fn rights_relevant_links_need_only_write_at_the_datum_end() {
 }
 
 #[tokio::test]
-async fn deleting_ends_references_and_takes_parts_along() {
+async fn deleting_keeps_references_and_takes_parts_along() {
     let env = env().await;
     let acc = env.accounts().await;
     let mut o = Order::new();
     env.journal(&mut o, 7, "2026-02-03", acc);
     let r = env.admin.order(&o).await.unwrap();
     let (e, line) = (r.created["e7"], r.created["e7-debit"]);
-    // deleting an account that a line still needs (min 1) is refused
+    // deleting an account that a line still points at is refused
     let mut o = Order::new();
     o.delete(acc.0);
-    assert!(env.admin.order(&o).await.is_err());
-    // deleting the whole deletes its parts and ends their references at both ends
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.referenced"));
+    // deleting the whole deletes its parts; their references stay
     let mut o = Order::new();
     o.delete(e);
     env.admin.order(&o).await.unwrap();
@@ -1675,8 +1675,8 @@ async fn deleting_ends_references_and_takes_parts_along() {
             .unwrap()
             .get(0)
     };
-    assert_eq!(open, 0, "references of deleted objects end");
-    // now the account can go
+    assert_eq!(open, 1, "references of deleted objects stay");
+    // a reference held by a deleted object does not protect its target: the account can go
     let mut o = Order::new();
     o.delete(acc.0);
     env.admin.order(&o).await.unwrap();
@@ -7368,9 +7368,9 @@ async fn references_protect_their_target() {
         assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
         assert_eq!(e.status(), Some(409));
         let v = err_params(&e);
-        assert_eq!(v["count"], 1, "{v}");
-        assert_eq!(v["references"], json!([{"object": t, "field": "leader", "reference": "t:Team.leader", "target": p}]), "{v}");
-        assert!(v.get("more_hidden").is_none(), "{v}");
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["blockers"], json!([{"object": t, "type": "t:Team", "field": "leader", "target": p}]), "{v}");
+        assert_eq!(v["more_hidden"], false, "{v}");
     }
     assert!(env.admin.get_object(p, None).await.is_ok(), "nothing was deleted");
     // unlinking first in the same order lets it go
@@ -7380,6 +7380,14 @@ async fn references_protect_their_target() {
     o.ops.push(json!({"op": "unlink", "id": t2.to_string(), "end": "leader"}));
     o.delete(p2);
     env.admin.order(&o).await.unwrap();
+    // the target deleted first, then the live holder lets go of it in the same order
+    let p8 = person("released").await;
+    let t8 = team("f", p8).await;
+    let mut o = Order::new();
+    o.delete(p8);
+    o.ops.push(json!({"op": "unlink", "id": t8.to_string(), "end": "leader"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t8, None).await.is_ok());
     // referrer and target together
     let mut o = Order::new();
     o.delete(t).delete(p);
@@ -7426,10 +7434,10 @@ async fn references_protect_their_target() {
     let e = deleter.order(&o).await.unwrap_err();
     assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
     let v = err_params(&e);
-    assert_eq!((v["count"].clone(), v["references"].clone(), v["more_hidden"].clone()), (json!(0), json!([]), json!(true)), "{v}");
+    assert_eq!((v["total"].clone(), v["blockers"].clone(), v["more_hidden"].clone()), (json!(0), json!([]), json!(true)), "{v}");
     // the administrator sees it
     let e = env.admin.order(&o).await.unwrap_err();
-    assert_eq!(err_params(&e)["references"][0]["object"], json!(t6), "{e}");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!(t6), "{e}");
 }
 
 /// `GET /v1/objects/{id}/blockers`: every reference in the way, paged with `after` and
@@ -7456,15 +7464,15 @@ async fn blockers_route_pages_and_needs_delete() {
     assert_eq!(r.status().as_u16(), 200);
     let next = r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()).map(str::to_string).expect("a next page");
     let v: Value = r.json().await.unwrap();
-    assert_eq!(v["count"], 3, "{v}");
+    assert_eq!(v["total"], 3, "{v}");
     assert_eq!(v["more_hidden"], false, "{v}");
-    let first: Vec<Value> = v["references"].as_array().unwrap().iter().map(|e| e["object"].clone()).collect();
+    let first: Vec<Value> = v["blockers"].as_array().unwrap().iter().map(|e| e["object"].clone()).collect();
     assert_eq!(first, vec![json!(teams[0]), json!(teams[1])], "sorted by field and object: {v}");
     let r = get(format!("?limit=2&after={next}"), tok.clone()).await.unwrap();
     assert!(r.headers().get("i3cm-next").is_none(), "the end");
     let v: Value = r.json().await.unwrap();
-    assert_eq!(v["references"].as_array().map(Vec::len), Some(1), "{v}");
-    assert_eq!(v["references"][0]["object"], json!(teams[2]), "{v}");
+    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["blockers"][0]["object"], json!(teams[2]), "{v}");
     assert_eq!(get("?after=nonsense".into(), tok.clone()).await.unwrap().status().as_u16(), 400);
     // the object is still there
     assert!(env.admin.get_object(p, None).await.is_ok());
@@ -7482,37 +7490,55 @@ async fn blockers_route_pages_and_needs_delete() {
     }
     env.admin.order(&o).await.unwrap();
     let v: Value = get(String::new(), tok).await.unwrap().json().await.unwrap();
-    assert_eq!(v["count"], 0, "{v}");
+    assert_eq!(v["total"], 0, "{v}");
 }
 
-/// The cost of the reference check at the end of an order, measured: a whole with many parts
-/// and references between them, deleted as one (printed with `--nocapture`).
+/// The cost of the reference check at the end of an order, measured: a whole with many parts,
+/// deleted as one. Prints the times with `--nocapture`; `I3CM_TEST_PARTS` sets the number of
+/// parts (default 500). The query of the check runs once more on its own over the same set.
 #[tokio::test]
 async fn reference_check_cost_of_a_large_delete() {
     let env = env().await;
     let root = env.rooms["root"];
     let n: usize = std::env::var("I3CM_TEST_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
-    let mut ops = vec![json!({"op": "create", "ref": "s", "room": root, "types": {"t:Scan": {"label": "big"}}})];
-    for i in 0..n {
-        ops.push(json!({"op": "create", "ref": format!("p{i}"), "room": root, "types": {"t:Page": {"n": i}}}));
-        ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{i}"), "to": "s"}));
-    }
     let mut o = Order::new();
-    o.ops = ops;
+    o.create("s", Some(root), json!({"t:Scan": {"label": "big"}}));
     let s = env.admin.order(&o).await.unwrap().created["s"];
+    let mut parts: Vec<Uuid> = vec![s];
+    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+        let mut o = Order::new();
+        for i in chunk {
+            o.ops.push(json!({"op": "create", "ref": format!("p{i}"), "room": root, "types": {"t:Page": {"n": i}}}));
+            o.ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{i}"), "to": s}));
+        }
+        parts.extend(env.admin.order(&o).await.unwrap().created.values().copied());
+    }
+    // the check's statements alone: one per reference table over the whole set
+    let c = env.store.client().await.unwrap();
+    let t0 = std::time::Instant::now();
+    let mut found = 0usize;
+    for r in &env.store.model.catalog.references {
+        let sql = format!(
+            "SELECT x.a_id, x.b_id FROM {} x LEFT JOIN object_state st ON st.tenant_id=x.tenant_id AND st.object_id=x.a_id AND st.valid_to IS NULL \
+             WHERE x.tenant_id=$1 AND x.b_id = ANY($2) AND x.a_id <> ALL($2) AND x.valid_to IS NULL AND (st.object_id IS NULL OR (st.deleted_at IS NULL AND NOT st.frozen))",
+            i3cm_store::schema::ref_table(r)
+        );
+        found += c.query(&sql, &[&env.init.tenant, &parts]).await.unwrap().len();
+    }
+    let check = t0.elapsed();
+    assert_eq!(found, 0);
     let mut o = Order::new().dry_run();
     o.delete(s);
     let t0 = std::time::Instant::now();
     env.admin.order(&o).await.unwrap();
     let dry = t0.elapsed();
-    let base = env.admin.base_url().to_string();
-    let t0 = std::time::Instant::now();
-    let r = reqwest::Client::new().get(format!("{base}/v1/objects/{s}/blockers")).bearer_auth(&env.init.token).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let blockers = t0.elapsed();
     let mut o = Order::new();
     o.delete(s);
     let t0 = std::time::Instant::now();
     env.admin.order(&o).await.unwrap();
-    eprintln!("delete of a whole with {n} parts: dry run {dry:?}, blockers {blockers:?}, delete {:?}", t0.elapsed());
+    eprintln!(
+        "delete of a whole with {n} parts ({} references in the catalog): the check's statements {check:?}, dry run {dry:?}, delete {:?}",
+        env.store.model.catalog.references.len(),
+        t0.elapsed()
+    );
 }

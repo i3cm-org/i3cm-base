@@ -3540,6 +3540,25 @@ impl HostConnection for HostState {
         self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), o.fallback, o.except_own).await
     }
 
+    async fn blockers(&mut self, s: Resource<ConnRep>, ids: Vec<String>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let mut want = vec![];
+        for id in &ids {
+            match sess.resolve_id(id) {
+                Some(u) => want.push(u),
+                None => return Ok(Err(err(BaseError::not_found("object.not_found", "object not found").with("id", id.clone())))),
+            }
+        }
+        let store = self.order.store.clone();
+        Ok(sess
+            .blockers_if_deleted(&store, &c.ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX)
+            .await
+            .map(|v| v.to_string())
+            .map_err(err))
+    }
+
     async fn begin_transaction(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if let Some(e) = read_only(&c) {

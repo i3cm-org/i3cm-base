@@ -1631,13 +1631,14 @@ ends are data.
     (`base:AgentAccount.sponsor`) and the person and agent of a delegation
     (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
     references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
-  * **The refusal** names up to 100 references in `params.references`, sorted by field and
-    object: each with `object` (the referencing object), `field` (its end), `reference`, `target`
-    (the object of the set it points at) and `transaction` for a pending one. A reference is named
-    only when the caller may read the referencing object; its target only when the caller may read
-    it (as it was before the delete), otherwise `target_hidden: true`. `params.count` is the number
-    of references the caller may see; `more_hidden: true` says there are others, without number or
-    field. A tenant administrator sees more of them, but not those held by a person's own settings
+  * **The refusal** names up to 100 references in `params.blockers`, sorted by field and
+    object: each `{"object", "type", "field", "target"}`, the referencing object, the type that
+    declares its referencing end, that end's name, and the object of the set it points at, plus
+    `transaction` for a pending reference of an open transaction. A reference is named only when
+    the caller may read the referencing object; its target only when the caller may read it (as
+    it was before the delete), otherwise `target` is `null`. `params.total` is the number of
+    references the caller may see; `params.more_hidden` (always present) is `true` when there are
+    others, without number or field. A tenant administrator sees more of them, but not those held by a person's own settings
     (`base:PersonSettings` in a personal room, which only that person reads): when one of the
     hidden references is such a setting, `hidden_settings: true` says so, without naming the
     person; the people who chose the object in their settings have to choose something else. A
@@ -1645,7 +1646,7 @@ ends are data.
 
     ```json
     {"error_id": "object.referenced", "message": "live references point at what the order deletes",
-     "params": {"count": 1, "references": [{"object": "<invoice>", "field": "offer", "reference": "sales:Invoice.offer", "target": "<offer>"}]},
+     "params": {"blockers": [{"object": "<invoice>", "type": "sales:Invoice", "field": "offer", "target": "<offer>"}], "total": 1, "more_hidden": false},
      "hint": "remove the references first: …"}
     ```
 
@@ -1653,12 +1654,16 @@ ends are data.
     example the member record of another module whose required `account` points at the account
     to be deleted).
   * **All of them:** `GET /v1/objects/{id}/blockers` lists every reference in the way of deleting
-    the object, as the refusal would, page by page: `{"references", "count", "more_hidden", "hidden_settings"}`,
+    the object, as the refusal would, page by page: `{"blockers", "total", "more_hidden"}` (and `hidden_settings`), items as in the refusal,
     `?limit=` (1 to 1000, default 100), `?after=` with the anchor from the header `I3cm-Next` of
     the page before (absent at the end; `query.bad_after` for an anchor of something else). The
     caller needs the right to delete the object (the answer of a refused delete otherwise, such as
     `rights.denied`); the delete is tried and rolled back, without the `delete` hooks of module
     code. The list is a snapshot, not a promise.
+  * **The whole order counts:** the check covers every delete of the order, also those made by
+    module code in hooks and in operations called with `call`, of any module; it runs once, at
+    the end. Module code asks beforehand with `blockers` (see [modules](modules.md)) instead of
+    letting the order fail.
   * **Cardinalities** do not count deleted objects. A minimum at the target end still holds: if an
     entry needs at least one line, its last line cannot be deleted alone (`integrity.violated`,
     `cardinality.violated`), though the line points at the entry; entry and lines together can.
@@ -1666,7 +1671,9 @@ ends are data.
   * **New references** to a deleted object are refused with 409 `object.deleted` (`object.not_found`
     for a caller who could not read it). Linking holds the target until the order ends and
     deleting locks the object it deletes, so a delete and a link to the same object run one after
-    the other: whichever comes second sees the other.
+    the other: whichever comes second sees the other. Unlinking is no new reference: a live holder
+    may let go of a target that is deleted already, also one the same order deleted (the unlink
+    writes the holder only, at a lookup end).
   * Objects deleted by an earlier version of the kernel had their links ended; they stay so.
 * A **room** is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer

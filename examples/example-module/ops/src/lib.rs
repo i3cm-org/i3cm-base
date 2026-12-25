@@ -727,7 +727,8 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
 /// (`request`), `fail` (`id`, `request`), `may` (`id`, `art`, `options`: `may` and `may-with`), `here` (a note with `title` in the open order, with
 /// `transaction` named or not), `loop` (`items` of `{id, title, expect}`: one transaction per
 /// object, each error caught and reported, the operation succeeds), `orderThenFail` (a note in
-/// the open order, then `fail` on it).
+/// the open order, then `fail` on it), `blockers` (what would stand in the way of deleting `ids`;
+/// the answer, or the error caught, then a note with `title` in the open order when given).
 #[cfg(feature = "v13")]
 fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
     let sys;
@@ -787,6 +788,17 @@ fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
                 .to_string())
         }
         "here" => write(&s("transaction"), "", &s("title")),
+        "blockers" => {
+            let ids: Vec<String> =
+                args["ids"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            let answer = match h.blockers(&ids) {
+                Ok(b) => serde_json::from_str::<Value>(&b).unwrap_or(Value::Null),
+                Err(e) => json!({ "error": serde_json::from_str::<Value>(&e).unwrap_or(Value::String(e)) }),
+            };
+            let wrote =
+                if s("title").is_empty() { Value::Null } else { serde_json::from_str(&write("", "", &s("title"))?).unwrap_or(Value::Null) };
+            Ok(json!({ "answer": answer, "wrote": wrote }).to_string())
+        }
         "loop" => {
             let mut out = vec![];
             for it in args["items"].as_array().cloned().unwrap_or_default() {
