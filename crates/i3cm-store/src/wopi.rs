@@ -467,6 +467,13 @@ impl Store {
         let (lease, media, filename, cur_sha, start, version) = {
             let c = self.client().await?;
             self.wopi_may_write(&**c, ctx, pass).await?;
+            // the version before the content: a save committed in between leaves the content read
+            // newer than the version, and the write expecting it is refused
+            let r = c
+                .query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
+                .await
+                .map_err(db)?;
+            let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
             let cur = c
                 .query_opt(
                     "SELECT sha256, media_type, filename, size FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
@@ -486,11 +493,6 @@ impl Store {
                 Some(r) => (r.get::<_, String>(1), r.get::<_, Option<String>>(2), Some(r.get::<_, String>(0))),
                 None => ("application/octet-stream".to_string(), None, None),
             };
-            let r = c
-                .query_one("SELECT now(), coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&ctx.tenant, &id])
-                .await
-                .map_err(db)?;
-            let (start, version): (std::time::SystemTime, i64) = (r.get(0), r.get(1));
             (lease.map(|(lid, _)| lid), media, filename, sha, start, version)
         };
         // without a lock the file was empty when checked: the write expects that state (a
@@ -750,15 +752,16 @@ impl Store {
                 return Ok(Adopted::Nothing);
             };
             let (sha, size, media, writer): (String, i64, String, Uuid) = (b.get(0), b.get(1), b.get(2), b.get(3));
-            let cur = c
-                .query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id])
-                .await
-                .map_err(db)?;
+            // the version before the content (see `wopi_put`)
             let version: i64 = c
                 .query_one("SELECT coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id=$2", &[&tenant, &id])
                 .await
                 .map_err(db)?
                 .get(0);
+            let cur = c
+                .query_opt("SELECT sha256, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &id])
+                .await
+                .map_err(db)?;
             if cur.as_ref().is_some_and(|r| r.get::<_, String>(0) == sha) {
                 // already the stored content: the buffer goes, under the object's row lock
                 drop(c);

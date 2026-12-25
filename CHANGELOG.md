@@ -12,6 +12,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   view pass and answers `"mode": "view"`, as for a frozen object; a caller who may not read it
   still gets 404 `rights.denied`. The bundled module `office` offers "Open in office" only to a
   caller who may write the content (`_may.content`), otherwise "View in office".
+- **Fix: a read no longer pairs old attributes with a newer `_version`.** A read of an object
+  took its attributes first and its version afterwards, each in its own statement: an order
+  committed in between left the reader with the attributes of before and the version of after, so
+  a write expecting that version passed and overwrote the change the reader never saw. Reads now
+  take the version before the state (`GET /v1/objects/{id}`, batch reads, module code `get` and
+  `query`, lists and ends, settings; a page takes the versions with its placements in one
+  statement): what is read is at most newer than the version, and such a write is refused with
+  `version.changed`. The WOPI save and the take-over of an office lock buffer read the version
+  before the content the same way, without extra round trips.
 - **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
   booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
   effective (all `false` on a frozen object; locks of others do not count). `write` is the right
