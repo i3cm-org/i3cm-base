@@ -2259,7 +2259,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 | `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
 
 Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
-`{text, items, more}`), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
+`{text, items, more, total}`, `total` when the route says how many rows it holds), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
 too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
 Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
 the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
