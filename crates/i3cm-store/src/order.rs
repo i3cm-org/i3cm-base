@@ -941,9 +941,10 @@ impl Store {
 
     /// `GET /v1/objects/{id}/blockers`: the references that stand in the way of deleting the
     /// object, one page of at most `limit` after the anchor `after`, as the caller may see them
-    /// (`{references, count, more_hidden, next}`). The delete is applied as an order would apply
-    /// it (with its rights: the caller needs `delete` on the object) and rolled back; the
-    /// `delete` hooks of module code do not run. A snapshot, not a promise.
+    /// (`{blockers, total, more_hidden, next}`). The delete is applied as an order would apply
+    /// it (with its rights: the caller needs `delete` on the object, and with its row locks and
+    /// refusals) and rolled back; the `delete` hooks of module code do not run. A snapshot, not
+    /// a promise.
     pub async fn blockers(&self, ctx: &mut Ctx, id: Uuid, after: Option<&str>, limit: usize) -> Result<Value> {
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
         let res = match sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await {
@@ -2154,8 +2155,9 @@ impl Exec<'_> {
         let me = self.ctx.order.holder.unwrap_or(self.ctx.me());
         // an open transaction with a pending reference to the object holds it for that
         // reference: it is reported as a reference at the end of the order (`object.referenced`
-        // naming the transaction)
-        let linked: Vec<Uuid> = self.blockers_of(ids).await?.into_iter().filter(|b| b.transaction.is_some()).map(|b| b.target).collect();
+        // naming the transaction); only the pending references are read here, the live ones at
+        // the end
+        let linked: Vec<Uuid> = self.pending_blockers_of(ids).await?.into_iter().map(|b| b.target).collect();
         let holders: Vec<String> = self
             .tx
             .query(

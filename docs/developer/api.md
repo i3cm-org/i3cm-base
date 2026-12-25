@@ -1638,8 +1638,11 @@ ends are data.
     the caller may read the referencing object; its target when the order's `delete` named it
     (the caller gave that id: so too in a dry run, the blockers route and `blockers`) or the
     caller may read it (as it was before the delete), otherwise `target` is `null`. `params.total` is the number of
-    references the caller may see; `params.more_hidden` (always present) is `true` when there are
-    others, without number or field. A tenant administrator sees more of them, but not those held by a person's own settings
+    references the caller may see, counted up to 1000: `params.total_capped: true` (only then
+    present) says it is a lower bound, as when one reference table holds more than 1000 of them
+    (the kernel reads at most so many per table and direction for the refusal);
+    `params.more_hidden` (always present) is `true` when there are
+    others, without number or field (with `total_capped`, of those it looked at). A tenant administrator sees more of them, but not those held by a person's own settings
     (`base:PersonSettings` in a personal room, which only that person reads): when one of the
     hidden references is such a setting, `hidden_settings: true` says so, without naming the
     person; the people who chose the object in their settings have to choose something else. A
@@ -1656,12 +1659,17 @@ ends are data.
     example the member record of another module whose required `account` points at the account
     to be deleted).
   * **All of them:** `GET /v1/objects/{id}/blockers` lists every reference in the way of deleting
-    the object, as the refusal would, page by page: `{"blockers", "total", "more_hidden"}` (and `hidden_settings`), items as in the refusal,
-    `?limit=` (1 to 1000, default 100), `?after=` with the anchor from the header `I3cm-Next` of
-    the page before (absent at the end; `query.bad_after` for an anchor of something else). The
-    caller needs the right to delete the object (the answer of a refused delete otherwise, such as
-    `rights.denied`); the delete is tried and rolled back, without the `delete` hooks of module
-    code. The list is a snapshot, not a promise.
+    the object, as the refusal would, page by page: `{"blockers", "total", "more_hidden"}` (and
+    `hidden_settings`, `total_capped`), items as in the refusal, `total` counted up to 1000 as
+    there, `?limit=` (1 to 1000, default 100), `?after=` with the anchor from the header
+    `I3cm-Next` of the page before (absent at the end; `query.bad_after` for an anchor of
+    something else). The anchor is opaque; it names the referencing object and the field, never
+    a target. The caller needs the right to delete the object; the delete is tried as an order
+    would apply it and rolled back, without the `delete` hooks of module code. So the route takes
+    the row locks a delete takes (it waits for a writer of the object or its parts, and others
+    wait for it) and answers the delete's other refusals as a delete would: `rights.denied`,
+    `object.frozen`, `room.not_empty`, `lock.held` and the like, instead of a list. The list is
+    a snapshot, not a promise.
   * **The whole order counts:** the check covers every delete of the order, also those made by
     module code in hooks and in operations called with `call`, of any module; it runs once, at
     the end. Module code asks beforehand with `blockers` (see [modules](modules.md)) instead of

@@ -7467,6 +7467,16 @@ async fn references_protect_their_target() {
     // the administrator sees it
     let e = env.admin.order(&o).await.unwrap_err();
     assert_eq!(err_params(&e)["blockers"][0]["object"], json!(t6), "{e}");
+    // a caller without the right `history` who could read the object before its delete learns
+    // that it is deleted
+    let p7 = person("gone").await;
+    let mut o = Order::new();
+    o.delete(p7);
+    deleter.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Team.leader", t4, p7);
+    let e = deleter.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.deleted"), "{e}");
 }
 
 /// `GET /v1/objects/{id}/blockers`: every reference in the way, paged with `after` and
@@ -7492,6 +7502,14 @@ async fn blockers_route_pages_and_needs_delete() {
     let r = get("?limit=2".into(), tok.clone()).await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let next = r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()).map(str::to_string).expect("a next page");
+    // the anchor names the holder, never the target (a caller may not read it)
+    {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&next).expect("an anchor");
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(!raw.contains(&p.to_string()), "{raw}");
+        assert!(raw.contains(&teams[1].to_string()), "{raw}");
+    }
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["total"], 3, "{v}");
     assert_eq!(v["more_hidden"], false, "{v}");
@@ -7524,7 +7542,8 @@ async fn blockers_route_pages_and_needs_delete() {
 
 /// The cost of the reference check at the end of an order, measured: a whole with many parts,
 /// deleted as one. Prints the times with `--nocapture`; `I3CM_TEST_PARTS` sets the number of
-/// parts (default 500). The query of the check runs once more on its own over the same set.
+/// parts (default 500). The statements of the check run once more on their own over the same
+/// set (with their plans for the reference of the parts).
 #[tokio::test]
 async fn reference_check_cost_of_a_large_delete() {
     let env = env().await;
@@ -7542,20 +7561,19 @@ async fn reference_check_cost_of_a_large_delete() {
         }
         parts.extend(env.admin.order(&o).await.unwrap().created.values().copied());
     }
-    // the check's statements alone: one per reference table over the whole set
-    let c = env.store.client().await.unwrap();
+    // the check's statements alone, as the end of an order runs them over the whole set, with
+    // their plans
     let t0 = std::time::Instant::now();
-    let mut found = 0usize;
-    for r in &env.store.model.catalog.references {
-        let sql = format!(
-            "SELECT x.a_id, x.b_id FROM {} x LEFT JOIN object_state st ON st.tenant_id=x.tenant_id AND st.object_id=x.a_id AND st.valid_to IS NULL \
-             WHERE x.tenant_id=$1 AND x.b_id = ANY($2) AND x.a_id <> ALL($2) AND x.valid_to IS NULL AND (st.object_id IS NULL OR (st.deleted_at IS NULL AND NOT st.frozen))",
-            i3cm_store::schema::ref_table(r)
-        );
-        found += c.query(&sql, &[&env.init.tenant, &parts]).await.unwrap().len();
-    }
+    let (found, plans) = env.store.reference_check_probe(env.init.tenant, &parts).await.unwrap();
     let check = t0.elapsed();
     assert_eq!(found, 0);
+    for (name, plan) in &plans {
+        if name == "t:Page.scan" {
+            // the lists of ids cut off
+            let short: Vec<String> = plan.lines().map(|l| l.chars().take(140).collect()).collect();
+            eprintln!("plan of the check for {name}:\n{}", short.join("\n"));
+        }
+    }
     let mut o = Order::new().dry_run();
     o.delete(s);
     let t0 = std::time::Instant::now();
