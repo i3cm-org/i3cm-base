@@ -499,6 +499,11 @@ pub(crate) struct Exec<'a> {
     /// Rooms and wholes taken from model objects (`sameRoomsAs`, `sameWholeAs`): errors,
     /// also those of the end state, never name them.
     pub(crate) unnamed: BTreeSet<Uuid>,
+    /// What this order found visible for an account ([`check_visible`]).
+    pub(crate) seen: Seen,
+    /// The read check of the operation [`Exec::apply`] starts with ran already (before the
+    /// hooks of module code): it is not asked again.
+    pub(crate) pre_checked: bool,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
     pub(crate) unlinked: Vec<Uuid>,
@@ -551,6 +556,251 @@ const MAX_WHOLE_LEVEL: usize = 16;
 
 fn not_found(id: Uuid) -> BaseError {
     BaseError::not_found("object.not_found", "object not found").with("id", id.to_string())
+}
+
+/// Objects an order found visible for an account (`(account, object)`): asked once per order,
+/// forgotten after every operation that can change what the account sees.
+pub(crate) type Seen = BTreeSet<(Uuid, Uuid)>;
+
+/// Can operation `op` change what the caller sees (rights, placements, hiding, deleting)? Then
+/// what the order found visible so far is asked again.
+fn changes_visibility(m: &Model, op: &Op) -> bool {
+    let grant = |t: &str| GRANT_TYPES.iter().any(|g| m.is_a(t, g));
+    match op {
+        Op::Delete { .. } | Op::Hide { .. } | Op::Unhide { .. } | Op::Place { .. } | Op::Remove { .. } | Op::Move { .. } => true,
+        Op::Unlink { .. } => true,
+        Op::Link { reference, .. } => {
+            let name = m.ref_def(reference).map(|d| d.name.as_str()).unwrap_or(reference.as_str());
+            [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ROOM_PARENT].contains(&name)
+        }
+        Op::Create { types, .. } => types.keys().any(|t| grant(t)),
+        Op::Attach { type_name, .. } | Op::Detach { type_name, .. } => grant(type_name),
+        _ => false,
+    }
+}
+
+/// The existing objects an operation names must be readable for the caller before anything
+/// about them is checked or told, and before the `before` hooks of module code see the
+/// operation: to a caller who cannot read one (a hidden one included, unless the caller may
+/// hide it) it does not exist, `object.not_found` as for an unknown id; a link named by its id
+/// shows only to a caller who reads one of its ends (`reference.not_found` otherwise). The
+/// rights of the operation and its state errors (`type.already_attached`, `object.frozen`, ...)
+/// come after; only the guards for agents a person invited that need nothing but the operation
+/// come before ([`check_delegated_op`]). Objects created in this order are the caller's; the
+/// kernel reads everything. Groups, memberships and assignments are handled with `grant`: who may
+/// grant one of them where it lies sees it. Ends that need no read right stay as they were: the
+/// account an assignment is for, the parent of a room (moving a room answers for it as for an
+/// unknown room), and the caller's own account or groups. Positive answers are kept in `seen`
+/// until an operation that can change them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_visible(
+    store: &Store,
+    c: &Client,
+    ctx: &Ctx,
+    local: &HashMap<String, Uuid>,
+    new_objects: &BTreeSet<Uuid>,
+    seen: &mut Seen,
+    op: &Op,
+) -> Result<()> {
+    if ctx.subject.kernel() {
+        return Ok(());
+    }
+    // what this operation changes may change what the caller sees: nothing kept from before it,
+    // and nothing it finds is kept for the operations after it
+    let keep = !changes_visibility(&store.model, op);
+    if !keep {
+        seen.clear();
+    }
+    let me = ctx.me();
+    // a name that is neither a local reference nor a UUID fails in the operation itself
+    let resolve = |s: &str| local.get(s).copied().or_else(|| Uuid::parse_str(s).ok());
+    let mut must: Vec<Uuid> = vec![];
+    match op {
+        Op::Update { id, .. }
+        | Op::Attach { id, .. }
+        | Op::Detach { id, .. }
+        | Op::Delete { id }
+        | Op::Freeze { id }
+        | Op::Hold { id }
+        | Op::Move { id, .. }
+        | Op::Place { id, .. }
+        | Op::Remove { id, .. }
+        | Op::Content { id, .. }
+        | Op::SetContent { id, .. }
+        | Op::Text { id, .. }
+        | Op::SetText { id, .. }
+        | Op::Unlink { id, end: Some(_), .. } => must.extend(resolve(id)),
+        Op::Link { reference, from, to, .. } => {
+            must.extend(resolve(from));
+            let name = store.model.ref_def(reference).map(|d| d.name.as_str());
+            let free = name == Some(ASSIGNMENT_HOLDER) || name == Some(ROOM_PARENT);
+            if let Some(b) = resolve(to)
+                && !free
+                && !ctx.subject.carriers.contains(&b)
+            {
+                must.push(b);
+            }
+        }
+        Op::Unlink { reference: Some(r), id, end: None, .. } => {
+            let (Some(def), Ok(lid)) = (store.model.ref_def(r), Uuid::parse_str(id)) else { return Ok(()) };
+            let row = c
+                .query_opt(
+                    &format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL", ref_table(def)),
+                    &[&ctx.tenant, &lid],
+                )
+                .await
+                .map_err(db)?;
+            if let Some(row) = row {
+                let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+                let mut found = false;
+                for x in [a, b] {
+                    if new_objects.contains(&x) || ctx.subject.carriers.contains(&x) || seen_by(store, c, ctx, x).await? {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", lid.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    for id in must {
+        if new_objects.contains(&id) || seen.contains(&(me, id)) {
+            continue;
+        }
+        if !seen_by(store, c, ctx, id).await? {
+            return Err(not_found(id));
+        }
+        if keep {
+            seen.insert((me, id));
+        }
+    }
+    Ok(())
+}
+
+/// Does object `id` exist for the caller: readable; or a group, membership or assignment the
+/// caller may grant where it lies; or an object of types whose modules are not active in the
+/// tenant that the caller may read as if they were (so who reads it may still clean it up). A
+/// hidden object only for a caller who may hide it.
+async fn seen_by(store: &Store, c: &Client, ctx: &Ctx, id: Uuid) -> Result<bool> {
+    if store.readable_on(c, ctx, id).await? {
+        return Ok(true);
+    }
+    let Some(places) = Store::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+    let types = types_of(c, ctx.tenant, id, None).await?;
+    let mut seen = GRANT_TYPES.iter().any(|g| store.model.set_is_a(types.keys(), g) && ctx.subject.may(Art::Grant, g, &places));
+    if !seen && !ctx.inactive.is_empty() {
+        for t in store.model.table_types(&types.keys().cloned().collect()) {
+            if ctx.inactive.contains(Model::module_of(&t)) && store.may_obj_raw(c, ctx, Art::Read, &t, &places, id).await? {
+                seen = true;
+                break;
+            }
+        }
+    }
+    Ok(seen && store.hidden_seen(c, ctx, id, &places).await?)
+}
+
+/// The guards for agents a person invited that need nothing but the operation (no stored
+/// object): they come before the read check ([`check_visible`]), the others after it.
+pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
+    let kernel = ctx.subject.kernel();
+    let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| m.is_a(t, g));
+    let refused = |what: &str| delegated_refusal(ctx, what);
+    if !kernel && let Op::Create { types, .. } = op {
+        // `origin` and `deactivatedBy` of an agent account are the kernel's to set: a create
+        // leaves them empty
+        let empty = |v: &Value| v.is_null() || v.as_str() == Some("");
+        for (t, v) in types.iter().filter(|(t, _)| m.is_a(t, crate::module_agents::AGENT_ACCOUNT_TYPE)) {
+            for attr in AGENT_MANAGED {
+                if v.get(attr).is_some_and(|g| !empty(g)) {
+                    return Err(managed(t).with("attribute", attr));
+                }
+            }
+        }
+    }
+    match op {
+        Op::Create { types, .. } => {
+            if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| ctx.delegated.is_some()) {
+                return Err(refused(t));
+            }
+            for (t, v) in types.iter().filter(|(t, _)| m.is_a(t, ASSIGNMENT)) {
+                if !kernel && v.get("origin").is_some_and(|o| !o.is_null() && o.as_str() != Some("")) {
+                    return Err(managed(t).with("attribute", "origin"));
+                }
+                match v.get("mask") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(mk)) if mk.is_empty() || mk == crate::agents::MASK_READ => {}
+                    Some(other) => {
+                        return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing")
+                            .with("mask", other.to_string()));
+                    }
+                }
+            }
+        }
+        Op::Attach { type_name, .. } | Op::Detach { type_name, .. } if ctx.delegated.is_some() && grant_type(type_name) => {
+            return Err(refused(type_name));
+        }
+        // ending the parent of a room moves it (see `Exec::check_delegated`)
+        Op::Unlink { reference: Some(reference), .. } if ctx.delegated.is_some() && !kernel && reference == ROOM_PARENT => {
+            return Err(refused(ROOM));
+        }
+        // ending a link of an assignment or membership (an unlink by an end comes back here
+        // with each link it ends)
+        Op::Unlink { reference: Some(reference), .. }
+            if ctx.delegated.is_some() && [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER].contains(&reference.as_str()) =>
+        {
+            return Err(refused(reference));
+        }
+        // the sponsor of an agent is the kernel's to end as well (named by the reference or by
+        // one of its ends: `sponsor` on the agent, `sponsored` on the person)
+        Op::Unlink { reference, end, .. }
+            if !kernel
+                && (reference.as_deref() == Some(crate::agents::SPONSOR)
+                    || matches!(end.as_deref(), Some("sponsor") | Some("sponsored"))) =>
+        {
+            return Err(managed("base:AgentAccount").with("reference", crate::agents::SPONSOR));
+        }
+        Op::Link { reference, .. } => {
+            let grants = [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER];
+            if ctx.delegated.is_some() && grants.contains(&reference.as_str()) {
+                return Err(refused(reference));
+            }
+            if reference == crate::agents::SPONSOR && !kernel {
+                return Err(managed("base:AgentAccount").with("reference", reference.clone()));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The refusal of a change to who holds which rights in an order of a delegated account:
+/// `rights.denied` for the agent's own request, `grant.reserved` where module code acts for it
+/// (as a carrier after `impersonate`, also in a hook its write fired), whatever rights the
+/// carrier holds. `what` names the type or reference.
+fn delegated_refusal(ctx: &Ctx, what: &str) -> BaseError {
+    match &ctx.delegated {
+        Some(d) if d.agent == ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
+        _ => BaseError::not_found(
+            "grant.reserved",
+            "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
+        )
+        .with("type", what.to_string())
+        .with("reason", "delegated"),
+    }
+}
+
+/// Attributes of an agent account only the kernel sets.
+const AGENT_MANAGED: [&str; 2] = ["origin", "deactivatedBy"];
+
+/// The answer for a room that does not exist (any more): also for a room the caller cannot read
+/// where something about it would be refused.
+fn room_unknown(room: Uuid) -> BaseError {
+    BaseError::not_found("room.unknown", "the room does not exist (any more)")
+        .with("room", room.to_string())
+        .hint("choose a room that exists; GET /v1/rooms lists them")
 }
 
 /// An error without the ids it must not name (rooms and wholes taken from a model object):
@@ -1364,15 +1614,7 @@ impl Exec<'_> {
     /// it (as a carrier after `impersonate`, also in a hook its write fired), whatever rights the
     /// carrier holds. `what` names the type or reference.
     fn delegated_refusal(&self, what: &str) -> BaseError {
-        match &self.ctx.delegated {
-            Some(d) if d.agent == self.ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
-            _ => BaseError::not_found(
-                "grant.reserved",
-                "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
-            )
-            .with("type", what.to_string())
-            .with("reason", "delegated"),
-        }
+        delegated_refusal(self.ctx, what)
     }
 
     /// In an order of a delegated account: refused when any of `ids` is an assignment (a block
@@ -1432,35 +1674,29 @@ impl Exec<'_> {
     ///   administers, grants, places, removes or blocks (`grant.agent_reserved`).
     async fn check_delegated(&self, op: &Op) -> Result<()> {
         let kernel = self.ctx.subject.kernel();
-        let grant_type = |t: &str| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g));
         let refused = |what: &str| self.delegated_refusal(what);
-        // `origin` and `deactivatedBy` of an agent account are the kernel's to set: a create
-        // leaves them empty, an update or attach leaves them as they are
+        // `origin` and `deactivatedBy` of an agent account are the kernel's to set: an update or
+        // attach leaves them as they are (a create: see `check_delegated_op`)
         if !kernel {
-            const MANAGED: [&str; 2] = ["origin", "deactivatedBy"];
             let empty = |v: &Value| v.is_null() || v.as_str() == Some("");
             let agent = |t: &str| self.m.is_a(t, crate::module_agents::AGENT_ACCOUNT_TYPE);
-            let changes: Vec<(Option<&str>, &str, &Map<String, Value>)> = match op {
-                Op::Create { types, .. } => types.iter().filter(|(t, _)| agent(t)).map(|(t, v)| (None, t.as_str(), v)).collect(),
-                Op::Update { id, types } => {
-                    types.iter().filter(|(t, _)| agent(t)).map(|(t, v)| (Some(id.as_str()), t.as_str(), v)).collect()
-                }
-                Op::Attach { id, type_name, values } if agent(type_name) => vec![(Some(id.as_str()), type_name.as_str(), values)],
+            let changes: Vec<(&str, &str, &Map<String, Value>)> = match op {
+                Op::Update { id, types } => types.iter().filter(|(t, _)| agent(t)).map(|(t, v)| (id.as_str(), t.as_str(), v)).collect(),
+                Op::Attach { id, type_name, values } if agent(type_name) => vec![(id.as_str(), type_name.as_str(), values)],
                 _ => vec![],
             };
             for (id, t, v) in changes {
-                for attr in MANAGED {
+                for attr in AGENT_MANAGED {
                     let Some(given) = v.get(attr) else { continue };
-                    let same = match id.map(|i| self.resolve(i)) {
-                        None => empty(given),
-                        Some(Ok(obj)) => {
+                    let same = match self.resolve(id) {
+                        Ok(obj) => {
                             let stored = self.agent_attr(obj, attr).await?;
                             match given.as_str() {
                                 Some(g) if !g.is_empty() => stored.as_deref() == Some(g),
                                 _ => empty(given) && stored.as_deref().is_none_or(str::is_empty),
                             }
                         }
-                        Some(Err(_)) => empty(given),
+                        Err(_) => empty(given),
                     };
                     if !same {
                         return Err(managed(t).with("attribute", attr));
@@ -1491,31 +1727,11 @@ impl Exec<'_> {
                 }
             }
         }
+        // a room that moves leaves the assignments and blocks of its old ancestors behind: an
+        // order of a delegated account moves no room (by `move`, or by ending or linking the
+        // parent of a room that exists; ending one: see `check_delegated_op`); other objects
+        // move as before. These read what is stored: after the read check.
         match op {
-            Op::Create { types, .. } => {
-                if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| self.ctx.delegated.is_some()) {
-                    return Err(refused(t));
-                }
-                for (t, v) in types.iter().filter(|(t, _)| self.m.is_a(t, ASSIGNMENT)) {
-                    if !kernel && v.get("origin").is_some_and(|o| !o.is_null() && o.as_str() != Some("")) {
-                        return Err(managed(t).with("attribute", "origin"));
-                    }
-                    match v.get("mask") {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(m)) if m.is_empty() || m == crate::agents::MASK_READ => {}
-                        Some(other) => {
-                            return Err(BaseError::invalid("assignment.bad_mask", "the mask of an assignment is \"read\" or nothing")
-                                .with("mask", other.to_string()));
-                        }
-                    }
-                }
-            }
-            Op::Attach { type_name, .. } | Op::Detach { type_name, .. } if self.ctx.delegated.is_some() && grant_type(type_name) => {
-                return Err(refused(type_name));
-            }
-            // a room that moves leaves the assignments and blocks of its old ancestors behind: an
-            // order of a delegated account moves no room (by `move`, or by ending or linking the
-            // parent of a room that exists); other objects move as before
             Op::Move { id, .. } if self.ctx.delegated.is_some() && !kernel => {
                 if let Ok(obj) = self.resolve(id)
                     && !self.new_objects.contains(&obj)
@@ -1523,9 +1739,6 @@ impl Exec<'_> {
                 {
                     return Err(refused(ROOM));
                 }
-            }
-            Op::Unlink { reference: Some(reference), .. } if self.ctx.delegated.is_some() && !kernel && reference == ROOM_PARENT => {
-                return Err(refused(ROOM));
             }
             Op::Link { reference, from, .. }
                 if self.ctx.delegated.is_some()
@@ -1535,65 +1748,41 @@ impl Exec<'_> {
             {
                 return Err(refused(ROOM));
             }
-            // ending a link of an assignment or membership (an unlink by an end comes back here
-            // with each link it ends)
-            Op::Unlink { reference: Some(reference), .. }
-                if self.ctx.delegated.is_some()
-                    && [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER].contains(&reference.as_str()) =>
-            {
-                return Err(refused(reference));
-            }
-            // the sponsor of an agent is the kernel's to end as well (named by the reference or by
-            // one of its ends: `sponsor` on the agent, `sponsored` on the person)
-            Op::Unlink { reference, end, .. }
-                if !kernel
-                    && (reference.as_deref() == Some(crate::agents::SPONSOR)
-                        || matches!(end.as_deref(), Some("sponsor") | Some("sponsored"))) =>
-            {
-                return Err(managed("base:AgentAccount").with("reference", crate::agents::SPONSOR));
-            }
-            Op::Link { reference, from, to, .. } => {
-                let grants = [ASSIGNMENT_HOLDER, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER];
-                if self.ctx.delegated.is_some() && grants.contains(&reference.as_str()) {
-                    return Err(refused(reference));
-                }
-                if reference == crate::agents::SPONSOR && !kernel {
-                    return Err(managed("base:AgentAccount").with("reference", reference.clone()));
-                }
-                if reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER {
-                    let Ok(target) = self.resolve(to) else { return Ok(()) };
-                    // an agent account of a module (also one made in this order)
-                    if let Some(origin) = self.store.agent_origin(self.tx, self.tenant(), target).await? {
-                        return self.check_module_agent_grant(reference, from, target, &origin).await;
-                    }
-                    if self.new_objects.contains(&target) {
-                        return Ok(());
-                    }
-                    let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
-                    let reserved = |why: &str| {
-                        BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
-                            .with("holder", target.to_string())
-                            .with("reason", why.to_string())
-                    };
-                    if reference == MEMBERSHIP_MEMBER {
-                        return Err(reserved("group"));
-                    }
-                    if !kernel && !Store::may_grant_root(self.ctx) {
-                        return Err(denied(Art::Grant, ASSIGNMENT)
-                            .with("reason", "delegated")
-                            .hint("the person who invited the agent or a tenant administrator manages its assignments"));
-                    }
-                    let a = self.resolve(from)?;
-                    let Some(g) = self.grant_of_any(a).await? else { return Ok(()) };
-                    if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room, g.profile_rooms).await? {
-                        return Err(reserved(why).with("profile", g.profile.clone()));
-                    }
-                    if agent.read_only && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ) {
-                        return Err(crate::agents::read_only_error(target));
-                    }
-                }
-            }
             _ => {}
+        }
+        if let Op::Link { reference, from, to, .. } = op
+            && (reference == ASSIGNMENT_HOLDER || reference == MEMBERSHIP_MEMBER)
+        {
+            let Ok(target) = self.resolve(to) else { return Ok(()) };
+            // an agent account of a module (also one made in this order)
+            if let Some(origin) = self.store.agent_origin(self.tx, self.tenant(), target).await? {
+                return self.check_module_agent_grant(reference, from, target, &origin).await;
+            }
+            if self.new_objects.contains(&target) {
+                return Ok(());
+            }
+            let Some(agent) = self.store.delegation_of(self.tx, self.tenant(), target).await? else { return Ok(()) };
+            let reserved = |why: &str| {
+                BaseError::not_found("grant.reserved", "an agent a person invited never holds this assignment or membership")
+                    .with("holder", target.to_string())
+                    .with("reason", why.to_string())
+            };
+            if reference == MEMBERSHIP_MEMBER {
+                return Err(reserved("group"));
+            }
+            if !kernel && !Store::may_grant_root(self.ctx) {
+                return Err(denied(Art::Grant, ASSIGNMENT)
+                    .with("reason", "delegated")
+                    .hint("the person who invited the agent or a tenant administrator manages its assignments"));
+            }
+            let a = self.resolve(from)?;
+            let Some(g) = self.grant_of_any(a).await? else { return Ok(()) };
+            if let Some(why) = self.store.agent_excluded(self.tx, self.tenant(), &g.profile, g.room, g.profile_rooms).await? {
+                return Err(reserved(why).with("profile", g.profile.clone()));
+            }
+            if agent.read_only && self.mask_of(a).await?.as_deref() != Some(crate::agents::MASK_READ) {
+                return Err(crate::agents::read_only_error(target));
+            }
         }
         Ok(())
     }
@@ -1786,6 +1975,27 @@ impl Exec<'_> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// A refusal at room `room` (rights there, a personal room, the room's place in the tree)
+    /// for a caller who cannot read the room: the answer for an unknown room.
+    async fn at_room<T>(&self, room: Uuid, r: Result<T>) -> Result<T> {
+        // a park room keeps its own answers (`park.write_reserved`, `room.park_boundary`): every
+        // module's park room is known by its name
+        const AT_ROOM: [&str; 6] =
+            ["rights.denied", "personal.type_not_allowed", "room.cycle", "settings.not_personal", "object.not_in_room", "placement.owned"];
+        match r {
+            Err(e)
+                if AT_ROOM.contains(&e.error_id.as_str())
+                    && !self.ctx.subject.kernel()
+                    && !self.ctx.subject.guardian
+                    && !self.new_objects.contains(&room)
+                    && !self.store.readable_on(self.tx, self.ctx, room).await? =>
+            {
+                Err(room_unknown(room))
+            }
+            r => r,
+        }
     }
 
     /// A refusal for want of rights on an existing object: to a caller who cannot read the object
@@ -2599,7 +2809,8 @@ impl Exec<'_> {
                         .with("type", ROOM));
                 }
             }
-            self.move_room(a, b).await?;
+            let r = self.move_room(a, b).await;
+            self.at_room(b, r).await?;
             if let Some(rid) = self.parent_link_id(a, b).await?
                 && !self.links.contains(&rid)
             {
@@ -2844,6 +3055,11 @@ impl Exec<'_> {
 
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
         let tenant = self.tenant();
+        check_delegated_op(self.m, self.ctx, op)?;
+        // checked already before the hooks of module code ran (only for this operation)
+        if !std::mem::take(&mut self.pre_checked) {
+            check_visible(self.store, self.tx, self.ctx, &self.local, &self.new_objects, &mut self.seen, op).await?;
+        }
         self.check_delegated(op).await?;
         match op {
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
@@ -2863,7 +3079,10 @@ impl Exec<'_> {
                     (None, None) => (vec![self.ctx.root], vec![]),
                 };
                 self.unnamed.extend(hidden.iter().copied());
-                let r = self.create_in(id, &rooms, types).await;
+                let mut r = self.create_in(id, &rooms, types).await;
+                if room.is_some() {
+                    r = self.at_room(rooms[0], r).await;
+                }
                 hide_ids(r, &hidden)?;
                 self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
@@ -3359,7 +3578,8 @@ impl Exec<'_> {
                 }
                 if types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
                     // a room moves with its subtree: it is hung under the target
-                    self.move_room(id, target).await?;
+                    let r = self.move_room(id, target).await;
+                    self.at_room(target, r).await?;
                     return Ok(());
                 }
                 let from = match from {
@@ -3380,21 +3600,25 @@ impl Exec<'_> {
                     }
                 };
                 if from != target {
-                    self.place(id, target).await?;
-                    self.remove(id, from).await?;
+                    let r = self.place(id, target).await;
+                    self.at_room(target, r).await?;
+                    let r = self.remove(id, from).await;
+                    self.at_room(from, r).await?;
                 }
             }
             Op::Place { id, room } => {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
-                self.place(id, target).await?;
+                let r = self.place(id, target).await;
+                self.at_room(target, r).await?;
             }
             Op::Remove { id, room } => {
                 let id = self.resolve(id)?;
                 let r = self.resolve(room)?;
                 self.check_managed_object(id).await?;
-                self.remove(id, r).await?;
+                let res = self.remove(id, r).await;
+                self.at_room(r, res).await?;
             }
             Op::Link { reference, from, to, rank } => {
                 self.link(reference, from, to, rank).await?;
@@ -3547,10 +3771,12 @@ impl Exec<'_> {
             Op::Unlink { reference, id, end: Some(end), target } => {
                 let obj = self.resolve(id)?;
                 let set = types_of(self.tx, tenant, obj, None).await?;
-                // an object the caller cannot read is not found, whatever the end, before anything
+                // an object the caller cannot see is not found, whatever the end, before anything
                 // else is checked or locked: no answer (managed, a lock, a retry) may tell an
-                // existing object from a missing one, and such a caller takes no row lock
-                if set.is_empty() || (!self.new_objects.contains(&obj) && !self.store.readable_on(self.tx, self.ctx, obj).await?) {
+                // existing object from a missing one, and such a caller takes no row lock. The
+                // read check before the operation ([`check_visible`]) asked it already, as for
+                // every operation on an existing object; an object without types is gone.
+                if set.is_empty() {
                     return Err(not_found(obj));
                 }
                 let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
@@ -3624,6 +3850,8 @@ impl Exec<'_> {
                 }
                 for r in rows {
                     let lid: Uuid = r.get(0);
+                    // the object named is one end of each of its links: read once, above
+                    self.pre_checked = true;
                     Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None }))
                         .await?;
                 }
@@ -3746,9 +3974,7 @@ impl Exec<'_> {
             .map_err(db)?
             .is_some();
         if !alive {
-            return Err(BaseError::not_found("room.unknown", "the room does not exist (any more)")
-                .with("room", room.to_string())
-                .hint("choose a room that exists; GET /v1/rooms lists them"));
+            return Err(room_unknown(room));
         }
         if !self.ctx.subject.kernel() {
             let parks = self.parks_of_rooms(&[room]).await?;

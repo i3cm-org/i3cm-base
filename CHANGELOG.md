@@ -129,6 +129,32 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   409 `order.retry` and the transaction stays open: repeat the end. **Behaviour change:** before,
   `order.retry` at an end aborted the transaction; it still does when module code made a side
   request during the end.
+- **Security: operations no longer reveal objects the caller cannot read.** `attach` checked only
+  `create` on the type and `detach` only `delete`: someone with those rights but without read on
+  an object changed the types of an object they could not see. State errors came before the
+  rights (`type.already_attached`, `type.not_attached`, the types an `update` or `link` names,
+  and `object.office_session` before writing content), so anyone who knew an id learned that the
+  object existed and which types it carried; `before` hooks of modules ran before the rights as
+  well, so a hook that refused revealed the same. Now every operation on an existing object first
+  needs read on it (a hidden one only for a caller who may hide it; a group, membership or
+  assignment also for a caller who may `grant` it in its room; an object created in the same
+  order counts as readable): otherwise 404 `object.not_found`, the same answer as for an unknown
+  id, before the rights, the state errors, the guards for invited agents that look at the stored
+  object, and the `before` hooks. `link` needs it at both ends (not at the account an assignment
+  is for, the parent of a room, nor the caller's own account or groups), `unlink` by link id at
+  one of its ends (otherwise `reference.not_found`). A room an object is created in, placed in,
+  removed from or moved to answers `room.unknown` where the caller cannot read it and something
+  there is refused. Objects of modules no longer active stay writable for who may read their
+  types (cleanup).
+  **Behaviour change:** a caller who may create or delete a type but not read the object now
+  gets `object.not_found` from `attach` and `detach`; `update` without read was `rights.denied`
+  and is now `object.not_found`; linking to a lookup end the caller cannot read was
+  `rights.denied` and is now `object.not_found`; writing an existing object in a park room the
+  caller cannot read was `park.write_reserved` and is now `object.not_found`; `unlink` by end
+  needs read on the named object; `unlink` by link id may answer `reference.not_found`; a refusal
+  at a room the caller cannot read (`rights.denied`, `object.not_in_room`, ...) is now
+  `room.unknown` (park rooms keep `park.write_reserved`). Give the profile `read` (or `write`, which covers it) on the object. Module code
+  that matches these error ids from `order()` must adapt. Kernel orders are not affected.
 - **A transaction no longer write-locks what it only links to.** The target of a lookup link an
   open transaction creates or ends (and an object it holds) got the transaction's write lock until
   the end: a person who may only read a shared object and picked it in a transaction blocked every

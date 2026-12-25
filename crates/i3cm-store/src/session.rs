@@ -45,6 +45,8 @@ struct State {
     limits_checked: BTreeSet<Uuid>,
     /// Rooms and wholes taken from model objects: errors never name them.
     unnamed: BTreeSet<Uuid>,
+    /// What the order found visible for an account (the read check of each operation).
+    seen: crate::order::Seen,
     /// Written outside the operations (module activation): number the transaction anyway.
     marked: bool,
     /// Uploads module code created in this order: their files go if it does not commit.
@@ -129,6 +131,9 @@ pub struct Session {
     frozen_skipped: BTreeMap<String, u64>,
     /// Open guards (see [`Session::frozen_guard`]); `apply` takes no guard of its own inside one.
     guards: u32,
+    /// The operation (its address) whose read check [`Session::check_before_hooks`] made: its
+    /// `apply` does not ask again.
+    checked: Option<usize>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -270,6 +275,7 @@ impl Store {
             skip_frozen: false,
             frozen_skipped: BTreeMap::new(),
             guards: 0,
+            checked: None,
             tx: None,
             tx_changes: None,
         };
@@ -483,6 +489,21 @@ impl Session {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
 
+    /// Before the `before` hooks of module code see an operation: the guards for agents a person
+    /// invited that need only the operation, then the read check of the existing objects it
+    /// names (`object.not_found` otherwise), as the operation itself would answer; a hook that
+    /// refuses tells nothing about an object the caller cannot see. Nothing is written; `apply`
+    /// of the same operation does not check again.
+    pub async fn check_before_hooks(&mut self, store: &Store, ctx: &Ctx, op: &Op) -> Result<()> {
+        self.checked = None;
+        crate::order::check_delegated_op(&store.model, ctx, op)?;
+        let client = self.client.as_ref().expect("session is open");
+        let st = &mut self.state;
+        crate::order::check_visible(store, client, ctx, &st.local, &st.new_objects, &mut st.seen, op).await?;
+        self.checked = Some(op as *const Op as usize);
+        Ok(())
+    }
+
     /// Apply one operation immediately inside the open transaction; returns the object created
     /// by a `create` (its local name or id).
     pub async fn apply(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<Uuid>> {
@@ -593,6 +614,7 @@ impl Session {
             let had = store.has_admin(self.client(), ctx.tenant).await?;
             self.state.admin_before = Some(had);
         }
+        let pre_checked = self.checked.take() == Some(op as *const Op as usize);
         let before: BTreeSet<Uuid> = self.state.new_objects.clone();
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
@@ -623,6 +645,8 @@ impl Session {
             searched: st.searched,
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
+            seen: st.seen,
+            pre_checked,
         };
         let mut res = ex.apply(op).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
@@ -662,6 +686,7 @@ impl Session {
             searched: ex.searched,
             limits_checked: ex.limits_checked,
             unnamed: ex.unnamed,
+            seen: ex.seen,
             rules_dirty: true,
             movements,
         };
@@ -797,6 +822,9 @@ impl Session {
             searched: st.searched,
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
+            // placement rules move objects: what was visible is asked again
+            seen: Default::default(),
+            pre_checked: false,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -829,6 +857,7 @@ impl Session {
             searched: ex.searched,
             limits_checked: ex.limits_checked,
             unnamed: ex.unnamed,
+            seen: ex.seen,
             rules_dirty: true,
             movements,
         };
@@ -902,6 +931,8 @@ impl Session {
                 searched: BTreeSet::new(),
                 moved: std::sync::atomic::AtomicU64::new(0),
                 unnamed: st.unnamed,
+                seen: Default::default(),
+                pre_checked: false,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
