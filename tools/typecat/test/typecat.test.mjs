@@ -401,8 +401,15 @@ test("mandatory: \"development\" goes into the catalog as the word, with develop
   assert.ok(!("minKernel" in plain), "no minKernel unless the module names one");
   assert.throws(() => cat(`, mandatory: "development"`), (e) => e.id === "typecat.mandatory", "needs developmentOnly");
   assert.throws(() => cat(`, mandatory: "always", developmentOnly: true`), (e) => e.id === "typecat.mandatory");
-  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-rc.1"`, `12`])
+  assert.equal(cat(`, minKernel: "0.13.0-alpha.2"`).minKernel, "0.13.0-alpha.2", "a pre-release as given");
+  assert.equal(cat(`, minKernel: "1.0.0-rc.1.x-y"`).minKernel, "1.0.0-rc.1.x-y");
+  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-"`, `"0.12.1-rc..1"`, `"0.12.1-01"`, `"0.12.1+build.5"`, `"0.12.1-rc_1"`, `12`])
     assert.throws(() => cat(`, minKernel: ${bad}`), (e) => e.id === "typecat.min_kernel", bad);
+  assert.deepEqual(cat(`, kernelFeatures: ["module-transactions", "tenant-time"]`).kernelFeatures, ["module-transactions", "tenant-time"]);
+  assert.ok(!("kernelFeatures" in plain), "no kernelFeatures unless the module names some");
+  assert.ok(!("kernelFeatures" in cat(`, kernelFeatures: [] as string[]`)), "an empty list is left out");
+  for (const bad of [`"module-transactions"`, `["Module"]`, `[1]`, `["a b"]`])
+    assert.throws(() => cat(`, kernelFeatures: ${bad}`), (e) => e.id === "typecat.kernel_features", bad);
 });
 
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {

@@ -58,10 +58,15 @@ pub struct Module {
     /// Only for development tenants: activation elsewhere is refused.
     #[serde(rename = "developmentOnly", default)]
     pub development_only: bool,
-    /// The smallest kernel version the module runs on (`MAJOR.MINOR.PATCH`); an older kernel
-    /// leaves the module out at start and refuses to install it.
+    /// The smallest kernel version the module runs on (`MAJOR.MINOR.PATCH`, optionally with a
+    /// SemVer pre-release such as `0.13.0-alpha.2`); an older kernel leaves the module out at
+    /// start and refuses to install it.
     #[serde(rename = "minKernel", default, skip_serializing_if = "Option::is_none")]
     pub min_kernel: Option<String>,
+    /// Features the kernel must list in `GET /v1/version` (`features`) for the module to run; a
+    /// kernel lacking one leaves the module out at start and refuses to install it.
+    #[serde(rename = "kernelFeatures", default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_features: Vec<String>,
     /// Entry file of the module's browser code (`<name>.js` under `ui/<name>/`), if it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<String>,

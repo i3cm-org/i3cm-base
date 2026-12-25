@@ -351,10 +351,32 @@ installed module or the image's names no version, the installed one is kept. A l
 cannot be kept against the image: to stay on an older version of a bundled module, stay on the
 older image. Copies that came from an image always follow the image, also an older one.
 
-A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on). An older
-kernel refuses to install it (`module.kernel_too_old`) and, if its files are in the modules
+A module can name the smallest kernel version it runs on (`minKernel`, from 0.12.2 on; with a
+pre-release such as `0.13.0-alpha.2` from 0.13.0-alpha.2 on, ordered as SemVer) and the kernel
+features it needs (`kernelFeatures`, from 0.13.0-alpha.2 on: names from `features` in
+`GET /v1/version`). An older kernel, or one that lacks a feature, refuses to install it
+(`module.kernel_too_old`, `module.kernel_feature_missing`) and, if its files are in the modules
 directory anyway, leaves it out at the start (with every module that requires it) and starts with
 the others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error.
+
+**Module code that does not fit the kernel** (from 0.13.0-alpha.2 on). Every installation
+(`i3cm-server module install`, from a registry, and `POST /v1/operator/modules/install`) compiles
+the package's code and links it against the kernel's interfaces before it writes anything, as
+the start does. A component that imports an interface this kernel does not offer, or offers with
+another type (built against a WIT version the kernel does not keep), is refused with
+`module.code_mismatch`, naming the module and the import (for instance
+`i3cm:module/host@0.13.0`); code that does not compile is refused with `module.code_invalid`.
+Nothing changes then: the installed version, its files and its kept package stay, and the
+running server goes on with them. Code that does not fit and is in the modules directory anyway
+(installed by an earlier kernel, or the kernel was replaced under it) no longer stops the start:
+the module is left out with every module that requires it, the log says `module not loaded`, and
+`GET /v1/modules` lists it with `"loaded": false` and `loadError` `module.code_mismatch` (its hint
+names the import). Tenants that activated it start; its types, pages, operations and hooks are
+off there, its data and activations stay. To recover, install a version of the module built for
+this kernel (or go back to a kernel that fits the code) and restart the server: as with every
+installation, the new version is in force after the next start. A module marked `mandatory`, and
+the module `base`, whose code does not fit still stop the start, with a message naming the
+module, `module.code_mismatch` and the import.
 The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
 instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
 start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A

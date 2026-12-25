@@ -456,10 +456,75 @@ fn code_invalid(e: impl std::fmt::Display, module: &str) -> BaseError {
 /// Link a compiled component against the kernel's interfaces: its imports must be ones the
 /// kernel offers and its exports those of a module.
 fn link(linker: &Linker<HostState>, comp: &wasmtime::component::Component, module: &str) -> IResult<ModulePre<HostState>> {
-    linker
-        .instantiate_pre(comp)
-        .and_then(ModulePre::new)
-        .map_err(|e| BaseError::internal(format!("module code does not fit the kernel: {e}")).with("module", module.to_string()))
+    linker.instantiate_pre(comp).and_then(ModulePre::new).map_err(|e| code_mismatch(&e, module))
+}
+
+/// The error of module code that does not link against the kernel's interfaces.
+fn code_mismatch(e: &wasmtime::Error, module: &str) -> BaseError {
+    BaseError::invalid(CODE_MISMATCH, format!("module code does not fit the kernel: {e:#}"))
+        .with("module", module.to_string())
+        .with("import", first_import(e))
+        .with("kernel", env!("CARGO_PKG_VERSION"))
+        .hint(i3cm_core::hints::hint_for(CODE_MISMATCH).unwrap_or_default())
+}
+
+/// Error id of module code that does not link against the kernel's interfaces (an import the
+/// kernel does not offer, or offers with another type).
+pub const CODE_MISMATCH: &str = "module.code_mismatch";
+
+/// Error id of module code that is no component this kernel can compile.
+pub const CODE_INVALID: &str = "module.code_invalid";
+
+/// The import named first in a link error of wasmtime (`` component imports instance `x` ... ``).
+fn first_import(e: &wasmtime::Error) -> String {
+    format!("{e}").split('`').nth(1).unwrap_or_default().to_string()
+}
+
+/// Whether module code fits this kernel, checked as the start loads it: compiled on the same
+/// engine and linked against the same linker as [`Runtime::new`] (every WIT version the kernel
+/// keeps, and WASI). Used by an installation before anything is written and by the start before
+/// a module is loaded, so that code that would not link leaves only its own module out.
+pub struct CodeFit {
+    engine: Engine,
+    linker: Linker<HostState>,
+    cache: Option<cache::Cache>,
+}
+
+impl CodeFit {
+    /// A check without precompiled code: every component is compiled.
+    pub fn new() -> IResult<CodeFit> {
+        let (engine, linker) = engine_and_linker()?;
+        Ok(CodeFit { engine, linker, cache: None })
+    }
+
+    /// A check that compiles through the precompiled module code of `dir` (`<dir>/.cache`, kept
+    /// under the instance's HMAC key `key`), as [`Runtime::new`] does: what is compiled here is
+    /// taken from there by the runtime right after (`I3CM_WASM_CACHE=off`: nothing is kept).
+    pub fn cached(dir: &Path, key: [u8; 32]) -> IResult<CodeFit> {
+        let (engine, linker) = engine_and_linker()?;
+        let key = if cache::off(false) { None } else { Some(key) };
+        let cache = cache::Cache::new(dir.join(".cache"), &engine, key, env!("CARGO_PKG_VERSION"), "module");
+        Ok(CodeFit { engine, linker, cache: Some(cache) })
+    }
+
+    /// `Ok` when `wasm` compiles and links as module code; otherwise `module.code_invalid` or
+    /// `module.code_mismatch` with the params `module` and `import` (the first import the kernel
+    /// does not offer as the code expects it).
+    pub fn check(&self, module: &str, wasm: &[u8]) -> IResult<()> {
+        let comp = match &self.cache {
+            Some(c) => {
+                let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(wasm));
+                c.component(&sha, wasm).map(|(c, _)| c)
+            }
+            None => wasmtime::component::Component::new(&self.engine, wasm),
+        };
+        let comp = comp.map_err(|e| {
+            BaseError::invalid(CODE_INVALID, format!("module code invalid: {e:#}"))
+                .with("module", module.to_string())
+                .hint(i3cm_core::hints::hint_for(CODE_INVALID).unwrap_or_default())
+        })?;
+        link(&self.linker, &comp, module).map(|_| ())
+    }
 }
 
 /// The checks [`Runtime::new`] makes on module code, without a database: for every module of

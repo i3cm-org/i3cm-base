@@ -6,6 +6,27 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Module code that does not fit the kernel no longer takes the whole kernel down.** An
+  installation checked a package's code only for its form, not against the kernel: a component
+  built against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of
+  another pre-release) was installed (exit 0, listed with the new version), and at the next start
+  the kernel stopped with "module code does not fit the kernel", without any module. Every
+  installation (`i3cm-server module install`, from a registry, `POST /v1/operator/modules/install`)
+  now compiles the code and links it against the kernel's interfaces, as the start does, before it
+  writes anything: such code is refused with `module.code_mismatch` (params `module`, `import`,
+  `kernel`; `module.code_invalid` for code that does not compile), and nothing changes. At the
+  start, code in the modules directory that does not fit leaves only its module out (with the
+  modules that require it): `GET /v1/modules` lists it with `"loaded": false` and `loadError`
+  `module.code_mismatch`, tenants that activated it start, its operations and hooks are off.
+  Installing a fitting version and restarting brings it back. A mandatory module, or `base`, with
+  such code still stops the start, naming the module and the import.
+- **`minKernel` with a pre-release, and `kernelFeatures`.** A module's `minKernel` may name a SemVer
+  pre-release (`"0.13.0-alpha.2"`), ordered as SemVer (`0.13.0-alpha.1` < `0.13.0-alpha.2` <
+  `0.13.0`); without one, a pre-release kernel still meets the version of its release. The new
+  optional field `kernelFeatures` lists features the module needs, by the names `GET /v1/version`
+  lists under `features`: a kernel lacking one refuses the install (`module.kernel_feature_missing`,
+  naming the feature) and leaves the module out at start. `typecat` checks both
+  (`typecat.min_kernel`, `typecat.kernel_features`).
 - **Readers get into the online office.** A person who may read a document but not write it was
   offered "Open in office", which failed with 404 `rights.denied`, and was not offered "View in
   office". `POST /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a
@@ -105,6 +126,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ### Upgrade notes
 
+- **A kernel that cannot load a module's code now starts without it.** Before, code that did not
+  link against the kernel stopped the start; now that module (and every module requiring it) is
+  left out with `loadError` `module.code_mismatch` and the kernel serves the rest. Watch
+  `GET /v1/modules` (or the log line `module not loaded`) after an upgrade instead of relying on
+  the start to fail; mandatory modules and `base` still stop it. Installing such code is refused
+  now, so a package that installed before may be refused after the upgrade: build it against the
+  kernel's WIT version.
+- **Modules with a pre-release `minKernel` or with `kernelFeatures`:** kernels from 0.12.2 up to
+  0.13.0-alpha.1 leave out a module with a pre-release in `minKernel` (`module.bad_part`); earlier
+  kernels ignore `kernelFeatures` and load the module unchecked: set a `minKernel` they refuse when
+  that matters.
 - **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
   on; check a proxy of your own.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a

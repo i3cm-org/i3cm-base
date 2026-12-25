@@ -8880,3 +8880,145 @@ fn module_transactions_leave_objects_of_the_open_order_alone() {
         assert!(st["items"].as_array().unwrap().iter().any(|x| x["id"] == json!(t) && x["state"] == "open"), "{st}");
     });
 }
+
+/// The example module's code with every import of the kernel's interfaces renamed to a WIT
+/// version no kernel offers (`i3cm:module/host@9.x`), byte for byte as long as the original:
+/// a component built against interfaces this kernel does not have.
+fn misfit_code(wasm: &[u8]) -> Vec<u8> {
+    let (from, to) = (b"i3cm:module/host@0.".as_slice(), b"i3cm:module/host@9.".as_slice());
+    let mut out = wasm.to_vec();
+    let mut n = 0;
+    let mut i = 0;
+    while i + from.len() <= out.len() {
+        if &out[i..i + from.len()] == from {
+            out[i..i + from.len()].copy_from_slice(to);
+            n += 1;
+            i += from.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(n > 0, "the example code imports i3cm:module/host");
+    out
+}
+
+/// Module code that does not link against the kernel's interfaces: the installer refuses it with
+/// `module.code_mismatch` (naming the import) and changes nothing; such code already in the
+/// modules directory leaves only its module out at the start (with its `loadError`, and the
+/// modules that require it), the kernel and the tenants that activated it start, its operations
+/// are off; a mandatory module with such code still stops the start; installing a fitting
+/// version and restarting brings it back.
+#[test]
+fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_at_start() {
+    use i3cm_server::install::{Trust, install_with, verify_with};
+    rt().block_on(async {
+        let (_, _) = example();
+        let db = db_named("misfit_test");
+        let work = std::env::temp_dir().join(format!("i3cm-misfit-test-{}", uuid::Uuid::new_v4()));
+        let (pkg, key) = example_package(&work, "0.9.0");
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let base = i3cm_server::default_catalog();
+        let prod = Trust { keys: vec![key], bound: vec![], allow_unsigned: false };
+        let dev = Trust { allow_unsigned: true, ..Default::default() };
+        install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        let good = std::fs::read(mods.join("example.wasm")).unwrap();
+        let part = std::fs::read(mods.join("example.json")).unwrap();
+        let files = verify_with(&std::fs::read(&pkg).unwrap(), None, &dev).unwrap().0;
+        assert_eq!(files["module.wasm"], good);
+        let bad_code = misfit_code(&good);
+        // refused at install, nothing changes (database, files, kept package)
+        let bad = work.join("dist/example-0.9.1.tar.gz");
+        std::fs::write(&bad, repack_with(&std::fs::read(&pkg).unwrap(), "module.wasm", &bad_code)).unwrap();
+        let kept = std::fs::read(mods.join(".packages/example.tar.gz")).unwrap();
+        let e = format!("{:#}", install_with(&db, &base, &mods, &bad, &dev).await.unwrap_err());
+        assert!(e.starts_with("module.code_mismatch:") && e.contains("i3cm:module/host@9."), "{e}");
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let v: String = c.query_one("SELECT version FROM module_install WHERE name='example'", &[]).await.unwrap().get(0);
+        assert_eq!(v, "0.9.0", "the installed version stays");
+        assert_eq!(std::fs::read(mods.join("example.wasm")).unwrap(), good, "the code stays");
+        assert_eq!(std::fs::read(mods.join("example.json")).unwrap(), part, "the part stays");
+        assert_eq!(std::fs::read(mods.join(".packages/example.tar.gz")).unwrap(), kept, "the kept package stays");
+        // a kernel feature this kernel lacks is refused the same way; one it lists installs
+        let mut needs: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        needs["modules"][0]["kernelFeatures"] = json!(["module-transactions", "no-such-feature"]);
+        let feat = work.join("dist/example-0.9.2.tar.gz");
+        std::fs::write(&feat, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", needs.to_string().as_bytes())).unwrap();
+        let e = format!("{:#}", install_with(&db, &base, &mods, &feat, &dev).await.unwrap_err());
+        assert!(e.starts_with("module.kernel_feature_missing:") && e.contains("no-such-feature"), "{e}");
+        assert_eq!(std::fs::read(mods.join("example.json")).unwrap(), part, "the part stays");
+        // a smallest kernel version with a pre-release: a later one is refused, this one installs
+        let mut later: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        later["modules"][0]["minKernel"] = json!("99.0.0-alpha.1");
+        let lp = work.join("dist/example-0.9.3.tar.gz");
+        std::fs::write(&lp, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", later.to_string().as_bytes())).unwrap();
+        let e = format!("{:#}", install_with(&db, &base, &mods, &lp, &dev).await.unwrap_err());
+        assert!(e.starts_with("module.kernel_too_old:") && e.contains("99.0.0-alpha.1"), "{e}");
+        // the kernel's own version, pre-release included, and features it lists: installed
+        let mut fits: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        fits["modules"][0]["minKernel"] = json!(i3cm_server::install::KERNEL_VERSION);
+        fits["modules"][0]["kernelFeatures"] = json!(["module-transactions"]);
+        let fp = work.join("dist/example-0.9.4.tar.gz");
+        std::fs::write(&fp, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", fits.to_string().as_bytes())).unwrap();
+        install_with(&db, &base, &mods, &fp, &dev).await.unwrap();
+        install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        // a tenant activates the module while its code fits
+        let http = reqwest::Client::new();
+        let store = i3cm_server::connect_serving(&db, &base, &mods, None, &prod, 4).await.unwrap();
+        let rt = i3cm_server::runtime_with(&store, &mods, &prod).unwrap();
+        let init = store.init_tenant(&format!("mf-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = http.post(format!("http://{addr}/v1/modules/example/activate")).bearer_auth(&init.token).json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        drop(store);
+        // code that does not fit placed past the installer (an earlier kernel installed it), with
+        // a module that requires it and one that does not
+        std::fs::write(mods.join("example.wasm"), &bad_code).unwrap();
+        let module = |name: &str, requires: &[&str]| json!({"format": 1, "modules": [{"name": name, "requires": requires, "rooms": [], "profiles": [], "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        std::fs::write(mods.join("misdep.json"), module("misdep", &["base", "example"]).to_string()).unwrap();
+        std::fs::write(mods.join("plain.json"), module("plain", &["base"]).to_string()).unwrap();
+        let store = i3cm_server::connect_serving(&db, &base, &mods, None, &dev, 4).await.expect("the kernel starts without the module");
+        let gone: Vec<(&str, &str)> = store.model.not_loaded.iter().map(|n| (n.name.as_str(), n.error_id.as_str())).collect();
+        assert_eq!(gone, vec![("example", "module.code_mismatch"), ("misdep", "module.code_mismatch")], "{:?}", store.model.not_loaded);
+        assert!(store.model.catalog.modules.iter().any(|m| m.name == "plain"));
+        let rt = i3cm_server::runtime_with(&store, &mods, &dev).expect("the runtime starts with the others");
+        let (addr, _t) = serve_with(store.clone(), Some(rt), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        // the tenant that activated it starts and works; the module is listed with its load error
+        let me = http.get(format!("http://{addr}/v1/me")).bearer_auth(&init.token).send().await.unwrap();
+        assert_eq!(me.status(), 200);
+        let list: Value = http.get(format!("http://{addr}/v1/modules")).bearer_auth(&init.token).send().await.unwrap().json().await.unwrap();
+        let find = |n: &str| list.as_array().unwrap().iter().find(|m| m["name"] == n).cloned().unwrap_or_else(|| panic!("{n} listed: {list}"));
+        let ex = find("example");
+        assert_eq!((ex["loaded"].as_bool(), ex["active"].as_bool()), (Some(false), Some(false)), "{ex}");
+        assert_eq!(ex["loadError"]["error_id"], "module.code_mismatch", "{ex}");
+        assert!(ex["loadError"]["hint"].as_str().is_some_and(|h| h.contains("i3cm:module/host@9.") && h.contains("restart")), "{ex}");
+        assert_eq!(find("misdep")["loaded"], json!(false));
+        assert!(find("plain")["loadError"].is_null() && find("base")["loadError"].is_null(), "{list}");
+        // its operations are off
+        let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&init.token).json(&json!({})).send().await.unwrap();
+        assert_ne!(r.status(), 200, "no operation of a module left out runs");
+        // objects of the other modules are written as before
+        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&json!({"ops": [{"op": "create", "ref": "g", "types": {"base:Group": {"name": "still here"}}}]})).send().await.unwrap();
+        let s = r.status();
+        assert_eq!(s, 200, "{}", r.text().await.unwrap());
+        drop(store);
+        // a mandatory module whose code does not fit stops the start
+        let mut mandatory: Value = serde_json::from_slice(&part).unwrap();
+        mandatory["modules"][0]["mandatory"] = json!(true);
+        std::fs::write(mods.join("example.json"), mandatory.to_string()).unwrap();
+        let Err(e) = i3cm_server::connect_serving(&db, &base, &mods, None, &dev, 4).await else { panic!("a mandatory module stops the start") };
+        let e = format!("{e:#}");
+        assert!(e.contains("mandatory module example") && e.contains("module.code_mismatch") && e.contains("i3cm:module/host@9."), "{e}");
+        // a fitting version installed: back after the restart
+        std::fs::write(mods.join("example.json"), &part).unwrap();
+        install_with(&db, &base, &mods, &pkg, &prod).await.unwrap();
+        let store = i3cm_server::connect_serving(&db, &base, &mods, None, &prod, 4).await.unwrap();
+        assert!(store.model.not_loaded.iter().all(|n| n.name != "example"), "{:?}", store.model.not_loaded);
+        assert!(store.model.catalog.modules.iter().any(|m| m.name == "example" && !store.model.untrusted.contains(&m.name)));
+        let rt = i3cm_server::runtime_with(&store, &mods, &prod).unwrap();
+        let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
+        rt.run_op(&ctx, "example", "greet", &json!({}), None).await.expect("the module runs again");
+        let _ = std::fs::remove_dir_all(&work);
+    });
+}
