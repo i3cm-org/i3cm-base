@@ -472,7 +472,10 @@ impl Store {
         // a tenant purged earlier under this id left its entries in `purge_log`: the backup
         // brings them again (the entry for the tenant itself stays, as the record of its purge)
         tx.execute("DELETE FROM purge_log WHERE tenant_id=$1 AND kind <> 'tenant'", &[&tenant]).await.map_err(db)?;
-        self.mark_deleted(&tx).await?;
+        let marked = self.mark_deleted(&tx).await?;
+        if marked > 0 {
+            tracing::info!(%tenant, rows = marked, "restore: rows of deleted objects marked, as the upgrade does");
+        }
         let rows = self.write_rows(&tx, tenant).await?;
         // an earlier state (--until, or a directory that ends before the backup): a module whose
         // version was recorded again later has no version row up to here. Its version is not
@@ -930,8 +933,13 @@ impl Store {
     /// backup begun before still holds them unmarked. Unmarked they would keep unique values taken,
     /// or meet the object that has the value by now (`restore.rows_conflict`).
     async fn mark_deleted(&self, tx: &tokio_postgres::Transaction<'_>) -> Result<u64> {
+        // a temporary table has no statistics of its own: without them the join of a large tenant
+        // may be planned as a nested loop
+        tx.batch_execute("ANALYZE restore_row").await.map_err(db)?;
+        // `write_rows` takes the columns from `cols`: a row that did not name the mark gets it there
         tx.execute(
-            "UPDATE restore_row x SET data = x.data || jsonb_build_object('deleted_at', s.data->'deleted_at') FROM restore_row s \
+            "UPDATE restore_row x SET data = x.data || jsonb_build_object('deleted_at', s.data->'deleted_at'), \
+             cols = CASE WHEN x.data ? 'deleted_at' THEN x.cols ELSE x.cols || ',deleted_at' END FROM restore_row s \
              WHERE s.tbl='object_state' AND s.op='opened' AND s.valid_to IS NULL AND s.data->>'deleted_at' IS NOT NULL \
              AND x.tbl LIKE 't\\_%' AND x.op='opened' AND x.valid_to IS NULL AND x.data->>'deleted_at' IS NULL \
              AND x.data->>'object_id' = s.data->>'object_id'",
