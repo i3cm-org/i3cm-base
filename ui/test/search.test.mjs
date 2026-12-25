@@ -63,6 +63,8 @@ test("errors in plain words: not signed in, not allowed (404 rights.denied), una
   assert.equal(searchMessage({ status: 403 })[0], "You may not search here.");
   assert.equal(searchMessage({ status: 503, error_id: "search.unavailable", description: "no btree_gin" })[0], "The search is not available right now. Try again later.");
   assert.deepEqual(searchMessage({ status: 400, description: "too many words", hint: "use at most 32" }), ["too many words", "use at most 32"]);
+  assert.deepEqual(searchMessage({ status: 400, error_id: "search.too_many_terms", description: "too many" }), ["Too many words: a search takes at most 32.", null]);
+  assert.deepEqual(searchMessage({ status: 400, error_id: "search.query_too_long" }), ["The search text is too long: at most 1 KiB.", null]);
   assert.deepEqual(searchMessage({ status: 500, message: "boom (500)" }), ["The search failed.", null], "never the English message with its status");
 });
 
@@ -178,7 +180,7 @@ test("warnings of the answer show as a note above the hits, so an empty result d
 });
 
 test("an error is shown with its hint; 401 and 403 in plain words", async () => {
-  const r = results(fakeApi({ "GET /v1/search?q=a&limit=20": { status: 400, body: { error_id: "search.too_many_terms", description: "too many words", hint: "use at most 32 words" } } }));
+  const r = results(fakeApi({ "GET /v1/search?q=a&limit=20": { status: 400, body: { error_id: "search.bad_query", description: "too many words", hint: "use at most 32 words" } } }));
   r.query = "a";
   await settle();
   const err = one(r, "sr-error");

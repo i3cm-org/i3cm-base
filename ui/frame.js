@@ -30,6 +30,9 @@ import { treeActivation } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { updatedModules } from "./lib/modules.js";
+import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
+import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
+import { iconCss } from "./lib/icons.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -48,9 +51,9 @@ const UI_DE = {
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
-  "Load more": "Mehr laden", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
+  "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
-  "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
+  "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
   "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
@@ -188,7 +191,17 @@ function syncingNotice(d) {
 const api = apiCaller({ fetch: (u, i) => fetch(u, i), base: config.apiBase, headers: () => ({ ...authHeaders(), "Accept-Language": uiLang }),
   waiting: syncingNotice, unauthorized: () => resetSession(), session: () => nav.session });
 const q = (o) => new URLSearchParams(o).toString();
-const children = (a, node, offset) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node, offset, limit: PAGE })}`).then((r) => r.json());
+// The children of a node are paged by key: `after` is the server's `I3cm-Next`, passed back
+// unchanged; a short or empty page is not the end. A cursor is `{ after }` or, with a server that
+// does not name the next page, `{ offset }` after a full page
+// (see lib/paging.js). `pos` is the number of rows read before the cursor.
+// `text` is the search slot's text (`q` and `prefix`, lib/search-slot.js): only object nodes it
+// finds, paged the same way; `signal` aborts the request.
+const childPage = (a, node, c, limit, text = "", signal = null) => api(`/v1/aspects/${encodeURIComponent(a)}/children?${q({ node,
+  ...(c?.after != null ? { after: c.after } : {}), ...(c?.offset != null ? { offset: c.offset } : {}), limit, ...slotParams(text) })}`, signal ? { signal } : {})
+  .then(async (r) => ({ rows: await r.json(), headers: r.headers }));
+const readChildren = (a, node, { cursor = null, pos = 0, limit = PAGE, until, maxPages = 20, text = "", signal = null } = {}) =>
+  readPages((c) => childPage(a, node, c, limit, text, signal), { cursor, pos, pageSize: limit, until, maxPages });
 const nodeDetail = (a, node) => api(`/v1/aspects/${encodeURIComponent(a)}/node?${q({ node })}`).then((r) => r.json());
 const nodeIndex = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/index?${q(name ? { node, name } : { node })}`).then((r) => r.text());
 const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file?${q({ node, name })}`);
@@ -256,10 +269,10 @@ $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark",
 /** Entry data of every tree item, so a click or a link can find it again. */
 const info = new WeakMap();
 
-function treeItem(aspect, entry, parentName) {
+function treeItem(aspect, entry, parentName, key) {
   // plain text as label: the tree only reacts to clicks whose target is the tree item itself
   const item = el("fluent-tree-item", {}, entry.displayName, entry.count != null ? el("span", { slot: "aside", class: "count" }, entry.count) : null);
-  info.set(item, { aspect, entry, parentName });
+  info.set(item, { aspect, entry, parentName, key });
   if (!entry.file) {
     item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
     item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
@@ -281,7 +294,19 @@ function loadedItems(aspect, entry) {
   }
   return out;
 }
-const entryKey = (e) => (e.id ? `id:${String(e.id).toLowerCase()}` : `n:${e.node ?? e.name ?? e.displayName}`);
+/** The key of a tree item: the one it was made with, else from its entry. */
+const itemKey = (c) => info.get(c).key ?? entryKey(info.get(c).entry);
+/** Whether the focus may move to what was loaded: it is nowhere, or still within `box`. */
+const focusFree = (box) => { const a = document.activeElement; return !a || a === document.body || !!box?.contains(a); };
+/** The entries a tree item shows (not its placeholders or "Load more"). */
+const entriesOf = (item) => [...item.children].filter((c) => info.get(c)?.entry);
+/** Mark a tree item as loading while one of its reads runs (`i.busy` counts them). */
+const busyMark = (item, i) => { if (i.busy) item.setAttribute("aria-busy", "true"); else item.removeAttribute("aria-busy"); };
+/** "(empty)" under a tree item that shows no entries and whose list has ended. */
+function emptyMark(item, i) {
+  item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
+  if (i.next == null && !entriesOf(item).length) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+}
 /**
  * Read the children of a tree item again, as many pages as were loaded, and match them with the
  * items there: labels and counts are updated in place (the entries keep their identity, so
@@ -293,26 +318,24 @@ async function refreshItem(item) {
   const i = info.get(item);
   if (!i || i.more || !i.loaded) return;
   if (i.busy) { i.dirty = true; return; }
-  i.busy = (i.busy ?? 0) + 1; i.dirty = false;
+  i.busy = (i.busy ?? 0) + 1; i.dirty = false; busyMark(item, i);
   try {
-    const page = [];
-    let last = [];
-    for (let off = 0; off < Math.max(PAGE, i.loadedTo ?? 0); off += PAGE) {
-      last = await children(i.aspect, i.entry.node, off);
-      page.push(...last);
-      if (last.length < PAGE) break;
-    }
+    // as many rows as were loaded, following the server's cursor
+    const want = Math.max(1, i.loadedTo ?? 0);
+    const { rows: page, next } = await readChildren(i.aspect, i.entry.node, { until: (rs) => rs.length >= want, maxPages: Math.ceil(want / PAGE) + 20 });
     if (!item.isConnected) return;
-    const kids = [...item.children].filter((c) => info.get(c)?.entry);
-    const byKey = new Map(kids.map((c) => [entryKey(info.get(c).entry), c]));
-    const fresh = new Map(page.map((e) => [entryKey(e), e]));
+    // read only in part (the page cap was reached first): what was not read again is not gone
+    const whole = next == null || page.length >= want;
+    const kids = entriesOf(item);
+    const byKey = new Map(kids.map((c) => [itemKey(c), c]));
+    const occ = new Map(), keys = rowKeys(page, occ);
+    const fresh = new Map(page.map((e, n) => [keys[n], e]));
     // an entry gone is removed, unless the node shown is it or lies below it
     const shown = current?.entry;
     const holdsShown = (c) => !!shown && [c, ...c.querySelectorAll("fluent-tree-item")].some((x) => info.get(x)?.entry === shown);
-    const keys = page.map(entryKey), listed = new Set(keys);
-    const m = matchEntries([...byKey.keys()], keys, new Set([...byKey].filter(([k, c]) => !listed.has(k) && holdsShown(c)).map(([k]) => k)));
+    const listed = new Set(keys);
+    const m = matchEntries([...byKey.keys()], keys, new Set([...byKey].filter(([k, c]) => !listed.has(k) && (!whole || holdsShown(c))).map(([k]) => k)));
     for (const k of m.remove) byKey.get(k).remove();
-    item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
     const more = item.querySelector(":scope > .more");
     let prev = null;
     for (const k of m.order) {
@@ -325,53 +348,84 @@ async function refreshItem(item) {
         const count = c.querySelector(":scope > .count");
         if (e.count != null) { if (!count) c.append(el("span", { slot: "aside", class: "count" }, e.count)); else if (count.textContent !== String(e.count)) count.textContent = e.count; }
         else count?.remove();
-      } else c = Object.assign(treeItem(i.aspect, e, i.entry.name), { slot: "item" });
+      } else c = Object.assign(treeItem(i.aspect, e, i.entry.name, k), { slot: "item" });
       // in the server's order; an item is moved only when it is not in place already
       const at = prev ? prev.nextElementSibling : item.querySelector(":scope > fluent-tree-item");
       if (at !== c) item.insertBefore(c, at ?? more);
       prev = c;
     }
-    i.loadedTo = page.length;
+    i.loadedTo = page.length; i.next = next; i.occ = occ;
     // a list that ends now has no "Load more"; one that grew past a page gets one
-    if (last.length < PAGE) more?.remove();
-    else if (more) more.textContent = `Load more (${i.loadedTo} shown)…`;
+    if (next == null) more?.remove();
+    else if (more) more.textContent = moreText(item);
     else item.append(moreItem(item));
-    if (!item.querySelector(":scope > fluent-tree-item")) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+    emptyMark(item, i);
   } catch { /* the tree stays as it was */ }
-  finally { i.busy--; if (!i.busy && i.dirty) refreshItem(item); }
+  finally { i.busy--; busyMark(item, i); if (!i.busy && i.dirty) refreshItem(item); }
 }
 
-/** "Load more" under a tree item: reads the next page from what is loaded at the time of the click. */
+/** The text of "Load more" under a tree item, with the number of entries shown. */
+const moreText = (item) => T("Load more ({n} shown)…").replace("{n}", entriesOf(item).length);
+
+/** "Load more" under a tree item: reads on after what is loaded at the time of the click. */
 function moreItem(item) {
   const i = info.get(item);
-  const more = el("fluent-tree-item", { slot: "item", class: "more" }, `Load more (${i.loadedTo} shown)…`);
-  // not while the item loads or is matched: the offset is only known after that
-  more.addEventListener("click", (ev) => { ev.stopPropagation(); if (i.busy) return; more.textContent = "Loading…"; expand(item, i.loadedTo); });
+  const more = el("fluent-tree-item", { slot: "item", class: "more" }, moreText(item));
+  // not while the item loads or is matched: the cursor is only known after that. The focus moves
+  // from here to the first entry added, else to the new "Load more", else to the item.
+  const go = () => {
+    if (i.busy) return;
+    const focused = document.activeElement === more;
+    more.textContent = "Loading…";
+    // the focus is not taken from where the person moved it meanwhile
+    expand(item, true).then((first) => { if (focused && focusFree(item)) (first ?? item.querySelector(":scope > .more") ?? item).focus(); });
+  };
+  more.addEventListener("click", (ev) => { ev.stopPropagation(); go(); });
+  // Enter and Space load (Space does not select it); the tree does not see these keys
+  more.addEventListener("keydown", (ev) => { if (ev.key !== "Enter" && ev.key !== " ") return; ev.preventDefault(); ev.stopPropagation(); go(); });
   info.set(more, { more: true });
   return more;
 }
 
-async function expand(item, offset = 0) {
+/**
+ * Load the children of a tree item; with `more` the next page after what is loaded. Resolves to
+ * the first tree item added, or null.
+ */
+async function expand(item, more = false) {
   const i = info.get(item);
-  if (i.loaded && offset === 0) return;
+  if (i.loaded && !more) return null;
   i.loaded = true;
-  i.busy = (i.busy ?? 0) + 1;
+  i.busy = (i.busy ?? 0) + 1; busyMark(item, i);
+  let first = null;
   try {
-    const page = await children(i.aspect, i.entry.node, offset);
+    // an empty page with a cursor reads on (at most 20 pages per click)
+    const pos = more ? i.loadedTo ?? 0 : 0;
+    const { rows: page, next } = await readChildren(i.aspect, i.entry.node, { cursor: more ? i.next : null, pos, until: (rs) => rs.length > 0 });
     item.querySelectorAll(":scope > .placeholder, :scope > .more").forEach((x) => x.remove());
     // an entry already shown (the list moved meanwhile) is not added twice
-    const shownKeys = new Set([...item.children].map((c) => info.get(c)?.entry).filter(Boolean).map(entryKey));
-    for (const c of page) if (!shownKeys.has(entryKey(c))) item.append(Object.assign(treeItem(i.aspect, c, i.entry.name), { slot: "item" }));
-    i.loadedTo = Math.max(i.loadedTo ?? 0, offset + page.length);
-    if (page.length === PAGE) item.append(moreItem(item));
-    if (offset === 0 && page.length === 0) {
-      item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
-      item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+    const shownKeys = new Set(entriesOf(item).map(itemKey));
+    if (!more || !i.occ) i.occ = new Map();
+    const keys = rowKeys(page, i.occ);
+    for (const [n, c] of page.entries()) {
+      const k = keys[n];
+      if (shownKeys.has(k)) continue;
+      shownKeys.add(k);
+      const added = Object.assign(treeItem(i.aspect, c, i.entry.name, k), { slot: "item" });
+      item.append(added); first ??= added;
     }
+    i.loadedTo = pos + page.length; i.next = next;
+    if (next != null) item.append(moreItem(item));
+    emptyMark(item, i);
   } catch (e) {
-    i.loaded = false;
-    item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = `Error: ${e.message}`));
-  } finally { i.busy--; if (!i.busy && i.dirty && i.loaded) refreshItem(item); }
+    const m = more && item.querySelector(":scope > .more");
+    // a failed "Load more" stays and can be clicked again; what is loaded stays loaded
+    if (m) m.textContent = `${moreText(item)} ${T("Error: {e}").replace("{e}", () => e.message)}`;
+    else {
+      i.loaded = false;
+      item.querySelectorAll(":scope > .placeholder").forEach((x) => (x.textContent = T("Error: {e}").replace("{e}", () => e.message)));
+    }
+  } finally { i.busy--; busyMark(item, i); if (!i.busy && i.dirty && i.loaded) refreshItem(item); }
+  return first;
 }
 
 // Pages open by activation, not by a change of the selection: a click on their entry (leaf, group,
@@ -428,21 +482,45 @@ const ICONS = {
 /**
  * <base-list-view>: items with icon, display name and a secondary line; paged with T("Load more"),
  * selectable with mouse and keyboard; fires `open` with the item.
- * Set `source = async (offset, limit) => items` (item: {displayName, secondary?, badge?, icon?}).
+ * Set `source = async (offset, limit) => items` (item: {displayName, secondary?, badge?, icon?}):
+ * "Load more" while a page is full. A list paged by key answers `{ items, next }` instead: `next`
+ * comes back as the third argument (null for the first page) and "Load more" is offered while it
+ * is not null, also after a short page. An answer that comes after a reload is dropped
+ * (lib/paging.js, listPager). `ready` is the promise of the first page of the current source:
+ * `{ items, more }`, `{ error }`, or null when another source came meanwhile (the search slot
+ * above a list waits for it, see searchableList).
  */
 class BaseListView extends HTMLElement {
   pageSize = 50;
-  set source(fn) { this._source = fn; this.reload(); }
+  set source(fn) {
+    // the old source's answers still on their way are dropped
+    this.pager?.reset();
+    this._source = fn;
+    this.pager = listPager((...a) => fn(...a), () => this.pageSize);
+    this.ready = this.reload();
+  }
   async reload() {
+    this.pager?.reset();
     this.items = []; this.replaceChildren(this.ul = el("ul", { class: "lv", role: "listbox", "aria-label": this.getAttribute("label") || T("List") }), this.foot = el("div", { class: "lv-foot" }));
     this.ul.addEventListener("keydown", (ev) => this.key(ev));
-    await this.more();
+    return this.pager ? this.more() : null;
   }
   async more() {
+    const focused = !!this.foot.querySelector("fluent-button") && this.foot.contains(document.activeElement);
     this.foot.replaceChildren(el("fluent-spinner", { size: "tiny" }));
-    let page;
-    try { page = await this._source(this.items.length, this.pageSize); }
-    catch (e) { this.foot.replaceChildren(errorView(e, "span")); return; }
+    this.ul.setAttribute("aria-busy", "true");
+    const ul = this.ul, foot = this.foot, pager = this.pager;
+    let r;
+    try { r = await pager.more(); }
+    catch (e) {
+      // a request aborted because a newer one replaced it: that one shows
+      if (aborted(e) || this.ul !== ul || this.pager !== pager) return null;
+      ul.removeAttribute("aria-busy"); foot.replaceChildren(errorView(e, "span"));
+      return { error: e };
+    }
+    if (!r || this.pager !== pager || this.ul !== ul) return null; // a reload or another source came meanwhile
+    ul.removeAttribute("aria-busy");
+    const page = r.items, before = this.items.length;
     for (const it of page) {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
@@ -454,7 +532,14 @@ class BaseListView extends HTMLElement {
     }
     this.foot.replaceChildren(
       this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
-      page.length === this.pageSize ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
+      r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
+    // after "Load more" the focus goes to the first row added, else to the new "Load more"
+    if (focused && focusFree(this.foot)) {
+      const li = this.ul.children[before];
+      if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
+      else this.foot.querySelector("fluent-button")?.focus();
+    }
+    return r;
   }
   choose(li, it, open) {
     this.ul.querySelectorAll("li").forEach((x) => { x.setAttribute("aria-selected", x === li ? "true" : "false"); x.tabIndex = x === li ? 0 : -1; });
@@ -479,7 +564,7 @@ customElements.define("base-list-view", BaseListView);
  */
 class BaseGridView extends HTMLElement {
   pageSize = 25; offset = 0; sort = null; desc = false;
-  set source(fn) { this._source = fn; this.offset = 0; this.load(); }
+  set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
       this.info = el("span", { class: "gv-info" }, "Loading…"), el("span", { class: "spacer" }),
@@ -489,12 +574,19 @@ class BaseGridView extends HTMLElement {
       this.prev = el("fluent-button", { size: "small", onclick: () => { this.offset = Math.max(0, this.offset - this.pageSize); this.fill(); } }, T("Previous")),
       this.next = el("fluent-button", { size: "small", onclick: () => { this.offset += this.pageSize; this.fill(); } }, T("Next")));
     this.replaceChildren(el("div", { class: "gv" }, bar, this.tableBox = el("div"), page));
-    await this.fill();
+    return this.fill();
   }
+  /** Shows the page at `offset`; resolves to its answer `{ rows, total }`, `{ error }`, or null
+   *  when another source or page came meanwhile. */
   async fill() {
     let r;
-    try { r = await this._source({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
-    catch (e) { this.tableBox.replaceChildren(errorView(e)); return; }
+    const src = this._source, seq = this.seq = (this.seq ?? 0) + 1;
+    try { r = await src({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
+    catch (e) {
+      if (aborted(e) || seq !== this.seq) return null;
+      this.tableBox.replaceChildren(errorView(e)); return { error: e };
+    }
+    if (seq !== this.seq) return null;
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
     const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
@@ -502,6 +594,7 @@ class BaseGridView extends HTMLElement {
     this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
     this.info.textContent = r.total ? `${this.offset + 1}–${this.offset + r.rows.length} of ${r.total}` : "0 rows";
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
+    return r;
   }
   sortBy(i) { if (this.sort === i) this.desc = !this.desc; else { this.sort = i; this.desc = false; } this.offset = 0; this.fill(); }
   async export(format) {
@@ -753,6 +846,17 @@ function openPageSafe(key, opts) { return openPage(key, opts).catch((e) => { if 
 /** The title of a page as the server resolved it (with the module's title where two in one place are equal). */
 function pageTitle(p) { return p.label ?? p.title; }
 /**
+ * The icon of a page (`icon` of the pages answer) as a decorative mask in the colour of the text,
+ * or null when the page has none or its address fails the check; the title stays the name.
+ */
+function pageIcon(p, attrs = {}) {
+  const css = iconCss(config.apiBase, p.icon);
+  if (!css) return null;
+  const s = el("span", { class: "page-icon", "aria-hidden": "true", ...attrs });
+  s.style.setProperty("--page-icon", css);
+  return s;
+}
+/**
  * A link to a page (menus, overview); a link to the page already in the address opens it again (no
  * hashchange then). Chosen in a menu, the menu closes and the focus goes to the menu's own button.
  */
@@ -763,13 +867,13 @@ function pageLink(p, attrs = {}) {
     closeMenu();
     menu?.querySelector("summary")?.focus();
     if (location.hash === href) { e.preventDefault(); openPageSafe(p.key); }
-  } }, pageTitle(p));
+  } }, pageIcon(p), pageTitle(p));
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
-  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageTitle(p)) }));
+  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
   $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
@@ -789,10 +893,13 @@ function adminNode(groups) {
   syncItems(node, groups.map((g) => ({
     key: `group:${g.module ?? ""}`, label: g.title ?? T("This tenant"),
     make: () => { const it = setScope(el("fluent-tree-item", { slot: "item" }), g.module); info.set(it, { page: ADMIN_PAGE.key }); return it; },
-    kids: g.pages.map((p) => ({ key: `page:${p.key}`, label: pageTitle(p), make: () => { const it = el("fluent-tree-item", { slot: "item" }); info.set(it, { page: p.key }); return it; } })),
+    kids: g.pages.map((p) => ({ key: `page:${p.key}`, label: pageTitle(p), icon: p, make: () => { const it = el("fluent-tree-item", { slot: "item" }); info.set(it, { page: p.key }); return it; } })),
   })));
 }
-/** Make the tree items below `parent` those wanted ({key, label, make, kids}), in order, reusing the items there. */
+/**
+ * Make the tree items below `parent` those wanted ({key, label, icon, make, kids}), in order, reusing
+ * the items there; `icon` (a page) puts its icon in the item's `start` slot.
+ */
 function syncItems(parent, wanted) {
   const have = new Map([...parent.children].filter((c) => c.localName === "fluent-tree-item" && c.dataset.key).map((c) => [c.dataset.key, c]));
   let prev = null;
@@ -802,6 +909,12 @@ function syncItems(parent, wanted) {
     have.delete(w.key);
     const label = [...it.childNodes].find((x) => x.nodeType === 3);
     if (!label) it.prepend(w.label); else if (label.data !== w.label) label.data = w.label;
+    if (w.icon !== undefined) {
+      const was = it.querySelector(":scope > .page-icon"), mark = w.icon && pageIcon(w.icon, { slot: "start" });
+      if (!mark) was?.remove();
+      else if (!was) it.prepend(mark);
+      else if (was.style.getPropertyValue("--page-icon") !== mark.style.getPropertyValue("--page-icon")) was.replaceWith(mark);
+    }
     if (w.kids) syncItems(it, w.kids);
     const at = prev ? prev.nextElementSibling : parent.querySelector(":scope > fluent-tree-item");
     if (at !== it) parent.insertBefore(it, at);
@@ -1221,34 +1334,75 @@ function versionsView(id) {
 /** Children of a node as a list; opening an item shows it here. */
 function contentsView(aspect, entry) {
   const lv = el("base-list-view", { label: T("Contents") });
-  lv.source = (offset, limit) => api(`/v1/aspects/${encodeURIComponent(aspect)}/children?${q({ node: entry.node, offset, limit })}`).then((r) => r.json())
-    .then((xs) => xs.map((c) => ({ ...c, icon: c.file ? "file" : c.id ? "object" : "node", badge: c.count,
-      secondary: [c.type, c.file && c.size != null ? `${c.size} bytes` : null, c.changedAt && new Date(c.changedAt).toLocaleString()].filter(Boolean).join(" · ") })));
+  // paged by key; an empty page with a cursor reads on (at most 20 pages per click); with a text
+  // of the search slot only the object nodes it finds, paged the same way
+  const source = (text, signal) => (offset, limit, cursor) => readChildren(aspect, entry.node, { cursor, pos: offset, limit, until: (rs) => rs.length > 0, text, signal })
+    .then(({ rows, next }) => ({ next, items: rows.map((c) => ({ ...c, icon: c.file ? "file" : c.id ? "object" : "node", badge: c.count,
+      secondary: [c.type, c.file && c.size != null ? `${c.size} bytes` : null, c.changedAt && new Date(c.changedAt).toLocaleString()].filter(Boolean).join(" · ") })) }));
   lv.addEventListener("open", (ev) => select(aspect, ev.detail, entry.name));
-  return lv;
+  return searchableList(lv, T("Contents"), (text, signal) => { lv.source = source(text, signal); });
+}
+
+/**
+ * A list of the frame with the search slot above it. `show(text, signal)` gives the list the
+ * source for `text` ("" for the whole list; `signal` aborts its first request); it is called with
+ * "" at once. The slot is added only when the server's lists take `q` (listSearch): an older
+ * server ignores it, and a list it did not filter must not look searched. The count line says how
+ * many rows the first page has (a tab: how many there are), or why the search failed; clearing
+ * the slot shows the whole list again.
+ */
+function searchableList(list, name, show) {
+  const box = el("div", { class: "searchable" }, list);
+  let shown = "";
+  show("", null);
+  listSearch(api).then((ok) => {
+    if (!ok) return;
+    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name) });
+    slot.t = T;
+    slot.search = async (text, signal) => {
+      shown = text;
+      show(text, signal);
+      const r = await list.ready;
+      // a failed search is told once, in the slot's line, not also under the list
+      if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
+      if (!r) return null;
+      // a tab knows its total, a list only whether there is a further page
+      return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
+    };
+    slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    box.prepend(slot);
+  });
+  return box;
 }
 
 /** A tab of the aspect: with columns a grid, without a list (frame components). */
 function tabView(aspect, node, t) {
   const base = `/v1/aspects/${encodeURIComponent(aspect)}/tab?`;
-  const page = (o) => api(base + q({ node, tab: t.key, ...o })).then((r) => r.json());
+  // `text`: the search slot's text; the rows it finds count for total, sorting, paging and export
+  let text = "";
+  const page = (o, signal) => api(base + q({ node, tab: t.key, ...o, ...slotParams(text) }), signal ? { signal } : {}).then((r) => r.json());
   const open = (row) => select(aspect, { node: row.node, file: false, displayName: row.displayName, type: row.type });
   if (!t.columns.length) {
     const lv = el("base-list-view", { label: t.label });
-    lv.source = (offset, limit) => page({ offset, limit }).then((p) => p.rows.map((r) => ({ ...r, icon: "object", secondary: r.type })));
     lv.addEventListener("open", (ev) => open(ev.detail));
-    return lv;
+    // a list knows no total: the count line says how many the first page shows
+    return searchableList(lv, t.label, (s, signal) => {
+      text = s;
+      lv.source = (offset, limit) => page({ offset, limit }, signal).then((p) => p.rows.map((r) => ({ ...r, icon: "object", secondary: r.type })));
+    });
   }
   const gv = el("base-grid-view", { label: t.label });
   gv.columns = t.columns;
   gv.exporter = async (format) => {
-    const r = await api(base + q({ node, tab: t.key, format }));
+    const r = await api(base + q({ node, tab: t.key, format, ...slotParams(text) }));
     const name = /filename="([^"]+)"/.exec(r.headers.get("content-disposition") || "")?.[1] || `${t.key}.${format}`;
     save(await r.blob(), name);
   };
-  gv.source = ({ offset, limit, sort, desc }) => page({ offset, limit, ...(sort != null ? { sort, desc } : {}) });
   gv.addEventListener("open", (ev) => open(ev.detail));
-  return gv;
+  return searchableList(gv, t.label, (s, signal) => {
+    text = s;
+    gv.source = ({ offset, limit, sort, desc }) => page({ offset, limit, ...(sort != null ? { sort, desc } : {}) }, signal);
+  });
 }
 
 function indexView(aspect, entry, md) {
@@ -1260,13 +1414,18 @@ function indexView(aspect, entry, md) {
   const note = el("div", { class: "error", role: "status" });
   box.querySelectorAll('a[href^="#link:"]').forEach((a) => a.addEventListener("click", (ev) => {
     ev.preventDefault(); note.replaceChildren();
-    follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)), (t) => note.replaceChildren(`${T("Not found:")} ${t}`));
+    follow(aspect, entry, decodeURIComponent(a.getAttribute("href").slice(6)), (t, cut) => note.replaceChildren(`${cut != null ? T("Not found in the first {n} entries:").replace("{n}", cut) : T("Not found:")} ${t}`));
   }));
   return el("div", {}, front ? el("details", {}, el("summary", {}, T("Front matter")), el("pre", {}, front)) : null, note, box,
     el("details", {}, el("summary", {}, T("Markdown source")), el("pre", {}, md)));
 }
 
-/** Follow a link of an index: `/_id/<id>` or a path below the node's own directory. */
+const FOLLOW_PAGES = 200;
+/**
+ * Follow a link of an index: `/_id/<id>` or a path below the node's own directory. A name not found
+ * calls `missing(target)`, or `missing(target, n)` when the children were read only up to the cap
+ * (`n` entries) and the list goes on.
+ */
 async function follow(aspect, entry, target, missing) {
   const m = target.match(/^\/_id\/([0-9a-f-]{36})$/);
   if (m) return select("_id", { node: `o:${m[1]}`, displayName: m[1], name: m[1], file: false });
@@ -1275,13 +1434,11 @@ async function follow(aspect, entry, target, missing) {
   if (parts[0] === own) parts.shift();
   let node = entry, name = own;
   for (const p of parts) {
-    let found = null;
-    for (let off = 0; !found; off += PAGE) {
-      const page = await children(aspect, node.node, off);
-      found = page.find((c) => c.name === p || c.displayName === p);
-      if (page.length < PAGE) break;
-    }
-    if (!found) return missing(target);
+    // the children are read page by page until the name is found (at most FOLLOW_PAGES pages)
+    const hit = (c) => c.name === p || c.displayName === p;
+    const { rows, next } = await readChildren(aspect, node.node, { until: (rs) => rs.some(hit), maxPages: FOLLOW_PAGES });
+    const found = rows.find(hit);
+    if (!found) return next != null ? missing(target, rows.length) : missing(target);
     name = node.name; node = found;
   }
   select(aspect, node, name);

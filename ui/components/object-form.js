@@ -1,6 +1,8 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
 import { fieldsOf, toInput, fromInput, valuesOf, buildOrder, errorsByField, merge, mergeRefs, same } from "../lib/forms.js";
+import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
+import "./search-slot.js";
 
 const T0 = (s) => s;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
@@ -50,7 +52,7 @@ export class BaseObjectForm extends HTMLElement {
   #busy = false;
   #loading = false;
   #idem = null;          // {body, key}: the key is kept while the same order is sent again
-  #picker = null;        // {key, target, items, after, filter, done}
+  #picker = null;        // {key, target, items, after, filter, done, text, slot}: `slot` searches on the server
 
   get mode() { return this.#mode; }
   get fields() { return this.#fields; }
@@ -383,27 +385,78 @@ export class BaseObjectForm extends HTMLElement {
   async cancel() { await this.unlock(); this.dispatchEvent(new CustomEvent("cancel", { bubbles: true })); }
 
   // ---- reference picker ----
+  // Where the server's lists take the search slot (listSearch), the picker searches the target
+  // type on the server (`q`, `prefix`) with a <base-search-slot>; otherwise it filters only what is
+  // loaded, and says so ("filter loaded entries").
   async openPicker(key) {
     const f = this.#fields.find((x) => x.key === key);
     if (!f) return;
-    this.#picker = { key, target: f.target, items: [], after: null, filter: "", done: false };
+    const p = this.#picker = { key, target: f.target, items: [], after: null, filter: "", done: false, text: "", slot: null, seq: 0 };
     this.render();
     this.querySelector?.(`[data-focus="${CSS.escape(`${key}#filter`)}"]`)?.focus?.();
-    if (f.target !== "*") await this.morePicker();
+    if (f.target === "*") return;
+    const probe = listSearch(this.api).then((ok) => {
+      if (!ok || this.#picker !== p) return;
+      p.slot = this.#pickerSlot(p);
+      this.render();
+      // what was typed into the filter meanwhile is searched now
+      if (p.filter.trim()) p.slot.value = p.filter;
+      p.filter = "";
+    });
+    await Promise.all([this.morePicker(), probe]);
+  }
+  #pickerSlot(p) {
+    const s = document.createElement("base-search-slot");
+    s.setAttribute("label", this.#fields.find((x) => x.key === p.key)?.name ?? "Search");
+    s.t = this.t;
+    s.input?.setAttribute("data-focus", `${p.key}#filter`);
+    s.search = async (text, signal) => {
+      p.text = text;
+      return this.#pickerPage(p, true, signal, true);
+    };
+    s.addEventListener("clear", () => { if (this.#picker === p && p.text) { p.text = ""; this.#pickerPage(p, true); } });
+    s.addEventListener("leave", () => this.closePicker());
+    s.addEventListener("keydown", (ev) => {
+      // keys of an input method that is still composing belong to it
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.querySelector?.(".of-options li")?.focus?.(); }
+      // Escape on an empty slot closes the picker (its `leave`), and goes no further: a
+      // surrounding dialog stays open (a text was already cleared by the slot itself)
+      else if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); }
+    });
+    return s;
   }
   async morePicker() {
     const p = this.#picker;
     if (!p || p.done) return;
+    await this.#pickerPage(p, false).catch(() => {});
+  }
+  /** One page of the target type (the search text `p.text`, if any); `fresh` starts it anew. For
+   *  the slot (`forSlot`) it resolves to `{ items, more }` and rejects with its error (the slot's
+   *  line tells it); otherwise an error shows in the picker and "Load more" stays to try again. */
+  async #pickerPage(p, fresh, signal = null, forSlot = false) {
+    const mine = ++p.seq;
+    if (fresh) { p.items = []; p.after = null; p.done = false; p.error = null; }
     try {
-      const qs = new URLSearchParams({ limit: String(PICK_PAGE), ...(p.after ? { after: p.after } : {}) });
-      const page = await (await this.api(`/v1/types/${encodeURIComponent(p.target)}/objects?${qs}`)).json();
-      if (this.#picker !== p) return;
+      const qs = new URLSearchParams({ limit: String(PICK_PAGE), ...(p.after ? { after: p.after } : {}), ...slotParams(p.text) });
+      const page = await (await this.api(`/v1/types/${encodeURIComponent(p.target)}/objects?${qs}`, signal ? { signal } : {})).json();
+      if (this.#picker !== p || mine !== p.seq) return null;
       for (const s of page) this.#names.set(s.id, s.displayName || s.id);
       p.items.push(...page);
       p.after = page.at(-1)?.id ?? p.after;
       p.done = page.length < PICK_PAGE;
-    } catch (e) { p.error = this.#msg(e); p.done = true; }
-    this.render();
+      p.error = null;
+      this.render();
+      // a further page of hits: the slot's line counts what is loaded now
+      if (!forSlot && p.text && p.slot) p.slot.report({ n: p.items.length, more: !p.done });
+      return { items: p.items, more: !p.done };
+    } catch (e) {
+      if (aborted(e) || this.#picker !== p || mine !== p.seq) return null;
+      if (forSlot) { p.done = true; this.render(); throw e; }
+      p.error = this.#msg(e);
+      this.render();
+      return null;
+    }
   }
   closePicker() {
     const key = this.#picker?.key;
@@ -535,7 +588,8 @@ export class BaseObjectForm extends HTMLElement {
       placeholder: f.target === "*" ? t("object id") : t("filter loaded entries"), value: p?.filter ?? "",
       oninput: (ev) => { if (this.#picker) { this.#picker.filter = ev.target.value; this.render(); } },
       onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault(); this.closePicker(); } else if (ev.key === "ArrowDown") { ev.preventDefault(); this.querySelector?.(".of-options li")?.focus?.(); } } });
-    const items = p ? p.items.filter((s) => !p.filter || (s.displayName ?? "").toLowerCase().includes(p.filter.toLowerCase()) || s.id.startsWith(p.filter)) : [];
+    // with the slot the server searched; without it only what is loaded is filtered
+    const items = p ? (p.slot ? p.items : p.items.filter((s) => !p.filter || (s.displayName ?? "").toLowerCase().includes(p.filter.toLowerCase()) || s.id.startsWith(p.filter))) : [];
     const keys = (ev, sid) => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); choose(sid); }
       else if (ev.key === "ArrowDown") { ev.preventDefault(); ev.target.nextElementSibling?.focus(); }
@@ -547,7 +601,7 @@ export class BaseObjectForm extends HTMLElement {
         el("button", { type: "button", class: "of-x", "aria-label": fill(t("Remove {name}"), { name: this.#names.get(x) ?? x }), onclick: () => this.setRefs(f.key, chosen.filter((y) => y !== x)) }, "×")))),
       this.#truncated.has(f.key) ? el("div", { class: "error-hint" }, fill(t("Only the first {n} targets are shown and kept."), { n: ENDS_MAX })) : null,
       p ? el("div", { class: "of-picker" },
-        filterIn,
+        p.slot ?? filterIn,
         f.target === "*" ? el("fluent-button", { type: "button", size: "small", onclick: () => { const v = (p.filter ?? "").trim(); if (/^[0-9a-f-]{36}$/i.test(v)) choose(v); } }, t("Add")) : null,
         p.error ? el("div", { class: "error" }, p.error) : null,
         el("ul", { class: "of-options", role: "listbox", "aria-label": f.name }, items.map((s) => el("li", { role: "option", tabindex: "0", "data-focus": `${f.key}#opt:${s.id}`, "aria-selected": chosen.includes(s.id) ? "true" : "false",
