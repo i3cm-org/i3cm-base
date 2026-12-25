@@ -133,6 +133,8 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     if (!searched(target)) { clearTree(); return Promise.resolve(false); }
     const g = ++gen; return Promise.resolve().then(() => tree.mark(target, () => g === gen)).then((x) => !!x && g === gen, () => false); };
   const clearTree = () => { ++gen; tree.clear(); };
+  /** The root of an aspect, marked when the address names the aspect and no node (context null). */
+  const rootOf = (aspect) => ({ aspect, node: "" });
   const write = (target) => {
     if (!drives()) return;
     const step = addressStep(location.hash, target, { person: true });
@@ -184,10 +186,10 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     owns: () => own() && !!key() && history.state?.[STATE_KEY] === key() && pageOf(location.hash) === key(),
     /**
      * The start, reading the address as it is now: the entry is marked; without `a` the first
-     * aspect is shown, nothing selected, and `a` completes the address (replaceState). `a` of an
-     * aspect shown: its tree, the node of `n` selected. `a` of another aspect: the first aspect,
-     * nothing selected, the page's context as it is. A block that does not drive the page shows
-     * its first aspect and reads no address.
+     * aspect is shown with its root marked, and `a` completes the address (replaceState). `a` of an
+     * aspect shown: its tree, the node of `n` selected, without `n` its root marked. `a` of another
+     * aspect: the first aspect, nothing selected, the page's context as it is. A block that does
+     * not drive the page shows its first aspect and reads no address.
      */
     async start() {
       if (!names.length) return;
@@ -196,12 +198,14 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       if (at.aspect == null) {
         showAspect(names[0]);
         history.replaceState(mark(), "", nodeAddress(location.hash, { aspect: names[0], node: null }));
+        await markTo(rootOf(names[0]));
         return;
       }
       history.replaceState(mark(), "", location.hash);
       if (!names.includes(at.aspect)) { showAspect(names[0]); return; }
       showAspect(at.aspect);
-      if (at.node == null) return;
+      // an aspect without a node: its root marked, as after a switch in the selector
+      if (at.node == null) { await markTo(rootOf(at.aspect)); return; }
       current = at;
       // the frame read the node for the page already; the pane draws it
       await Promise.all([markTo(at), take(at, { setContext: false })]);
@@ -226,12 +230,13 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       clearTree();
       current = null;
       write({ aspect, node: null });
-      const [, c] = await Promise.all([markTo({ aspect, node: "" }), take(null, { setContext: own(), event: true })]);
+      const [, c] = await Promise.all([markTo(rootOf(aspect)), take(null, { setContext: own(), event: true })]);
       return c;
     },
     /**
      * Back or Forward: an entry this block owns selects the node of its address and sets the
      * context anew, without writing the address; true then (the frame does not rebuild the page).
+     * An address with `a` of an aspect shown and no `n` marks its root, context null.
      */
     async popstate() {
       if (!this.owns()) return false;
@@ -239,7 +244,8 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       current = at.aspect != null && at.node != null ? at : null;
       let marked = null;
       if (current && names.includes(at.aspect)) { showAspect(at.aspect); marked = markTo(current); }
-      else { if (at.aspect != null && names.includes(at.aspect)) showAspect(at.aspect); clearTree(); }
+      else if (at.aspect != null && names.includes(at.aspect)) { showAspect(at.aspect); clearTree(); marked = markTo(rootOf(at.aspect)); }
+      else clearTree();
       // a node of an aspect not shown is still the node the page is about
       await Promise.all([marked, take(current, { event: true })]);
       return true;

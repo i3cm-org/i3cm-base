@@ -26,7 +26,7 @@ import { shownValues, moduleText, confirmText, hasDetails } from "./lib/template
 import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
 import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
-import { treeActivation } from "./lib/tree-activation.js";
+import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { updatedModules } from "./lib/modules.js";
@@ -1123,9 +1123,10 @@ class BaseAspectTree extends HTMLElement {
         this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
       });
       // a gesture of the person: a selection the frame set on this entry earlier is forgotten; a
-      // click or Enter on the entry selected already (no `change`) selects it again
+      // click or Enter on the entry selected already (no `change`) selects it again; a click on
+      // its expander only expands or collapses it (the search, `q`, stays)
       treeActivation(tree, {
-        pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item),
+        pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item), ignore: fromExpander,
         entry: (item) => {
           const i = info.get(item);
           if (!item.selected || !i || i.more || !i.entry) return;
@@ -1181,6 +1182,8 @@ class BaseAspectTree extends HTMLElement {
     // the address is read after the page's components were connected, so one of them may preset
     // `a` (replaceState) in its connectedCallback
     const navigated = drives() && !!page()?.i3cmNavigated;
+    // taken once: a block connected later on the same page does not take the focus
+    if (navigated) page().i3cmNavigated = false;
     queueMicrotask(() => {
       if (!this.isConnected) return;
       this.nav.start().then(() => { if (navigated && this.isConnected) this.focusTree(box); }, failed("start"));

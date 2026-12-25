@@ -126,11 +126,11 @@ test("readNodeContext: an object gives its context; unreadable gives the notice;
   await assert.rejects(readNodeContext(api, "a", "o:4"));
 });
 
-test("start without a: the first aspect, nothing selected, a completes the address by replace; the entry is marked", async () => {
+test("start without a: the first aspect, its root marked, a completes the address by replace; the entry is marked", async () => {
   const s = setup({ hash: "#p=wiki/main&v=2" });
   await s.nav.start();
   assert.deepEqual(s.log.shown, ["wiki:pages"]);
-  assert.deepEqual(s.log.marked, []);
+  assert.deepEqual(s.log.marked, ["wiki:pages|"], "the root, as after a switch");
   assert.deepEqual(s.history.entries, [["replace", "#p=wiki/main&v=2&a=wiki:pages"]]);
   assert.equal(s.history.state[STATE_KEY], "wiki/main");
   assert.deepEqual(s.log.applied, [], "the page's context (null) stays");
@@ -260,10 +260,36 @@ test("Back to an entry of the block: the node of the address selected, context a
   assert.deepEqual(s.log.marked, ["wiki:pages|o:o1"]);
   assert.equal(s.nav.context.id, "o1");
   assert.equal(s.log.selected.at(-1).id, "o1");
-  // Back to the entry without a node: nothing selected, context null
+  // Back to the entry without a node: the root of its aspect marked, context null
   await s.back("#p=wiki/main&a=wiki:recent");
   assert.equal(s.nav.context, null);
+  assert.equal(s.nav.current, null);
   assert.ok(s.log.cleared >= 1);
+  assert.equal(s.log.marked.at(-1), "wiki:recent|", "as after a switch in the selector");
+  assert.equal(s.log.selected.at(-1), null);
+  // Back to an entry of an aspect not shown: nothing marked
+  const n = s.log.marked.length;
+  await s.back("#p=wiki/main&a=other:x");
+  assert.equal(s.log.marked.length, n);
+});
+
+test("the root marked alike for an address with a and no n: switch, Back and the start (a reload)", async () => {
+  const sw = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1" });
+  await sw.nav.start();
+  await sw.nav.switchTo("wiki:recent");
+  const back = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1" });
+  await back.nav.start();
+  await back.back("#p=wiki/main&a=wiki:recent");
+  const reload = setup({ hash: "#p=wiki/main&a=wiki:recent&v=1" });
+  await reload.nav.start();
+  for (const s of [sw, back, reload]) {
+    assert.equal(s.log.marked.at(-1), "wiki:recent|");
+    assert.equal(s.nav.context, null);
+    assert.equal(s.nav.current, null);
+  }
+  assert.deepEqual(reload.history.entries, [["replace", "#p=wiki/main&a=wiki:recent&v=1"]], "a reload writes only the mark");
+  assert.deepEqual(reload.log.selected, [], "the start dispatches no select");
+  assert.deepEqual(reload.log.applied, []);
 });
 
 test("Back to an entry the block does not own (a link, another page): left to the frame", async () => {
@@ -342,7 +368,8 @@ test("an expansion still running ends with the person's choice, clear, a switch,
   assert.equal(third(), false, "a newer select");
   await Promise.resolve(); await Promise.resolve();
   const fourth = live();
-  await s.back("#p=wiki/main&a=wiki:recent");
+  // (its root is marked then, by an expansion that never ends here)
+  s.back("#p=wiki/main&a=wiki:recent");
   assert.equal(fourth(), false, "Back to an entry without n");
 });
 
@@ -496,4 +523,63 @@ test("buildFocus: the entry selected, else the tree, only after a navigation and
   assert.equal(buildFocus({ navigated: true, idle: false, selected: true }), null, "an input keeps the focus");
   assert.equal(buildFocus({ navigated: false, idle: true, selected: true }), null, "not a navigation");
   assert.equal(buildFocus(), null);
+});
+
+test("detail none: a slow first reading overtaken by a second choice: two selects, only the second context applies", async () => {
+  let release;
+  const wait = new Promise((r) => (release = r));
+  const s = setup({ routes: {
+    "GET /v1/aspects/wiki%3Apages/node?node=o%3Aslow": async () => { await wait; return { body: { ...NODE, node: { ...NODE.node, id: "slow", node: "o:slow" } } }; },
+  } });
+  await s.nav.start();
+  const at = s.log.selected.length;
+  const slow = s.nav.choose("wiki:pages", { node: "o:slow", id: "slow" });
+  await Promise.resolve();
+  const fast = await s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  release();
+  assert.equal(await slow, undefined, "overtaken");
+  assert.equal(fast.id, "o1");
+  assert.equal(s.log.selected.length, at + 2, "each choice dispatched its select");
+  assert.deepEqual(s.log.applied.map((r) => r.context?.id), ["o1"], "only the second context applied");
+  assert.equal(s.nav.context.id, "o1");
+  assert.equal(s.location.hash, "#p=wiki/main&a=wiki:pages&n=o:o1");
+});
+
+test("detail none: a failed reading: select first, then the failure applied, no stale context", async () => {
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=o:o1", routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Abad": { status: 500, body: {} } } });
+  await s.nav.start();
+  await s.nav.choose("wiki:pages", { node: "o:o1", id: "o1" });
+  assert.equal(s.nav.context.id, "o1");
+  const sel = s.log.selected.length, app = s.log.applied.length;
+  const c = await s.nav.choose("wiki:pages", { node: "o:bad", id: "bad" });
+  assert.equal(c, null);
+  assert.equal(s.log.selected.length, sel + 1);
+  assert.equal(s.log.selected.at(-1), null);
+  assert.equal(s.log.applied.length, app + 1);
+  const r = s.log.applied.at(-1);
+  assert.equal(r.failure.status, 500, "the failure is shown");
+  assert.equal(r.context, null);
+  assert.equal(r.setContext, true);
+  assert.equal(s.nav.context, null, "the context before is not kept");
+});
+
+test("detail none: Back dispatches select before the context is set", async () => {
+  let release;
+  const wait = new Promise((r) => (release = r));
+  const s = setup({ hash: "#p=wiki/main&a=wiki:pages&n=g:1", routes: { "GET /v1/aspects/wiki%3Apages/node?node=o%3Ao1": async () => { await wait; return { body: NODE }; } } });
+  await s.nav.start();
+  await s.nav.choose("wiki:pages", { node: "g:2" });
+  const sel = s.log.selected.length, app = s.log.applied.length;
+  s.history.entries.length = 0;
+  const pending = s.back("#p=wiki/main&a=wiki:pages&n=o:o1");
+  await Promise.resolve();
+  assert.equal(s.log.selected.length, sel + 1, "select at once");
+  assert.equal(s.log.selected.at(-1), null, "a node to read: null until it is read");
+  assert.equal(s.log.applied.length, app, "the context not yet");
+  release();
+  assert.equal(await pending, true);
+  assert.equal(s.log.selected.length, sel + 1, "select once");
+  assert.equal(s.nav.context.id, "o1");
+  assert.equal(s.log.applied.at(-1).context.id, "o1");
+  assert.deepEqual(s.history.entries, [], "Back writes no address");
 });

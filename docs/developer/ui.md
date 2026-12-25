@@ -1838,15 +1838,16 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   its place. Selecting the node of the address writes nothing.
 * **Back and Forward:** the building block marks the history entries it writes and the one it
   starts on (`history.state`, the address is unchanged). Going to such an entry of the page shown
-  selects the node of its address (or nothing), sets `context` anew from it and dispatches
-  `select`; it writes no address and the page is not built anew. The context is set also when
+  selects the node of its address (an address with `a` and without `n`: the root of that aspect
+  marked, `context` null), sets `context` anew from it and dispatches `select`; it writes no address and the page is not built anew. The context is set also when
   the tree cannot be opened to the node. Any other change of the address, a link among them,
   builds the page anew, as before. An entry that other code rewrites with `replaceState` and a
   state of its own (or null) loses the mark; Back to it builds the page anew.
 * **The start:** the building block reads the address in a microtask after it is connected,
   so a component of the page may preset `a` (or `a` and `n`) with `history.replaceState` in its
-  `connectedCallback`. Without `a` the first aspect is shown, collapsed, nothing selected,
-  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (none without `n`); the
+  `connectedCallback`. Without `a` the first aspect is shown, collapsed, its root marked,
+  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (without `n` its
+  root is marked, `context` null); the
   frame has read the context for the page already, and no `select` is dispatched. An address
   naming an aspect the building block does not show selects nothing; the page's context holds
   all the same.
@@ -1855,10 +1856,16 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   the node is read and its context set as for any other node. This holds at the start, for Back
   and Forward and for `select()` (which resolves to false). Other aspects are opened to the node
   as below.
+* **The root marked:** an address with `a` and without `n` marks the root of that aspect, the
+  same way after a switch in the selector, after Back or Forward to such an entry and at the
+  start (a reload); `context` is null then, the root is not taken as the node selected.
 * **Focus:** when a page with the building block is built anew by a navigation (an address
-  typed, Back from the object page), the focus goes to the entry selected, else to the tree,
-  once the tree is opened to the node; only if the focus is on the body then, so an input that
-  has it keeps it.
+  typed, a link followed, Back from the object page), the focus goes to the entry selected, else
+  to the tree, once the tree is opened to the node; only if the focus is on the body then, so an
+  input that has it keeps it. This happens once per navigation: a building block connected later
+  to the same page does not take the focus.
+* **The expander:** a click on the chevron of the entry selected only expands or collapses it:
+  no `select` again, and `q` stays in the address.
 * **Opening a node:** the tree expands the chain of nodes above it
   (`GET /v1/aspects/{aspect}/path`) entry by entry and reads on with "Load more", at most 20
   pages per level. A node it does not find is not selected; the context is set all the same. A
@@ -1884,7 +1891,11 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   is written, before the node is read (`GET /v1/aspects/{aspect}/node`): its `detail` is the
   context of a node without details (the root, a folder, a file) and null for a node that is
   read; `context` follows when the answer is there, as for the other details. The order is
-  thus: the address, `select`, then `context`.
+  thus: the address, `select`, then `context`, for every node, the root, a folder and a file
+  included, and for Back and Forward: in a `select` listener `context` of the page's components
+  is still the one before. With `pane` and `page` `select` follows `context`. When a newer choice
+  overtakes the reading of a node, only the newer context is set (each choice dispatched its
+  `select`); when the reading fails, the failure is shown and `context` is null.
 * **One per page:** only the first building block of a page reads and writes the address, marks
   history entries and sets the page's `context`. A further one logs a warning in the console and
   works on its own: it shows its first aspect, selects without an address, keeps its selection in
